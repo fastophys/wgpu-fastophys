@@ -1,0 +1,50 @@
+\begin{tikzpicture}[x=1cm, y=1cm]
+  % ---------------- a frame, a block and its row r ----------------
+  \fill[clight] (0,0) rectangle (3.2,2.4);
+  \foreach \i in {1,...,7} \draw[white, line width=0.8pt] (0.4*\i,0) -- (0.4*\i,2.4);
+  \draw[line width=0.4pt] (0,0) rectangle (3.2,2.4);
+  \fill[cgreen] (1.2,1.16) rectangle (1.6,1.26);
+  \fill[cblue] (1.6,1.16) rectangle (2.0,1.26);
+  \draw[line width=0.4pt] (1.2,1.16) rectangle (2.0,1.26);
+  \draw[line width=1pt] (1.2,0.8) rectangle (2.0,1.6);
+  \node[label, anchor=south] at (1.6,2.4) {Frame $t$};
+  \draw[mbrace] (0,-0.06) -- (0.4,-0.06) node[midway, below=3pt, note, anchor=north west, xshift=-6pt] {a tile: 16 pixels of a row};
+  \node[note, anchor=north west, align=left, text width=3.7cm] at (0,-0.6)
+    {a block of $32 \times 32$ pixels (black) and its row $r$ (two tiles)};
+
+  % ---------------- frame-major ----------------
+  \node[label, anchor=west] at (4.2,2.95) {Frame-major};
+  \foreach \k in {0,1,2} {
+    \pgfmathsetmacro{\x}{4.2+3.4*\k}
+    \cellbox{\x}{2.3}{0.45}{0.45}{cgreen}{\k}
+    \cellbox{\x+0.45}{2.3}{0.45}{0.45}{cblue}{\k}
+    \fill[clight] (\x+0.9,2.3) rectangle (\x+3.4,2.75);
+    \draw[line width=0.4pt] (\x+0.9,2.3) -- (\x+3.4,2.3) (\x+0.9,2.75) -- (\x+3.4,2.75);
+  }
+  \node[small] at (14.65,2.525) {$\cdots$};
+  \draw[mbrace] (4.2,2.22) -- (7.6,2.22) node[midway, below=4pt, note] {180 KB to the next frame};
+
+  % ---------------- tiled ----------------
+  \node[label, anchor=west] at (4.2,1.2) {Tiled};
+  \foreach \k in {0,...,5} {
+    \cellbox{4.2+0.45*\k}{0}{0.45}{0.45}{cgreen}{\k}
+  }
+  \node[small] at (7.15,0.225) {$\cdots$};
+  \cellbox{7.4}{0}{0.9}{0.45}{cgreen}{$T{-}1$}
+  \foreach \k in {0,...,5} {
+    \cellbox{8.3+0.45*\k}{0}{0.45}{0.45}{cblue}{\k}
+  }
+  \node[small] at (11.25,0.225) {$\cdots$};
+  \draw[brace] (4.2,0.53) -- (6.0,0.53) node[midway, above=4pt, note] {128 B line};
+  \draw[mbrace] (4.2,-0.08) -- (8.3,-0.08) node[midway, below=4pt, note] {tile 0 of row $r$, frames 0 to $T{-}1$};
+  \draw[mbrace] (8.3,-0.08) -- (11.5,-0.08) node[midway, below=4pt, note] {tile 1 of row $r$};
+
+  % ---------------- one tile of one frame, one word ----------------
+  \foreach \i in {0,...,7} {
+    \cellbox{4.2+0.45*\i}{-1.55}{0.45}{0.45}{cgreen}{}
+  }
+  \node[note, anchor=west] at (7.9,-1.325) {one tile of one frame: 8 words of 32 bits, 32 B};
+  \cellbox{4.2}{-2.3}{1.3}{0.45}{cgreen}{\scriptsize pixel $2i$}
+  \cellbox{5.5}{-2.3}{1.3}{0.45}{cpale}{\scriptsize pixel $2i{+}1$}
+  \node[note, anchor=west] at (6.9,-2.075) {one word: two int16 values, pixel $2i$ in the low 16 bits};
+\end{tikzpicture}

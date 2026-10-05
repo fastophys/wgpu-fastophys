@@ -1,0 +1,50 @@
+\begin{tikzpicture}[x=1cm, y=1cm]
+  % ======================= block_projection =======================
+  \node[label, anchor=west] at (-0.1,2.75) {(a) \texttt{block\_projection}: one invocation per frame};
+  \fill[clight] (0,0.2) rectangle (1.6,1.8);
+  \fill[cgreen] (0,1.15) rectangle (0.8,1.25);
+  \fill[cblue] (0.8,1.15) rectangle (1.6,1.25);
+  \draw[line width=1pt] (0,0.2) rectangle (1.6,1.8);
+  \node[note, anchor=north] at (0.8,0.15) {block, row $r$};
+  \foreach \k/\t in {0/{$t$}, 1/{$t{+}1$}, 2/{$t{+}2$}, 3/{$t{+}3$}, 4/{$t{+}4$}} {
+    \cellbox{2.3+0.7*\k}{1.75}{0.7}{0.4}{cyellow}{\scriptsize\t}
+    \draw[arrow] ({2.3+0.7*\k+0.35},1.75) -- ({2.3+0.7*\k+0.35},1.22);
+    \cellbox{2.3+0.7*\k}{0.8}{0.7}{0.4}{cgreen}{\scriptsize\t}
+  }
+  \node[small] at (6.1,1.0) {$\cdots$};
+  \node[small] at (6.1,1.95) {$\cdots$};
+  \node[note, anchor=south west] at (2.25,2.15) {invocations};
+  \draw[mbrace] (2.3,0.72) -- (5.8,0.72) node[midway, below=4pt, note] {tile 0 of row $r$, 32 B per frame};
+  \cellbox{7.0}{1.75}{2.2}{0.4}{cpale}{\scriptsize row $r$ of $W$: $32 \times k$}
+  \node[note, anchor=north west, align=left, text width=4.4cm] at (6.95,1.65)
+    {the same for every invocation, read with scalar loads};
+  \node[small, anchor=west] at (9.45,1.95) {$o_j(t) \mathrel{+}= \sum_{c} W_{rc,\,j}\; y_{rc}(t)$};
+  \node[note, anchor=north west, align=left, text width=9.5cm] at (2.25,0.15)
+    {adjacent invocations read adjacent 32 B pieces, so a subgroup of 64 frames reads 2 KB of a tile in a row};
+
+  % ======================= block_sketch =======================
+  \begin{scope}[shift={(0,-3.85)}]
+    \node[label, anchor=west] at (-0.1,2.75) {(b) \texttt{block\_sketch}: one invocation per pixel};
+    \fill[clight] (0,0.2) rectangle (1.6,1.8);
+    \fill[cgreen] (0,1.4) rectangle (1.6,1.8);
+    \draw[line width=1pt] (0,0.2) rectangle (1.6,1.8);
+    \node[note, anchor=north] at (0.8,0.15) {block, 256 pixels};
+    \cellbox{2.3}{1.75}{1.6}{0.4}{cyellow}{\scriptsize pixels $2i$, $2i{+}1$}
+    \foreach \k in {0,...,7} {
+      \pgfmathsetmacro{\x}{2.3+0.7*\k}
+      \fill[cgreen] (\x,0.8) rectangle ++(0.7,0.4);
+      \foreach \w in {1,...,7} \draw[cgrey, line width=0.2pt] ({\x+0.0875*\w},0.8) -- ++(0,0.4);
+      \fill[cyellow] ({\x+0.0875*2},0.8) rectangle ++(0.0875,0.4);
+      \draw[line width=0.4pt] (\x,0.8) rectangle ++(0.7,0.4);
+      \draw[draw=cgrey, line width=0.4pt, -{Stealth[length=1.5mm]}] (3.1,1.75) -- ({\x+0.0875*2.5},1.22);
+    }
+    \node[note, anchor=south west] at (2.25,2.15) {invocations};
+    \draw[mbrace] (2.3,0.72) -- (7.9,0.72) node[midway, below=4pt, note] {the tile of the pixels, frames $t$ to $t{+}7$};
+    \cellbox{8.6}{1.75}{2.2}{0.4}{cpale}{\scriptsize $\Omega$, frames $t$ to $t{+}15$}
+    \node[note, anchor=north west, align=left, text width=4.4cm] at (8.55,1.65)
+      {the same for every invocation, read with scalar loads};
+    \node[small, anchor=west] at (11.05,1.95) {$z_j(p) \mathrel{+}= \sum_{t} y_p(t)\; \Omega_{tj}$};
+    \node[note, anchor=north west, align=left, text width=11cm] at (2.25,0.15)
+      {word $i$ (yellow) of each frame; 16 frames per step, the words of the next step loaded during the products of this one};
+  \end{scope}
+\end{tikzpicture}

@@ -1,0 +1,20 @@
+\begin{tikzpicture}[x=1cm, y=1cm,
+    data/.style={draw=black, line width=0.4pt, minimum height=0.95cm, align=center, font=\sffamily\small, inner sep=3pt},
+    kern/.style={font=\scriptsize, align=center, text=cgrey},
+    stage/.style={font=\sffamily\bfseries\scriptsize}]
+  % row 1: motion correction and compression
+  \node[data, fill=clight, minimum width=2.2cm] (raw) at (1.1,2.4) {raw movie\\int16};
+  \node[data, fill=cgreen, minimum width=2.9cm] (movie) at (7.45,2.4) {corrected movie\\int16, in tiles};
+  \node[data, fill=cblue, minimum width=2.5cm] (uv) at (13.95,2.4) {$U$ in cell tiles,\\$V$};
+  \draw[arrow] (raw) -- (movie) node[midway, above=2pt, stage] {motion correction}
+    node[midway, below=2pt, kern] {\texttt{shift\_columns},\\\texttt{shift\_rows} or\\\texttt{apply\_pwrigid\_shifts}};
+  \draw[arrow] (movie) -- (uv) node[midway, above=2pt, stage] {compression}
+    node[midway, below=2pt, kern] {\texttt{pixel\_statistics},\\\texttt{block\_sketch},\\\texttt{block\_projection}};
+  % row 2: demixing and the frames of the viewer
+  \node[data, fill=cred, minimum width=2.9cm] (ac) at (7.45,0) {$a$, $c$,\\background};
+  \node[data, fill=cyellow, minimum width=2.9cm] (frames) at (1.45,0) {PMD, AC and\\residual frames};
+  \draw[arrow] (uv.south) |- (ac.east) node[pos=0.75, above=2pt, stage] {demixing}
+    node[pos=0.75, below=2pt, kern, font=\sffamily\scriptsize] {HALS, ring model,\\support updates, initialization};
+  \draw[arrow] (ac) -- (frames) node[midway, above=2pt, kern] {\texttt{demixing\_frames}};
+  \node[note, anchor=north] at (1.45,-0.55) {rendered by fastplotlib};
+\end{tikzpicture}

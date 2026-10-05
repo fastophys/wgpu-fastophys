@@ -1,0 +1,46 @@
+\begin{tikzpicture}[x=1cm, y=1cm]
+  % ======================= one bit: the count =======================
+  \node[label, anchor=west] at (-0.1,3.35) {(a) One bit of the $k$-th smallest key};
+  % invocations with their keys in registers
+  \foreach \i in {0,...,5} {
+    \filldraw[fill=cgreen, draw=black, line width=0.4pt] (0.5*\i,2.2) rectangle ++(0.5,0.6);
+    \foreach \j in {1,...,3} \draw[white, line width=0.4pt] ({0.5*\i},{2.2+0.15*\j}) -- ++(0.5,0);
+    \draw[line width=0.4pt] (0.5*\i,2.2) rectangle ++(0.5,0.6);
+  }
+  \node[small] at (3.3,2.5) {$\cdots$};
+  \node[note, anchor=west, align=left, text width=4.6cm] at (3.6,2.5) {1024 invocations, the keys of a trace in registers};
+  \draw[arrow] (1.5,2.15) -- (1.5,1.6) node[midway, right, tiny, text=black] {keys $<$ prefix with bit $b$ set, per invocation};
+  \foreach \i in {0,...,7} {
+    \filldraw[fill=cyellow, draw=black, line width=0.4pt] (0.375*\i,1.15) rectangle ++(0.375,0.4);
+  }
+  \node[note, anchor=west, align=left, text width=5.1cm] at (3.1,1.35) {\texttt{subgroupAdd}: 16 sums, through workgroup memory};
+  \draw[arrow] (1.5,1.1) -- (1.5,0.6);
+  \filldraw[fill=cpale, draw=black, line width=0.4pt] (1.0,0.15) rectangle ++(1.0,0.4);
+  \node[small] at (1.5,0.35) {count};
+  \node[note, anchor=west] at (2.1,0.35) {\texttt{subgroupAdd}; bit $b$ is set if count $\le k$};
+
+  % ======================= the bits from the highest down =======================
+  \begin{scope}[shift={(9.9,0)}]
+    \node[label, anchor=west] at (-0.1,3.35) {(b) From the highest bit down};
+    \draw[line width=0.6pt] (0,2.6) -- (5.6,2.6);
+    \foreach \x in {0.3,0.5,0.6,1.1,1.5,1.7,1.8,1.95,2.1,2.2,2.35,2.6,3.2,3.4,3.9,4.5,5.2} {
+      \draw[line width=0.5pt] (\x,2.52) -- (\x,2.68);
+    }
+    \draw[line width=1.6pt, draw=cred] (2.2,2.45) -- (2.2,2.75);
+    \node[tiny, anchor=south] at (2.2,2.75) {$k$-th key};
+    \foreach \l/\a/\b in {0/0/5.6, 1/0/2.8, 2/1.4/2.8, 3/2.1/2.8} {
+      \fill[cblue] (\a,{2.1-0.3*\l}) rectangle (\b,{2.25-0.3*\l});
+      \draw[line width=0.4pt] (\a,{2.1-0.3*\l}) rectangle (\b,{2.25-0.3*\l});
+    }
+    \node[tiny, anchor=east] at (-0.05,2.175) {all keys};
+    \node[tiny, anchor=east] at (-0.05,1.875) {bit 31};
+    \node[tiny, anchor=east] at (-0.05,1.575) {bit 30};
+    \node[tiny, anchor=east] at (-0.05,1.275) {bit 29};
+    \node[small] at (2.2,0.92) {$\vdots$};
+    \fill[cblue] (2.1,0.45) rectangle (2.3,0.6);
+    \draw[line width=0.4pt] (2.1,0.45) rectangle (2.3,0.6);
+    \node[tiny, anchor=east] at (-0.05,0.525) {bit 20};
+    \node[note, anchor=north west, align=left, text width=5.4cm] at (-0.1,0.3)
+      {after 12 bits, the at most 1024 keys left in the range move to workgroup memory, one per invocation};
+  \end{scope}
+\end{tikzpicture}

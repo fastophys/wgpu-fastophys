@@ -1,0 +1,497 @@
+\documentclass{article}
+
+
+\usepackage{PRIMEarxiv}
+
+\usepackage[utf8]{inputenc} % allow utf-8 input
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage{hyperref}       % hyperlinks
+\usepackage{url}            % simple URL typesetting
+\usepackage{booktabs}       % professional-quality tables
+\usepackage{amsfonts}       % blackboard math symbols
+\usepackage{nicefrac}       % compact symbols for 1/2, etc.
+\usepackage{microtype}      % microtypography
+\usepackage{fancyhdr}       % header
+\usepackage{graphicx}       % graphics
+\usepackage{amsmath}
+\usepackage{caption}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{tikz}           % diagrams
+\usetikzlibrary{arrows.meta, decorations.pathreplacing, calc, patterns, positioning}
+\input{figures/common.tex}
+
+\newcommand{\A}{\mathbf{A}}
+\newcommand{\C}{\mathbf{C}}
+\newcommand{\Y}{\mathbf{Y}}
+\newcommand{\U}{\mathbf{U}}
+\newcommand{\V}{\mathbf{V}}
+\newcommand{\R}{\mathbb{R}}
+
+%Header
+\pagestyle{fancy}
+\thispagestyle{empty}
+\rhead{ \textit{ }}
+
+% Update your Headers here
+\fancyhead[LO]{}
+
+%% Title
+\title{\large WGSL compute strategies for motion correction, compression and demixing of optical physiology datasets
+}
+
+\author{
+  Kushal Kolar\\
+  \texttt{kck9126@nyu.edu} \\
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+
+In my previous report I showed that frames of denoised and demixed optical physiology movies can be reconstructed with WGSL compute kernels inside the render pipeline, without copying data between CUDA and WGPU. Here I implemented the rest of the masknmf pipeline the same way: motion correction, compression and demixing run as WGSL kernels on the GPU that renders the results, and the demixing can be viewed while it runs. I designed and tuned the kernels for an integrated GPU, the AMD Radeon 780M, which reads the system memory it shares with the CPU at about 80 GB/s. The main optimizations are memory layouts that match the order in which the kernels read the data, such as a movie stored as int16 values in tiles of 16 pixels and a spatial matrix stored as dense tiles of $16 \times 16$ pixel cells. Values that are the same for a whole subgroup are kept in scalar registers, the FFTs of the motion correction transform two real lines at once, and products are only computed where their results are used. Compared with masknmf's PyTorch implementation, the kernels read the movie as int16 values packed two per 32-bit word, keep thresholded images as one bit per pixel, compute 80 to 99 times fewer operations in the spatial update and in the normalizers of the correlation images, and compute once what masknmf computes for every block or pair of signals. On the 780M, a 6.2 GB movie of 11,796 frames of $512 \times 512$ pixels is motion corrected and compressed in 8.6 s, and a demixing pass over 19,498 frames takes 11.5--16 s. The results agree with masknmf's PyTorch implementation, and in most checks they are closer than masknmf's to a float64 reference.
+
+\end{abstract}
+
+\section{Introduction}
+
+Optical physiology recordings of the activity of large numbers of neurons are tens to hundreds of gigabytes per session. masknmf~\cite{masknmf} extracts the neuronal signals from such a movie in three steps \textbf{(Figure~\ref{fig:pipeline})}. Motion correction registers every frame with rigid or piecewise rigid shifts~\cite{normcorre}. Compression approximates the motion corrected movie $\Y \in \R^{p \times T}$, where $p$ is the number of pixels and $T$ the number of frames, by a low-rank decomposition $\Y \approx \U\V$ computed in overlapping blocks of pixels, so that $\U$ is sparse~\cite{pmd}. Demixing then factorizes the compressed movie as $\U\V \approx \A\C + \mathbf{B}$, where $\A$ holds the spatial footprints of the neurons, $\C$ their temporal activity and $\mathbf{B}$ a fluctuating background, with hierarchical alternating least squares (HALS) updates~\cite{hals} and the ring model of the background from CNMF-E~\cite{cnmfe}.
+
+masknmf implements these steps in PyTorch and runs them on NVIDIA GPUs with CUDA. Without one it runs on the CPU, where one demixing iteration of a $512 \times 512$ movie of 19,498 frames took about 6 minutes on the 8-core Ryzen 7 PRO 7840HS of my laptop. In my previous report~\cite{kolar} I showed that frames of $\U\V$ and $\A\C$ can be reconstructed with WGSL compute kernels inside the WGPU context that fastplotlib renders with, which removes the copies between the CUDA and WGPU contexts. Here I extend this to the whole pipeline. Motion correction, compression, demixing and the initialization of the demixing run as WGSL kernels on the GPU that renders the results, and only small factorizations and index bookkeeping, such as the graph coloring that sets masknmf's order of updates, run on the CPU. The results can therefore be viewed as they are computed: the demixing can be initialized, run and inspected frame by frame while it runs, then initialized again on the residual and run again.
+
+I designed and tuned every kernel for the AMD Radeon 780M, the integrated GPU of the same laptop, and checked every step against masknmf. This report describes the kernels and the performance optimizations of each, with measurements, and compares them with masknmf's PyTorch implementation.
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig_pipeline.tikz}
+  \caption{The pipeline and its main kernels. Everything but the raw movie stays on the GPU.}
+  \label{fig:pipeline}
+\end{figure}
+
+\section{Hardware and measurements}
+
+A WGSL invocation is the analogue of a CUDA thread, a workgroup is the analogue of a CUDA thread block, and a subgroup is the analogue of a warp, called a wavefront on AMD GPUs~\cite{wgsl}. Workgroup memory is the analogue of CUDA shared memory and is called the LDS on AMD GPUs. Override constants are set when a pipeline is created, so the compiler can unroll the loops and remove the branches that depend on them.
+
+All timings in this report are from the Radeon 780M \textbf{(Table~\ref{tab:hardware})}, an RDNA3 GPU with 12 compute units and a 2 MB L2 cache. It has no memory of its own and reads the laptop's system memory. I measured a read rate of about 80 GB/s for reads that go to memory and 854 GB/s for reads that hit the L2 cache. Its float32 FMA peak is 768 shaders $\times$ 2 (dual issue) $\times$ 2 FLOP $\times$ 2.7 GHz = 8.3 TFLOP/s, and my FMA microbenchmark reached 8.1 TFLOP/s. The RADV driver runs compute shaders in subgroups of 64 invocations (wave64); every HALS kernel I tried in subgroups of 32 was slower or equal.
+
+Two properties of the 780M determine how its performance has to be measured. Under sustained load it is limited by power and runs at 1.6--1.9 GHz instead of 2.7 GHz, and during short bursts of work separated by CPU work it stays at 0.8--1.1 GHz. I therefore compared two versions of a kernel alternately in the same session, since times from different sessions can differ by more than many of the changes. To see why a kernel was slow I read its compiled code: \texttt{RADV\_DEBUG=asm,shaderstats} prints the disassembly, register counts and occupancy of every pipeline. Several of the optimizations below came from it.
+
+Every step was checked against masknmf with a script (\texttt{sanity\_check\_*.py}) that runs masknmf's own functions on the same inputs, and gives masknmf the same random draws where it draws random numbers (Section~\ref{sec:benchmarks}). The NVIDIA RTX A1000 of the laptop ran masknmf with CUDA for these checks.
+
+\begin{table}[h]
+\caption{Hardware, and properties of the Radeon 780M as reported by the RADV driver or measured.}
+\label{tab:hardware}
+\centering
+\begin{tabular}{lll}
+  \toprule
+  Device & Vendor & Use \\
+  \midrule
+  Radeon 780M, integrated GPU & AMD & all timings \\
+  RTX A1000 6GB, laptop GPU & Nvidia & masknmf with CUDA, for the checks \\
+  Ryzen 7 PRO 7840HS, 8 cores & AMD & the CPU parts, masknmf on the CPU \\
+  \midrule
+  Radeon 780M properties & & \\
+  \midrule
+  Compute units, subgroup size & \multicolumn{2}{l}{12, 64 (RDNA3)} \\
+  Shader clock & \multicolumn{2}{l}{0.8, 1.1 or 2.7 GHz} \\
+  L2 cache & \multicolumn{2}{l}{2 MB, 128 B lines} \\
+  Read rate, memory and L2 hits & \multicolumn{2}{l}{about 80 GB/s and 854 GB/s, measured} \\
+  FMA peak, float32 & \multicolumn{2}{l}{8.3 TFLOP/s, 8.1 TFLOP/s measured} \\
+  \bottomrule
+\end{tabular}
+\end{table}
+
+\section{Motion correction}
+
+\subsection{Rigid shifts}
+\label{sec:rigid}
+
+masknmf shifts a frame by a fraction of a pixel by multiplying its 2D FFT with a phase ramp. It first places the frame in a window that is larger by the largest shift plus a margin on each side, with the rows and columns beyond the frame copied from its edge, and it rounds the size of the window up to a length whose only prime factors are 2, 3, 5 and 7: 560 for the $512 \times 512$ frames of the movie I used \textbf{(Figure~\ref{fig:rigid}a)}. The phase ramp is the product of a term for the rows and a term for the columns, so the 2D shift is a 1D shift of every column of the window followed by a 1D shift of every row. \texttt{shift\_columns} shifts the columns: it loads a column of the window from the raw int16 frame into workgroup memory, computes its FFT, multiplies it by the ramp, computes the inverse FFT and writes the frame's rows of the result to an intermediate buffer of complex values. \texttt{shift\_rows} does the same along the rows of the intermediate buffer, keeps the real part, rounds it to int16 and writes it in the layout of Section~\ref{sec:tiles}. The raw frames are uploaded and corrected in chunks of 64, and the uploads, 1.4 s of CPU time for the whole movie, overlap the corrections of earlier chunks, so the correction is limited by the GPU.
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig_rigid.tikz}
+  \caption{Rigid motion correction. (a) The window of a frame. (b) \texttt{shift\_columns} transforms two real columns $x$ and $y$ with one complex FFT and separates their spectra $X$ and $Y$. (c) \texttt{shift\_rows} transforms two rows $a$ and $b$, and one inverse FFT gives row $a$ in its real parts and row $b$ in its imaginary parts.}
+  \label{fig:rigid}
+\end{figure}
+
+The FFTs are Stockham FFTs~\cite{govindaraju} in workgroup memory, with stages of radix 4, 2, 3, 5 and 7 ($560 = 4 \cdot 4 \cdot 5 \cdot 7$). A Stockham FFT reads each stage in natural order and writes it to the other half of a buffer, so it needs no bit-reversal pass. My first version computed each stage as a direct DFT of size $r$, with a modulo for the index of every twiddle factor. I replaced these with butterflies with fixed formulas, which for radix 3, 5 and 7 combine the inputs in symmetric pairs with precomputed cosines and sines, and read the twiddle factors from a precomputed table without a modulo. This took the correction of the whole movie (11,796 frames) from 15.3 s to 4.0 s.
+
+Four further changes left the output bitwise identical and took the correction step of the compression from 4.3 to 2.85 s. The twiddle factors are read from their table in memory instead of being copied into workgroup memory for every line, which removes the copy and the workgroup memory it used: per chunk of 64 frames \texttt{shift\_columns} went from 11.1 to 9.1 ms and \texttt{shift\_rows} from 9.2 to 6.7 ms. The columns of the window beyond the frame are copies of the frame's edge columns, so their shifted values are those of the edge columns: \texttt{shift\_columns} only transforms the 512 columns of the frame, and \texttt{shift\_rows} reads the edge columns' results in their place. Each workgroup of \texttt{shift\_columns} handles two adjacent columns, so that what it loads from a row of the frame is one 32-bit word, two int16 pixels. And \texttt{shift\_rows} transforms each row with 128 invocations instead of 64.
+
+The columns of the raw frame are real, so two of them can share one complex FFT \textbf{(Figure~\ref{fig:rigid}b)}. \texttt{shift\_columns} loads its two columns $x$ and $y$ as the real and imaginary parts of one complex column $u = x + iy$, and recovers their FFTs from the FFT $U$ of $u$ as $X_k = \frac{1}{2}(U_k + \overline{U}_{n-k})$ and $Y_k = \frac{1}{2i}(U_k - \overline{U}_{n-k})$~\cite{nr}, in the same pass that multiplies them by the ramp. In \texttt{shift\_rows} only the real part of the inverse FFT is kept, and the real part of the inverse FFT of a spectrum $V$ is the inverse FFT of its Hermitian part $H_k = \frac{1}{2}(V_k + \overline{V}_{n-k})$. The inverse FFT of $H_a + iH_b$ of two rows $a$ and $b$ is therefore row $a$ in its real parts and row $b$ in its imaginary parts, so two rows share one inverse FFT \textbf{(Figure~\ref{fig:rigid}c)}. This removes a quarter of the FFTs. The kernels got 11\% faster per chunk and the correction step of the compression went from 2.9 to 2.74 s: the separation passes and the memory traffic, which did not change, take back part of the gain. The corrected values move by at most 0.002 raw units, and they are within 0.0029 raw units of masknmf's, against 0.0034 before.
+
+I also folded the loads, the multiplication by the ramp and the stores into the first and last stages of the FFTs. The output stayed bitwise identical, but both kernels got slower and the correction of the whole movie went from 3.33 to 3.74 s: the check of where a stage reads and writes runs in every stage, and the first stage waited for its loads butterfly by butterfly, where the separate load pass issued them all at once. Removing the ramp pass altogether, which gives wrong results, saved only 8\% of each kernel.
+
+\subsection{Piecewise rigid shifts}
+\label{sec:pwrigid}
+
+For piecewise rigid registration masknmf interpolates the shifts of a grid of patches bilinearly to every pixel, and samples the raw frame at each pixel minus its shift with bicubic interpolation (PyTorch's \texttt{grid\_sample}). Each corrected pixel depends only on 16 raw pixels around it, so \texttt{apply\_pwrigid\_shifts} is a single pass in which each invocation computes two horizontally adjacent pixels and writes them as one 32-bit word of the int16 output.
+
+\section{Compression}
+
+masknmf's compression (\texttt{CompressStrategy}) normalizes every pixel by its mean and noise standard deviation, and decomposes the movie in blocks of $32 \times 32$ pixels that overlap by half, 961 blocks for a $512 \times 512$ frame. Each block $Y_b$ goes through a truncated randomized SVD~\cite{halko}: a sketch $Y_b \Omega$ with a random $\Omega$ of 25 columns, a QR decomposition of the sketch, a projection $Q^{T} Y_b$, then a second sketch with a temporal basis computed from that projection, and a final projection on the spatial basis computed from the second sketch. Components are kept by comparing their spatial and temporal roughness with thresholds from 250 blocks of simulated noise that go through the same steps. The two sketches, products $Y_b W$, and the two projections, products $W^{T} Y_b$, run on the GPU in \texttt{block\_sketch} and \texttt{block\_projection}, and the factorizations between them run on the CPU in float64. Every pixel lies in up to four blocks, so each of these four products reads every pixel of the movie up to four times.
+
+\subsection{The movie in int16 tiles}
+\label{sec:tiles}
+
+The motion corrected values are rounded to int16 and stored two per 32-bit word, since WGSL has no 16-bit integer type. This halves the memory and the bytes read compared with float32. The rounding error, with a standard deviation of 0.29 raw units, is negligible against the noise of the movie, whose standard deviation is 87 raw units at the 1st percentile of pixels and 295 at the median. A movie that is not motion corrected on the GPU is uploaded in float32 and tiled by \texttt{tile\_frames}.
+
+The block products read the movie in a different order than a frame-major layout stores it. In a frame-major layout, a block reads its row of one frame as a 64 byte piece, and the same row of the next frame lies 180 KB further \textbf{(Figure~\ref{fig:layout})}. I store the movie in tiles instead: each row of a frame is cut into tiles of 16 pixels, and the frames of a tile are contiguous, so pixel $(r, c)$ of frame $t$ is at
+\[
+  \left( \left( r\, n_{\mathrm{tiles}} + \lfloor c / 16 \rfloor \right) T + t \right) 16 + c \bmod 16 .
+\]
+One tile of one frame is 8 words, 32 bytes, and four consecutive frames of a tile fill one 128 byte cache line. To measure the layout without the kernels, I timed kernels that only read the movie in the order of the block products \textbf{(Table~\ref{tab:layout})}. The tiles cut the time of the projections' order from 111 to 49 ms per group of 310 blocks, and of the sketches' order from 241 to 34 ms. The cost is in the motion correction, which writes tiles in 41 ms instead of rows in 29 ms per group.
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig_layout.tikz}
+  \caption{The motion corrected movie in memory, numbers are frames. In a frame-major layout the row of a block is a 64 byte piece in every frame. In tiles, the 32 bytes of a tile of consecutive frames are contiguous.}
+  \label{fig:layout}
+\end{figure}
+
+\begin{table}[h]
+\caption{Time per group of 310 blocks (176 rows, 11,796 frames, int16) in ms. The first three rows only read or only write the movie, in the order of the kernels.}
+\label{tab:layout}
+\centering
+\begin{tabular}{lrr}
+  \toprule
+  & Frame-major & Tiles \\
+  \midrule
+  Reads in the order of \texttt{block\_projection} & 111 & 49 \\
+  Reads in the order of \texttt{block\_sketch} & 241 & 34 \\
+  Writes of the motion correction & 29 & 41 \\
+  \midrule
+  \texttt{block\_projection}, 28 columns & 921 & 149 \\
+  \texttt{block\_projection}, 20 columns & 888 & 108 \\
+  \texttt{block\_sketch}, 28 columns & 385 & 124 \\
+  \texttt{block\_sketch}, 20 columns & 253 & 95 \\
+  \bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Block products}
+\label{sec:products}
+
+\texttt{block\_projection} computes $W^{T} Y_b$ for all blocks of a group, where $W$ has 1024 rows and up to 28 columns per block \textbf{(Figure~\ref{fig:products}a)}. Each invocation computes one frame of the output: it loops over the 32 rows of its block, loads the 16 words of its frame that hold the row (two tiles), normalizes the 32 values and adds their products with the row's values of $W$. Adjacent invocations read adjacent 32 byte pieces of a tile, so the reads of a subgroup of 64 frames are 2 KB in a row~\cite{nvidiacoa}. The values of $W$ and the means and noise standard deviations of the pixels are the same for all invocations of a workgroup, so the compiler reads them with scalar loads into scalar registers~\cite{rdna3isa}, and the FMAs take $W$ as a scalar operand, which is the fast form of the FMA on the 780M (Section~\ref{sec:gemm}). The words of the next row are loaded while the current row is computed, and the workgroups are dispatched with the blocks fastest, so that neighbouring blocks read their shared pixels at about the same time. The kernel it replaced staged the rows of the block through workgroup memory; this one uses none, and its results are bitwise identical. Its remaining limit is the scalar loads of $W$: with every read of the movie replaced by a cache hit it still took 87 ms, and 35 ms with a seventh of the loads of $W$.
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig_products.tikz}
+  \caption{The block products on the movie in tiles. $y$ are normalized pixel values.}
+  \label{fig:products}
+\end{figure}
+
+\texttt{block\_sketch} computes $Y_b W$: each invocation computes one pixel's row of the output, and a workgroup covers 256 pixels of a block \textbf{(Figure~\ref{fig:products}b)}. The invocation loops over the frames in steps of 16. It loads the pixel's words of the next 16 frames, 32 bytes apart, while it multiplies the current ones, and two adjacent pixels share each word. The values of $\Omega$ for a frame are again the same for all invocations. The four blocks that overlap a pixel read the same words, so the workgroups are ordered by the image row of their first pixel, which runs the workgroups that read the same rows together so that they share the L2 cache (34 instead of 85 ms for the reads alone). The sums over the frames are blocked, over 64 frames, over 16 of those and in total, which keeps the rounding error of float32 sums over 11,796 frames small~\cite{fabsum}; the results differ from those of the kernel it replaced by at most $3.4 \times 10^{-7}$ of their maximum. In the full compression the block products of a group went from about 2.45 s to 0.54 s.
+
+\subsection{Simulated noise blocks}
+\label{sec:noise}
+
+The 250 blocks of simulated noise for the thresholds would take 12 GB for this movie. Instead of storing them, \texttt{block\_sketch} and \texttt{noise\_projection} generate each value where they use it, with a counter-based generator: a PCG hash~\cite{pcg} of the block's seed and the index of the value gives two uniform values, and the Box--Muller transform~\cite{boxmuller} turns them into the standard normal values of two consecutive frames. The values do not depend on the dispatch, so every product of a simulated block sees the same noise, and masknmf can be given the same draws in the checks. \texttt{noise\_projection} computes two frames per invocation and uses the values it generates directly instead of staging them in workgroup memory. On a small movie (2000 frames of $60 \times 80$ pixels), where the simulation is most of the GPU work, generating the values in pairs and removing the staging took a compression from 0.36 to 0.28 s.
+
+\subsection{Pixel statistics and the pipeline}
+\label{sec:pipeline}
+
+\texttt{pixel\_statistics} computes the mean of each pixel and masknmf's noise standard deviation, from the lag-1 autocovariance, with one invocation per pixel and blocked sums over the frames. Adjacent invocations read adjacent pixels of a tile, and with int16 values it takes 0.56 times the time of float32. It still loads one frame at a time and takes 65 ms per group.
+
+The compression of a group of blocks is a sequence of five GPU stages, each followed by a read-back and CPU work: a QR decomposition, eigendecompositions of Gram matrices of at most $25 \times 25$ and SVDs, in float64. The simulated blocks and the movie blocks run as two such sequences, and every round submits the next stage of both before it reads the results of either, so that the CPU work of one overlaps the GPU work of the other and each round waits for the GPU once. On the small movie this took a compression from 283 to 210 ms, and grouping the factorizations of blocks of the same shape into one call took it to 179 ms. masknmf takes 0.71--0.81 s for the same compression on the RTX A1000 with CUDA. On a movie this small the GPU works in short bursts and the 780M stays at its lowest clock. \textbf{Table~\ref{tab:compression}} shows how the motion correction and compression of the large movie developed.
+
+\begin{table}[h]
+\caption{Motion correction and compression of 11,796 frames of $512 \times 512$ pixels on the 780M. The last two rows were measured alternately with the version before them.}
+\label{tab:compression}
+\centering
+\begin{tabular}{lr}
+  \toprule
+  Version & Time (s) \\
+  \midrule
+  masknmf's motion correction on the CPU, compression on the GPU & 31.5 \\
+  First motion correction on the GPU & 26 \\
+  Butterflies in the FFT stages & 14.7 \\
+  int16 tiles, new block products & 8.65 \\
+  Correction: twiddles in memory, frame columns only (10.5 s before) & 8.7 \\
+  Two real lines per FFT (8.7 s before) & 8.6 \\
+  \bottomrule
+\end{tabular}
+\end{table}
+
+\section{Demixing}
+
+\subsection{The spatial matrix in cell tiles}
+\label{sec:cells}
+
+masknmf's $\U$ has one column for each component of each block, nonzero only on the block's pixels. Since the blocks overlap by half, all pixels of a $16 \times 16$ square, which I call a cell, lie in the same one to four blocks, and are therefore nonzero on the same columns of $\U$: 4 to 75 columns per cell in the dataset I demixed ($512 \times 512$ pixels, 19,498 frames, rank 10,923). I store $\U$ as one dense tile per cell \textbf{(Figure~\ref{fig:cells})}: the cell's list of columns, and for each column the 256 values of the cell's pixels, stored contiguously. CSR stores a column index for every value; the tiles store one for 256 values, and take 44.7 MB for this $\U$ against 89 MB in CSR. The kernels that multiply by $\U$ use one workgroup per cell. They load the values that the cell needs from the other operand into workgroup memory once, for example $\V_{kt}$ of the cell's columns $k$ for a frame $t$, and each invocation computes 4 horizontally adjacent pixels with one vec4 load per tile column, so that 64 invocations read a column's 1 KB in a row. For one frame of $\U\V$ this was 3.5 times faster than the CSR vector kernel of my previous report on the RTX A1000 (0.73 against 2.58 ms).
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig_cells.tikz}
+  \caption{The spatial matrix $\U$ in cell tiles. The colors are the four blocks of the cell and their columns of $\U$.}
+  \label{fig:cells}
+\end{figure}
+
+\subsection{HALS spatial update}
+\label{sec:spatial}
+
+Each demixing iteration runs a spatial and a temporal HALS update~\cite{hals}. Signals whose footprints do not overlap are updated together; masknmf finds these groups with a greedy graph coloring, which I run on the CPU with the same algorithm, so that the updates run in the same order as masknmf's. Both updates read all of $\V$ (852 MB), and on the 780M their speed is set by how fast they read it. The timings below are for 1500 signals and a background of rank 168 \textbf{(Table~\ref{tab:hals})}.
+
+The spatial update needs $(\V c_i - q_0 (q_1 c_i)) / \|c_i\|^2$ for every signal $i$, on the columns of $\U$ of the blocks that overlap its footprint, where $q_0 q_1$ is the background on the columns of $\U$. masknmf computes $\V \C^{T}$ for all columns of $\U$; \texttt{spatial\_hals\_diff} computes only the entries that are used, a sampled dense-dense product (SDDMM)~\cite{sputnik} \textbf{(Figure~\ref{fig:sddmm})}. A workgroup takes a square of $2 \times 2$ blocks, a superblock, and up to 32 of the signals that overlap it. It stages chunks of frames of the rows of $\V$ of the blocks' columns and of the rows of $\C$ of the signals through workgroup memory, and each invocation accumulates a $4 \times 4$ register tile of (row of $\V$, signal) dot products, so that 8 vec4 reads from workgroup memory feed 64 FMAs. The frames of a chunk are split among the invocations that compute the same tile and their sums are added at the end, so that all 256 invocations compute. Three changes took the kernel to the read rate of the 780M:
+\begin{itemize}
+  \item Each row in workgroup memory is padded by one vec4, and the four rows of a register tile are stored a quarter of the rows apart, so that the invocations of a subgroup, which read the same row of consecutive tiles together, read consecutive rows that fall into different banks~\cite{harristranspose}. The next chunk is loaded into registers while the current one is used~\cite{cutlass}. These took the kernel from 32.4 to 25.3 ms.
+  \item The loads have no bounds checks: indices are clamped and values out of range are set to zero when they are stored to workgroup memory. In the disassembly, a load inside a bounds check waited for its data before the next load was issued.
+  \item With superblocks instead of single blocks each row of $\C$ is read once per superblock instead of once per block, 1.22 GB per iteration instead of 1.61 GB. With chunks of 32 frames this took the kernel to 14.6 ms, about 84 GB/s.
+\end{itemize}
+The frames are summed in three levels, over a chunk, over 16 chunks and in total, which keeps the error of this term at $1.4 \times 10^{-6}$ against float64, where masknmf's float32 result is at $7.5 \times 10^{-5}$ to $1.2 \times 10^{-4}$.
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig_sddmm.tikz}
+  \caption{\texttt{spatial\_hals\_diff}. A workgroup stages chunks of frames of the rows of $\V$ of a superblock's columns and of the rows of $\C$ of its signals through workgroup memory. Each invocation computes a $4 \times 4$ register tile of dot products.}
+  \label{fig:sddmm}
+\end{figure}
+
+\subsection{HALS temporal update}
+\label{sec:temporal}
+
+The temporal update needs $a_i^{T} \U \V$ over all frames for every signal $i$. \texttt{temporal\_hals\_projection} first computes $w_i = a_i^{T} \U$ on the columns of the blocks that overlap the signal, with one workgroup per signal. \texttt{temporal\_hals\_partials} then reads $\V$: a workgroup takes a superblock of $4 \times 4$ blocks and up to 16 of its signals, and each invocation computes one vec4 of frames of the 16 partial sums $\sum_k w_{ik} \V_{kt}$ over the superblock's columns. The weights are stored dense, zero where a signal does not overlap a column's block, so all invocations run the same loop without branches and read the same weights, while adjacent invocations read adjacent vec4s of each row of $\V$. \texttt{temporal\_hals} adds the partial rows of each signal, subtracts the background term and $a_i^{T} b$, and updates $c_i$, with one dispatch per group of signals. My first version wrote one partial row per pair of a signal and a block, 9,474 rows, and summed them with a separate kernel. One row per signal and superblock leaves 2,638 rows, and took the temporal update from 46.5 to 28.1 ms per iteration.
+
+\begin{table}[h]
+\caption{HALS kernels on the 780M, ms per iteration, 1500 signals, background rank 168. Each row but the last was measured before and after the change in the same session; absolute times differ between sessions with the clock of the 780M.}
+\label{tab:hals}
+\centering
+\begin{tabular}{llrr}
+  \toprule
+  Change & Kernel & Before & After \\
+  \midrule
+  Superblocks, dense weights & temporal update & 46.5 & 28.1 \\
+  Padding, loads into registers & \texttt{spatial\_hals\_diff} & 32.4 & 25.3 \\
+  Superblocks, 32 signals, chunks of 32 frames & \texttt{spatial\_hals\_diff} & 24.9 & 14.6 \\
+  Unconditional loads & \texttt{gemm\_nt}, $\C q_1^{T}$ / $(w q_0) q_1$ & 7.27 / 5.90 & 6.70 / 5.00 \\
+  Steps of a chunk written out & \texttt{gemm\_nt}, $\C q_1^{T}$ / $(w q_0) q_1$ & 6.54 / 5.26 & 5.35 / 4.18 \\
+  Scalar operands & \texttt{gemm\_nn}, $(w q_0) q_1$ & 3.9 & 2.9 \\
+  \midrule
+  All & iteration & 115.7 & 60.7 \\
+  \bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Dense products of the background term}
+\label{sec:gemm}
+
+The background term enters HALS through two dense products, $\C q_1^{T}$ with $K$ = 19,500 frames and $N$ = 168, and $(w q_0) q_1$ with $K$ = 168 and $N$ = 19,500. \texttt{gemm\_nt} follows the hierarchical tiling of CUTLASS~\cite{cutlass} \textbf{(Figure~\ref{fig:gemm}a)}: a workgroup of 256 invocations computes a $128 \times 128$ tile of the output, staging chunks of 32 values of $K$ of both operands through workgroup memory, and each invocation computes $8 \times 8$ values, so that 4 vec4 reads feed 64 FMAs. A long $K$ is split among workgroups and their partial results are summed in a fixed order by a second dispatch; the in-kernel fixup of Stream-K~\cite{streamk} would need a workgroup to wait for another, which WebGPU does not guarantee. Two changes came from the disassembly, both with bitwise identical results. The loads are unconditional, as in the spatial update, so that the 8 loads of a chunk are issued together. And the 32 steps of a chunk are written out instead of a loop, with the chunks in two-dimensional arrays, so that every read from workgroup memory is a fixed offset from one of four registers and no loop control runs between the FMAs. As a loop, which the compiler did not unroll, each step also ran 12 instructions for addresses and 9 scalar instructions and 3 branches of loop control.
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig_gemm.tikz}
+  \caption{(a) \texttt{gemm\_nt}: a workgroup computes the green tile from chunks of 32 (blue) in workgroup memory, and one invocation the yellow values. (b) \texttt{gemm\_nn}: one subgroup computes the yellow rows; its values of $A$ in a chunk (pale) are the same for all its invocations, so they are in scalar registers, and the chunk of $B$ (blue) is in workgroup memory.}
+  \label{fig:gemm}
+\end{figure}
+
+Even then, the products ran at 37\% of the FMA peak, and at 46\% with all reads and writes of memory removed. RDNA3 executes a 64-wide instruction in one cycle only when it can be dual issued, which depends on the register banks of its operands~\cite{chipsandcheese}, and seb-v's float32 GEMM for RDNA3 assigns its registers to banks to get dual issued FMAs~\cite{sebv}. A microbenchmark of the FMAs of the GEMM shows the effect on the 780M \textbf{(Table~\ref{tab:fma})}: with all three operands in vector registers they ran at 54\% of the peak, and at 79--90\% when one operand was a scalar register. WGSL gives no control over registers, but RADV loads a value that is the same for all invocations of a subgroup, from a uniform or read-only storage buffer, with scalar loads into scalar registers. \texttt{gemm\_nn} is written so that one operand is such a value \textbf{(Figure~\ref{fig:gemm}b)}. Each subgroup of 64 invocations computes 8 rows of the output, so the $8 \times 8$ values of $A$ in a chunk are the same for the whole subgroup and all of its FMAs have a scalar operand, and each invocation computes 8 columns from a chunk of $B$ in workgroup memory. The values of $A$ are loaded once per chunk: when they were loaded in every step, each wait for them also waited for the reads from workgroup memory. For the shape of $(w q_0) q_1$, \texttt{gemm\_nn} takes 0.62 times the time of \texttt{gemm\_nt} on the 780M. On the RTX A1000, whose FMAs do not depend on where their operands are, it is 1.23 times slower, so HALS uses it only when the subgroups have 64 invocations. Over all the changes of Table~\ref{tab:hals}, a HALS iteration went from 115.7 to 60.7 ms on the 780M.
+
+\begin{table}[h]
+\caption{Rate of the FMAs of the GEMM's register tile in TFLOP/s, by where their operands are.}
+\label{tab:fma}
+\centering
+\begin{tabular}{lrr}
+  \toprule
+  Operands & Radeon 780M & RTX A1000 \\
+  \midrule
+  Constant (peak) & 8.08 & 5.44 \\
+  Three vector registers & 4.36 & 5.28 \\
+  $a$ in a scalar register & 6.36 & 4.93 \\
+  $b$ in a scalar register & 7.24 & 4.60 \\
+  \bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Background, correlation images and support updates}
+\label{sec:background}
+
+masknmf estimates the background again in every iteration, with a randomized SVD of the residual $\U\V - \A\C$ downsampled 20 times and a fit of the ring model~\cite{cnmfe}, projected onto the columns of $\U$. \texttt{cell\_spmm} and \texttt{cell\_spmm\_t} multiply $\U$ and $\U^{T}$ with dense matrices in the cell tiles, \texttt{ring} sums each pixel's ring from a $16 \times 16$ tile and its border in workgroup memory, and \texttt{gemm\_nt} computes the large dense products. The QR decomposition and two eigendecompositions of matrices of a few hundred rows run on the CPU in float64, which is 4--7\% of an iteration. In \texttt{cell\_spmm\_t} each invocation reads its own column of the cell's tile directly; this was the fastest of four versions, two of which staged the data in workgroup memory (4.51 against 5.18 to 8.55 ms). At rank 168 the update takes 156 ms, against 61 ms for the HALS updates, and its largest part is a dense product of 77 GFLOP that runs at 1.7 TFLOP/s.
+
+Every 4 iterations masknmf merges, deletes and expands signals using correlation images: the correlations of every pixel's trace in $\U\V$, or in the residual, with each signal's standardized trace $\tilde{c}_i$. The normalizers of these images need the norms of the rows of $\U\V$. \texttt{cell\_gram} computes the Gram matrix of the rows of $\V$ of each cell's columns, a batch of symmetric products of different sizes, with one $4 \times 4$ block of a cell's output per invocation and only the blocks on and above the diagonal, as the variable-size batched SYRK of MAGMA does~\cite{vbatched}. \texttt{cell\_quadratic\_form} then computes $u_p^{T} M u_p$ for the pixels $p$ of each cell, staging the cell's Gram matrix $M$ through workgroup memory in panels of 16 columns, so that the workgroup memory grows with the number of columns of a cell rather than its square. At 180 columns, the most a cell has when the field of view is not a multiple of 16 pixels, it needs 12 KB instead of 130 KB, more than a workgroup can have. This took the kernel from 2.24 to 0.46 ms on the small movie, and from 3.08 to 3.27 ms on the demixing dataset.
+
+The merge test thresholds the standard correlation image of every signal over the whole field of view. \texttt{standard\_image\_bitmasks} computes the images of 64 signals for one cell as a small product of the cell's tile with $\V\tilde{\C}^{T}$, which \texttt{gemm\_nt} computes for all signals first, and keeps one bit per pixel, collected with \texttt{atomicOr} in workgroup memory. \texttt{bitmask\_overlaps} then counts the set bits of the AND of two masks with \texttt{countOneBits}, which gives the overlaps of all candidate pairs and the areas of the thresholded images. The test takes 277 ms for 1500 signals, 231 ms of it in the dense product. The residual images, which decide deletions and expansions, reuse the columns of $\V\tilde{\C}^{T}$ of the signals that did not change, and need the products $c_s \cdot \tilde{c}_i$ only for signals that overlap, which \texttt{trace\_products} computes for 4 neighbours per pass over $\tilde{c}_i$. They take about 7 ms for 265 signals. \texttt{rank\_1\_nmf\_fit} runs masknmf's rank-1 fit of each group of merged signals in one workgroup.
+
+\subsection{Local correlation images and initialization}
+\label{sec:local}
+
+The initialization of the demixing, and the global correlation image at the end of a pass, need for every pixel the lower median of its residual trace over all frames and the median of the absolute deviations from it, and then the correlations of neighbouring pixels over the frames above a threshold. \texttt{residual\_traces} reconstructs the traces of one row of cells at a time. In \texttt{trace\_statistics} one workgroup of 1024 invocations holds one pixel's trace in registers, as 32-bit keys whose order is the order of the floats, and finds the $k$-th smallest key bit by bit from the highest, as in radix select~\cite{radixselect} \textbf{(Figure~\ref{fig:select})}: for each bit it counts the keys below the prefix with that bit set, with subgroup sums and one exchange through workgroup memory. After 12 bits the keys left in the range are moved to workgroup memory, one per invocation, so that each later count compares one key. For the absolute deviations the keys of the trace are replaced by those of $|r - m|$ and a bitmask of the frames below the median, which needs no second array of registers. \texttt{neighbor\_correlations} stages the normalized traces of a cell and of the pixels next to it above, left and right in workgroup memory, 32 frames at a time, and each invocation adds the products with its four earlier neighbours. In my first version every count went through a tree reduction in workgroup memory and the statistics took 96 ms per band of 16 rows; the keys, the subgroup sums, the compaction and the bitmask of signs took them to 21 ms. With two pixels per invocation in \texttt{residual\_traces}, so that each value of $\V$ in workgroup memory is read once for both (18 to 15 ms per band), a local correlation image went from 4.77 to 1.72 s. \texttt{local\_peaks} finds the peaks of the image, and one round of the existing HALS kernels fits the new signals; the selection of the pure ones runs on the CPU from Gram matrices of their traces. An initialization takes 1.8--2.4 s, most of it the local correlation image.
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig_select.tikz}
+  \caption{The lower median of a trace in \texttt{trace\_statistics}, one bit of the $k$-th smallest key at a time.}
+  \label{fig:select}
+\end{figure}
+
+\section{Viewers}
+\label{sec:viewers}
+
+\texttt{demixing\_frames} computes the frames of $\U\V$, $\A\C$ and the residual at one time point in one kernel, with the cell tiles, and writes them into three textures that fastplotlib renders, in 1.4 ms on the 780M. \texttt{ring\_frame} computes the background of the frame first. For the motion correction, one frame is corrected and copied into a texture by \texttt{frame\_texture}. \texttt{run\_demixer.py} shows the demixing while it runs, and \texttt{run\_compression.py} the motion corrected and the compressed movie, both with a frame slider.
+
+\section{Benchmarks and accuracy}
+\label{sec:benchmarks}
+
+\textbf{Table~\ref{tab:benchmarks}} summarizes the time of each step on the 780M. The same kernels also run on the RTX A1000: in the same session a demixing pass took 15.0 s on the A1000 and 15.7 s on the 780M. The A1000 ran the iterations 1.8 times faster (a median of 194 against 350 ms), but the end of the pass 2 times slower (6.2 against 3.0 s), in the local correlation image and the multiunit factorization, which I tuned only on the 780M.
+
+\begin{table}[h]
+\caption{Time on the Radeon 780M, and of masknmf where I measured it. Large movie: 11,796 frames of $512 \times 512$ pixels, int16, 6.2 GB. Small movie: 2000 frames of $60 \times 80$ pixels. Demixing dataset: $512 \times 512$ pixels, 19,498 frames, rank 10,923, 401 signals at the start of the pass and 238 at its end.}
+\label{tab:benchmarks}
+\centering
+\begin{tabular}{llll}
+  \toprule
+  Step & Data & Radeon 780M & masknmf \\
+  \midrule
+  Motion correction & large movie & 2.7 s & \\
+  Motion correction and compression & large movie & 8.6 s & \\
+  Compression & small movie & 0.18 s & 0.71--0.81 s, CUDA on the A1000 \\
+  Initialization & demixing dataset & 1.8--2.4 s & \\
+  Demixing pass, 25 iterations & demixing dataset & 11.5--16 s & \\
+  \quad median iteration & & 0.33--0.49 s & about 6 min on the CPU \\
+  Frame of $\U\V$, $\A\C$ and residual & demixing dataset & 1.4 ms & \\
+  \bottomrule
+\end{tabular}
+\end{table}
+
+All steps were checked against masknmf on the same inputs, and in most of them the WGSL results are closer to a float64 reference than masknmf's float32 results: in the checks of the HALS updates, 3 to 100 times closer. Run in lockstep with masknmf on CUDA for 25 iterations on the first 2000 frames, with masknmf's state set to ours before each iteration, the demixing kept the same number of signals, footprints, groups and background ranks in every iteration, with $\A$ within $1.6 \times 10^{-4}$ of masknmf's relative to its maximum, and $\C$, weighted by the norms of the footprints, within $1.3 \times 10^{-4}$. Given the same random draws, the compression of the small movie keeps the same number of components in every block as masknmf's, with $\U\V$ within $5.1 \times 10^{-6}$, and the motion correction of the large movie is within 0.0029 raw units of masknmf's.
+
+\section{Comparison with masknmf's PyTorch implementation}
+\label{sec:pytorch}
+
+masknmf runs every step as a sequence of PyTorch operations, with the data in float32: dense and sparse matrix products, FFTs, reductions and element-wise operations. Each operation runs as one or more separate kernels that read their inputs from memory and write the result to memory, and the sparse matrices are COO tensors that store two int64 indices with every float32 value. The WGSL kernels compute the same results with five kinds of changes \textbf{(Table~\ref{tab:pytorch})}. They store the data in fewer bytes, compute only the products whose results are used, compute once what masknmf computes for every block or every pair of signals, keep intermediate results in registers and workgroup memory, and compute many small problems in one dispatch. The counts below follow from masknmf's code and the datasets of Table~\ref{tab:benchmarks}.
+
+\begin{table}[h]
+\caption{masknmf's PyTorch implementation and the WGSL kernels, for the large movie and the demixing dataset.}
+\label{tab:pytorch}
+\centering
+\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{6.5cm}>{\raggedright\arraybackslash}p{5.7cm}}
+  \toprule
+  Step & masknmf (PyTorch) & WGSL kernels \\
+  \midrule
+  Rigid motion correction & a $75 \times 75$ window around each block, corrected again when the compression reads the block; spectra written to memory by \texttt{fft2}, two multiplications and \texttt{ifft2} & each frame once; FFTs and ramps in workgroup memory, two real lines per FFT \\
+  Piecewise rigid & shifts and sampling coordinates of every pixel written as tensors, then \texttt{grid\_sample} & one pass, coordinates in registers \\
+  Motion corrected movie & float32 & int16, two per 32-bit word, in tiles \\
+  Block decompositions & one block at a time, a QR decomposition and four SVDs per block on the GPU & each product for up to 310 blocks in one dispatch, factorizations on the CPU in float64 \\
+  Simulated noise & \texttt{torch.randn}, 48 MB per block & generated where it is used \\
+  $\U$ & COO, two int64 indices per value, 224 MB & cell tiles, 44.7 MB \\
+  HALS spatial update & $\V\C^{T}$ for all rows of $\V$, 639 GFLOP; dense products over all pixels & rows of the blocks that overlap each signal, 8.0 GFLOP \\
+  HALS temporal update & $a_i^{T}\U$ and its product with $\V$ & the same products, in superblocks \\
+  Background & three products with $\V$ per SVD; SVD of a $262{,}144 \times 173$ matrix; ring by FFT convolution & downsampled $\U\V$ once, one product with $\V$; SVD from a Gram matrix; ring sums in workgroup memory \\
+  Correlation image normalizers & $\V\V^{T}$, 4.65 TFLOP, three times per pass & Gram matrices of the cells' columns, 47 GFLOP, once \\
+  Merge test & float32 images of both signals of every candidate pair & one image per signal, one bit per pixel \\
+  Residual images & all pixels, one group of signals at a time & the entries of $\A$ \\
+  Local correlation image & the movie of a tile of pixels and 12 more tensors of its size & traces in registers and workgroup memory \\
+  Viewer frames & computed with PyTorch, copied to the CPU, uploaded to a texture by fastplotlib & written into the texture \\
+  \bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Fewer bytes.} masknmf converts the motion corrected movie to float32 before it computes anything with it. The WGSL kernels store it as int16 values, two per 32-bit word, since WGSL has no 16-bit integer type: the first 16 bits of a word are one pixel and the second 16 bits are the pixel to its right (Figure~\ref{fig:layout}). A kernel takes the 16 bits of a pixel from its word and shifts them left by 16 bits and then arithmetically right by 16 bits, which restores the sign of the int16 value. Every pixel is read by the four block products, each up to four times, and each read is half the bytes of float32: 6.2 instead of 12.4 GB for the whole large movie. With int16 values \texttt{pixel\_statistics} takes 0.56 times the time of float32. The merge test compares thresholded correlation images. masknmf thresholds them into float32 images of zeros and ones, 1 MB for an image of $512 \times 512$ pixels. \texttt{standard\_image\_bitmasks} keeps one bit per pixel, 32 KB per image, and \texttt{bitmask\_overlaps} computes the overlap of two images as the number of set bits of the AND of their words, 32 pixels per word \textbf{(Figure~\ref{fig:bitmasks})}. The cell tiles store the $\U$ of the demixing dataset in 44.7 MB, which masknmf stores in 224 MB as a COO tensor. The simulated noise blocks are not stored at all, where masknmf draws each with \texttt{torch.randn}, 48 MB per block for the large movie.
+
+\begin{figure}[t]
+  \centering
+  \input{figures/fig_bitmasks.tikz}
+  \caption{Thresholded correlation images of two signals in one cell. Each word of bits holds two rows of the cell, and one \texttt{countOneBits} of the AND of two words counts the overlap of 32 pixels.}
+  \label{fig:bitmasks}
+\end{figure}
+
+\paragraph{Only the products that are used.} The spatial update needs $\V c_i$ only on the columns of $\U$ of the blocks that overlap the footprint of signal $i$. masknmf computes $\V\C^{T}$ for all 10,923 rows of $\V$, 639 GFLOP for the 1500 signals of Table~\ref{tab:hals}. For each group of signals it then computes the products of $\U$ and $\A$ with the group's columns as dense matrices with a row for each of the 262,144 pixels, 1.57 GB each over all groups, and reads them only at the pixels of the footprints. \texttt{spatial\_hals\_diff} computes 206,257 dot products of a row of $\V$ and a row of $\C$, 8.0 GFLOP, 80 times fewer. The normalizers of the correlation images need $u_p^{T} \V\V^{T} u_p$ for each pixel $p$. masknmf computes all of $\V\V^{T}$, 4.65 TFLOP, multiplies $\U$ by it into dense matrices of 262,144 rows, and does this three times per pass: for the standard and the residual correlation images at the start, and for the background image at the end, with $q_0 q_1$ in place of $\V$. A pixel lies in at most four blocks, so $u_p$ is nonzero only on the columns of its cell, and \texttt{cell\_gram} computes the Gram matrices of each cell's columns once per dataset, 47 GFLOP. With masknmf's default batch of 5000 columns, each of its dense matrices takes 5.2 GB, and masknmf ran out of memory with this dataset on the 6 GB RTX A1000. The residual correlation images are needed only on the footprints, where \texttt{residual\_support\_values} computes them; masknmf computes them at all pixels, one group of signals at a time.
+
+In the background update, masknmf computes the randomized SVD of the residual downsampled 20 times, but each of its three products per SVD multiplies all 10,923 rows of $\V$, 74 GFLOP each at rank 168, and it computes the SVD of a $262{,}144 \times 173$ matrix on the GPU. Since $\U$ and $\V$ do not change while demixing, I compute the downsampled movie of $\U\V$, 625 rows, once per dataset. Two of the three products then take 4.2 GFLOP each, only $\V v_{\mathrm{bkgd}}^{T}$ multiplies $\V$, and the SVD comes from a $173 \times 173$ Gram matrix decomposed on the CPU.
+
+\paragraph{Computed once.} When a movie has more frames than the \texttt{frame\_batch\_size} of masknmf's compression, 10,000 by default, the compression reads each block from the motion corrected movie, which masknmf computes when it is read. Each block is therefore corrected again from the raw frames, in a window of $75 \times 75$ pixels around its $32 \times 32$ pixels. Per frame of the large movie, the 961 windows have 5.4 million pixels, 17 times the 313,600 of the window of the whole frame, and they read 20 times the pixels of the raw frame. The WGSL kernels correct each frame once and store the result. In the merge test masknmf computes the image of a signal again for every candidate pair it belongs to. For the 1500 signals of Table~\ref{tab:hals} these are the images of both signals of 6,483 pairs, each with a product $\V\tilde{c}_i$, 5.5 TFLOP in total. I compute $\V\tilde{\C}^{T}$ once for all signals, 0.64 TFLOP, and the residual images reuse its columns of the signals that did not change.
+
+\paragraph{Intermediate results in registers and workgroup memory.} masknmf's rigid shift writes the spectrum of each window to memory in complex64 with \texttt{fft2}, reads and writes it in each of the two multiplications by the phase ramps, and reads it in \texttt{ifft2}, which writes another complex64 array. For the window of a whole frame, each of these arrays is 2.5 MB. \texttt{shift\_columns} and \texttt{shift\_rows} keep each line and its FFT in workgroup memory, and per frame they read the raw frame, 0.5 MB in int16, write and read one intermediate of 2.1 MB, and write the corrected frame, 0.5 MB. masknmf's piecewise rigid correction writes the shift of every pixel, its sampling coordinates and their normalized form as tensors of two float32 values per pixel before it calls \texttt{grid\_sample}; \texttt{apply\_pwrigid\_shifts} computes them in registers.
+
+For the local correlation image, masknmf computes the movies of $\U\V$, of the signals and of the background on a tile of pixels, and then writes 10 more tensors of their size: the deviations from the median and their absolute values, a boolean mask and a weight matrix with NaN for the frames below the threshold, the thresholded movie, its squares, and its products with the four neighbours. \texttt{trace\_statistics} keeps the trace of a pixel in registers while it finds its medians, and \texttt{neighbor\_correlations} computes the products from workgroup memory. For viewing, masknmf computes a frame with PyTorch and copies it to the CPU, from where fastplotlib uploads it to the GPU again~\cite{kolar}; \texttt{demixing\_frames} writes it into the texture that is rendered.
+
+\paragraph{Many small problems in one dispatch.} masknmf decomposes the 961 blocks of the large movie and the 250 simulated blocks one at a time in a Python loop. Each block runs a QR decomposition and four SVDs on the GPU, and the CPU waits for the GPU at least ten times per block, wherever the number of kept components depends on the data. The WGSL kernels compute each product for a group of up to 310 blocks in one dispatch, and the factorizations run on the CPU in float64, those of all blocks of the same shape in one call, while the GPU computes the next stage (Section~\ref{sec:pipeline}). On the small movie, where the simulated blocks are most of the work, masknmf takes 0.71--0.81 s on the RTX A1000 and the WGSL kernels 0.18 s on the 780M.
+
+The temporal update and the dense products of the ring term compute the same products as masknmf. There the differences are in how the kernels read memory and use registers on the 780M (Sections~\ref{sec:temporal} and \ref{sec:gemm}).
+
+\section{Discussion and Conclusion}
+
+The whole masknmf pipeline runs on the integrated GPU of a laptop, inside the WGPU context that renders it, and the demixing can be watched while it runs and started again from the residual. Compared with masknmf's PyTorch implementation, the kernels read the movie in half the bytes, compute 80 to 99 times fewer operations in the spatial update and in the normalizers of the correlation images, and compute once what masknmf computes for every block or pair of signals (Section~\ref{sec:pytorch}). Most of the gains over my first versions came from three things. The first is data layouts that match the order in which the kernels read the data: the int16 tiles and the kernels written for them made the block products 2.7 to 8 times faster, and the cell tiles halve the bytes of $\U$. The second is computing only what is used: the sampled products of the spatial update, and the superblocks that cut the partial results of the temporal update by 3.6 times. The third is reading the compiled code, which led to the unconditional loads, the written out loops and the values that are the same for a subgroup in scalar registers; on the 780M these decide whether an FMA runs at half or close to its full rate. Fusing the passes of the FFTs and subgroups of 32 invocations did not help.
+
+The largest costs left are the background estimate, 156 ms of an iteration of about 0.4 s with a dense product at 21\% of the FMA peak, the CPU factorizations between the GPU stages of the compression, and the motion correction, which is limited by the GPU clock under sustained load. Future work includes the narrow dense products of the background with scalar operands, gradient-based motion correction, and tuning the kernels on other GPUs. The same kernels already run on the RTX A1000 through Vulkan, so the pipeline is not tied to the GPUs of one vendor.
+
+\bibliographystyle{unsrt}
+\bibliography{references}
+
+\clearpage
+\section{Supplementary information}
+
+{\small
+\begin{longtable}{>{\raggedright\arraybackslash}p{4.2cm}>{\raggedright\arraybackslash}p{4.8cm}>{\raggedright\arraybackslash}p{4.85cm}l}
+\caption*{\textbf{Supplementary Table 1.} The kernels in \texttt{project/}, what they compute, how the work is divided, and the section that describes them.} \\
+  \toprule
+  Kernel & Computes & One workgroup or invocation per & Section \\
+  \midrule
+  \endfirsthead
+  \toprule
+  Kernel & Computes & One workgroup or invocation per & Section \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  \multicolumn{4}{l}{\emph{Motion correction}} \\
+  \texttt{shift\_columns} & shifted columns of the window & workgroup: two columns of a frame & \ref{sec:rigid} \\
+  \texttt{shift\_rows} & shifted rows, int16, in tiles & workgroup: two rows of a frame & \ref{sec:rigid} \\
+  \texttt{apply\_pwrigid\_shifts} & piecewise rigid correction & invocation: two pixels & \ref{sec:pwrigid} \\
+  \multicolumn{4}{l}{\emph{Compression}} \\
+  \texttt{tile\_frames} & float32 frames into tiles & invocation: a value & \ref{sec:tiles} \\
+  \texttt{pixel\_statistics} & mean and noise std of each pixel & invocation: a pixel & \ref{sec:pipeline} \\
+  \texttt{normal} & the random matrices $\Omega$ & invocation: a value & \ref{sec:noise} \\
+  \texttt{block\_sketch} & $Y_b W$ & invocation: a pixel & \ref{sec:products} \\
+  \texttt{block\_projection} & $W^{T} Y_b$ & invocation: a frame & \ref{sec:products} \\
+  \texttt{noise\_projection} & $W^{T} Y_b$ of the noise blocks & invocation: two frames & \ref{sec:noise} \\
+  \texttt{rows\_combination} & sparse matrix times dense rows & invocation: a vec4 of a row & \\
+  \texttt{row\_roughness} & roughness of temporal components & workgroup: a row & \\
+  \texttt{row\_sums} & pairwise sums of rows & workgroup: a row & \\
+  \texttt{cell\_gram} & Gram matrices of blocks and of cells & invocation: a $4 \times 4$ block & \ref{sec:background} \\
+  \multicolumn{4}{l}{\emph{HALS}} \\
+  \texttt{temporal\_gram} & sums and products of traces & workgroup: a signal & \\
+  \texttt{spatial\_hals\_diff} & sampled $\V\C^{T}$ & workgroup: a superblock, 32 signals & \ref{sec:spatial} \\
+  \texttt{spatial\_hals} & spatial update of a group & workgroup: a signal & \ref{sec:spatial} \\
+  \texttt{temporal\_hals\_projection} & $a_i^{T}\U$, $a_i^{T}a_j$, $a_i^{T}b$ & workgroup: a signal & \ref{sec:temporal} \\
+  \texttt{temporal\_hals\_partials} & partial rows of $a_i^{T}\U\V$ & workgroup: a superblock, 16 signals, 512 frames & \ref{sec:temporal} \\
+  \texttt{temporal\_hals} & temporal update of a group & workgroup: a signal, 256 frames & \ref{sec:temporal} \\
+  \texttt{gemm\_nt} & $AB^{T}$, and the sum of its parts & workgroup: $128 \times 128$ of the output & \ref{sec:gemm} \\
+  \texttt{gemm\_nn} & $AB$ & subgroup: 8 rows of the output & \ref{sec:gemm} \\
+  \multicolumn{4}{l}{\emph{Background, correlation images and support updates}} \\
+  \texttt{a\_downsample} & downsampled footprints & invocation: a bin and a signal & \ref{sec:background} \\
+  \texttt{cell\_spmm} & $\U\Phi - \A\Psi$ & workgroup: a cell, 8 columns & \ref{sec:background} \\
+  \texttt{cell\_spmm\_t}, \texttt{col\_reduce} & $\U^{T}X$ & workgroup: a cell, 32 columns & \ref{sec:background} \\
+  \texttt{ring} & sums over the ring of each pixel & workgroup: $16 \times 16$ pixels & \ref{sec:background} \\
+  \texttt{a\_spmm\_t} & $\A^{T}X$ & workgroup: a signal, 256 columns & \\
+  \texttt{cell\_quadratic\_form} & $u_p^{T} M u_p$ of each pixel & workgroup: a cell & \ref{sec:background} \\
+  \texttt{standardize} & standardized traces $\tilde{c}_i$ & workgroup: a signal & \\
+  \texttt{standard\_image\_bitmasks} & thresholded standard images & workgroup: a cell, 64 signals & \ref{sec:background} \\
+  \texttt{bitmask\_overlaps} & overlaps and areas & workgroup: a pair of signals & \ref{sec:background} \\
+  \texttt{rank\_1\_nmf\_fit} & rank-1 fit of merged signals & workgroup: a group of merged signals & \ref{sec:background} \\
+  \texttt{trace\_products} & $c_s \cdot \tilde{c}_i$ on a graph & workgroup: a signal & \ref{sec:background} \\
+  \texttt{residual\_pixels} & mean and normalizer of residual images & workgroup: a cell & \ref{sec:background} \\
+  \texttt{residual\_support\_values} & residual images on the footprints & workgroup: a signal & \ref{sec:background} \\
+  \texttt{residual\_image\_values} & residual images at dilated pixels & workgroup: a signal & \ref{sec:background} \\
+  \pagebreak
+  \multicolumn{4}{l}{\emph{Local correlation images and initialization}} \\
+  \texttt{subtract\_ring} & $\V - q_0 q_1$ & invocation: a vec4 of frames of 8 rows & \ref{sec:local} \\
+  \texttt{residual\_traces} & residual traces of a row of cells & workgroup: a cell, 32 frames & \ref{sec:local} \\
+  \texttt{trace\_statistics} & medians and normalization of traces & workgroup of 1024: a trace & \ref{sec:local} \\
+  \texttt{neighbor\_correlations} & correlations of neighbouring pixels & workgroup: a cell, a group of frames & \ref{sec:local} \\
+  \texttt{neighbor\_average} & the local correlation image & invocation: a pixel & \ref{sec:local} \\
+  \texttt{local\_peaks} & peaks of the image & invocation: a pixel & \ref{sec:local} \\
+  \texttt{a\_spmv} & $x$ minus footprints times trace means & invocation: a pixel & \\
+  \multicolumn{4}{l}{\emph{Viewers}} \\
+  \texttt{uv\_frame}, \texttt{demixing\_frames} & frames of $\U\V$, $\A\C$ and the residual & workgroup: a cell & \ref{sec:cells}, \ref{sec:viewers} \\
+  \texttt{ring\_frame} & background of a frame & invocation: a column of $\U$ & \ref{sec:viewers} \\
+  \texttt{frame\_texture} & a frame into a texture & invocation: a pixel & \ref{sec:viewers} \\
+  \multicolumn{4}{l}{\emph{Helpers}} \\
+  \texttt{axpy}, \texttt{transpose}, \texttt{gather\_columns}, \texttt{assemble\_columns}, \texttt{scatter} & element-wise operations and copies & invocation: a value & \\
+  \texttt{reductions}, \texttt{random} & included by other kernels: workgroup sums and maxima~\cite{harrisreduction}, normal values & & \ref{sec:noise} \\
+\end{longtable}
+}
+
+\end{document}

@@ -1,0 +1,68 @@
+% \fftstrip{x}{y}{fill}: a line of values as 5 cells
+\newcommand{\fftstrip}[3]{%
+  \foreach \i in {0,...,4} {\filldraw[fill=#3, draw=black, line width=0.4pt] ({#1+0.25*\i},#2) rectangle ++(0.25,0.3);}
+}
+% \fftpairstrip{x}{y}: a line that holds two lines, the first in its real parts (top half), the second in its imaginary
+% parts (bottom half)
+\newcommand{\fftpairstrip}[2]{%
+  \foreach \i in {0,...,4} {
+    \fill[cgreen] ({#1+0.25*\i},{#2+0.15}) rectangle ++(0.25,0.15);
+    \fill[cblue] ({#1+0.25*\i},#2) rectangle ++(0.25,0.15);
+    \draw[line width=0.4pt] ({#1+0.25*\i},#2) rectangle ++(0.25,0.3);
+  }
+}
+% \fftstep{x}{y}{length}{text}: an arrow to the right with its operation above
+\newcommand{\fftstep}[4]{%
+  \draw[arrow] (#1,#2) -- ++(#3,0) node[midway, above=1pt, tiny, text=black, align=center] {#4};
+}
+\begin{tikzpicture}[x=1cm, y=1cm]
+  % ======================= the window =======================
+  \node[label, anchor=west] at (-0.1,3.05) {(a) Window};
+  \fill[cpale] (0,0.25) rectangle (2.6,2.85);
+  \fill[clight] (0.28,0.53) rectangle (2.32,2.57);
+  \draw[line width=0.4pt] (0,0.25) rectangle (2.6,2.85);
+  \draw[line width=0.8pt] (0.28,0.53) rectangle (2.32,2.57);
+  \node[small, align=center] at (1.3,1.55) {frame\\$512 \times 512$};
+  \draw[mbrace] (0,0.17) -- (2.6,0.17) node[midway, below=4pt, note] {$560 = 2^4 \cdot 5 \cdot 7$};
+
+  % ======================= shift_columns =======================
+  \begin{scope}[shift={(3.4,1.75)}]
+    \node[label, anchor=west] at (-0.1,1.3) {(b) \texttt{shift\_columns}: two columns per workgroup};
+    \fftstrip{0}{0.5}{cgreen}
+    \fftstrip{0}{0}{cblue}
+    \node[tiny, anchor=south] at (0.625,0.8) {columns $x$, $y$};
+    \fftstep{1.35}{0.4}{0.55}{}
+    \fftpairstrip{2.0}{0.25}
+    \node[tiny, anchor=north] at (2.625,0.2) {$u = x + iy$};
+    \fftstep{3.35}{0.4}{0.75}{FFT}
+    \fftstrip{4.2}{0.25}{cmid}
+    \node[tiny, anchor=north] at (4.825,0.2) {$U$};
+    \fftstep{5.55}{0.4}{1.25}{separate,\\$\times$ ramp}
+    \fftstrip{6.9}{0.5}{cgreen}
+    \fftstrip{6.9}{0}{cblue}
+    \node[tiny, anchor=south] at (7.525,0.8) {$X$, $Y$};
+    \fftstep{8.25}{0.4}{1.1}{2 inverse\\FFTs}
+    \fftstrip{9.45}{0.5}{cgreen}
+    \fftstrip{9.45}{0}{cblue}
+    \node[tiny, anchor=north] at (10.075,-0.05) {shifted $x$, $y$};
+  \end{scope}
+
+  % ======================= shift_rows =======================
+  \begin{scope}[shift={(3.4,-0.25)}]
+    \node[label, anchor=west] at (-0.1,1.3) {(c) \texttt{shift\_rows}: two rows per workgroup};
+    \fftstrip{0}{0.5}{cgreen}
+    \fftstrip{0}{0}{cblue}
+    \node[tiny, anchor=south] at (0.625,0.8) {rows $a$, $b$};
+    \fftstep{1.35}{0.4}{0.85}{2 FFTs}
+    \fftstrip{2.3}{0.5}{cgreen}
+    \fftstrip{2.3}{0}{cblue}
+    \node[tiny, anchor=south] at (2.925,0.8) {$A$, $B$};
+    \fftstep{3.65}{0.4}{1.55}{$\times$ ramp,\\Hermitian parts}
+    \fftpairstrip{5.3}{0.25}
+    \node[tiny, anchor=north] at (5.925,0.2) {$H_a + iH_b$};
+    \fftstep{6.65}{0.4}{0.95}{inverse\\FFT}
+    \fftpairstrip{7.7}{0.25}
+    \node[tiny, anchor=north] at (8.325,0.2) {$a$ real, $b$ imaginary};
+    \fftstep{9.05}{0.4}{1.3}{int16,\\tiles}
+  \end{scope}
+\end{tikzpicture}

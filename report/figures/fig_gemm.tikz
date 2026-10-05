@@ -1,0 +1,52 @@
+\begin{tikzpicture}[x=1cm, y=1cm]
+  % ======================= gemm_nt =======================
+  \node[label, anchor=west] at (-0.1,3.45) {(a) \texttt{gemm\_nt}};
+  % A [M, K] on the left, B^T [K, N] on top, the output [M, N]
+  \filldraw[fill=clight, draw=black, line width=0.4pt] (0,0) rectangle (1.2,1.8);
+  \filldraw[fill=clight, draw=black, line width=0.4pt] (1.4,2.0) rectangle (3.2,3.0);
+  \filldraw[fill=clight, draw=black, line width=0.4pt] (1.4,0) rectangle (3.2,1.8);
+  \node[small, anchor=east] at (-0.05,0.9) {$A$};
+  \node[small, anchor=east] at (1.35,2.5) {$B^{T}$};
+  % the workgroup's tile of the output and the chunks of A and B^T
+  \fill[cgreen] (2.0,0.6) rectangle (2.6,1.2);
+  \fill[cblue] (0.45,0.6) rectangle (0.75,1.2);
+  \fill[cblue] (2.0,2.25) rectangle (2.6,2.55);
+  \draw[line width=0.4pt] (2.0,0.6) rectangle (2.6,1.2) (0.45,0.6) rectangle (0.75,1.2) (2.0,2.25) rectangle (2.6,2.55);
+  \draw[cgrey, dashed, line width=0.4pt] (0.75,0.6) -- (2.0,0.6) (0.75,1.2) -- (2.0,1.2) (2.0,1.8) -- (2.0,2.25) (2.6,1.8) -- (2.6,2.25);
+  % the workgroup's tile: 128 x 128, one invocation's 4 groups of 4 x 4
+  \begin{scope}[shift={(3.7,0)}]
+    \def\v{0.0140625}
+    \filldraw[fill=cgreen, draw=black, line width=0.4pt] (0,0) rectangle (1.8,1.8);
+    \foreach \i in {1,...,15} {
+      \draw[white, line width=0.3pt] ({8*\v*\i},0) -- ++(0,1.8);
+      \draw[white, line width=0.3pt] (0,{8*\v*\i}) -- ++(1.8,0);
+    }
+    % invocation tx = 1, ty = 2: rows 8 to 11 and 72 to 75, columns 4 to 7 and 68 to 71
+    \foreach \c in {4, 68} \foreach \r in {8, 72} {
+      \filldraw[fill=cyellow, draw=black, line width=0.3pt] ({\c*\v},{1.8-(\r+4)*\v}) rectangle ++({4*\v},{4*\v});
+    }
+    \draw[line width=0.4pt] (0,0) rectangle (1.8,1.8);
+    \draw[mbrace] (0,-0.08) -- (1.8,-0.08) node[midway, below=4pt, note] {$128 \times 128$};
+  \end{scope}
+  \draw[cgrey, line width=0.4pt] (2.6,1.2) -- (3.7,1.8) (2.6,0.6) -- (3.7,0);
+
+  % ======================= gemm_nn =======================
+  \begin{scope}[shift={(6.6,0)}]
+    \node[label, anchor=west] at (-0.1,3.45) {(b) \texttt{gemm\_nn}};
+    \filldraw[fill=clight, draw=black, line width=0.4pt] (0,0) rectangle (1.2,1.8);
+    \filldraw[fill=clight, draw=black, line width=0.4pt] (1.4,2.0) rectangle (3.2,3.0);
+    \filldraw[fill=clight, draw=black, line width=0.4pt] (1.4,0) rectangle (3.2,1.8);
+    \node[small, anchor=east] at (-0.05,0.9) {$A$};
+    \node[small, anchor=east] at (1.35,2.5) {$B$};
+    % the workgroup's 32 rows of the output (4 subgroups of 8 rows), one subgroup's rows and A block
+    \fill[cgreen] (1.4,0.7) rectangle (3.2,1.1);
+    \foreach \i in {1,...,3} \draw[white, line width=0.6pt] (1.4,{0.7+0.1*\i}) -- ++(1.8,0);
+    \fill[cyellow] (1.4,1.0) rectangle (3.2,1.1);
+    \fill[cpale] (0.45,1.0) rectangle (0.6,1.1);
+    \fill[cblue] (1.4,2.6) rectangle (3.2,2.75);
+    \draw[line width=0.4pt] (1.4,0.7) rectangle (3.2,1.1) (0.45,1.0) rectangle (0.6,1.1) (1.4,2.6) rectangle (3.2,2.75);
+    \draw[cgrey, dashed, line width=0.4pt] (0.6,1.0) -- (1.4,1.0) (0.6,1.1) -- (1.4,1.1);
+    \draw[mbrace] (1.4,-0.08) -- (3.2,-0.08) node[midway, below=4pt, note] {512 columns};
+    \draw[brace] (3.28,1.1) -- (3.28,0.7) node[midway, right=4pt, note, align=left] {32 rows,\\4 subgroups};
+  \end{scope}
+\end{tikzpicture}
