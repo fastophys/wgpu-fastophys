@@ -1,0 +1,126 @@
+device,kernel,tuning,ms_per_iteration
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 8, 'partials_stage_v': False}",37.53189879935235
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 8, 'partials_stage_v': True}",34.16966479853727
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 16, 'partials_stage_v': False}",29.658468993147835
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 16, 'partials_stage_v': True}",38.484014599816874
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 8, 'partials_stage_v': False}",36.203276002197526
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 8, 'partials_stage_v': True}",32.79534519679146
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 16, 'partials_stage_v': False}",27.774042999953963
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 16, 'partials_stage_v': True}",33.58632039016811
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 256, 'partials_pairs_per_tile': 8, 'partials_stage_v': False}",35.83032099268166
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 256, 'partials_pairs_per_tile': 16, 'partials_stage_v': False}",28.07786000048509
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 16},29.77182640170213
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 32},38.43531579768751
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 64},57.6288977987133
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_cumulator,{'cumulator_wg_size': 64},16.548039199551567
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_cumulator,{'cumulator_wg_size': 128},17.063620599219576
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_cumulator,{'cumulator_wg_size': 256},17.08942379336804
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 64},9.991411997179966
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 128},10.298291001527105
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 256},10.507692802639212
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 8, 'partials_stage_v': False}",3.3843968
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 8, 'partials_stage_v': True}",3.5637223999999996
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 16, 'partials_stage_v': False}",2.6340175999999995
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 16, 'partials_stage_v': True}",3.6905872000000004
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 8, 'partials_stage_v': False}",3.2504959999999996
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 8, 'partials_stage_v': True}",3.1221976
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 16, 'partials_stage_v': False}",2.4675871999999996
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 16, 'partials_stage_v': True}",3.1897024
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 256, 'partials_pairs_per_tile': 8, 'partials_stage_v': False}",3.2368463999999997
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 256, 'partials_pairs_per_tile': 16, 'partials_stage_v': False}",2.4549264
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 4},4.2113424
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 8},3.8385192000000004
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 16},5.800524000000001
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 32},4.3639808
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 64},6.3177688000000005
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_cumulator,{'cumulator_wg_size': 64},1.3998975999999999
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_cumulator,{'cumulator_wg_size': 128},1.3817576
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_cumulator,{'cumulator_wg_size': 256},1.3757624
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 64},0.7875951999999999
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 128},0.7862016000000001
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 256},0.7831704
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 8, 'partials_stage_v': False}",33.36282
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 8, 'partials_stage_v': True}",36.28396000000001
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 16, 'partials_stage_v': False}",26.0228
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 64, 'partials_pairs_per_tile': 16, 'partials_stage_v': True}",37.303360000000005
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 8, 'partials_stage_v': False}",32.31222
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 8, 'partials_stage_v': True}",30.853340000000003
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 16, 'partials_stage_v': False}",24.4857
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 128, 'partials_pairs_per_tile': 16, 'partials_stage_v': True}",31.863460000000003
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 256, 'partials_pairs_per_tile': 8, 'partials_stage_v': False}",32.15758
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials,"{'partials_wg_size': 256, 'partials_pairs_per_tile': 16, 'partials_stage_v': False}",24.37474
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 4},42.52958
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 8},39.304
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 16},35.15814
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 32},43.42528
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 64},63.12482
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_cumulator,{'cumulator_wg_size': 64},13.756580000000003
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_cumulator,{'cumulator_wg_size': 128},13.740940000000002
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_cumulator,{'cumulator_wg_size': 256},13.720020000000002
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 64},7.738060000000001
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 128},7.795920000000001
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 256},7.798780000000001
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 2}",34.14988000000001
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 3}",31.54776
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 4}",30.22148
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 2}",32.185280000000006
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 3}",29.600120000000004
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 4}",28.052500000000002
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 2}",31.624240000000004
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 3}",29.014460000000003
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 4}",28.14682
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 4},40.88468
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 8},38.222820000000006
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 16},33.50254
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 32},42.0144
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 64},61.5124
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 64},11.2057
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 128},11.21906
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 256},11.30706
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 2}",33.62322
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 3}",31.179880000000004
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 4}",30.1218
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 2}",32.527100000000004
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 3}",29.72098
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 4}",28.33728
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 2}",31.88792
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 3}",29.27082
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 4}",28.443740000000005
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 4},42.93808
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 8},39.5163
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 16},35.349720000000005
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 32},44.42116
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 64},64.16994
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 64},11.249160000000002
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 128},11.277340000000002
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 256},11.449079999999999
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 2}",34.11234
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 3}",31.919940000000004
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 4}",30.1383
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 2}",32.1292
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 3}",29.73234
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 4}",28.19726
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 2}",31.70604
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 3}",29.015880000000003
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 4}",27.892520000000005
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 4},27.590280000000003
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 8},24.776400000000002
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 16},24.34854
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 64},10.441960000000002
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 128},10.50742
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 256},10.58956
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 2}",33.883520000000004
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 3}",31.326340000000002
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 64, 'partials_superblock_size': 4}",30.25208
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 2}",32.27412
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 3}",29.414500000000004
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 128, 'partials_superblock_size': 4}",28.126140000000003
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 2}",31.356400000000004
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 3}",28.924260000000004
+AMD Radeon 780M (RADV PHOENIX),temporal_hals_partials + temporal_hals,"{'partials_wg_size': 256, 'partials_superblock_size': 4}",28.18604
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 4},15.78358
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 8},14.5942
+AMD Radeon 780M (RADV PHOENIX),spatial_hals_diff,{'diff_chunk4': 16},16.04848
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 64},10.400340000000002
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 128},10.386980000000001
+AMD Radeon 780M (RADV PHOENIX),temporal_hals,{'temporal_hals_wg_size': 256},10.49738
