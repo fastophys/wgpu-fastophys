@@ -1,0 +1,1703 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How the WGSL masknmf pipeline runs</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<style>
+:root {
+  --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --border: #d1d9e0; --code-bg: #f6f8fa; --link: #0969da;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --border: #3d444d; --code-bg: #151b23; --link: #4493f8; }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+.layout {
+  display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 40px;
+  max-width: 1300px; margin: 0 auto; padding: 32px 24px 64px;
+}
+nav.toc {
+  position: sticky; top: 24px; align-self: start; max-height: calc(100vh - 48px); overflow-y: auto;
+  font-size: 13px; line-height: 1.45;
+}
+nav.toc ul { list-style: none; margin: 0; padding: 0; }
+nav.toc li { margin: 3px 0; }
+nav.toc li.level-2 { margin-top: 10px; font-weight: 600; }
+nav.toc li.level-3 { padding-left: 14px; }
+nav.toc a { color: var(--muted); text-decoration: none; }
+nav.toc a:hover { color: var(--link); }
+main { min-width: 0; max-width: 980px; }
+h1, h2, h3 { line-height: 1.25; margin: 1.6em 0 0.6em; }
+h1 { font-size: 2em; margin-top: 0; }
+h2 { font-size: 1.5em; padding-bottom: 0.3em; border-bottom: 1px solid var(--border); }
+h3 { font-size: 1.2em; }
+a { color: var(--link); }
+hr { border: 0; border-top: 1px solid var(--border); margin: 2em 0; }
+code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.85em; }
+:not(pre) > code { background: var(--code-bg); padding: 0.15em 0.35em; border-radius: 5px; }
+pre { background: var(--code-bg); padding: 14px 16px; border-radius: 6px; overflow-x: auto; line-height: 1.45; }
+pre code { font-size: 1em; }
+.highlight { background: var(--code-bg); border-radius: 6px; }
+.highlight pre { margin: 0; background: transparent; }
+.table-wrap { overflow-x: auto; margin: 1em 0; }
+table { border-collapse: collapse; font-size: 0.92em; }
+th, td { border: 1px solid var(--border); padding: 6px 12px; vertical-align: top; text-align: left; }
+th { background: var(--code-bg); }
+.math.display { overflow-x: auto; overflow-y: hidden; margin: 1em 0; }
+.diagram { overflow-x: auto; margin: 1em 0; }
+pre.mermaid { background: transparent; text-align: center; }
+.highlight .hll { background-color: #ffffcc }
+.highlight .c { color: #3D7B7B; font-style: italic } /* Comment */
+.highlight .err { border: 1px solid #F00 } /* Error */
+.highlight .k { color: #008000; font-weight: bold } /* Keyword */
+.highlight .o { color: #666 } /* Operator */
+.highlight .ch { color: #3D7B7B; font-style: italic } /* Comment.Hashbang */
+.highlight .cm { color: #3D7B7B; font-style: italic } /* Comment.Multiline */
+.highlight .cp { color: #9C6500 } /* Comment.Preproc */
+.highlight .cpf { color: #3D7B7B; font-style: italic } /* Comment.PreprocFile */
+.highlight .c1 { color: #3D7B7B; font-style: italic } /* Comment.Single */
+.highlight .cs { color: #3D7B7B; font-style: italic } /* Comment.Special */
+.highlight .gd { color: #A00000 } /* Generic.Deleted */
+.highlight .ge { font-style: italic } /* Generic.Emph */
+.highlight .ges { font-weight: bold; font-style: italic } /* Generic.EmphStrong */
+.highlight .gr { color: #E40000 } /* Generic.Error */
+.highlight .gh { color: #000080; font-weight: bold } /* Generic.Heading */
+.highlight .gi { color: #008400 } /* Generic.Inserted */
+.highlight .go { color: #717171 } /* Generic.Output */
+.highlight .gp { color: #000080; font-weight: bold } /* Generic.Prompt */
+.highlight .gs { font-weight: bold } /* Generic.Strong */
+.highlight .gu { color: #800080; font-weight: bold } /* Generic.Subheading */
+.highlight .gt { color: #04D } /* Generic.Traceback */
+.highlight .kc { color: #008000; font-weight: bold } /* Keyword.Constant */
+.highlight .kd { color: #008000; font-weight: bold } /* Keyword.Declaration */
+.highlight .kn { color: #008000; font-weight: bold } /* Keyword.Namespace */
+.highlight .kp { color: #008000 } /* Keyword.Pseudo */
+.highlight .kr { color: #008000; font-weight: bold } /* Keyword.Reserved */
+.highlight .kt { color: #B00040 } /* Keyword.Type */
+.highlight .m { color: #666 } /* Literal.Number */
+.highlight .s { color: #BA2121 } /* Literal.String */
+.highlight .na { color: #687822 } /* Name.Attribute */
+.highlight .nb { color: #008000 } /* Name.Builtin */
+.highlight .nc { color: #00F; font-weight: bold } /* Name.Class */
+.highlight .no { color: #800 } /* Name.Constant */
+.highlight .nd { color: #A2F } /* Name.Decorator */
+.highlight .ni { color: #717171; font-weight: bold } /* Name.Entity */
+.highlight .ne { color: #CB3F38; font-weight: bold } /* Name.Exception */
+.highlight .nf { color: #00F } /* Name.Function */
+.highlight .nl { color: #767600 } /* Name.Label */
+.highlight .nn { color: #00F; font-weight: bold } /* Name.Namespace */
+.highlight .nt { color: #008000; font-weight: bold } /* Name.Tag */
+.highlight .nv { color: #19177C } /* Name.Variable */
+.highlight .ow { color: #A2F; font-weight: bold } /* Operator.Word */
+.highlight .w { color: #BBB } /* Text.Whitespace */
+.highlight .mb { color: #666 } /* Literal.Number.Bin */
+.highlight .mf { color: #666 } /* Literal.Number.Float */
+.highlight .mh { color: #666 } /* Literal.Number.Hex */
+.highlight .mi { color: #666 } /* Literal.Number.Integer */
+.highlight .mo { color: #666 } /* Literal.Number.Oct */
+.highlight .sa { color: #BA2121 } /* Literal.String.Affix */
+.highlight .sb { color: #BA2121 } /* Literal.String.Backtick */
+.highlight .sc { color: #BA2121 } /* Literal.String.Char */
+.highlight .dl { color: #BA2121 } /* Literal.String.Delimiter */
+.highlight .sd { color: #BA2121; font-style: italic } /* Literal.String.Doc */
+.highlight .s2 { color: #BA2121 } /* Literal.String.Double */
+.highlight .se { color: #AA5D1F; font-weight: bold } /* Literal.String.Escape */
+.highlight .sh { color: #BA2121 } /* Literal.String.Heredoc */
+.highlight .si { color: #A45A77; font-weight: bold } /* Literal.String.Interpol */
+.highlight .sx { color: #008000 } /* Literal.String.Other */
+.highlight .sr { color: #A45A77 } /* Literal.String.Regex */
+.highlight .s1 { color: #BA2121 } /* Literal.String.Single */
+.highlight .ss { color: #19177C } /* Literal.String.Symbol */
+.highlight .bp { color: #008000 } /* Name.Builtin.Pseudo */
+.highlight .fm { color: #00F } /* Name.Function.Magic */
+.highlight .vc { color: #19177C } /* Name.Variable.Class */
+.highlight .vg { color: #19177C } /* Name.Variable.Global */
+.highlight .vi { color: #19177C } /* Name.Variable.Instance */
+.highlight .vm { color: #19177C } /* Name.Variable.Magic */
+.highlight .il { color: #666 } /* Literal.Number.Integer.Long */
+@media (prefers-color-scheme: dark) {
+.highlight .hll { background-color: #6e7681 }
+.highlight .c { color: #8B949E; font-style: italic } /* Comment */
+.highlight .err { color: #F85149 } /* Error */
+.highlight .esc { color: #E6EDF3 } /* Escape */
+.highlight .g { color: #E6EDF3 } /* Generic */
+.highlight .k { color: #FF7B72 } /* Keyword */
+.highlight .l { color: #A5D6FF } /* Literal */
+.highlight .n { color: #E6EDF3 } /* Name */
+.highlight .o { color: #FF7B72; font-weight: bold } /* Operator */
+.highlight .x { color: #E6EDF3 } /* Other */
+.highlight .p { color: #E6EDF3 } /* Punctuation */
+.highlight .ch { color: #8B949E; font-style: italic } /* Comment.Hashbang */
+.highlight .cm { color: #8B949E; font-style: italic } /* Comment.Multiline */
+.highlight .cp { color: #8B949E; font-weight: bold; font-style: italic } /* Comment.Preproc */
+.highlight .cpf { color: #8B949E; font-style: italic } /* Comment.PreprocFile */
+.highlight .c1 { color: #8B949E; font-style: italic } /* Comment.Single */
+.highlight .cs { color: #8B949E; font-weight: bold; font-style: italic } /* Comment.Special */
+.highlight .gd { color: #FFA198; background-color: #490202 } /* Generic.Deleted */
+.highlight .ge { color: #E6EDF3; font-style: italic } /* Generic.Emph */
+.highlight .ges { color: #E6EDF3; font-weight: bold; font-style: italic } /* Generic.EmphStrong */
+.highlight .gr { color: #FFA198 } /* Generic.Error */
+.highlight .gh { color: #79C0FF; font-weight: bold } /* Generic.Heading */
+.highlight .gi { color: #56D364; background-color: #0F5323 } /* Generic.Inserted */
+.highlight .go { color: #8B949E } /* Generic.Output */
+.highlight .gp { color: #8B949E } /* Generic.Prompt */
+.highlight .gs { color: #E6EDF3; font-weight: bold } /* Generic.Strong */
+.highlight .gu { color: #79C0FF } /* Generic.Subheading */
+.highlight .gt { color: #FF7B72 } /* Generic.Traceback */
+.highlight .g-Underline { color: #E6EDF3; text-decoration: underline } /* Generic.Underline */
+.highlight .kc { color: #79C0FF } /* Keyword.Constant */
+.highlight .kd { color: #FF7B72 } /* Keyword.Declaration */
+.highlight .kn { color: #FF7B72 } /* Keyword.Namespace */
+.highlight .kp { color: #79C0FF } /* Keyword.Pseudo */
+.highlight .kr { color: #FF7B72 } /* Keyword.Reserved */
+.highlight .kt { color: #FF7B72 } /* Keyword.Type */
+.highlight .ld { color: #79C0FF } /* Literal.Date */
+.highlight .m { color: #A5D6FF } /* Literal.Number */
+.highlight .s { color: #A5D6FF } /* Literal.String */
+.highlight .na { color: #E6EDF3 } /* Name.Attribute */
+.highlight .nb { color: #E6EDF3 } /* Name.Builtin */
+.highlight .nc { color: #F0883E; font-weight: bold } /* Name.Class */
+.highlight .no { color: #79C0FF; font-weight: bold } /* Name.Constant */
+.highlight .nd { color: #D2A8FF; font-weight: bold } /* Name.Decorator */
+.highlight .ni { color: #FFA657 } /* Name.Entity */
+.highlight .ne { color: #F0883E; font-weight: bold } /* Name.Exception */
+.highlight .nf { color: #D2A8FF; font-weight: bold } /* Name.Function */
+.highlight .nl { color: #79C0FF; font-weight: bold } /* Name.Label */
+.highlight .nn { color: #FF7B72 } /* Name.Namespace */
+.highlight .nx { color: #E6EDF3 } /* Name.Other */
+.highlight .py { color: #79C0FF } /* Name.Property */
+.highlight .nt { color: #7EE787 } /* Name.Tag */
+.highlight .nv { color: #79C0FF } /* Name.Variable */
+.highlight .ow { color: #FF7B72; font-weight: bold } /* Operator.Word */
+.highlight .pm { color: #E6EDF3 } /* Punctuation.Marker */
+.highlight .w { color: #6E7681 } /* Text.Whitespace */
+.highlight .mb { color: #A5D6FF } /* Literal.Number.Bin */
+.highlight .mf { color: #A5D6FF } /* Literal.Number.Float */
+.highlight .mh { color: #A5D6FF } /* Literal.Number.Hex */
+.highlight .mi { color: #A5D6FF } /* Literal.Number.Integer */
+.highlight .mo { color: #A5D6FF } /* Literal.Number.Oct */
+.highlight .sa { color: #79C0FF } /* Literal.String.Affix */
+.highlight .sb { color: #A5D6FF } /* Literal.String.Backtick */
+.highlight .sc { color: #A5D6FF } /* Literal.String.Char */
+.highlight .dl { color: #79C0FF } /* Literal.String.Delimiter */
+.highlight .sd { color: #A5D6FF } /* Literal.String.Doc */
+.highlight .s2 { color: #A5D6FF } /* Literal.String.Double */
+.highlight .se { color: #79C0FF } /* Literal.String.Escape */
+.highlight .sh { color: #79C0FF } /* Literal.String.Heredoc */
+.highlight .si { color: #A5D6FF } /* Literal.String.Interpol */
+.highlight .sx { color: #A5D6FF } /* Literal.String.Other */
+.highlight .sr { color: #79C0FF } /* Literal.String.Regex */
+.highlight .s1 { color: #A5D6FF } /* Literal.String.Single */
+.highlight .ss { color: #A5D6FF } /* Literal.String.Symbol */
+.highlight .bp { color: #E6EDF3 } /* Name.Builtin.Pseudo */
+.highlight .fm { color: #D2A8FF; font-weight: bold } /* Name.Function.Magic */
+.highlight .vc { color: #79C0FF } /* Name.Variable.Class */
+.highlight .vg { color: #79C0FF } /* Name.Variable.Global */
+.highlight .vi { color: #79C0FF } /* Name.Variable.Instance */
+.highlight .vm { color: #79C0FF } /* Name.Variable.Magic */
+.highlight .il { color: #A5D6FF } /* Literal.Number.Integer.Long */
+}
+@media (max-width: 1000px) {
+  .layout { grid-template-columns: minmax(0, 1fr); padding: 20px 16px 48px; }
+  nav.toc { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="layout">
+<nav class="toc"><ul>
+<li class="level-2"><a href="#notation">Notation</a></li>
+<li class="level-2"><a href="#1-running-kernels">1. Running kernels</a></li>
+<li class="level-3"><a href="#11-the-starting-point">1.1 The starting point</a></li>
+<li class="level-3"><a href="#12-what-was-added-to-computeshader">1.2 What was added to ComputeShader</a></li>
+<li class="level-3"><a href="#13-helper-functions-_halspy">1.3 Helper functions (_hals.py)</a></li>
+<li class="level-3"><a href="#14-gpucomputation-_halspy">1.4 GPUComputation (_hals.py)</a></li>
+<li class="level-3"><a href="#15-gemms-_halspy">1.5 GEMMs (_hals.py)</a></li>
+<li class="level-3"><a href="#16-wgsl-includes">1.6 WGSL includes</a></li>
+<li class="level-3"><a href="#17-timing-_rooflinepy">1.7 Timing (_roofline.py)</a></li>
+<li class="level-2"><a href="#2-data-on-the-gpu">2. Data on the GPU</a></li>
+<li class="level-3"><a href="#21-the-corrected-movie-in-int16-tiles">2.1 The corrected movie in int16 tiles</a></li>
+<li class="level-3"><a href="#22-compressionbuffers-u-in-cell-tiles-and-v">2.2 CompressionBuffers: U in cell tiles, and V</a></li>
+<li class="level-3"><a href="#23-signalbuffers-a-c-b-and-the-ring-term-_halspy">2.3 SignalBuffers: A, C, b and the ring term (_hals.py)</a></li>
+<li class="level-2"><a href="#3-motion-correction">3. Motion correction</a></li>
+<li class="level-3"><a href="#math">Math</a></li>
+<li class="level-3"><a href="#kernels">Kernels</a></li>
+<li class="level-3"><a href="#python">Python</a></li>
+<li class="level-2"><a href="#4-compression">4. Compression</a></li>
+<li class="level-3"><a href="#math-1">Math</a></li>
+<li class="level-3"><a href="#kernels-1">Kernels</a></li>
+<li class="level-3"><a href="#python-1">Python</a></li>
+<li class="level-2"><a href="#5-initialization">5. Initialization</a></li>
+<li class="level-3"><a href="#math-2">Math</a></li>
+<li class="level-3"><a href="#kernels-2">Kernels</a></li>
+<li class="level-3"><a href="#python-2">Python</a></li>
+<li class="level-2"><a href="#6-demixing">6. Demixing</a></li>
+<li class="level-3"><a href="#61-a-pass">6.1 A pass</a></li>
+<li class="level-3"><a href="#62-ring-model-of-the-background-fluctuatingbaseline-_backgroundpy">6.2 Ring model of the background (FluctuatingBaseline, _background.py)</a></li>
+<li class="level-3"><a href="#63-hals-spatial-update">6.3 HALS spatial update</a></li>
+<li class="level-3"><a href="#64-hals-temporal-update">6.4 HALS temporal update</a></li>
+<li class="level-3"><a href="#hals-in-python">HALS in Python</a></li>
+<li class="level-3"><a href="#65-support-updates-correlationimages-signalmerger">6.5 Support updates (CorrelationImages, SignalMerger)</a></li>
+<li class="level-3"><a href="#66-end-of-a-pass">6.6 End of a pass</a></li>
+<li class="level-2"><a href="#7-viewers-and-scripts">7. Viewers and scripts</a></li>
+<li class="level-2"><a href="#8-kernel-index">8. Kernel index</a></li>
+</ul></nav>
+<main>
+<h1 id="how-the-wgsl-masknmf-pipeline-runs">How the WGSL masknmf pipeline runs</h1>
+<p>This document follows the code in <code>project/</code> through masknmf's four steps: motion correction, compression,
+initialization and demixing. For each step it gives the math, the WGSL kernels that compute it, and the Python classes
+and methods that set up, record and submit those kernels. Section 1 describes the small framework that every class uses
+to run kernels: what the project started with, and what was added to it. Diagrams are Mermaid and the math is LaTeX, as
+GitHub renders them.</p>
+<div class="diagram"><pre class="mermaid">flowchart LR
+    raw[&quot;raw movie&lt;br/&gt;int16 frames&quot;] --&gt; mc[&quot;MotionCorrection&lt;br/&gt;apply_rigid_shifts, apply_pwrigid_shifts&quot;]
+    mc --&gt; tiles[&quot;corrected movie&lt;br/&gt;int16 in tiles&quot;]
+    tiles --&gt; comp[&quot;Compressor&lt;br/&gt;pixel_statistics, block_products, ...&quot;]
+    comp --&gt; pmd[&quot;U, V&lt;br/&gt;masknmf PMDArray&quot;]
+    pmd --&gt; cb[&quot;CompressionBuffers&lt;br/&gt;U in cell tiles, V&quot;]
+    cb --&gt; init[&quot;Demixer.initialize_signals&lt;br/&gt;local correlation image, superpixels&quot;]
+    init --&gt; sig[&quot;SignalBuffers&lt;br/&gt;a, c, b, ring term&quot;]
+    sig --&gt; demix[&quot;Demixer.demix&lt;br/&gt;ring model, HALS, support updates&quot;]
+    demix --&gt; sig
+    demix --&gt; results[&quot;Demixer.get_results&lt;br/&gt;masknmf DemixingResults&quot;]
+    cb --&gt; view[&quot;DemixingFrames&lt;br/&gt;frames into textures&quot;]
+    sig --&gt; view
+</pre></div>
+<ol>
+<li><a href="#1-running-kernels">Running kernels</a></li>
+<li><a href="#2-data-on-the-gpu">Data on the GPU</a></li>
+<li><a href="#3-motion-correction">Motion correction</a></li>
+<li><a href="#4-compression">Compression</a></li>
+<li><a href="#5-initialization">Initialization</a></li>
+<li><a href="#6-demixing">Demixing</a></li>
+<li><a href="#7-viewers-and-scripts">Viewers and scripts</a></li>
+<li><a href="#8-kernel-index">Kernel index</a></li>
+</ol>
+<h2 id="notation">Notation</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Symbol</th>
+  <th>Meaning</th>
+  <th>Stored as</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><span class="math inline">T</span>, <span class="math inline">d</span></td>
+  <td>number of frames, pixels of a frame (row-major)</td>
+  <td><code>n_frames</code>; rows over the frames are padded to <code>n_frames_padded</code>, a multiple of 4, for vec4 loads</td>
+</tr>
+<tr>
+  <td><span class="math inline">U</span>, <span class="math inline">V</span></td>
+  <td>the compression <span class="math inline">UV</span>: <span class="math inline">U</span> is <span class="math inline">d \times R</span> and sparse, <span class="math inline">V</span> is <span class="math inline">R \times T</span></td>
+  <td><code>CompressionBuffers</code></td>
+</tr>
+<tr>
+  <td><span class="math inline">u_p</span></td>
+  <td>row <span class="math inline">p</span> of <span class="math inline">U</span>, nonzero on the columns of the blocks that contain pixel <span class="math inline">p</span></td>
+  <td>a pixel of a cell tile</td>
+</tr>
+<tr>
+  <td><span class="math inline">a_i</span>, <span class="math inline">A</span></td>
+  <td>spatial footprint of signal <span class="math inline">i</span>, column <span class="math inline">i</span> of <span class="math inline">A</span> (<span class="math inline">d \times k</span>)</td>
+  <td><code>SignalBuffers</code>: <code>a_values</code></td>
+</tr>
+<tr>
+  <td><span class="math inline">c_i</span>, <span class="math inline">C</span></td>
+  <td>temporal trace of signal <span class="math inline">i</span>, row <span class="math inline">i</span> of <span class="math inline">C</span> (<span class="math inline">k \times T</span>)</td>
+  <td><code>temporal_demixed</code>, [n_signals, n_frames_padded]</td>
+</tr>
+<tr>
+  <td><span class="math inline">b</span></td>
+  <td>static baseline, 0 in masknmf's demixing loop</td>
+  <td><code>b</code></td>
+</tr>
+<tr>
+  <td><span class="math inline">q_0</span>, <span class="math inline">q_1</span></td>
+  <td>factorized ring term, <span class="math inline">R \times r</span> and <span class="math inline">r \times T</span>: the background movie is <span class="math inline">U q_0 q_1</span></td>
+  <td><code>ring_left</code>, <code>ring_right</code>, <code>ring_right_t</code></td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2 id="1-running-kernels">1. Running kernels</h2>
+<h3 id="11-the-starting-point">1.1 The starting point</h3>
+<p>The project started from <code>project/_spmv.py</code> of the previous report: the class <code>ComputeShader</code>, adapted from pygfx,
+<code>create_storage_buffer</code>, <code>MatrixCSR</code> and <code>SpMVImage</code>, and the kernels <code>spmv_csr_scalar.wgsl</code>, <code>spmv_csr_vector.wgsl</code>,
+<code>matvec.wgsl</code> and <code>matvec_coalesced.wgsl</code>.</p>
+<p><code>ComputeShader</code> wraps one entry point of a WGSL module. It creates the shader module, the compute pipeline (with
+<code>layout=&quot;auto&quot;</code>) and the bind group when they are first needed, and creates them again only when something they depend
+on changes:</p>
+<div class="highlight"><pre><span></span><span class="n">shader</span> <span class="o">=</span> <span class="n">ComputeShader</span><span class="p">(</span><span class="n">wgsl</span><span class="p">,</span> <span class="n">entry_point</span><span class="o">=</span><span class="s2">&quot;spmv_csr&quot;</span><span class="p">,</span> <span class="n">report_time</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="n">shader</span><span class="o">.</span><span class="n">set_constant</span><span class="p">(</span><span class="s2">&quot;wg_size&quot;</span><span class="p">,</span> <span class="mi">32</span><span class="p">)</span>               <span class="c1"># override constant: a new pipeline when the value changes</span>
+<span class="n">shader</span><span class="o">.</span><span class="n">set_resource</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">indptr</span><span class="p">)</span>                   <span class="c1"># buffer or texture at @binding(0): a new bind group</span>
+<span class="n">shader</span><span class="o">.</span><span class="n">set_uniform</span><span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="n">t</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">uint32</span><span class="p">))</span>  <span class="c1"># small uniform buffer, written with queue.write_buffer</span>
+<span class="n">ms</span> <span class="o">=</span> <span class="n">shader</span><span class="o">.</span><span class="n">dispatch</span><span class="p">(</span><span class="n">nx</span><span class="p">,</span> <span class="n">ny</span><span class="p">)</span>                     <span class="c1"># one compute pass in its own command encoder, submitted;</span>
+                                                 <span class="c1"># with report_time it waits for the GPU and returns ms</span>
+</pre></div>
+
+<p><code>SpMVImage</code> computes a frame <span class="math inline">A c_t</span> with the CSR kernels into the texture of a fastplotlib <code>TextureArray</code> created with
+<code>cpu_buffer=False</code> and <code>STORAGE_BINDING</code> usage. The kernel writes the texture that the <code>ImageGraphic</code> renders, so the
+frame never leaves the GPU. Every viewer of this project works the same way (Section 7).</p>
+<h3 id="12-what-was-added-to-computeshader">1.2 What was added to <code>ComputeShader</code></h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Addition</th>
+  <th>What it is for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>encode(encoder, nx, ny, nz, uniform_entry=0)</code> records the dispatch as one compute pass into a command encoder that the caller owns; <code>dispatch</code> is now <code>encode</code> and a submit</td>
+  <td>many dispatches in one submission: a HALS iteration, a stage of the compression or a chunk of the motion correction is one command buffer</td>
+</tr>
+<tr>
+  <td><code>set_uniform(index, rows)</code> with a 2D array: one row per dispatch, at offsets aligned to <code>min-uniform-buffer-offset-alignment</code>, one bind group per row, chosen with <code>uniform_entry</code></td>
+  <td>parameters that change from one dispatch to the next without a buffer write between them: the groups of signals of HALS, the bands of the local correlation image</td>
+</tr>
+<tr>
+  <td><code>get_workgroup_storage_size(wgsl, constants)</code>: the <code>var&lt;workgroup&gt;</code> declarations sized with the override constants, checked against <code>max-compute-workgroup-storage-size</code> before the pipeline is created</td>
+  <td>wgpu-native does not check this limit, and a pipeline above it hung the Radeon 780M</td>
+</tr>
+</tbody>
+</table></div>
+<div class="diagram"><pre class="mermaid">flowchart LR
+    src[&quot;WGSL file&lt;br/&gt;load_shader prepends reductions.wgsl, random.wgsl&quot;] --&gt; cs[&quot;ComputeShader&quot;]
+    cs -- &quot;set_constant&quot; --&gt; pipe[&quot;pipeline&lt;br/&gt;after the workgroup memory check&quot;]
+    cs -- &quot;set_resource, set_uniform&quot; --&gt; bg[&quot;bind groups&lt;br/&gt;one per uniform row&quot;]
+    pipe --&gt; enc[&quot;encode(encoder, nx, ny, nz, uniform_entry)&lt;br/&gt;one compute pass&quot;]
+    bg --&gt; enc
+    enc --&gt; sub[&quot;queue.submit&lt;br/&gt;GPUComputation._submit&quot;]
+</pre></div>
+<h3 id="13-helper-functions-_halspy">1.3 Helper functions (<code>_hals.py</code>)</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Function</th>
+  <th>Does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>create_empty_buffer(device, nbytes)</code>, <code>create_buffer(device, data)</code></td>
+  <td>a storage buffer with <code>STORAGE</code>, <code>COPY_DST</code> and <code>COPY_SRC</code> usage, of at least 16 bytes so that empty arrays can be bound, zeroed or with data</td>
+</tr>
+<tr>
+  <td><code>check_buffer_size(buffer, nbytes)</code></td>
+  <td>the buffer if it is large enough, otherwise a new one of 1.5 times the size, for buffers whose size changes often</td>
+</tr>
+<tr>
+  <td><code>read_buffer(buffer, dtype, shape)</code></td>
+  <td>download into numpy, waits for the GPU</td>
+</tr>
+<tr>
+  <td><code>load_shader(filename, entry_point, reductions, random)</code></td>
+  <td>a <code>ComputeShader</code> from a file in <code>project/</code>, with <code>reductions.wgsl</code> or <code>random.wgsl</code> prepended</td>
+</tr>
+<tr>
+  <td><code>set_constants_and_resources(shader, constants, resources)</code></td>
+  <td>sets both; only changed values recreate the pipeline or the bind group</td>
+</tr>
+<tr>
+  <td><code>dispatch_grid(n)</code></td>
+  <td>a 2D grid for more than 65,535 workgroups; the kernel indexes them with <code>wid.y * nwg.x + wid.x</code></td>
+</tr>
+<tr>
+  <td><code>round_up</code>, <code>next_power_of_two</code>, <code>concatenated_ranges</code></td>
+  <td>index arithmetic for the structures built on the host</td>
+</tr>
+<tr>
+  <td><code>get_subgroup_size()</code></td>
+  <td>the subgroup size from a probe kernel, cached: 64 on the Radeon 780M (RADV runs compute in wave64), 32 on the RTX A1000, None without the subgroups feature</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>select_adapter(adapter)</code> (<code>_compression.py</code>) must be called before a fastplotlib <code>Figure</code> is created. It selects the
+adapter for fastplotlib, raises the limits that pygfx requests to the adapter's limits for buffer sizes, storage buffers
+per stage and workgroup size (<code>trace_statistics.wgsl</code> uses 1024 invocations), and requests the subgroups feature
+(wgpu-native's name is <code>subgroup</code>) when the adapter has it.</p>
+<h3 id="14-gpucomputation-_halspy">1.4 <code>GPUComputation</code> (<code>_hals.py</code>)</h3>
+<p>The base class of every class that runs several kernels: <code>MotionCorrection</code>, <code>Compressor</code>, <code>FluctuatingBaseline</code>,
+<code>CorrelationImages</code>, <code>SignalMerger</code>, <code>LocalCorrelationImage</code> and <code>Demixer</code>.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Method</th>
+  <th>Does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>_shader(name, key=None, reductions=False, random=False)</code></td>
+  <td>one <code>ComputeShader</code> per (kernel, key), created when first used, so that sets of constants of one kernel that alternate keep their own pipelines</td>
+</tr>
+<tr>
+  <td><code>_gemm(name, target_workgroups=512, n_splits=None)</code></td>
+  <td>one <code>GEMM</code> per name</td>
+</tr>
+<tr>
+  <td><code>_buffer(name, nbytes)</code></td>
+  <td>one scratch buffer per name, grown with <code>check_buffer_size</code></td>
+</tr>
+<tr>
+  <td><code>_encode_axpy</code>, <code>_encode_transpose</code>, <code>_encode_row_sums</code></td>
+  <td>the small kernels several steps share: <code>axpy.wgsl</code>, <code>transpose.wgsl</code>, <code>row_sums.wgsl</code></td>
+</tr>
+<tr>
+  <td><code>_new_encoder()</code>, <code>_submit(encoder)</code></td>
+  <td>create and submit command encoders; <code>TimedFluctuatingBaseline</code> in <code>benchmark_background.py</code> overrides them to time each compute pass</td>
+</tr>
+</tbody>
+</table></div>
+<p>Every computation follows the same pattern, here the start of the merge test:</p>
+<div class="highlight"><pre><span></span><span class="n">encoder</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_encoder</span><span class="p">()</span>
+<span class="n">shader</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_shader</span><span class="p">(</span><span class="s2">&quot;standardize&quot;</span><span class="p">,</span> <span class="n">reductions</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="n">set_constants_and_resources</span><span class="p">(</span><span class="n">shader</span><span class="p">,</span> <span class="p">{</span><span class="s2">&quot;n_frames&quot;</span><span class="p">:</span> <span class="n">n_frames</span><span class="p">,</span> <span class="s2">&quot;n4&quot;</span><span class="p">:</span> <span class="n">n4</span><span class="p">},</span> <span class="p">{</span><span class="mi">0</span><span class="p">:</span> <span class="n">c</span><span class="p">,</span> <span class="mi">1</span><span class="p">:</span> <span class="n">c_tilde</span><span class="p">,</span> <span class="mi">2</span><span class="p">:</span> <span class="n">stats</span><span class="p">,</span> <span class="mi">3</span><span class="p">:</span> <span class="n">max_abs</span><span class="p">})</span>
+<span class="n">shader</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="n">encoder</span><span class="p">,</span> <span class="n">n_signals</span><span class="p">)</span>                     <span class="c1"># one workgroup per signal</span>
+<span class="n">g</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_gemm</span><span class="p">(</span><span class="s2">&quot;w&quot;</span><span class="p">,</span> <span class="n">n_splits</span><span class="o">=</span><span class="mi">8</span><span class="p">)</span>
+<span class="n">g</span><span class="o">.</span><span class="n">set_arguments</span><span class="p">(</span><span class="n">v</span><span class="p">,</span> <span class="n">c_tilde</span><span class="p">,</span> <span class="n">w</span><span class="p">,</span> <span class="n">m</span><span class="o">=</span><span class="n">rank</span><span class="p">,</span> <span class="n">n</span><span class="o">=</span><span class="n">n4</span><span class="p">,</span> <span class="n">k</span><span class="o">=</span><span class="n">n_frames_padded</span><span class="p">)</span>
+<span class="n">g</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="n">encoder</span><span class="p">)</span>                                     <span class="c1"># gemm_nt, then gemm_nt_reduce for the splits of K</span>
+<span class="bp">self</span><span class="o">.</span><span class="n">_submit</span><span class="p">(</span><span class="n">encoder</span><span class="p">)</span>
+<span class="n">values</span> <span class="o">=</span> <span class="n">read_buffer</span><span class="p">(</span><span class="n">stats</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">,</span> <span class="p">(</span><span class="n">n_signals</span><span class="p">,</span> <span class="mi">4</span><span class="p">))</span>   <span class="c1"># waits for the GPU</span>
+</pre></div>
+
+<h3 id="15-gemms-_halspy">1.5 GEMMs (<code>_hals.py</code>)</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Class</th>
+  <th>Kernel</th>
+  <th>Computes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>GEMM(label, target_workgroups=512, n_splits=None)</code></td>
+  <td><code>gemm_nt.wgsl</code>, entry points <code>gemm_nt</code> and <code>gemm_nt_reduce</code></td>
+  <td><span class="math inline">A B^{T}</span> of row-major <span class="math inline">A</span> (<span class="math inline">M \times K</span>) and <span class="math inline">B</span> (<span class="math inline">N \times K</span>). A workgroup computes a <span class="math inline">128 \times 128</span> tile. When there are few tiles, <span class="math inline">K</span> is split into parts whose partial products <code>gemm_nt_reduce</code> sums in a fixed order; <code>n_splits</code> forces shorter sums, for accuracy</td>
+</tr>
+<tr>
+  <td><code>GEMMNN(label)</code></td>
+  <td><code>gemm_nn.wgsl</code></td>
+  <td><span class="math inline">A B</span> of row-major <span class="math inline">A</span> (<span class="math inline">M \times K</span>) and <span class="math inline">B</span> (<span class="math inline">K \times N</span>). A subgroup of 64 computes 8 rows, so the values of <span class="math inline">A</span> are the same for the subgroup and are scalar operands of the FMAs. Only for subgroups of 64</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>set_arguments(a, b, out, m, n, k)</code> writes the shape into a uniform and binds the buffers, <code>encode(encoder)</code> records the
+dispatches. <span class="math inline">N</span> and <span class="math inline">K</span> must be multiples of 4.</p>
+<h3 id="16-wgsl-includes">1.6 WGSL includes</h3>
+<ul>
+<li><code>reductions.wgsl</code>: <code>workgroup_sum</code> and <code>workgroup_max</code>, tree reductions through workgroup memory in a fixed order, so
+sums are deterministic. The including kernel declares <code>wg_size</code> and calls them from uniform control flow.</li>
+<li><code>random.wgsl</code>: <code>standard_normal(seed, index)</code>. The PCG hash of the seed and <span class="math inline">\lfloor \mathrm{index}/2 \rfloor</span> gives
+two uniforms, and the Box–Muller transform turns them into the normal values of the indices <span class="math inline">2j</span> and <span class="math inline">2j+1</span>. A value
+depends only on the seed and its index, not on the dispatch, so a kernel can generate the values it needs where it
+uses them.</li>
+</ul>
+<h3 id="17-timing-_rooflinepy">1.7 Timing (<code>_roofline.py</code>)</h3>
+<p><code>time_compute_passes(record)</code> records the commands of <code>record(encoder)</code> through an encoder wrapper
+(<code>_TimestampEncoder</code>) that writes a timestamp at the beginning and end of each compute pass, and returns milliseconds per
+pass label. <code>measure_bandwidth</code> and <code>measure_fma_throughput</code> are a copy kernel and FMA chains. <code>benchmark_hals.py</code>,
+<code>tune_hals.py</code> and <code>benchmark_segments.py</code> use them.</p>
+<hr />
+<h2 id="2-data-on-the-gpu">2. Data on the GPU</h2>
+<h3 id="21-the-corrected-movie-in-int16-tiles">2.1 The corrected movie in int16 tiles</h3>
+<p>Each row of a frame is cut into tiles of <code>TILE_WIDTH = 16</code> pixels, and the frames of each tile are contiguous. Pixel
+<span class="math inline">(r, c)</span> of frame <span class="math inline">t</span> is value</p>
+<div class="math display">\big((r\, n_{\mathrm{tiles}} + \lfloor c/16 \rfloor)\, T + t\big)\, 16 + (c \bmod 16)</div>
+<p>with <span class="math inline">n_{\mathrm{tiles}} = \lceil W/16 \rceil</span> (<code>get_tiled_width</code>). WGSL has no 16-bit integer type, so two int16 values
+share a 32-bit word: the first 16 bits are pixel <span class="math inline">2i</span> and the second 16 bits are pixel <span class="math inline">2i+1</span>. A kernel moves a pixel's
+16 bits to the top of a word and shifts them back with an arithmetic shift, which restores the sign, and adds <code>offset</code>
+(a uint16 movie is stored minus 32768):</p>
+<div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">half</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">select</span><span class="p">(</span><span class="n">word</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="mh">0xffffu</span><span class="p">,</span><span class="w"> </span><span class="n">word</span><span class="w"> </span><span class="o">&gt;&gt;</span><span class="w"> </span><span class="mi">16u</span><span class="p">,</span><span class="w"> </span><span class="p">(</span><span class="n">index</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="mi">1u</span><span class="p">)</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="mi">1u</span><span class="p">);</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">value</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">f32</span><span class="p">(</span><span class="nb">i32</span><span class="p">(</span><span class="n">half</span><span class="w"> </span><span class="o">&lt;&lt;</span><span class="w"> </span><span class="mi">16u</span><span class="p">)</span><span class="w"> </span><span class="o">&gt;&gt;</span><span class="w"> </span><span class="mi">16u</span><span class="p">)</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">offset</span><span class="p">;</span>
+</pre></div>
+
+<pre class="plain"><code>row r of a frame:     | tile 0: pixels 0-15 | tile 1: pixels 16-31 | ...
+the movie:            [tile 0 of row r: frame 0 | frame 1 | ... | frame T-1][tile 1 of row r: frame 0 | ... ]
+a tile of a frame:    8 words of 32 bits, 32 bytes: four frames fill a 128 byte cache line
+a word:               [ first 16 bits: pixel 2i | second 16 bits: pixel 2i+1 ]
+</code></pre>
+<p><code>shift_rows</code> and <code>apply_pwrigid_shifts</code> write it (Section 3), and <code>tile_frames.wgsl</code> writes the same layout in float32
+for a movie that is not corrected on the GPU. <code>pixel_statistics.wgsl</code> and <code>block_products.wgsl</code> read it (Section 4).
+<code>untile_movie(values, n_frames, width)</code> turns it back into frames on the host.</p>
+<h3 id="22-compressionbuffers-u-in-cell-tiles-and-v">2.2 <code>CompressionBuffers</code>: <span class="math inline">U</span> in cell tiles, and <span class="math inline">V</span></h3>
+<p><code>CompressionBuffers(compression)</code> takes a masknmf results file (read with <code>load_compression</code>) or the dict of
+<code>get_compression(pmd_array)</code>, and uploads:</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Buffer</th>
+  <th>Content</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>spatial_compressed</code>, a <code>CellTiles</code> (<code>cell_col_ptr</code>, <code>cell_cols</code>, <code>tiles</code>)</td>
+  <td><span class="math inline">U</span> in cell tiles, from <code>compute_cell_tiles</code></td>
+</tr>
+<tr>
+  <td><code>spatial_compressed_local_projector</code></td>
+  <td>masknmf's <code>u_local_projector</code>, with the same cells</td>
+</tr>
+<tr>
+  <td><code>temporal_compressed</code></td>
+  <td><span class="math inline">V</span>, [rank, n_frames_padded]</td>
+</tr>
+<tr>
+  <td><code>mean_image</code>, <code>noise_variance_image</code></td>
+  <td>masknmf's <code>mean_img</code> and <code>var_img</code></td>
+</tr>
+<tr>
+  <td><code>block_col_ptr</code>, <code>col_block</code>, <code>block_rects</code></td>
+  <td>the columns of <span class="math inline">U</span> of each block, the block of each column and the rectangle of each block (<code>compute_blocks</code>, <code>get_column_blocks</code>)</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>get_cell_structure()</code> and <code>get_block_structure()</code> return host copies of the cell and block structures.</p>
+<p>Each column of <span class="math inline">U</span> is nonzero on one block of <span class="math inline">32 \times 32</span> pixels, and the blocks overlap by half. A cell is a square
+whose side is the gcd of the block starts, the block sizes and the frame size, 16 pixels here, so all pixels of a cell
+lie in the same blocks and their rows <span class="math inline">u_p</span> are nonzero on the same columns. <code>compute_cell_tiles</code> stores, for each cell,
+its list of columns and, for each of them, the values of the cell's 256 pixels contiguously:</p>
+<pre class="plain"><code>cell c:          columns cell_cols[cell_col_ptr[c] : cell_col_ptr[c + 1]] = k0, k1, ..., k(n-1)
+tiles:           ... | U[pixels of c, k0]: 256 values | U[pixels of c, k1]: 256 values | ...
+one tile column: the pixels of the cell row-major, a vec4 is 4 horizontally adjacent pixels
+</code></pre>
+<p>The kernels that multiply by <span class="math inline">U</span> use one workgroup per cell: the values that the cell needs from the other operand are
+loaded into workgroup memory once, and each invocation computes 4 adjacent pixels with one vec4 load per tile column.</p>
+<h3 id="23-signalbuffers-a-c-b-and-the-ring-term-_halspy">2.3 <code>SignalBuffers</code>: <span class="math inline">A</span>, <span class="math inline">C</span>, <span class="math inline">b</span> and the ring term (<code>_hals.py</code>)</h3>
+<p><code>SignalBuffers(compression, a, c, b, factorized_ring_term=None, mask_ab=None, frame_batch_size=None)</code> uploads the
+signals of a masknmf state; <code>SignalBuffers.from_buffers(...)</code> takes buffers that are already on the GPU.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Buffer</th>
+  <th>Content</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>a_values</code></td>
+  <td>the entries of <span class="math inline">A</span>, sorted by (signal, pixel)</td>
+</tr>
+<tr>
+  <td><code>temporal_demixed</code></td>
+  <td><span class="math inline">C</span>, [n_signals, n_frames_padded]</td>
+</tr>
+<tr>
+  <td><code>b</code></td>
+  <td><span class="math inline">b</span>, [d]</td>
+</tr>
+<tr>
+  <td><code>ring_left</code>, <code>ring_right</code>, <code>ring_right_t</code></td>
+  <td><span class="math inline">q_0</span> [rank, <span class="math inline">r_4</span>], <span class="math inline">q_1</span> [<span class="math inline">r_4</span>, n_frames_padded] and <span class="math inline">q_1^{T}</span>, with <span class="math inline">r_4</span> the ring rank rounded up to a multiple of 4</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>compute_signal_structures</code> builds the index structures that the kernels read, on the host, and they are uploaded too:</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Structure</th>
+  <th>Content</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>a_ptr</code>, <code>a_pixels</code></td>
+  <td>the entries of <span class="math inline">A</span>, signal-major</td>
+</tr>
+<tr>
+  <td><code>pixel_ptr</code>, <code>pixel_entries</code>, <code>pixel_signals</code></td>
+  <td>the pixel-major view: the entries at each pixel</td>
+</tr>
+<tr>
+  <td><code>neighbor_ptr</code>, <code>neighbors</code>, <code>neighbor_reverse</code>, <code>upper_ptr</code>, <code>upper_edges</code></td>
+  <td>the overlap graph, signals whose supports share a pixel (<code>compute_overlap_graph</code>)</td>
+</tr>
+<tr>
+  <td><code>pair_ptr</code>, <code>pair_blocks</code>, <code>pair_signals</code>, <code>pair_value_offsets</code></td>
+  <td>the (signal, block) pairs: the blocks of <span class="math inline">U</span> that overlap each support</td>
+</tr>
+<tr>
+  <td><code>group_ptr</code>, <code>group_signals</code>, <code>group_overlaps</code></td>
+  <td>masknmf's groups of signals that are updated together (<code>compute_hals_schedule</code>): networkx's greedy coloring, largest first, of the overlap graph of <code>mask_ab</code>, each color split into groups of at most <code>frame_batch_size</code> signals</td>
+</tr>
+</tbody>
+</table></div>
+<p>The index structures of a <code>SignalBuffers</code> do not change. When the supports change (merge, deletion, mask expansion) a new
+<code>SignalBuffers</code> is created, which shares the buffers that did not change. <code>index_select(indices)</code> keeps the given
+signals: it copies their entries and traces (<code>encode_copy</code>) and builds new structures. <code>reset_mask()</code> returns to
+masknmf's <code>mask_ab = a.bool()</code>, <code>set_factorized_ring_term</code> and <code>set_ring_term_buffers</code> set the ring term, and <code>get_a</code>,
+<code>get_c</code>, <code>get_trace</code>, <code>get_b</code> and <code>get_factorized_ring_term</code> read the signals back.</p>
+<hr />
+<h2 id="3-motion-correction">3. Motion correction</h2>
+<p>masknmf stores the shift of each frame (rigid) or of each patch of each frame (piecewise rigid) and applies the shifts
+when the movie is read (<code>RigidRegistrationArray</code>, <code>PiecewiseRigidRegistrationArray</code>). <code>MotionCorrection</code> applies them to
+whole frames as masknmf's <code>__getitem__</code> does.</p>
+<h3 id="math">Math</h3>
+<p><strong>Rigid.</strong> The frame is placed in a window that is larger by <code>padding</code> pixels on each side, the rows and columns beyond
+the frame copies of its edge rows and columns, each side rounded up to a length whose prime factors are 2, 3, 5 and 7
+(560 for 512 pixels). For the shift <span class="math inline">(s_r, s_c)</span> of the frame:</p>
+<div class="math display">\hat{x} = \mathcal{F}(x), \qquad
+\hat{y}_{kl} = \hat{x}_{kl}\, e^{-2\pi i f_k s_r}\, e^{-2\pi i f_l s_c}, \qquad
+y = \operatorname{Re}\, \mathcal{F}^{-1}(\hat{y})</div>
+<p>with <span class="math inline">f</span> the FFT frequencies. The phase ramp is a product of a row term and a column term, so the 2D shift is a 1D shift
+of every column followed by a 1D shift of every row.</p>
+<p><strong>Piecewise rigid.</strong> The shift <span class="math inline">s(p)</span> of pixel <span class="math inline">p</span> is the bilinear interpolation of the patch shifts at masknmf's
+normalized pixel centers, and the frame is sampled at <span class="math inline">p - s(p)</span> with PyTorch's bicubic <code>grid_sample</code>:</p>
+<div class="math display">y(p) = \sum_{m=-1}^{2} \sum_{n=-1}^{2} \kappa(\delta_r - m)\, \kappa(\delta_c - n)\; x\big(\lfloor p - s(p) \rfloor + (m, n)\big)</div>
+<p>with <span class="math inline">\delta</span> the fractional part of <span class="math inline">p - s(p)</span>, <span class="math inline">\kappa</span> the cubic convolution kernel with <span class="math inline">a = -0.75</span>, and the taps
+clamped to the frame.</p>
+<p>Both outputs are rounded to int16 (minus <code>offset</code>) and stored in tiles, or kept in float32 for the viewer.</p>
+<h3 id="kernels">Kernels</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Kernel</th>
+  <th>One ... per</th>
+  <th>Computes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>apply_rigid_shifts.wgsl</code>, <code>shift_columns</code></td>
+  <td>workgroup of 128 invocations: two columns of a frame</td>
+  <td>the two real columns loaded as the real and imaginary parts of one complex column, a Stockham FFT in workgroup memory (radices 4, 2, 3, 5 and 7), the two spectra separated and multiplied by the ramp of <span class="math inline">s_r</span>, two inverse FFTs; the frame's rows of the result into <code>window_rows</code>, complex, [frames of the chunk, H, W]</td>
+</tr>
+<tr>
+  <td><code>apply_rigid_shifts.wgsl</code>, <code>shift_rows</code></td>
+  <td>workgroup of 256: two rows of a frame</td>
+  <td>the FFT of each row of <code>window_rows</code> (the values of the edge columns stand in for the padding), times the ramp of <span class="math inline">s_c</span>; the Hermitian parts of the two rows packed into one spectrum, so one inverse FFT gives the real parts of both; rounded to int16, written in tiles</td>
+</tr>
+<tr>
+  <td><code>apply_pwrigid_shifts.wgsl</code></td>
+  <td>invocation: two horizontally adjacent pixels</td>
+  <td>the bilinear shift and the 16-tap bicubic sample in registers, one 32-bit word of output</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="python">Python</h3>
+<div class="highlight"><pre><span></span><span class="n">registration</span> <span class="o">=</span> <span class="n">masknmf</span><span class="o">.</span><span class="n">RigidRegistrationArray</span><span class="o">.</span><span class="n">from_hdf5</span><span class="p">(</span><span class="n">motion_correction_path</span><span class="p">,</span> <span class="n">raw_movie</span><span class="p">)</span>
+<span class="n">correction</span> <span class="o">=</span> <span class="n">MotionCorrection</span><span class="p">(</span><span class="n">registration</span><span class="p">)</span>          <span class="c1"># needs supports_registration(registration)</span>
+<span class="n">correction</span><span class="o">.</span><span class="n">correct</span><span class="p">([(</span><span class="n">movie</span><span class="p">,</span> <span class="n">first_row</span><span class="p">,</span> <span class="n">n_rows</span><span class="p">)])</span>     <span class="c1"># all frames into a buffer, int16 in tiles</span>
+</pre></div>
+
+<p><code>MotionCorrection(registration)</code> takes a rigid or piecewise rigid registration array of an int16 or uint16 movie of even
+width (<code>supports_registration</code>). For rigid shifts it computes masknmf's window of a whole frame, the phase ramps of all
+frames (in complex128, with the <span class="math inline">1/n</span> of each pair of transforms, stored as complex64) and the twiddle factors
+(<code>get_twiddles</code>); for piecewise rigid shifts it uploads the patch shifts and masknmf's normalized pixel centers.</p>
+<p><code>correct(outputs, frames=None, chunk_frames=64, float_output=False)</code> reads 64 raw frames from <code>registration.input_movie</code>,
+uploads them as 32-bit words with <code>queue.write_buffer</code>, records <code>shift_columns</code> once and <code>shift_rows</code> once per output (or
+<code>apply_pwrigid_shifts</code> once per output), and submits without waiting, so the next chunk is read and uploaded while the
+GPU corrects this one. An output is a buffer and a range of rows: the <code>Compressor</code> passes one buffer per group of block
+rows (Section 4), <code>MotionCorrectedFrames</code> one frame in float32 (Section 7).</p>
+<div class="diagram"><pre class="mermaid">flowchart LR
+    raw[&quot;64 raw frames&lt;br/&gt;registration.input_movie&quot;] -- &quot;queue.write_buffer&quot; --&gt; rb[&quot;raw&lt;br/&gt;two int16 per u32&quot;]
+    rb --&gt; sc[&quot;shift_columns&lt;br/&gt;FFT, ramp of s_r, inverse FFT&quot;]
+    sc --&gt; wr[&quot;window_rows&lt;br/&gt;complex, chunk x H x W&quot;]
+    wr --&gt; sr[&quot;shift_rows&lt;br/&gt;FFT, ramp of s_c, inverse FFT,&lt;br/&gt;real part, int16&quot;]
+    sr --&gt; out[&quot;outputs&lt;br/&gt;int16 tiles, one buffer per group of block rows&quot;]
+</pre></div>
+<hr />
+<h2 id="4-compression">4. Compression</h2>
+<p>masknmf's <code>CompressStrategy</code> (<code>pmd_decomposition</code>) without spatial or temporal averaging, pixel or frame weighting,
+denoisers or a detrender.</p>
+<h3 id="math-1">Math</h3>
+<p><strong>Pixel statistics.</strong> For each pixel <span class="math inline">p</span>, with <span class="math inline">x_p(t)</span> the corrected movie and <span class="math inline">e_p = x_p - \mu_p</span>:</p>
+<div class="math display">\mu_p = \frac{1}{T}\sum_t x_p(t), \qquad
+\sigma_p^2 = \frac{1}{T}\sum_t e_p(t)^2 - \frac{1}{T-1}\sum_{t \ge 1} e_p(t)\, e_p(t-1)</div>
+<p>(with masknmf's guards for values close to 0), and the normalized movie is <span class="math inline">y_p(t) = (x_p(t) - \mu_p)/\sigma_p</span>.</p>
+<p><strong>Blocks.</strong> The frame is covered by blocks of <span class="math inline">32 \times 32</span> pixels that overlap by 16 pixels, 961 for <span class="math inline">512 \times 512</span>
+(<code>get_block_starts</code>). <span class="math inline">Y_b</span> is block <span class="math inline">b</span> of the normalized movie, <span class="math inline">1024 \times T</span>. Each block is decomposed with <span class="math inline">k = 20</span>
+components and <span class="math inline">k + 5 = 25</span> random columns:</p>
+<ol>
+<li><p>Sketch: <span class="math inline">Z = Y_b \Omega</span> with <span class="math inline">\Omega</span> a <span class="math inline">T \times 25</span> standard normal matrix, and <span class="math inline">Q</span> the QR decomposition of <span class="math inline">Z</span>.</p>
+</li>
+<li><p>Projection: <span class="math inline">B = Q^{T} Y_b</span> (<span class="math inline">25 \times T</span>), and its left singular vectors <span class="math inline">u_r</span> (<span class="math inline">25 \times 20</span>) from the Gram matrix
+<span class="math inline">B B^{T}</span>.</p>
+</li>
+<li><p>Temporal basis: <span class="math inline">P = u_r^{T} B</span>; masknmf's PCA of <span class="math inline">P</span> (rows of standard deviation 0 dropped, explained variance cutoff
+1.0) gives the temporal basis <span class="math inline">t_b</span>, the right singular vectors of <span class="math inline">P</span> minus its row means.</p>
+</li>
+<li><p>Second sketch: <span class="math inline">S = Y_b t_b^{T}</span> (<span class="math inline">1024 \times k_1</span>), and <span class="math inline">U_o</span> its left singular vectors of nonzero singular values.</p>
+</li>
+<li><p>Final projection: <span class="math inline">P_2 = U_o^{T} Y_b</span>, and its SVD <span class="math inline">P_2 = L \Sigma R^{T}</span> from the Gram matrix <span class="math inline">P_2 P_2^{T}</span>. The
+spatial components are <span class="math inline">U_o L</span> and the temporal components <span class="math inline">L^{T} P_2 = \Sigma R^{T}</span>.</p>
+</li>
+<li><p>Selection: a component is kept if its spatial roughness (the mean absolute difference of neighbouring pixels, as
+masknmf counts them, over the mean absolute value) and its temporal roughness</p>
+<div class="math display">\rho(v) = \frac{\frac{1}{T-2}\sum_{t} \lvert v(t-1) + v(t+1) - 2v(t) \rvert}{\frac{1}{T}\sum_t \lvert v(t) \rvert}</div>
+<p>are below the thresholds, up to <code>max_consecutive_failures</code> components that are not, and if its spatial and temporal
+standard deviations are above <span class="math inline">10^{-6}</span>.</p>
+</li>
+</ol>
+<p><strong>Thresholds.</strong> The same decomposition, with one component, of 250 blocks of standard normal noise. The thresholds are the
+5th percentiles (<code>sim_conf</code>) of their roughness statistics.</p>
+<p><strong>Assembly.</strong> <span class="math inline">U</span> has, for each block, its kept spatial components weighted by masknmf's block weights (larger at the
+center of the block) over the sum of the weights at each pixel; <code>u_local_projector</code> has them unweighted; <span class="math inline">V</span> stacks the
+temporal components.</p>
+<h3 id="kernels-1">Kernels</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Kernel</th>
+  <th>One ... per</th>
+  <th>Computes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>pixel_statistics.wgsl</code></td>
+  <td>invocation: a pixel</td>
+  <td><span class="math inline">\mu_p</span> and <span class="math inline">\sigma_p</span>, with blocked sums over the frames</td>
+</tr>
+<tr>
+  <td><code>normal.wgsl</code></td>
+  <td>invocation: a value</td>
+  <td><span class="math inline">\Omega^{T}</span> of all blocks of a batch (<code>random.wgsl</code>), rows of a larger matrix so that a block's <span class="math inline">\Omega</span> does not depend on the batch</td>
+</tr>
+<tr>
+  <td><code>block_products.wgsl</code>, <code>block_sketch</code></td>
+  <td>workgroup: 256 pixels of a block; invocation: a pixel</td>
+  <td><span class="math inline">Y_b W^{T}</span> for all blocks of a batch, in steps of 16 frames; <span class="math inline">W</span> is the same for the whole workgroup and is read with scalar loads. With <code>noise</code> the values of <span class="math inline">Y_b</span> are generated by <code>random.wgsl</code></td>
+</tr>
+<tr>
+  <td><code>block_products.wgsl</code>, <code>block_projection</code></td>
+  <td>workgroup: a block and 256 frames; invocation: a frame</td>
+  <td><span class="math inline">W^{T} Y_b</span>: the 32 rows of the block, two tiles per row, normalized as they are read</td>
+</tr>
+<tr>
+  <td><code>block_products.wgsl</code>, <code>noise_projection</code></td>
+  <td>invocation: two frames</td>
+  <td><span class="math inline">W^{T} Y_b</span> of the noise blocks, the values generated in registers</td>
+</tr>
+<tr>
+  <td><code>cell_gram.wgsl</code></td>
+  <td>invocation: a <span class="math inline">4 \times 4</span> block of the output</td>
+  <td>the Gram matrices <span class="math inline">B B^{T}</span> and <span class="math inline">P_2 P_2^{T}</span> of the blocks (<code>_encode_block_gram</code> passes the rows of each block as one cell)</td>
+</tr>
+<tr>
+  <td><code>row_sums.wgsl</code></td>
+  <td>workgroup: a row</td>
+  <td>the row sums of <span class="math inline">B</span>, for the means of <span class="math inline">P</span></td>
+</tr>
+<tr>
+  <td><code>rows_combination.wgsl</code></td>
+  <td>invocation: a vec4 of a row</td>
+  <td>a sparse (CSR) matrix times rows: <span class="math inline">t_b</span> from the rows of <span class="math inline">B</span>, and <span class="math inline">L^{T} P_2</span></td>
+</tr>
+<tr>
+  <td><code>row_roughness.wgsl</code></td>
+  <td>workgroup: a row</td>
+  <td>the sums for <span class="math inline">\rho</span> and for the standard deviation of the temporal components</td>
+</tr>
+<tr>
+  <td><code>tile_frames.wgsl</code></td>
+  <td>invocation: a value</td>
+  <td>float32 frames into tiles, for a movie that is not corrected on the GPU</td>
+</tr>
+</tbody>
+</table></div>
+<p>The QR decomposition of <span class="math inline">Z</span>, the eigendecompositions of the Gram matrices, the SVD of <span class="math inline">S</span>, the roughness statistics and
+the selection run on the CPU in float64, those of all blocks of the same shape in one numpy call.</p>
+<h3 id="python-1">Python</h3>
+<div class="highlight"><pre><span></span><span class="n">compressor</span> <span class="o">=</span> <span class="n">Compressor</span><span class="p">()</span>                          <span class="c1"># CompressStrategy&#39;s defaults: 32 x 32 blocks, 20 components</span>
+<span class="n">pmd</span> <span class="o">=</span> <span class="n">compressor</span><span class="o">.</span><span class="n">compress</span><span class="p">(</span><span class="n">registration</span><span class="p">,</span> <span class="n">seed</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>    <span class="c1"># a masknmf PMDArray</span>
+<span class="n">compression</span> <span class="o">=</span> <span class="n">CompressionBuffers</span><span class="p">(</span><span class="n">get_compression</span><span class="p">(</span><span class="n">pmd</span><span class="p">))</span>
+</pre></div>
+
+<p><code>Compressor.compress(dataset, seed)</code>:</p>
+<ol>
+<li><code>_decompose_movie</code> splits the blocks into groups of consecutive rows of blocks whose rows of all frames fit in one
+storage buffer binding, up to 310 blocks per group for the large movie. For a supported registration array,
+<code>MotionCorrection.correct</code> writes the groups in int16; otherwise <code>_write_tiled_movie</code> reads float32 frames and tiles
+them. For each group <code>pixel_statistics</code> runs, then <code>_decompose_blocks</code>.</li>
+<li><code>_get_roughness_statistics</code> runs <code>_decompose_blocks</code> with one component on the 250 noise blocks, <code>BlockData</code> with
+<code>noise=True</code> and the seeds of <code>get_seeds</code>.</li>
+<li><code>_run_stages</code> runs both as generators of GPU stages: each round records and submits the next stage of each, then
+reads the results of both, so that the CPU work of one overlaps the GPU work of the other.</li>
+<li><code>_select_components</code> applies the selection, and the components are assembled into <span class="math inline">U</span>, <span class="math inline">V</span> and <code>u_local_projector</code>
+as masknmf assembles them.</li>
+</ol>
+<p><code>_decompose_blocks(key, data, rank, seed)</code> is a generator: each <code>yield</code> gives the command encoder of a GPU stage and the
+buffers to read after it, and receives their contents. <code>BlockData</code> holds what the block kernels need for a batch (the
+movie binding, the pixel statistics, the block offsets and the 256-pixel chunks of <code>block_sketch</code> from
+<code>get_sketch_chunks</code>, ordered by image row so that workgroups that read the same rows run together), and
+<code>BlockDecomposition</code> holds the result of a batch. <code>get_csr</code> builds the matrices of <code>rows_combination</code>, and
+<code>get_spatial_roughness</code> and <code>get_temporal_roughness</code> compute masknmf's statistics.</p>
+<div class="diagram"><pre class="mermaid">flowchart TD
+    s1[&quot;stage 1, GPU&lt;br/&gt;normal: Omega, block_sketch: Z = Y Omega&quot;] --&gt; c1[&quot;CPU: QR of Z&quot;]
+    c1 --&gt; s2[&quot;stage 2, GPU&lt;br/&gt;block_projection: B = Q^T Y, cell_gram: B B^T, row_sums&quot;]
+    s2 --&gt; c2[&quot;CPU: eigh of B B^T, PCA of P = u_r^T B from its Gram matrix&quot;]
+    c2 --&gt; s3[&quot;stage 3, GPU&lt;br/&gt;rows_combination: t_b, block_sketch: S = Y t_b^T&quot;]
+    s3 --&gt; c3[&quot;CPU: SVD of S gives U_o&quot;]
+    c3 --&gt; s4[&quot;stage 4, GPU&lt;br/&gt;block_projection: P2 = U_o^T Y, cell_gram: P2 P2^T&quot;]
+    s4 --&gt; c4[&quot;CPU: eigh of P2 P2^T, spatial components U_o L&quot;]
+    c4 --&gt; s5[&quot;stage 5, GPU&lt;br/&gt;rows_combination: L^T P2, row_roughness&quot;]
+    s5 --&gt; c5[&quot;CPU: roughness statistics, selection&quot;]
+</pre></div>
+<hr />
+<h2 id="5-initialization">5. Initialization</h2>
+<p><code>Demixer.initialize_signals</code> is masknmf's superpixel initialization, on the residual of the current signals, or on <span class="math inline">UV</span>
+before the first pass.</p>
+<h3 id="math-2">Math</h3>
+<p><strong>Robust noise term.</strong> <span class="math inline">\sigma</span> is the 0.1 quantile over the pixels of the standard deviation of <span class="math inline">UV</span> over up to 5000
+randomly chosen frames (the correlation images use it too).</p>
+<p><strong>Local correlation image.</strong> The residual trace of pixel <span class="math inline">p</span> is</p>
+<div class="math display">r_p(t) = u_p^{T} \big(V - q_0 q_1\big)_{:,t} - \sum_{s} a_{ps}\, c_s(t)</div>
+<p>(without the ring term unless <code>carry_background</code>). With <span class="math inline">m_p</span> its lower median over the frames, <span class="math inline">\mathrm{MAD}_p</span> the lower
+median of <span class="math inline">\lvert r_p - m_p \rvert</span> and <span class="math inline">\theta</span> = <code>mad_threshold</code>, the frames kept are those with
+<span class="math inline">\lvert r_p(t) - m_p \rvert \ge \theta\, \mathrm{MAD}_p</span> (and <span class="math inline">r_p(t) &gt; m_p</span> or <span class="math inline">r_p(t) &lt; m_p</span> for the signs <code>positive</code>
+and <code>negative</code>), <span class="math inline">K_p</span>. On them the trace is normalized with the robust noise term:</p>
+<div class="math display">y_p(t) = \frac{r_p(t) - \bar r_p}{\sqrt{\sum_{t&#x27; \in K_p} (r_p(t&#x27;) - \bar r_p)^2 + T \sigma^2}} \ \text{ for } t \in K_p,
+\qquad y_p(t) = 0 \ \text{ otherwise}</div>
+<p>with <span class="math inline">\bar r_p</span> the mean of <span class="math inline">r_p</span> over <span class="math inline">K_p</span>. The image at pixel <span class="math inline">p</span> is the mean over its 8 neighbours <span class="math inline">q</span> of
+<span class="math inline">\sum_t y_p(t)\, y_q(t)</span>.</p>
+<p><strong>Superpixels.</strong> The peaks of the image are the pixels whose value is the maximum of the <span class="math inline">7 \times 7</span> window around them
+(<code>min_peak_distance</code> 3) and above <code>mad_correlation_threshold</code> (0.9). Each peak becomes a signal of one pixel with
+<span class="math inline">a = 1</span> and <span class="math inline">c = 0</span>, which one temporal and one spatial HALS update (Sections 6.3 and 6.4) fit, without a ring term.</p>
+<p><strong>Pure superpixels.</strong> In each patch of <span class="math inline">100 \times 100</span> pixels, successive projection selects among the traces, each
+normalized to an L1 norm of 1: the trace with the largest norm after the projection out of the traces already selected,
+relative to its own norm, as long as that ratio is above <code>residual_threshold</code> (0.3). It needs only the Gram matrix of the
+patch's traces.</p>
+<h3 id="kernels-2">Kernels</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Kernel</th>
+  <th>One ... per</th>
+  <th>Computes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>subtract_ring.wgsl</code></td>
+  <td>invocation: a vec4 of frames of 8 rows</td>
+  <td><span class="math inline">V&#x27; = V - q_0 q_1</span>, for the duration of the call</td>
+</tr>
+<tr>
+  <td><code>residual_traces.wgsl</code></td>
+  <td>workgroup: a cell and 32 frames; invocation: two pixels</td>
+  <td><span class="math inline">r_p</span> for the pixels of one row of cells, a band</td>
+</tr>
+<tr>
+  <td><code>trace_statistics.wgsl</code></td>
+  <td>workgroup of 1024 invocations: a trace</td>
+  <td><span class="math inline">m_p</span>, <span class="math inline">\mathrm{MAD}_p</span>, <span class="math inline">\bar r_p</span> and the normalizer, by radix select on keys held in registers</td>
+</tr>
+<tr>
+  <td><code>neighbor_correlations.wgsl</code></td>
+  <td>workgroup: a cell and a group of frames</td>
+  <td><span class="math inline">\sum_t y_p y_q</span> with the neighbours to the left, above, above left and above right</td>
+</tr>
+<tr>
+  <td><code>neighbor_average.wgsl</code></td>
+  <td>invocation: a pixel</td>
+  <td>the mean over the 8 neighbours</td>
+</tr>
+<tr>
+  <td><code>local_peaks.wgsl</code></td>
+  <td>invocation: a pixel</td>
+  <td>the peaks</td>
+</tr>
+<tr>
+  <td><code>a_spmv.wgsl</code></td>
+  <td>invocation: a pixel</td>
+  <td><span class="math inline">x - A\bar{c}</span>, masknmf's baseline <span class="math inline">b</span> of the superpixels</td>
+</tr>
+<tr>
+  <td><code>trace_products.wgsl</code></td>
+  <td>workgroup: a signal</td>
+  <td>the products <span class="math inline">c_s \cdot c_j</span> of the superpixels of each patch</td>
+</tr>
+</tbody>
+</table></div>
+<p>and the HALS kernels of Sections 6.3 and 6.4, and those of the robust noise term (Section 6.5).</p>
+<h3 id="python-2">Python</h3>
+<div class="highlight"><pre><span></span><span class="n">demixer</span> <span class="o">=</span> <span class="n">Demixer</span><span class="p">(</span><span class="n">compression</span><span class="p">,</span> <span class="n">compression_results</span><span class="p">)</span>    <span class="c1"># compression_results from load_compression</span>
+<span class="n">signals</span> <span class="o">=</span> <span class="n">demixer</span><span class="o">.</span><span class="n">initialize_signals</span><span class="p">()</span>                 <span class="c1"># the old signals followed by the pure superpixels</span>
+<span class="n">image</span><span class="p">,</span> <span class="n">superpixels</span><span class="p">,</span> <span class="n">pure</span> <span class="o">=</span> <span class="n">demixer</span><span class="o">.</span><span class="n">get_superpixels</span><span class="p">()</span>
+</pre></div>
+
+<p><code>initialize_signals(mad_threshold=1, mad_correlation_threshold=0.9, min_peak_distance=3, residual_threshold=0.3, patch_size=(100, 100), sign=&quot;unconstrained&quot;, carry_background=False)</code>:</p>
+<ol>
+<li><code>CorrelationImages.set_robust_noise</code> when there is no noise term yet.</li>
+<li><code>LocalCorrelationImage.compute(noise, mad_threshold, sign, signals)</code>, when <code>mad_threshold</code> or <code>carry_background</code>
+changed since the last call: band by band, one row of cells at a time, <code>residual_traces</code>, <code>trace_statistics</code> and
+<code>neighbor_correlations</code> (the last row of a band is copied for the next band), then <code>neighbor_average</code>.</li>
+<li><code>_get_superpixels</code>: <code>local_peaks</code>, read back.</li>
+<li><code>_update_superpixels</code>: <code>_extend_signals</code> appends the one-pixel signals, <code>HALS.set_signals</code>, <code>row_sums</code> and <code>a_spmv</code>
+for masknmf's <span class="math inline">b</span>, <code>HALS.temporal_update</code> and <code>HALS.spatial_update</code>, in one command buffer.</li>
+<li><code>_select_pure_superpixels</code>: <code>get_patches</code> and <code>get_patch_pairs</code> on the host, <code>trace_products</code> on the pairs, and
+<code>select_pure_superpixels</code>, which runs <code>successive_projection</code> in float64 for each patch.</li>
+<li>The result: <code>_extend_signals</code> with the pure superpixels and <code>encode_copy</code> of their <span class="math inline">a</span> and <span class="math inline">c</span>, with the ring term of
+the signals if <code>carry_background</code>.</li>
+</ol>
+<div class="diagram"><pre class="mermaid">flowchart TD
+    subgraph band [&quot;LocalCorrelationImage.compute, for each band of 16 rows&quot;]
+        rt[&quot;residual_traces&quot;] --&gt; ts[&quot;trace_statistics&quot;] --&gt; nc[&quot;neighbor_correlations&quot;]
+    end
+    noise[&quot;set_robust_noise&quot;] --&gt; rt
+    nc --&gt; na[&quot;neighbor_average&quot;] --&gt; lp[&quot;local_peaks&quot;]
+    lp --&gt; hu[&quot;one-pixel signals, a_spmv,&lt;br/&gt;HALS temporal_update, spatial_update&quot;]
+    hu --&gt; tp[&quot;trace_products per patch&quot;] --&gt; spa[&quot;successive_projection, host&quot;]
+    spa --&gt; out[&quot;signals and pure superpixels&quot;]
+</pre></div>
+<hr />
+<h2 id="6-demixing">6. Demixing</h2>
+<h3 id="61-a-pass">6.1 A pass</h3>
+<p><code>Demixer.demix(signals, maxiter=25, ...)</code> is a generator: each <code>next()</code> runs one iteration, and after the last one it
+computes the outputs of the pass.</p>
+<div class="highlight"><pre><span></span><span class="n">iterations</span> <span class="o">=</span> <span class="n">demixer</span><span class="o">.</span><span class="n">demix</span><span class="p">(</span><span class="n">signals</span><span class="p">)</span>
+<span class="k">for</span> <span class="n">iteration</span> <span class="ow">in</span> <span class="n">iterations</span><span class="p">:</span>        <span class="c1"># run_demixer.py calls next() once per rendered frame</span>
+    <span class="n">frames</span><span class="o">.</span><span class="n">set_signals</span><span class="p">(</span><span class="n">demixer</span><span class="o">.</span><span class="n">signals</span><span class="p">)</span>
+<span class="n">results</span> <span class="o">=</span> <span class="n">demixer</span><span class="o">.</span><span class="n">get_results</span><span class="p">()</span>     <span class="c1"># masknmf DemixingResults</span>
+</pre></div>
+
+<p>At the start of a pass: <code>CorrelationImages.set_robust_noise</code>, <span class="math inline">b = 0</span> (masknmf multiplies its static baseline by 0 in
+its loop), a <code>FluctuatingBaseline</code> for the downsampling factor and ring radius, <code>HALS.set_signals</code>, and
+<code>CorrelationImages.set_uv_norms</code>. In each iteration: <code>_update_ring_term</code> (from <code>ring_model_start_pt</code> on),
+<code>_update_signals</code>, and every <code>update_frequency</code> (4) iterations <code>_update_supports</code>. Each change of the supports gives new
+<code>SignalBuffers</code>, which <code>_set_signals</code> passes to <code>HALS</code> and <code>FluctuatingBaseline</code>.</p>
+<div class="diagram"><pre class="mermaid">flowchart TD
+    start[&quot;start of a pass&lt;br/&gt;robust noise, b = 0, set_signals, uv norms&quot;] --&gt; ring
+    ring[&quot;ring model: FluctuatingBaseline.update&lt;br/&gt;q0, q1&quot;] --&gt; spatial[&quot;HALS spatial update, a sums&quot;]
+    spatial --&gt; temporal[&quot;HALS temporal update, c sums&quot;]
+    temporal --&gt; zeros[&quot;delete signals whose a or c is 0&quot;]
+    zeros --&gt; every{&quot;every 4th iteration&quot;}
+    every -- &quot;yes&quot; --&gt; supports[&quot;merge test, merge, residual images,&lt;br/&gt;deletion, mask expansion&quot;]
+    every -- &quot;no&quot; --&gt; nxt[&quot;next iteration&quot;]
+    supports --&gt; nxt
+    nxt --&gt; ring
+    nxt --&gt; last[&quot;after the last iteration&lt;br/&gt;residual images, background images,&lt;br/&gt;local correlation image, multiunit factorization&quot;]
+</pre></div>
+<h3 id="62-ring-model-of-the-background-fluctuatingbaseline-_backgroundpy">6.2 Ring model of the background (<code>FluctuatingBaseline</code>, <code>_background.py</code>)</h3>
+<p>masknmf's <code>fluctuating_baseline_update</code>, in every iteration.</p>
+<p><strong>Math.</strong> With <span class="math inline">\mathrm{ds}</span> the average over bins of <span class="math inline">20 \times 20</span> pixels and <span class="math inline">M = \mathrm{ds}(UV) - \mathrm{ds}(A)\, C</span>
+(<span class="math inline">625 \times T</span> for <span class="math inline">512 \times 512</span> pixels; <span class="math inline">b = 0</span>):</p>
+<ol>
+<li>Randomized SVD of <span class="math inline">M</span> with <span class="math inline">r + 5</span> columns: <span class="math inline">Y = M \Omega</span>, <span class="math inline">Q</span> the QR decomposition of <span class="math inline">Y</span>, and from the Gram matrix of
+<span class="math inline">Q^{T} M</span> its right singular vectors <span class="math inline">v_{\mathrm{bkgd}}</span>, <span class="math inline">(r+5) \times T</span>.</li>
+<li><span class="math inline">L = (UV - AC)\, v_{\mathrm{bkgd}}^{T} = U (V v_{\mathrm{bkgd}}^{T}) - A (C v_{\mathrm{bkgd}}^{T})</span>, and from its
+Gram matrix its right singular vectors <span class="math inline">W</span>. With <span class="math inline">B</span> the first <span class="math inline">r</span> columns of <span class="math inline">W</span>, <span class="math inline">q_1 = B^{T} v_{\mathrm{bkgd}}</span>.</li>
+<li><span class="math inline">Z = U_{\mathrm{proj}}^{T} L B</span>, the projection onto the spatial basis with <code>u_local_projector</code>, and <span class="math inline">X = U Z</span>.</li>
+<li>Ring model: <span class="math inline">(\mathcal{R}X)_p</span> is the sum of <span class="math inline">X</span> over the pixels at distance <span class="math inline">10 \pm 0.5</span> from <span class="math inline">p + (1, 1)</span> (masknmf's
+kernel centering moves the ring by one pixel). With the weight of each pixel
+<span class="math inline">w_p = \sum_j (\mathcal{R}X)_{pj} X_{pj} / \sum_j (\mathcal{R}X)_{pj}^2</span>, <span class="math inline">q_0 = U_{\mathrm{proj}}^{T}\, \mathrm{diag}(w)\, \mathcal{R}X</span>.</li>
+</ol>
+<p>The background movie is <span class="math inline">U q_0 q_1</span>. When the rank is unknown (at the start of a pass whose signals have no ring term,
+and after each support update with <code>min_brightness</code>), step 1 first runs with 305 columns, and <span class="math inline">r</span> is the number of singular values that explain 99% of the
+energy. <span class="math inline">U</span> and <span class="math inline">V</span> do not change while demixing, so <span class="math inline">\mathrm{ds}(U)V</span> is computed once in
+<code>FluctuatingBaseline.__init__</code>, and <span class="math inline">Y</span>, <span class="math inline">Q^{T}M</span> and <span class="math inline">v_{\mathrm{bkgd}}</span> are products with this <span class="math inline">625 \times T</span> matrix.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Kernel</th>
+  <th>Computes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>rows_combination.wgsl</code></td>
+  <td><span class="math inline">\mathrm{ds}(U)V</span> once, and <span class="math inline">M = \mathrm{ds}(U)V - \mathrm{ds}(A)C</span> in each update</td>
+</tr>
+<tr>
+  <td><code>a_downsample.wgsl</code></td>
+  <td><span class="math inline">\mathrm{ds}(A)</span>, one value per (bin, signal) pair</td>
+</tr>
+<tr>
+  <td><code>transpose.wgsl</code></td>
+  <td><span class="math inline">M^{T}</span></td>
+</tr>
+<tr>
+  <td><code>normal.wgsl</code></td>
+  <td><span class="math inline">\Omega^{T}</span></td>
+</tr>
+<tr>
+  <td><code>gemm_nt.wgsl</code></td>
+  <td><span class="math inline">Y</span>, <span class="math inline">Q^{T}M</span>, <span class="math inline">v_{\mathrm{bkgd}}</span>, <span class="math inline">V v_{\mathrm{bkgd}}^{T}</span>, <span class="math inline">C v_{\mathrm{bkgd}}^{T}</span>, the Gram matrices, <span class="math inline">Z</span>, <span class="math inline">q_1</span> and <span class="math inline">q_1^{T}</span></td>
+</tr>
+<tr>
+  <td><code>cell_spmm.wgsl</code></td>
+  <td><span class="math inline">(U\phi - A\psi)^{T}</span> with <span class="math inline">U</span> in cell tiles (workgroup: a cell and 8 columns): <span class="math inline">L^{T}</span>, and <span class="math inline">X^{T}</span></td>
+</tr>
+<tr>
+  <td><code>cell_spmm_t.wgsl</code>, <code>col_reduce.wgsl</code></td>
+  <td><span class="math inline">U_{\mathrm{proj}}^{T} x</span>: partial sums per tile column (workgroup: a cell and 32 columns), added per column of <span class="math inline">U</span></td>
+</tr>
+<tr>
+  <td><code>ring.wgsl</code></td>
+  <td><span class="math inline">\mathcal{R}X</span> and the weights <span class="math inline">w_p</span> (workgroup: a <span class="math inline">16 \times 16</span> tile of pixels and its halo in workgroup memory)</td>
+</tr>
+</tbody>
+</table></div>
+<p>The QR decomposition of <span class="math inline">Y</span> and the eigendecompositions of the <span class="math inline">(r+5) \times (r+5)</span> Gram matrices run on the CPU in
+float64.</p>
+<p><strong>Python.</strong> <code>FluctuatingBaseline(compression, u, downsampling_factor=20, ring_radius=10, background_sketch=300)</code>.
+<code>set_signals(signals)</code> builds the (bin, signal) pairs of <span class="math inline">\mathrm{ds}(A)</span> (<code>downsample_bins</code>), <code>update(background_rank, seed)</code> writes <span class="math inline">q_0</span>, <span class="math inline">q_1</span> and <span class="math inline">q_1^{T}</span> into the ring term buffers of the signals (<code>set_ring_term_buffers</code>) and returns
+the rank, and <code>_svd</code> is steps 1 and 2. <code>ring_taps(radius)</code> gives the offsets of the ring's pixels.
+<code>Demixer._update_ring_term</code> calls <code>update</code>, and <code>HALS.set_signals</code> when the padded rank changed.</p>
+<h3 id="63-hals-spatial-update">6.3 HALS spatial update</h3>
+<p>masknmf's <code>spatial_update_hals</code>. For each signal <span class="math inline">i</span>, on the pixels <span class="math inline">p</span> of its support:</p>
+<div class="math display">a_{pi} \leftarrow \max\Big(0,\ a_{pi} + (U \mathrm{diff}_i)_p - \sum_j a_{pj} \frac{c_j \cdot c_i}{\lVert c_i \rVert^2}
+- b_p \frac{\sum_t c_i(t)}{\lVert c_i \rVert^2}\Big),
+\qquad \mathrm{diff}_i = \frac{V c_i - q_0 (q_1 c_i)}{\lVert c_i \rVert^2}</div>
+<p>The signals of a group are updated together from the values of <span class="math inline">A</span> before the group, and the groups run in order.
+<span class="math inline">\mathrm{diff}_i</span> is needed only on the columns of <span class="math inline">U</span> of the blocks that overlap the support of <span class="math inline">i</span>, so
+<code>spatial_hals_diff</code> computes only those dot products, a sampled dense-dense product (SDDMM).</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Kernel</th>
+  <th>One ... per</th>
+  <th>Computes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>temporal_gram.wgsl</code></td>
+  <td>workgroup: a signal</td>
+  <td><span class="math inline">\sum_t c_i(t)</span>, <span class="math inline">c_i \cdot c_i</span>, and <span class="math inline">c_i \cdot c_j</span> for the signals <span class="math inline">j</span> that overlap <span class="math inline">i</span></td>
+</tr>
+<tr>
+  <td><code>gemm_nt.wgsl</code></td>
+  <td></td>
+  <td><span class="math inline">C q_1^{T}</span></td>
+</tr>
+<tr>
+  <td><code>spatial_hals_diff.wgsl</code></td>
+  <td>workgroup: a superblock of <span class="math inline">2 \times 2</span> blocks and up to 32 of its signals</td>
+  <td><span class="math inline">\mathrm{diff}_i</span> on the rows of <span class="math inline">V</span> of the blocks: chunks of frames of the rows of <span class="math inline">V</span> and <span class="math inline">C</span> in workgroup memory, a <span class="math inline">4 \times 4</span> register tile of dot products per invocation</td>
+</tr>
+<tr>
+  <td><code>spatial_hals.wgsl</code></td>
+  <td>workgroup: a signal of the group</td>
+  <td>the update of <span class="math inline">a_i</span> on its support: <span class="math inline">(U \mathrm{diff}_i)_p</span> from the cell tiles, the sum over <span class="math inline">j</span> from the pixel-major view</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="64-hals-temporal-update">6.4 HALS temporal update</h3>
+<p>masknmf's <code>temporal_update_hals</code>:</p>
+<div class="math display">c_i \leftarrow \max\Big(0,\ c_i + \frac{a_i^{T} U V - (a_i^{T} U q_0)\, q_1 - a_i^{T} b - \sum_j (a_i \cdot a_j)\, c_j}{\lVert a_i \rVert^2}\Big)</div>
+<p>The sum is over <span class="math inline">i</span> and the signals that overlap it. <span class="math inline">w_i = a_i^{T} U</span> is nonzero only on the columns of the blocks that
+overlap <span class="math inline">a_i</span>, and <span class="math inline">w_i V</span> is computed as partial rows, one per signal and superblock of <span class="math inline">4 \times 4</span> blocks
+(<code>compute_block_superblocks</code>), which <code>temporal_hals</code> adds.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Kernel</th>
+  <th>One ... per</th>
+  <th>Computes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>temporal_hals_projection.wgsl</code></td>
+  <td>workgroup: a signal</td>
+  <td><span class="math inline">w_i = a_i^{T}U</span> into the weights of the work items, <span class="math inline">w_i q_0</span>, <span class="math inline">a_i \cdot b</span>, <span class="math inline">\lVert a_i \rVert^2</span> and <span class="math inline">a_i \cdot a_j</span></td>
+</tr>
+<tr>
+  <td><code>gemm_nn.wgsl</code> (subgroups of 64) or <code>gemm_nt.wgsl</code></td>
+  <td></td>
+  <td>the ring term <span class="math inline">(w q_0)\, q_1</span></td>
+</tr>
+<tr>
+  <td><code>temporal_hals_partials.wgsl</code></td>
+  <td>workgroup: a work item (a superblock and up to 16 of its signals) and 128 vec4s of frames</td>
+  <td>the partial rows <span class="math inline">\sum_k w_{ik} V_{kt}</span> over the superblock's columns, with dense weights that are zero where a signal does not overlap a block</td>
+</tr>
+<tr>
+  <td><code>temporal_hals.wgsl</code>, <code>temporal_hals</code></td>
+  <td>workgroup: a signal of the group and 64 vec4s of frames</td>
+  <td>the sum of its partial rows, minus the ring term and <span class="math inline">a_i \cdot b</span>, and the update of <span class="math inline">c_i</span></td>
+</tr>
+<tr>
+  <td><code>temporal_hals.wgsl</code>, <code>temporal_hals_copy</code></td>
+  <td></td>
+  <td>for a group whose signals overlap in <span class="math inline">A</span>: the new rows copied from <code>c_group</code> into <span class="math inline">C</span> after the group</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="hals-in-python">HALS in Python</h3>
+<div class="highlight"><pre><span></span><span class="n">hals</span> <span class="o">=</span> <span class="n">HALS</span><span class="p">(</span><span class="n">compression</span><span class="p">,</span> <span class="n">signals</span><span class="p">)</span>                 <span class="c1"># pipelines, buffers and index structures</span>
+<span class="n">encoder</span> <span class="o">=</span> <span class="n">device</span><span class="o">.</span><span class="n">create_command_encoder</span><span class="p">()</span>
+<span class="n">hals</span><span class="o">.</span><span class="n">spatial_update</span><span class="p">(</span><span class="n">encoder</span><span class="p">)</span>                      <span class="c1"># records; without an encoder it submits itself</span>
+<span class="n">hals</span><span class="o">.</span><span class="n">temporal_update</span><span class="p">(</span><span class="n">c_nonneg</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">command_encoder</span><span class="o">=</span><span class="n">encoder</span><span class="p">)</span>
+<span class="n">device</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">submit</span><span class="p">([</span><span class="n">encoder</span><span class="o">.</span><span class="n">finish</span><span class="p">()])</span>
+</pre></div>
+
+<p><code>HALS.set_signals(signals)</code> builds the structures of the partial rows (<code>compute_superblock_structures</code>) and the work
+items of <code>spatial_hals_diff</code> (<code>compute_diff_structures</code>), binds every buffer, and writes the groups as a uniform with one
+row per group: its first signal, its number of signals, and whether they overlap. The pipelines are recreated only when a
+workgroup array has to grow past a power of two. <code>HALS.default_tuning</code> holds the constants tuned for the Radeon 780M.</p>
+<p><code>Demixer._update_signals</code> records the spatial update with the sums of <span class="math inline">A</span> (<code>a_spmm_t</code> with a vector of ones) and submits
+it, records the temporal update with the sums of <span class="math inline">C</span> (<code>row_sums</code>) while the GPU runs the spatial update, and deletes
+signals whose <span class="math inline">a</span> or <span class="math inline">c</span> sums to 0 (<code>SignalBuffers.index_select</code>).</p>
+<div class="diagram"><pre class="mermaid">flowchart LR
+    subgraph spatial_update [&quot;HALS.spatial_update&quot;]
+        tg[&quot;temporal_gram&quot;] --&gt; rc[&quot;gemm_nt: C q1^T&quot;] --&gt; df[&quot;spatial_hals_diff&quot;] --&gt; sh[&quot;spatial_hals&lt;br/&gt;one dispatch per group&quot;]
+    end
+    subgraph temporal_update [&quot;HALS.temporal_update&quot;]
+        pr[&quot;temporal_hals_projection&quot;] --&gt; rt[&quot;gemm_nn: (w q0) q1&quot;] --&gt; pa[&quot;temporal_hals_partials&quot;] --&gt; th[&quot;temporal_hals&lt;br/&gt;one dispatch per group&quot;]
+    end
+    sh --&gt; pr
+</pre></div>
+<h3 id="65-support-updates-correlationimages-signalmerger">6.5 Support updates (<code>CorrelationImages</code>, <code>SignalMerger</code>)</h3>
+<p>Every 4 iterations <code>Demixer._update_supports</code> runs masknmf's <code>merge_signals</code> and <code>support_update_routine</code>:</p>
+<div class="highlight"><pre><span></span><span class="n">pairs</span> <span class="o">=</span> <span class="n">correlation</span><span class="o">.</span><span class="n">get_merge_pairs</span><span class="p">(</span><span class="n">signals</span><span class="p">,</span> <span class="n">merge_threshold</span><span class="p">,</span> <span class="n">merge_overlap_threshold</span><span class="p">)</span>
+<span class="n">signals</span><span class="p">,</span> <span class="n">preserved</span> <span class="o">=</span> <span class="n">merger</span><span class="o">.</span><span class="n">merge</span><span class="p">(</span><span class="n">signals</span><span class="p">,</span> <span class="n">pairs</span><span class="p">)</span>
+<span class="n">correlation</span><span class="o">.</span><span class="n">update_residual</span><span class="p">(</span><span class="n">signals</span><span class="p">,</span> <span class="n">preserved</span><span class="p">)</span>
+<span class="n">keep</span> <span class="o">=</span> <span class="n">correlation</span><span class="o">.</span><span class="n">get_signals_to_keep</span><span class="p">(</span><span class="n">deletion_threshold</span><span class="p">,</span> <span class="n">min_brightness</span><span class="p">)</span>
+<span class="k">if</span> <span class="n">keep</span><span class="o">.</span><span class="n">size</span> <span class="o">&lt;</span> <span class="n">signals</span><span class="o">.</span><span class="n">n_signals</span><span class="p">:</span>
+    <span class="n">signals</span> <span class="o">=</span> <span class="n">signals</span><span class="o">.</span><span class="n">index_select</span><span class="p">(</span><span class="n">keep</span><span class="p">,</span> <span class="n">frame_batch_size</span><span class="p">)</span>
+    <span class="n">correlation</span><span class="o">.</span><span class="n">update_residual</span><span class="p">(</span><span class="n">signals</span><span class="p">,</span> <span class="n">keep</span><span class="p">)</span>
+<span class="n">signals</span> <span class="o">=</span> <span class="n">correlation</span><span class="o">.</span><span class="n">expand_masks</span><span class="p">(</span><span class="n">support_threshold</span><span class="p">,</span> <span class="n">frame_batch_size</span><span class="p">)</span>
+</pre></div>
+
+<p><strong>Standard correlation images.</strong> The image of signal <span class="math inline">i</span> is the correlation of each pixel's trace in <span class="math inline">UV</span> with <span class="math inline">c_i</span>:</p>
+<div class="math display">\rho_i(p) = \frac{u_p^{T} V \tilde{c}_i - m_p \sum_t \tilde{c}_i(t)}{n_p}, \qquad
+\tilde{c}_i = \frac{c_i - \bar{c}_i}{\lVert c_i - \bar{c}_i \rVert}, \qquad
+m_p = \frac{u_p^{T} V \mathbf{1}}{T}, \qquad
+n_p = \sqrt{u_p^{T} V V^{T} u_p - 2 m_p\, u_p^{T} V \mathbf{1} + T m_p^2 + T \sigma^2}</div>
+<p><span class="math inline">u_p</span> is nonzero only on the columns of its cell, so <span class="math inline">u_p^{T} V V^{T} u_p</span> is a quadratic form with the Gram matrix of
+the rows of <span class="math inline">V</span> of those columns. <code>cell_gram</code> computes these Gram matrices once per dataset (in
+<code>CorrelationImages.__init__</code>), and <code>cell_quadratic_form</code> evaluates the forms for every pixel. <code>set_robust_noise</code> gives
+<span class="math inline">\sigma</span>, <span class="math inline">m_p</span> and <span class="math inline">n_p</span>; <code>set_uv_norms</code> gives the norms of the rows of <span class="math inline">U(V - q_0 q_1)</span> for the residual images, from
+the same Gram matrices with the ring corrections.</p>
+<p><strong>Merge test.</strong> The candidates are the pairs of signals whose supports, dilated by an <span class="math inline">11 \times 11</span> box, overlap. With
+<span class="math inline">S_i</span> the pixels of the whole frame where <span class="math inline">\rho_i(p) &gt; 0.8</span>, signals <span class="math inline">i</span> and <span class="math inline">j</span> merge if
+<span class="math inline">\lvert S_i \cap S_j \rvert / \lvert S_i \rvert &gt; 0.4</span> and <span class="math inline">\lvert S_i \cap S_j \rvert / \lvert S_j \rvert &gt; 0.4</span>.
+<code>standard_image_bitmasks</code> stores <span class="math inline">S_i</span> as one bit per pixel, and <code>bitmask_overlaps</code> counts <span class="math inline">\lvert S_i \cap S_j \rvert</span>
+with <code>countOneBits</code> of the AND of the two masks:</p>
+<pre class="plain"><code>bits of signal i:    cell 0: words 0-7 | cell 1: words 0-7 | ...
+word w of a cell:    bit b is pixel 32 w + b of the cell, row-major: two rows of 16 pixels
+overlap of i and j:  sum over the words of countOneBits(bits_i[w] &amp; bits_j[w])
+area of i:           sum over the words of countOneBits(bits_i[w])
+</code></pre>
+<p><strong>Merge.</strong> The connected components of the pairs. Each component is replaced by masknmf's rank-1 nonnegative fit
+<span class="math inline">s t^{T}</span> of <span class="math inline">\sum_j a_j c_j^{T}</span> over the union of its members' pixels, starting from <span class="math inline">s</span> the mean of the <span class="math inline">a_j</span>, with 5
+alternating updates on the pixels where the initial <span class="math inline">s &gt; 0</span>:</p>
+<div class="math display">t = \max\Big(0,\ \frac{\sum_j (a_j \cdot s)\, c_j}{\lVert s \rVert^2}\Big), \qquad
+s = \max\Big(0,\ \frac{\sum_j a_j\, (c_j \cdot t)}{\lVert t \rVert^2}\Big)</div>
+<p><strong>Residual correlation images.</strong> With <span class="math inline">V&#x27; = V - q_0 q_1</span>, <span class="math inline">R_p</span> the trace of pixel <span class="math inline">p</span> in the residual <span class="math inline">UV&#x27; - AC</span> and
+<span class="math inline">\bar R_p</span> its mean, the image of signal <span class="math inline">i</span> on its support is</p>
+<div class="math display">\rho^{\mathrm{res}}_i(p) = \frac{\big\langle R_p - \bar R_p + \sum_{j \in G_{ip}} a_{pj}(c_j - \bar c_j),\ \tilde{c}_i \big\rangle}
+{\sqrt{\lVert R_p - \bar R_p + a_{pi}(c_i - \bar c_i) \rVert^2 + T\sigma^2}}</div>
+<p>with <span class="math inline">G_{ip}</span> the signals of <span class="math inline">i</span>'s group that have an entry at <span class="math inline">p</span> (masknmf adds the group's part to the numerator and only
+<span class="math inline">i</span>'s to the denominator). Off the support the sum and <span class="math inline">a_{pi}</span> are 0. The kernels expand both norms over <span class="math inline">U</span>, <span class="math inline">V&#x27;</span> and
+the traces: they need <span class="math inline">W&#x27; = V&#x27;\tilde{C}^{T}</span>, the norms of the rows of <span class="math inline">UV&#x27;</span> (<code>set_uv_norms</code>) and the products
+<span class="math inline">c_s \cdot \tilde{c}_i</span> of overlapping signals. <span class="math inline">W = V\tilde{C}^{T}</span> of the merge test is reused for the signals that did
+not change.</p>
+<p><strong>Deletion.</strong> Signal <span class="math inline">i</span> is kept if the maximum of its residual image on its support is above <code>deletion_threshold</code> (0.2)
+and its brightness <span class="math inline">\max \lvert a_i \rvert \max \lvert c_i \rvert</span> is at least <code>min_brightness</code>, which rises linearly
+from 0 to 1 over the pass.</p>
+<p><strong>Mask expansion.</strong> The new mask of signal <span class="math inline">i</span> is the pixels of its support, dilated by an <span class="math inline">11 \times 11</span> box, where its
+residual image is above <code>support_threshold</code> (0.9) times its maximum on the support. <span class="math inline">A</span> keeps its values and gets zeros
+at the new pixels.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Kernel</th>
+  <th>One ... per</th>
+  <th>Computes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>cell_gram.wgsl</code></td>
+  <td>invocation: a <span class="math inline">4 \times 4</span> block of a cell's matrix</td>
+  <td>per cell <span class="math inline">P_c Q_c^{T}</span>: the Gram matrices of <span class="math inline">V</span> once, those of the sampled frames, the ring corrections of the norms, the background images</td>
+</tr>
+<tr>
+  <td><code>cell_quadratic_form.wgsl</code></td>
+  <td>workgroup: a cell; invocation: 4 pixels</td>
+  <td><span class="math inline">u_p^{T} M_c u_p</span> and <span class="math inline">u_p^{T} s</span>, then <span class="math inline">m_p</span> and <span class="math inline">n_p</span>, the noise std of each pixel, or the norms</td>
+</tr>
+<tr>
+  <td><code>gather_columns.wgsl</code></td>
+  <td>invocation: a value</td>
+  <td>the columns of <span class="math inline">V</span> of the sampled frames</td>
+</tr>
+<tr>
+  <td><code>standardize.wgsl</code></td>
+  <td>workgroup: a signal</td>
+  <td><span class="math inline">\tilde{c}_i</span>, and the mean, norm and sums of <span class="math inline">c_i</span> and <span class="math inline">\max \lvert c_i \rvert</span></td>
+</tr>
+<tr>
+  <td><code>gemm_nt.wgsl</code></td>
+  <td></td>
+  <td><span class="math inline">W = V\tilde{C}^{T}</span> (with 8 splits of the frames), <span class="math inline">V q_1^{T}</span>, <span class="math inline">q_1 q_1^{T}</span>, <span class="math inline">q_0 (q_1 \tilde{C}^{T})</span></td>
+</tr>
+<tr>
+  <td><code>standard_image_bitmasks.wgsl</code></td>
+  <td>workgroup: a cell and 64 signals</td>
+  <td>the bits of <span class="math inline">\rho_i(p) &gt; 0.8</span>, combined with <code>atomicOr</code> in workgroup memory</td>
+</tr>
+<tr>
+  <td><code>bitmask_overlaps.wgsl</code></td>
+  <td>workgroup: a pair</td>
+  <td>the overlap of a pair, or the area for a pair <span class="math inline">(i, i)</span></td>
+</tr>
+<tr>
+  <td><code>rank_1_nmf_fit.wgsl</code></td>
+  <td>workgroup: a component</td>
+  <td>the rank-1 fit of the merged signals</td>
+</tr>
+<tr>
+  <td><code>assemble_columns.wgsl</code></td>
+  <td>invocation: a value</td>
+  <td><span class="math inline">W</span> from the columns of the previous <span class="math inline">W</span> of the preserved signals and those of the new signals</td>
+</tr>
+<tr>
+  <td><code>axpy.wgsl</code></td>
+  <td>invocation: a value</td>
+  <td><span class="math inline">W&#x27; = W - q_0 q_1 \tilde{C}^{T}</span> and <span class="math inline">V&#x27;\mathbf{1}</span></td>
+</tr>
+<tr>
+  <td><code>trace_products.wgsl</code></td>
+  <td>workgroup: a signal</td>
+  <td><span class="math inline">c_s \cdot \tilde{c}_i</span> on the overlap graph, or on the dilated graph for the mask expansion</td>
+</tr>
+<tr>
+  <td><code>residual_pixels.wgsl</code></td>
+  <td>workgroup: a cell; invocation: a pixel</td>
+  <td><span class="math inline">\bar R_p</span>, the normalizer, and <span class="math inline">u_p^{T} W&#x27;_i</span> for each entry of <span class="math inline">A</span></td>
+</tr>
+<tr>
+  <td><code>residual_support_values.wgsl</code></td>
+  <td>workgroup: a signal</td>
+  <td>the values on the support, their maximum and the brightness</td>
+</tr>
+<tr>
+  <td><code>residual_image_values.wgsl</code></td>
+  <td>workgroup: a signal</td>
+  <td>the values at the pixels of the dilated support</td>
+</tr>
+<tr>
+  <td><code>scatter.wgsl</code></td>
+  <td>invocation: a value</td>
+  <td>the old values of <span class="math inline">A</span> into the expanded entries</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Python.</strong> <code>CorrelationImages(compression)</code>: <code>set_robust_noise(frames, frame_batch_size)</code>, <code>set_uv_norms(signals)</code>,
+<code>get_merge_pairs(signals, merge_threshold, overlap_threshold)</code>, <code>get_merge_candidates()</code>, <code>update_residual(signals, preserved)</code>, <code>get_signals_to_keep(deletion_threshold, min_brightness)</code>, <code>expand_masks(support_threshold, frame_batch_size)</code>, <code>set_background_images(signals)</code>, and the getters of the images and normalizers. The host side:
+<code>sample_noise_frames</code>, <code>dilate_supports</code>, <code>get_candidate_pairs</code> and <code>compute_dilated_overlap_graph</code>.
+<code>SignalMerger(compression, frame_batch_size).merge(signals, pairs)</code> returns the new signals and the old indices of the
+preserved ones; the components come from networkx.</p>
+<div class="diagram"><pre class="mermaid">flowchart TD
+    st[&quot;standardize: c~&quot;] --&gt; w[&quot;gemm_nt: W = V c~^T&quot;] --&gt; bm[&quot;standard_image_bitmasks&quot;]
+    bm --&gt; cand[&quot;host: candidate pairs from the dilated supports&quot;] --&gt; ov[&quot;bitmask_overlaps&quot;] --&gt; mp[&quot;host: the pairs to merge&quot;]
+    mp --&gt; mg[&quot;SignalMerger.merge: rank_1_nmf_fit&quot;]
+    mg --&gt; ur[&quot;update_residual: assemble_columns, W&#x27; = W - q0 q1 c~^T,&lt;br/&gt;trace_products, residual_pixels, residual_support_values&quot;]
+    ur --&gt; keep[&quot;get_signals_to_keep, index_select&quot;]
+    keep --&gt; ex[&quot;expand_masks: trace_products, residual_image_values, scatter&quot;]
+    ex --&gt; new[&quot;new SignalBuffers, HALS.set_signals&quot;]
+</pre></div>
+<h3 id="66-end-of-a-pass">6.6 End of a pass</h3>
+<p>After the last iteration <code>demix</code> computes masknmf's outputs:</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Call</th>
+  <th>Computes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>CorrelationImages.update_residual(signals, [])</code></td>
+  <td>the residual correlation images, with <span class="math inline">W</span> of the final traces</td>
+</tr>
+<tr>
+  <td><code>CorrelationImages.set_background_images(signals)</code></td>
+  <td>the mean and normalizer of the background movie <span class="math inline">U q_0 q_1</span> at each pixel: per cell <span class="math inline">q_0 (q_0 H)^{T}</span> with <span class="math inline">H = q_1 q_1^{T}</span> (<code>cell_gram</code>, <code>cell_quadratic_form</code>)</td>
+</tr>
+<tr>
+  <td><code>LocalCorrelationImage.compute(noise, 1, sign, signals)</code></td>
+  <td>the global residual correlation image</td>
+</tr>
+<tr>
+  <td><code>FluctuatingBaseline.get_multiunit_factorization(seed)</code></td>
+  <td>masknmf's multiunit factorization: a randomized SVD of the residual <span class="math inline">UV - AC - Uq_0q_1</span> with 205 columns, truncated to the singular values that explain 99% of the energy of the first 200; the kernels of Section 6.2 and <code>a_spmm_t.wgsl</code></td>
+</tr>
+</tbody>
+</table></div>
+<p><code>Demixer.get_results()</code> calls <code>get_demixing_results</code> (<code>_results.py</code>), which reads everything back and builds masknmf's
+<code>DemixingResults</code>.</p>
+<hr />
+<h2 id="7-viewers-and-scripts">7. Viewers and scripts</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Class</th>
+  <th>Kernels</th>
+  <th>Shows</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>DemixingFrames(compression)</code> (<code>_viewer.py</code>)</td>
+  <td><code>ring_frame.wgsl</code>: <span class="math inline">x = q_0 q_1[:, t]</span>; <code>demixing_frames.wgsl</code>: one workgroup per cell</td>
+  <td>three textures: <span class="math inline">UV[:, t]</span>, <span class="math inline">Ac[:, t]</span> and the residual <span class="math inline">UV[:, t] - Ux - Ac[:, t] - b</span>; <code>set_signals(signals)</code> and the frame index <code>t</code></td>
+</tr>
+<tr>
+  <td><code>MotionCorrectedFrames(registration)</code> (<code>_viewer.py</code>)</td>
+  <td><code>MotionCorrection.correct</code> of one frame in float32, <code>frame_texture.wgsl</code></td>
+  <td>the motion corrected frame <code>t</code></td>
+</tr>
+<tr>
+  <td><code>UVImage(compression)</code> (<code>_compression.py</code>)</td>
+  <td><code>uv_frame.wgsl</code></td>
+  <td><span class="math inline">UV[:, t]</span> rescaled with <code>var_img</code> and <code>mean_img</code></td>
+</tr>
+<tr>
+  <td><code>SpMVImage</code> (<code>_spmv.py</code>)</td>
+  <td><code>spmv_csr_scalar.wgsl</code>, <code>spmv_csr_vector.wgsl</code></td>
+  <td>the starting point: <span class="math inline">Ac[:, t]</span> with <span class="math inline">A</span> in CSR</td>
+</tr>
+</tbody>
+</table></div>
+<p>Each writes its frame into the texture of a fastplotlib <code>TextureArray</code> created with <code>cpu_buffer=False</code> and shows it with
+an <code>ImageGraphic</code>.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Script</th>
+  <th>Does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>run_compression.py</code></td>
+  <td>the motion corrected movie (<code>MotionCorrectedFrames</code>) and, after &quot;compress&quot;, the compressed movie (<code>Compressor</code>, <code>DemixingFrames</code>)</td>
+</tr>
+<tr>
+  <td><code>run_demixer.py</code></td>
+  <td>&quot;initialize signals&quot; (<code>Demixer.initialize_signals</code>), &quot;demix signals&quot; (one iteration of <code>Demixer.demix</code> per rendered frame), the PMD, AC and residual frames and the trace of the selected signal</td>
+</tr>
+<tr>
+  <td><code>sanity_check_*.py</code></td>
+  <td>each step against masknmf's own functions on the same inputs</td>
+</tr>
+<tr>
+  <td><code>benchmark_*.py</code>, <code>tune_hals.py</code></td>
+  <td>timings</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2 id="8-kernel-index">8. Kernel index</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>Kernel</th>
+  <th>Entry points</th>
+  <th>Called from</th>
+  <th>Section</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>a_downsample</code></td>
+  <td></td>
+  <td><code>FluctuatingBaseline._encode_movie</code></td>
+  <td>6.2</td>
+</tr>
+<tr>
+  <td><code>a_spmm_t</code></td>
+  <td></td>
+  <td><code>Demixer._encode_a_sums</code>, <code>FluctuatingBaseline.get_multiunit_factorization</code></td>
+  <td>6.4, 6.6</td>
+</tr>
+<tr>
+  <td><code>a_spmv</code></td>
+  <td></td>
+  <td><code>Demixer._update_superpixels</code></td>
+  <td>5</td>
+</tr>
+<tr>
+  <td><code>apply_pwrigid_shifts</code></td>
+  <td></td>
+  <td><code>MotionCorrection._encode_correction</code></td>
+  <td>3</td>
+</tr>
+<tr>
+  <td><code>apply_rigid_shifts</code></td>
+  <td><code>shift_columns</code>, <code>shift_rows</code></td>
+  <td><code>MotionCorrection._encode_correction</code></td>
+  <td>3</td>
+</tr>
+<tr>
+  <td><code>assemble_columns</code></td>
+  <td></td>
+  <td><code>CorrelationImages.update_residual</code></td>
+  <td>6.5</td>
+</tr>
+<tr>
+  <td><code>axpy</code></td>
+  <td></td>
+  <td><code>GPUComputation._encode_axpy</code></td>
+  <td>6.5, 6.6</td>
+</tr>
+<tr>
+  <td><code>bitmask_overlaps</code></td>
+  <td></td>
+  <td><code>CorrelationImages.get_merge_pairs</code></td>
+  <td>6.5</td>
+</tr>
+<tr>
+  <td><code>block_products</code></td>
+  <td><code>block_sketch</code>, <code>block_projection</code>, <code>noise_projection</code></td>
+  <td><code>Compressor._encode_block_products</code></td>
+  <td>4</td>
+</tr>
+<tr>
+  <td><code>cell_gram</code></td>
+  <td></td>
+  <td><code>Compressor._encode_block_gram</code>, <code>CorrelationImages._encode_cell_gram</code></td>
+  <td>4, 6.5</td>
+</tr>
+<tr>
+  <td><code>cell_quadratic_form</code></td>
+  <td></td>
+  <td><code>CorrelationImages._encode_quadratic_form</code></td>
+  <td>6.5</td>
+</tr>
+<tr>
+  <td><code>cell_spmm</code></td>
+  <td></td>
+  <td><code>FluctuatingBaseline._encode_cell_spmm</code></td>
+  <td>6.2</td>
+</tr>
+<tr>
+  <td><code>cell_spmm_t</code>, <code>col_reduce</code></td>
+  <td></td>
+  <td><code>FluctuatingBaseline._encode_projection</code></td>
+  <td>6.2</td>
+</tr>
+<tr>
+  <td><code>demixing_frames</code>, <code>ring_frame</code></td>
+  <td></td>
+  <td><code>DemixingFrames</code></td>
+  <td>7</td>
+</tr>
+<tr>
+  <td><code>frame_texture</code></td>
+  <td></td>
+  <td><code>MotionCorrectedFrames</code></td>
+  <td>7</td>
+</tr>
+<tr>
+  <td><code>gather_columns</code></td>
+  <td></td>
+  <td><code>CorrelationImages.set_robust_noise</code>, <code>set_background_images</code></td>
+  <td>6.5, 6.6</td>
+</tr>
+<tr>
+  <td><code>gemm_nn</code></td>
+  <td></td>
+  <td><code>GEMMNN</code>, the ring term of <code>HALS</code></td>
+  <td>1.5, 6.4</td>
+</tr>
+<tr>
+  <td><code>gemm_nt</code></td>
+  <td><code>gemm_nt</code>, <code>gemm_nt_reduce</code></td>
+  <td><code>GEMM</code></td>
+  <td>1.5</td>
+</tr>
+<tr>
+  <td><code>local_peaks</code></td>
+  <td></td>
+  <td><code>Demixer._get_superpixels</code></td>
+  <td>5</td>
+</tr>
+<tr>
+  <td><code>neighbor_average</code>, <code>neighbor_correlations</code>, <code>residual_traces</code>, <code>subtract_ring</code>, <code>trace_statistics</code></td>
+  <td></td>
+  <td><code>LocalCorrelationImage.compute</code></td>
+  <td>5, 6.6</td>
+</tr>
+<tr>
+  <td><code>normal</code></td>
+  <td></td>
+  <td><code>Compressor._encode_normal</code>, <code>FluctuatingBaseline._encode_omega</code></td>
+  <td>4, 6.2</td>
+</tr>
+<tr>
+  <td><code>pixel_statistics</code></td>
+  <td></td>
+  <td><code>Compressor._encode_pixel_statistics</code></td>
+  <td>4</td>
+</tr>
+<tr>
+  <td><code>rank_1_nmf_fit</code></td>
+  <td></td>
+  <td><code>SignalMerger.merge</code></td>
+  <td>6.5</td>
+</tr>
+<tr>
+  <td><code>residual_image_values</code></td>
+  <td></td>
+  <td><code>CorrelationImages.expand_masks</code></td>
+  <td>6.5</td>
+</tr>
+<tr>
+  <td><code>residual_pixels</code>, <code>residual_support_values</code></td>
+  <td></td>
+  <td><code>CorrelationImages.update_residual</code></td>
+  <td>6.5</td>
+</tr>
+<tr>
+  <td><code>ring</code></td>
+  <td></td>
+  <td><code>FluctuatingBaseline.update</code></td>
+  <td>6.2</td>
+</tr>
+<tr>
+  <td><code>row_roughness</code></td>
+  <td></td>
+  <td><code>Compressor._encode_row_roughness</code></td>
+  <td>4</td>
+</tr>
+<tr>
+  <td><code>row_sums</code></td>
+  <td></td>
+  <td><code>GPUComputation._encode_row_sums</code></td>
+  <td>4, 5, 6.4, 6.5</td>
+</tr>
+<tr>
+  <td><code>rows_combination</code></td>
+  <td></td>
+  <td><code>Compressor._encode_rows_combination</code>, <code>FluctuatingBaseline</code></td>
+  <td>4, 6.2</td>
+</tr>
+<tr>
+  <td><code>scatter</code></td>
+  <td></td>
+  <td><code>CorrelationImages.expand_masks</code></td>
+  <td>6.5</td>
+</tr>
+<tr>
+  <td><code>spatial_hals</code>, <code>spatial_hals_diff</code>, <code>temporal_gram</code></td>
+  <td></td>
+  <td><code>HALS.spatial_update</code></td>
+  <td>6.3</td>
+</tr>
+<tr>
+  <td><code>standard_image_bitmasks</code></td>
+  <td></td>
+  <td><code>CorrelationImages.get_merge_pairs</code></td>
+  <td>6.5</td>
+</tr>
+<tr>
+  <td><code>standardize</code></td>
+  <td></td>
+  <td><code>CorrelationImages.get_merge_pairs</code>, <code>update_residual</code></td>
+  <td>6.5</td>
+</tr>
+<tr>
+  <td><code>temporal_hals</code></td>
+  <td><code>temporal_hals</code>, <code>temporal_hals_copy</code></td>
+  <td><code>HALS.temporal_update</code></td>
+  <td>6.4</td>
+</tr>
+<tr>
+  <td><code>temporal_hals_partials</code>, <code>temporal_hals_projection</code></td>
+  <td></td>
+  <td><code>HALS.temporal_update</code></td>
+  <td>6.4</td>
+</tr>
+<tr>
+  <td><code>tile_frames</code></td>
+  <td></td>
+  <td><code>Compressor._write_tiled_movie</code></td>
+  <td>4</td>
+</tr>
+<tr>
+  <td><code>trace_products</code></td>
+  <td></td>
+  <td><code>CorrelationImages.update_residual</code>, <code>expand_masks</code>, <code>Demixer._select_pure_superpixels</code></td>
+  <td>5, 6.5</td>
+</tr>
+<tr>
+  <td><code>transpose</code></td>
+  <td></td>
+  <td><code>GPUComputation._encode_transpose</code></td>
+  <td>6.2, 6.6</td>
+</tr>
+<tr>
+  <td><code>uv_frame</code></td>
+  <td></td>
+  <td><code>UVImage</code></td>
+  <td>7</td>
+</tr>
+<tr>
+  <td><code>reductions</code>, <code>random</code></td>
+  <td>included by other kernels</td>
+  <td><code>load_shader(..., reductions=True)</code>, <code>random=True</code></td>
+  <td>1.6</td>
+</tr>
+<tr>
+  <td><code>spmv_csr_scalar</code>, <code>spmv_csr_vector</code></td>
+  <td><code>spmv_csr</code></td>
+  <td><code>SpMVImage</code>, the starting point</td>
+  <td>1.1</td>
+</tr>
+<tr>
+  <td><code>matvec_coalesced</code></td>
+  <td><code>main</code></td>
+  <td><code>benchmark_matvec.py</code>, the starting point</td>
+  <td>1.1</td>
+</tr>
+<tr>
+  <td><code>matvec</code></td>
+  <td><code>main</code></td>
+  <td>not loaded by any script, the starting point</td>
+  <td>1.1</td>
+</tr>
+<tr>
+  <td><code>signal_trace</code></td>
+  <td></td>
+  <td>not used: the trace of a signal is read with <code>SignalBuffers.get_trace</code></td>
+  <td></td>
+</tr>
+<tr>
+  <td><code>temporal_hals_cumulator</code></td>
+  <td></td>
+  <td>not used: replaced by the partial rows of superblocks</td>
+  <td></td>
+</tr>
+</tbody>
+</table></div>
+
+</main>
+</div>
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+  if (!window.katex) return;
+  for (const element of document.querySelectorAll(".math")) {
+    katex.render(element.textContent, element, {
+      displayMode: element.classList.contains("display"),
+      throwOnError: false,
+    });
+  }
+});
+</script>
+<script type="module">
+import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default" });
+await mermaid.run({ querySelector: "pre.mermaid" });
+</script>
+</body>
+</html>
