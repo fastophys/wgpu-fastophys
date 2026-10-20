@@ -160,12 +160,13 @@ class FluctuatingBaseline(GPUComputation):
         """the downsampled residual M = ds(U V) - ds(a) c^T and its transpose"""
         signals = self._signals
         p = self._pair_buffers
-        shader = self._shader("a_downsample", self._n_pairs)
+        shader = self._shader("a_downsample")
         set_constants_and_resources(
             shader,
-            {"n_pairs": self._n_pairs, "scale": -1.0 / self._factor**2},
+            {"scale": -1.0 / self._factor**2},
             {0: p["entry_ptr"], 1: p["entries"], 2: signals.buffers["a_values"], 3: p["pair_values"]},
         )
+        shader.set_uniform(4, np.array([self._n_pairs, 0, 0, 0], dtype=np.uint32))
         shader.encode(encoder, *dispatch_grid(max(-(-self._n_pairs // 256), 1)))
 
         movie = self._buffer("movie", 16 * self._n_bins4 * self._n4)
@@ -472,7 +473,7 @@ class FluctuatingBaseline(GPUComputation):
             g.set_arguments(b["ring_left"], q1_omega_t, ring_phi, comp.rank, k8, rrp)
             g.encode(encoder)
             phi_prime = self._buffer("multiunit_phi_prime", 4 * comp.rank * k8)
-            self._encode_axpy(encoder, "multiunit_phi", phi, ring_phi, phi_prime, comp.rank * k8, 1)
+            self._encode_x_sub_y(encoder, "multiunit_phi", phi, ring_phi, phi_prime, comp.rank * k8, 1)
             phi = phi_prime
         psi = self._buffer("multiunit_psi", 4 * n * k8)
         g = self._gemm("multiunit_psi")
@@ -525,7 +526,7 @@ class FluctuatingBaseline(GPUComputation):
             g.set_arguments(z_t, b["ring_right_t"], ring_x, k8, n_frames_padded, rrp)
             g.encode(encoder)
             x_ring = self._buffer("multiunit_x_ring", 4 * k8 * n_frames_padded)
-            self._encode_axpy(encoder, "multiunit_x_ring", x, ring_x, x_ring, k8 * n_frames_padded, 1)
+            self._encode_x_sub_y(encoder, "multiunit_x_ring", x, ring_x, x_ring, k8 * n_frames_padded, 1)
             x = x_ring
         s_t = self._buffer("multiunit_s_t", 4 * k8 * n4)
         encoder.clear_buffer(s_t)
@@ -538,7 +539,7 @@ class FluctuatingBaseline(GPUComputation):
         g.set_arguments(s_t, c_t, signal_x, k8, n_frames_padded, n4)
         g.encode(encoder)
         x_signals = self._buffer("multiunit_x_signals", 4 * k8 * n_frames_padded)
-        self._encode_axpy(encoder, "multiunit_x_signals", x, signal_x, x_signals, k8 * n_frames_padded, 1)
+        self._encode_x_sub_y(encoder, "multiunit_x_signals", x, signal_x, x_signals, k8 * n_frames_padded, 1)
         x = x_signals
         x_gram = self._buffer("multiunit_x_gram", 4 * k8 * k8)
         g = self._gemm("multiunit_x_gram")

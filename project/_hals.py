@@ -1068,7 +1068,7 @@ class GPUComputation:
         self._buffers[name] = check_buffer_size(self._buffers.get(name), nbytes)
         return self._buffers[name]
 
-    def _encode_axpy(
+    def _encode_x_sub_y(
         self,
         encoder: wgpu.GPUCommandEncoder,
         key: str,
@@ -1077,11 +1077,10 @@ class GPUComputation:
         out: wgpu.GPUBuffer,
         n: int,
         y_stride: int,
-        alpha: float = -1.0,
     ):
-        """out = x + alpha y[::y_stride] over n entries, see axpy.wgsl"""
-        shader = self._shader("axpy", key)
-        set_constants_and_resources(shader, {"alpha": alpha}, {0: x, 1: y, 2: out})
+        """out = x - y[::y_stride] over n entries, see x_sub_y.wgsl"""
+        shader = self._shader("x_sub_y", key)
+        set_constants_and_resources(shader, {}, {0: x, 1: y, 2: out})
         shader.set_uniform(3, np.array([n, y_stride, 0, 0], dtype=np.uint32))
         shader.encode(encoder, *dispatch_grid(-(-n // 256)))
 

@@ -453,8 +453,8 @@ the shaders, GEMMs and scratch buffers of a computation by name, and creates eac
   <td>Returns the scratch buffer of <code>name</code>, made larger with <code>check_buffer_size</code> when needed.</td>
 </tr>
 <tr>
-  <td><code>_encode_axpy</code>, <code>_encode_transpose</code>, <code>_encode_row_sums</code></td>
-  <td>Record the small kernels that several steps use: <code>axpy.wgsl</code>, <code>transpose.wgsl</code> and <code>row_sums.wgsl</code>.</td>
+  <td><code>_encode_x_sub_y</code>, <code>_encode_transpose</code>, <code>_encode_row_sums</code></td>
+  <td>Record the small kernels that several steps use: <code>x_sub_y.wgsl</code>, <code>transpose.wgsl</code> and <code>row_sums.wgsl</code>.</td>
 </tr>
 <tr>
   <td><code>_new_encoder()</code>, <code>_submit(encoder)</code></td>
@@ -1117,7 +1117,7 @@ signals, and combines the bits of its invocations with <code>atomicOr</code> in 
 <li><code>rank_1_nmf_fit.wgsl</code> computes the rank-1 fit of each component, one workgroup per component.</li>
 <li><code>assemble_columns.wgsl</code> assembles <span class="math inline">\mathbf{V}\tilde{\mathbf{C}}^T</span> from the columns of the previous one for the
 preserved signals and from new columns for the other signals.</li>
-<li><code>axpy.wgsl</code> subtracts the ring term: it computes <span class="math inline">(\mathbf{V} - q_0 q_1)\tilde{\mathbf{C}}^T</span> and
+<li><code>x_sub_y.wgsl</code> subtracts the ring term: it computes <span class="math inline">(\mathbf{V} - q_0 q_1)\tilde{\mathbf{C}}^T</span> and
 <span class="math inline">(\mathbf{V} - q_0 q_1)\mathbf{1}</span>.</li>
 <li><code>trace_products.wgsl</code> computes <span class="math inline">c_j \cdot \tilde{c}_i</span> for the signals <span class="math inline">j</span> that overlap <span class="math inline">i</span>, or that overlap the
 dilated support of <span class="math inline">i</span> for the mask expansion. Each workgroup handles one signal.</li>
@@ -1141,7 +1141,7 @@ returns the new signals and the old indices of the preserved signals.</p>
     st[&quot;standardize&quot;] --&gt; w[&quot;gemm_nt: V C~^T&quot;] --&gt; bm[&quot;standard_image_bitmasks&quot;]
     bm --&gt; cand[&quot;CPU: candidate pairs from the dilated supports&quot;] --&gt; ov[&quot;bitmask_overlaps&quot;] --&gt; mp[&quot;CPU: the pairs to merge&quot;]
     mp --&gt; mg[&quot;SignalMerger.merge: rank_1_nmf_fit&quot;]
-    mg --&gt; ur[&quot;update_residual: assemble_columns, axpy,&lt;br/&gt;trace_products, residual_pixels, residual_support_values&quot;]
+    mg --&gt; ur[&quot;update_residual: assemble_columns, x_sub_y,&lt;br/&gt;trace_products, residual_pixels, residual_support_values&quot;]
     ur --&gt; keep[&quot;get_signals_to_keep, index_select&quot;]
     keep --&gt; ex[&quot;expand_masks: trace_products, residual_image_values, scatter&quot;]
     ex --&gt; new[&quot;new SignalBuffers, HALS.set_signals&quot;]
@@ -1229,12 +1229,6 @@ scripts and <code>tune_hals.py</code> measure the kernels.</p>
   <td></td>
   <td><code>CorrelationImages.update_residual</code></td>
   <td>6.5</td>
-</tr>
-<tr>
-  <td><code>axpy</code></td>
-  <td></td>
-  <td><code>GPUComputation._encode_axpy</code></td>
-  <td>6.5, 6.6</td>
 </tr>
 <tr>
   <td><code>bitmask_overlaps</code></td>
@@ -1427,6 +1421,12 @@ scripts and <code>tune_hals.py</code> measure the kernels.</p>
   <td></td>
   <td><code>UVImage</code></td>
   <td>7</td>
+</tr>
+<tr>
+  <td><code>x_sub_y</code></td>
+  <td></td>
+  <td><code>GPUComputation._encode_x_sub_y</code></td>
+  <td>6.5, 6.6</td>
 </tr>
 <tr>
   <td><code>reductions</code>, <code>random</code></td>

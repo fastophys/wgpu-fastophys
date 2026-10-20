@@ -611,7 +611,7 @@ class CorrelationImages(GPUComputation):
             g.set_arguments(q0, c_q1, ring_w, rank, n4, rrp)
             g.encode(encoder)
             w_prime = self._buffer("w_prime", 4 * rank * n4)
-            self._encode_axpy(encoder, "w_prime", w, ring_w, w_prime, rank * n4, 1)
+            self._encode_x_sub_y(encoder, "w_prime", w, ring_w, w_prime, rank * n4, 1)
 
             # q1 1 in the first row of a [4, rrp] matrix, q0 q1 1 in the first column of [rank, 4]
             q1_sums = self._buffer("q1_sums", 16 * rrp)
@@ -622,7 +622,7 @@ class CorrelationImages(GPUComputation):
             g.set_arguments(q0, q1_sums, ring_v, rank, 4, rrp)
             g.encode(encoder)
             v_prime = self._buffer("v_prime", 4 * rank)
-            self._encode_axpy(encoder, "v_prime", self._v_sums, ring_v, v_prime, rank, 4)
+            self._encode_x_sub_y(encoder, "v_prime", self._v_sums, ring_v, v_prime, rank, 4)
 
         # c_s . c~_i for the signals that overlap
         products = self._buffer("products", 4 * s["neighbors"].size)

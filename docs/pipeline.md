@@ -149,7 +149,7 @@ the shaders, GEMMs and scratch buffers of a computation by name, and creates eac
 | `_shader(name, key=None, reductions=False, random=False)` | Returns the `ComputeShader` of the kernel `name.wgsl` for `key`. Two uses of one kernel with different constants get different keys, so that each keeps its own pipeline. |
 | `_gemm(name, target_workgroups=512, n_splits=None)` | Returns the `GEMM` of `name`. |
 | `_buffer(name, nbytes)` | Returns the scratch buffer of `name`, made larger with `check_buffer_size` when needed. |
-| `_encode_axpy`, `_encode_transpose`, `_encode_row_sums` | Record the small kernels that several steps use: `axpy.wgsl`, `transpose.wgsl` and `row_sums.wgsl`. |
+| `_encode_x_sub_y`, `_encode_transpose`, `_encode_row_sums` | Record the small kernels that several steps use: `x_sub_y.wgsl`, `transpose.wgsl` and `row_sums.wgsl`. |
 | `_new_encoder()`, `_submit(encoder)` | Create a command encoder and submit it. `TimedFluctuatingBaseline` in `benchmark_background.py` overrides them to time each compute pass. |
 
 Every computation is written in the same way. This is the start of the merge test:
@@ -891,7 +891,7 @@ footprint keeps its values, and it is 0 at the new pixels.
 - `rank_1_nmf_fit.wgsl` computes the rank-1 fit of each component, one workgroup per component.
 - `assemble_columns.wgsl` assembles $\mathbf{V}\tilde{\mathbf{C}}^T$ from the columns of the previous one for the
   preserved signals and from new columns for the other signals.
-- `axpy.wgsl` subtracts the ring term: it computes $(\mathbf{V} - q_0 q_1)\tilde{\mathbf{C}}^T$ and
+- `x_sub_y.wgsl` subtracts the ring term: it computes $(\mathbf{V} - q_0 q_1)\tilde{\mathbf{C}}^T$ and
   $(\mathbf{V} - q_0 q_1)\mathbf{1}$.
 - `trace_products.wgsl` computes $c_j \cdot \tilde{c}_i$ for the signals $j$ that overlap $i$, or that overlap the
   dilated support of $i$ for the mask expansion. Each workgroup handles one signal.
@@ -917,7 +917,7 @@ flowchart TD
     st["standardize"] --> w["gemm_nt: V C~^T"] --> bm["standard_image_bitmasks"]
     bm --> cand["CPU: candidate pairs from the dilated supports"] --> ov["bitmask_overlaps"] --> mp["CPU: the pairs to merge"]
     mp --> mg["SignalMerger.merge: rank_1_nmf_fit"]
-    mg --> ur["update_residual: assemble_columns, axpy,<br/>trace_products, residual_pixels, residual_support_values"]
+    mg --> ur["update_residual: assemble_columns, x_sub_y,<br/>trace_products, residual_pixels, residual_support_values"]
     ur --> keep["get_signals_to_keep, index_select"]
     keep --> ex["expand_masks: trace_products, residual_image_values, scatter"]
     ex --> new["new SignalBuffers, HALS.set_signals"]
@@ -976,7 +976,6 @@ scripts and `tune_hals.py` measure the kernels.
 | `apply_pwrigid_shifts` | | `MotionCorrection._encode_correction` | 3 |
 | `apply_rigid_shifts` | `shift_columns`, `shift_rows` | `MotionCorrection._encode_correction` | 3 |
 | `assemble_columns` | | `CorrelationImages.update_residual` | 6.5 |
-| `axpy` | | `GPUComputation._encode_axpy` | 6.5, 6.6 |
 | `bitmask_overlaps` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `block_products` | `block_sketch`, `block_projection`, `noise_projection` | `Compressor._encode_block_products` | 4 |
 | `cell_gram` | | `Compressor._encode_block_gram`, `CorrelationImages._encode_cell_gram` | 4, 6.5 |
@@ -1009,6 +1008,7 @@ scripts and `tune_hals.py` measure the kernels.
 | `trace_products` | | `CorrelationImages.update_residual`, `expand_masks`, `Demixer._select_pure_superpixels` | 5, 6.5 |
 | `transpose` | | `GPUComputation._encode_transpose` | 6.2, 6.6 |
 | `uv_frame` | | `UVImage` | 7 |
+| `x_sub_y` | | `GPUComputation._encode_x_sub_y` | 6.5, 6.6 |
 | `reductions`, `random` | included by other kernels | `load_shader(..., reductions=True)`, `random=True` | 1.6 |
 | `spmv_csr_scalar`, `spmv_csr_vector` | `spmv_csr` | `SpMVImage`, the starting point | 1.1 |
 | `matvec_coalesced` | `main` | `benchmark_matvec.py`, the starting point | 1.1 |

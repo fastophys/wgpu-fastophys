@@ -12,8 +12,10 @@ var<storage, read> entries: array<u32>;
 var<storage, read> a_values: array<f32>;
 @group(0) @binding(3)
 var<storage, read_write> values: array<f32>;
+// x: n_pairs, a uniform since it changes with the signals
+@group(0) @binding(4)
+var<uniform> n_pairs: vec4<u32>;
 
-override n_pairs: u32;
 override scale: f32;
 
 const wg_size: u32 = 256u;
@@ -21,7 +23,7 @@ const wg_size: u32 = 256u;
 @compute @workgroup_size(wg_size)
 fn a_downsample(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
     let q = gid.y * nwg.x * wg_size + gid.x;
-    if (q >= n_pairs) {
+    if (q >= n_pairs.x) {
         return;
     }
     var sum = 0.0;
