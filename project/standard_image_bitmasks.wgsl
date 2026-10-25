@@ -10,7 +10,8 @@
 // One workgroup per cell and chunk of 64 signals, a small matrix product U_c W_c over the cell's columns of U:
 // invocation lid computes 16 signals (lid / 64) of 4 horizontally adjacent pixels at a time (the tiles are vec4s of 4
 // pixels, quads lid % 64 + 64 q), the rows of W for the cell's columns and the chunk's signals are staged through
-// workgroup memory. The bits of the invocations are combined with atomicOr in workgroup memory.
+// workgroup memory. The bits of the invocations are combined with atomicOr in workgroup memory. Workgroup x indexes
+// the chunks of signals, so that consecutive workgroups read the same tiles.
 
 @group(0) @binding(0)
 var<storage, read> cell_col_ptr: array<u32>;
@@ -110,8 +111,8 @@ fn store_bits(j: u32, x: vec4<f32>, m: vec4<f32>, n: vec4<f32>, q: u32) {
 @compute @workgroup_size(wg_size)
 fn standard_image_bitmasks(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
     let n_quads = cell_size * cell_size / 4u;
-    let cell = wid.x;
-    let first_signal = wid.y * chunk_signals;
+    let cell = wid.y;
+    let first_signal = wid.x * chunk_signals;
     let col_start = cell_col_ptr[cell];
     let n_cols = cell_col_ptr[cell + 1u] - col_start;
     let w_stride4 = sizes.y / 4u;

@@ -1,14 +1,14 @@
 // masknmf's residual correlation image of each signal on its support (_compute_residual_correlation_image): for each
-// entry (p, i) of a, with the sums over the signals s with an entry at p and the signals j of i's group among them,
+// entry (p, i) of a, with the sum over the signals s with an entry at p,
 //
-//     r = x_i - sum_s a_ps c_s . c~_i - mean_p s_i,        masknmf's cumulator / n_i
-//     value = (r + sum_j a_pj (c_j - m_j) . c~_i) / sqrt(norm2_p + a_pi^2 n_i^2 + 2 n_i r a_pi + noise_term)
+//     r = x_i - sum_s a_ps (c_s - m_s) . c~_i
+//     value = (r + a_pi n_i) / sqrt(norm2_p + a_pi^2 n_i^2 + 2 n_i r a_pi + noise_term)
 //
-// with (c_j - m_j) . c~_i = c_j . c~_i - m_j s_i, x_i and mean_p, norm2_p from residual_pixels.wgsl, the products of
-// trace_products.wgsl and (m, n, s) of standardize.wgsl. The numerator adds back the part of i's group, the denominator
-// only i's, as masknmf does. Where masknmf's value is nan (norm2_p < 0, a negative radicand, or 0 / 0) it is 0, and
-// where it is +-inf (a nonzero numerator over 0) the largest finite value of that sign, as masknmf's nan_to_num gives
-// them. One workgroup per signal, a strided set of its entries per invocation.
+// with (c_s - m_s) . c~_i = c_s . c~_i - m_s s_i, x_i and norm2_p from residual_pixels.wgsl, the products of
+// trace_products.wgsl and (m, n, s) of standardize.wgsl: r is the product of the residual at p with c~_i, and the
+// value the correlation of c_i with the residual with signal i added back, the centered traces as masknmf has them.
+// Where the radicand is not positive the value is 0, as masknmf's nan_to_num gives the values over its normalizer,
+// clamped at 0. One workgroup per signal, a strided set of its entries per invocation.
 //
 // For the support update (masknmf's _flag_components_for_deletion, _mask_expansion_routine) also the max of each
 // signal's values, 0 for a signal without entries, and its brightness max |a_i| max |c_i|.
@@ -26,33 +26,28 @@ var<storage, read> pixel_ptr: array<u32>;
 var<storage, read> pixel_entries: array<u32>;
 @group(0) @binding(5)
 var<storage, read> pixel_signals: array<u32>;
-// the group of each signal
-@group(0) @binding(6)
-var<storage, read> signal_groups: array<u32>;
 // (m, n, sum of c~, sum of c) per signal
-@group(0) @binding(7)
+@group(0) @binding(6)
 var<storage, read> stats: array<vec4<f32>>;
 // max |c| per signal
-@group(0) @binding(8)
+@group(0) @binding(7)
 var<storage, read> max_abs: array<f32>;
-@group(0) @binding(9)
+@group(0) @binding(8)
 var<storage, read> neighbor_ptr: array<u32>;
-@group(0) @binding(10)
+@group(0) @binding(9)
 var<storage, read> neighbors: array<u32>;
-@group(0) @binding(11)
+@group(0) @binding(10)
 var<storage, read> products: array<f32>;
-@group(0) @binding(12)
+@group(0) @binding(11)
 var<storage, read> self_products: array<f32>;
-@group(0) @binding(13)
-var<storage, read> mean: array<f32>;
-@group(0) @binding(14)
+@group(0) @binding(12)
 var<storage, read> norm2: array<f32>;
-@group(0) @binding(15)
+@group(0) @binding(13)
 var<storage, read> x_entries: array<f32>;
-@group(0) @binding(16)
+@group(0) @binding(14)
 var<storage, read_write> support_values: array<f32>;
 // (max of the values, brightness) per signal
-@group(0) @binding(17)
+@group(0) @binding(15)
 var<storage, read_write> signal_maxima: array<vec2<f32>>;
 
 struct Sizes {
@@ -62,7 +57,7 @@ struct Sizes {
 }
 
 // uniforms, since they change with the signals and passes
-@group(0) @binding(18)
+@group(0) @binding(16)
 var<uniform> sizes: Sizes;
 
 const wg_size: u32 = 256u;
@@ -98,31 +93,22 @@ fn residual_support_values(
         return;
     }
     let stats_i = stats[i];
-    let group = signal_groups[i];
     var value_max = -f32_max;
     var a_max = 0.0;
     for (var e = a_ptr[i] + lid; e < a_ptr[i + 1u]; e += wg_size) {
         let p = a_pixels[e];
         let a_i = a_values[e];
         var a_c = 0.0;
-        var group_c = 0.0;
         for (var e2 = pixel_ptr[p]; e2 < pixel_ptr[p + 1u]; e2++) {
             let s = pixel_signals[e2];
-            let a_s = a_values[pixel_entries[e2]];
-            let c_s = product(i, s);
-            a_c = fma(a_s, c_s, a_c);
-            if (signal_groups[s] == group) {
-                group_c = fma(a_s, c_s - stats[s].x * stats_i.z, group_c);
-            }
+            a_c = fma(a_values[pixel_entries[e2]], product(i, s) - stats[s].x * stats_i.z, a_c);
         }
-        let r = x_entries[e] - a_c - mean[p] * stats_i.z;
+        let r = x_entries[e] - a_c;
         var d2 = norm2[p];
         d2 += (a_i * a_i) * (stats_i.y * stats_i.y);
         d2 += 2.0 * ((stats_i.y * r) * a_i);
         d2 += sizes.noise_term;
-        let numerator = r + group_c;
-        let over_zero = select(select(0.0, -f32_max, numerator < 0.0), f32_max, numerator > 0.0);
-        let value = select(0.0, select(over_zero, numerator / sqrt(d2), d2 > 0.0), norm2[p] >= 0.0 && d2 >= 0.0);
+        let value = select(0.0, (r + a_i * stats_i.y) / sqrt(d2), d2 > 0.0);
         support_values[e] = value;
         value_max = max(value_max, value);
         a_max = max(a_max, abs(a_i));

@@ -12,7 +12,7 @@ import pygfx
 import scipy.sparse
 import torch
 import wgpu
-from masknmf.compression import PMDArray
+from masknmf.compression import CompressionArray
 from masknmf.compression.decomposition import (
     check_fov_size,
     construct_weighting_scheme,
@@ -21,6 +21,7 @@ from masknmf.compression.decomposition import (
 )
 
 from ._spmv import ComputeShader
+from ._detrend import SplineDetrender
 from ._motion_correction import MotionCorrection, get_tiled_width, supports_registration
 from ._hals import (
     GPUComputation,
@@ -174,8 +175,8 @@ class BlockDecomposition:
 class Compressor(GPUComputation):
     """
     masknmf's compression of a motion corrected movie into U and V (CompressStrategy, pmd_decomposition) on the GPU,
-    with the parameters of CompressStrategy without spatial or temporal averaging, pixel or frame weighting, denoisers
-    or a detrender, of all frames. The random matrices are drawn on the GPU (see get_seeds).
+    with the parameters of CompressStrategy without spatial or temporal averaging, pixel or frame weighting or
+    denoisers, of all frames. The random matrices are drawn on the GPU (see get_seeds).
 
     Parameters
     ----------
@@ -194,6 +195,11 @@ class Compressor(GPUComputation):
     compute_normalizer: bool
         whether the pixels are normalized by their noise std
 
+    detrender: SplineDetrender, optional
+        masknmf's detrender: the traces of the pixels are detrended before the decompositions of the blocks, the trend
+        is the CompressionArray's spatial_trend_basis and temporal_trend_basis, its mean is in the mean image. Not with
+        the int16 values of the GPU motion correction (see compress)
+
     """
 
     def __init__(
@@ -203,6 +209,7 @@ class Compressor(GPUComputation):
         sim_conf: int = 5,
         max_consecutive_failures: int = 1,
         compute_normalizer: bool = True,
+        detrender: SplineDetrender | None = None,
     ):
         super().__init__()
         self._block_sizes = block_sizes
@@ -210,6 +217,7 @@ class Compressor(GPUComputation):
         self._sim_conf = sim_conf
         self._max_consecutive_failures = max_consecutive_failures
         self._compute_normalizer = compute_normalizer
+        self._detrender = detrender
 
         # the frames of the movie and the shape of its blocks, see _set_movie_shape
         self._n_frames = None
@@ -228,16 +236,25 @@ class Compressor(GPUComputation):
     def _n_pixels(self) -> int:
         return self._block_shape[0] * self._block_shape[1]
 
-    def compress(self, dataset, seed: int = 0) -> PMDArray:
+    def compress(self, dataset, seed: int = 0) -> CompressionArray:
         """
         masknmf's pmd_decomposition of dataset, an array-like of the motion corrected movie [n_frames, height, width],
         with the random matrices drawn from seed (see get_seeds). The movie is read in groups of rows of blocks, or for a
         masknmf RigidRegistrationArray or PiecewiseRigidRegistrationArray of an int16 or uint16 movie motion corrected
         on the GPU into int16 values (see _decompose_movie).
 
-        Returns masknmf's PMDArray of U, V, the mean image, the noise std image (var_img) and u_local_projector
+        Returns masknmf's CompressionArray of U, V, the mean image, the noise std image (noise_variance_image) and
+        u_local_projector (spatial_compressed_local_projector), with a detrender also spatial_trend_basis and
+        temporal_trend_basis
         """
         n_frames, height, width = dataset.shape
+        if self._detrender is not None and supports_registration(dataset):
+            raise ValueError(
+                "the detrender is not ported for the int16 values of the GPU motion correction, pass the motion "
+                "corrected movie as an array"
+            )
+        if self._detrender is not None and self._detrender.basis.shape[0] != n_frames:
+            raise ValueError(f"the detrender is for {self._detrender.basis.shape[0]} frames, not {n_frames}")
         check_fov_size((height, width))
         self._set_movie_shape(n_frames, (height, width))
         block_height, block_width = self._block_shape
@@ -248,9 +265,10 @@ class Compressor(GPUComputation):
 
         # the roughness statistics of the simulated blocks and the decompositions of the blocks of the movie, their GPU
         # stages submitted together
-        (spatial_statistics, temporal_statistics), (blocks, mean_image, noise_std_image) = self._run_stages(
+        stages = self._run_stages(
             [self._get_roughness_statistics(seed), self._decompose_movie(dataset, row_starts, col_starts, seed)]
         )
+        (spatial_statistics, temporal_statistics), (blocks, mean_image, noise_std_image, trend_coefficients) = stages
         thresholds = (
             np.percentile(spatial_statistics, self._sim_conf),
             np.percentile(temporal_statistics, self._sim_conf),
@@ -295,27 +313,43 @@ class Compressor(GPUComputation):
         u_local_projector = torch.sparse_coo_tensor(
             indices, torch.from_numpy(np.concatenate(unweighted)[order.data]), shape, is_coalesced=True
         )
-        return PMDArray.from_tensors(
+        # masknmf's trend: the coefficients of the pixels and the basis centered over the frames, its mean in the mean
+        # image
+        trend = {}
+        if self._detrender is not None:
+            basis_t = self._detrender.basis.T.astype(np.float64)
+            basis_mean = basis_t.mean(axis=1)
+            mean_image = (mean_image + (trend_coefficients @ basis_mean).reshape(height, width)).astype(np.float32)
+            trend = {
+                "spatial_trend_basis": torch.from_numpy(trend_coefficients),
+                "temporal_trend_basis": torch.from_numpy((basis_t - basis_mean[:, None]).astype(np.float32)),
+            }
+        return CompressionArray.from_tensors(
             (n_frames, height, width),
             u,
             torch.from_numpy(np.concatenate(v)),
             torch.from_numpy(mean_image),
             torch.from_numpy(noise_std_image),
-            u_local_projector=u_local_projector,
+            spatial_compressed_local_projector=u_local_projector,
             device="cpu",
+            **trend,
         )
 
     def _decompose_movie(
         self, dataset, row_starts: list[int], col_starts: list[int], seed: int
-    ) -> Generator[tuple[wgpu.GPUCommandEncoder, list], list[np.ndarray], tuple[list, np.ndarray, np.ndarray]]:
+    ) -> Generator[
+        tuple[wgpu.GPUCommandEncoder, list], list[np.ndarray], tuple[list, np.ndarray, np.ndarray, np.ndarray | None]
+    ]:
         """
         The decompositions of the blocks of dataset (see compress), in groups of as many consecutive rows of blocks as
         fit in one buffer binding, the rows of each group in tiles (see TILE_WIDTH). A masknmf RigidRegistrationArray
         or PiecewiseRigidRegistrationArray of an int16 or uint16 movie of even width is motion corrected on the GPU
         (MotionCorrection) into int16 values, the rows of all groups at once; other datasets are read as
         dataset[start:stop, first_row:last_row, :] in float32 and tiled on the GPU (_write_tiled_movie), one group at a
-        time. A generator of GPU stages for _run_stages that returns, per block in masknmf's order, its spatial
-        components, its temporal components [k, n_frames] and their roughness sums, and the mean and noise std images.
+        time, and detrended in place with a detrender. A generator of GPU stages for _run_stages that returns, per block
+        in masknmf's order, its spatial components, its temporal components [k, n_frames] and their roughness sums, the
+        mean and noise std images, and with a detrender the coefficients of the trend of each pixel [n_pixels,
+        spline_rank].
         """
         device = pygfx.renderers.wgpu.get_shared().device
         n_frames, height, width = dataset.shape
@@ -349,6 +383,11 @@ class Compressor(GPUComputation):
 
         mean_image = np.zeros((height, width), dtype=np.float32)
         noise_std_image = np.zeros((height, width), dtype=np.float32)
+        trend_coefficients = None
+        if self._detrender is not None:
+            rank = self._detrender.spline_rank
+            rank4 = round_up(rank, 4)
+            trend_coefficients = np.zeros((height * width, rank), dtype=np.float32)
         blocks = []
         for i, (block_rows, (first_row, last_row)) in enumerate(zip(block_row_groups, row_ranges)):
             n_rows = last_row - first_row
@@ -374,8 +413,15 @@ class Compressor(GPUComputation):
                 0.0 if correction is None else correction.offset,
             )
             encoder = self._new_encoder()
+            if self._detrender is not None:
+                coefficients = self._buffer("trend_coefficients", 4 * n_rows * width * rank4)
+                self._detrender.encode(encoder, movie, n_rows * width, tiled_width=width, coefficients=coefficients)
             self._encode_pixel_statistics(encoder, data)
             self._submit(encoder)
+            if self._detrender is not None:
+                trend_coefficients[first_row * width : last_row * width] = read_buffer(
+                    coefficients, np.float32, (n_rows * width, rank4)
+                )[:, :rank]
             decomposition = yield from self._decompose_blocks(
                 "movie", data, max_components, blocks_seed, block_rows[0] * len(col_starts)
             )
@@ -389,7 +435,7 @@ class Compressor(GPUComputation):
                 (len(offsets), decomposition.rows_per_block, self._n_frames_padded),
             )
             blocks.extend(zip(decomposition.spatial, temporal[:, :, :n_frames], decomposition.roughness_sums))
-        return blocks, mean_image, noise_std_image
+        return blocks, mean_image, noise_std_image, trend_coefficients
 
     def _select_components(self, spatial: np.ndarray, sums: np.ndarray, thresholds: tuple[float, float]) -> np.ndarray:
         """
@@ -443,9 +489,9 @@ class Compressor(GPUComputation):
         masknmf's blockwise_decomposition (singlepass, without averaging, weighting and denoisers) of the blocks of
         data, with the random matrices of its truncated_random_svd drawn from seed, those of the blocks first_block:
         of a larger batch. The products with the blocks and the Gram matrices of their products are computed on the
-        GPU, the small factorizations on the CPU in float64: the QR of the sketch, the SVD of B and of the final
-        projection through their Gram matrices, the PCA of the temporal projection with masknmf's float32 cutoff, the
-        SVD of the spatial basis.
+        GPU, the small factorizations on the CPU in float64: the QR of the sketch, the SVD of B through its Gram
+        matrices, the PCA of the temporal projection with masknmf's float32 cutoff, the SVD of the spatial basis S and
+        of masknmf's final projection onto the temporal basis tb, (Uo^T S) tb, through Uo^T S.
 
         A generator of GPU stages for _run_stages: each step records the commands of a stage, yields them with the
         buffers to read after them, as (buffer, dtype, shape), and is sent their contents.
@@ -535,7 +581,6 @@ class Compressor(GPUComputation):
         self._encode_block_products(encoder, "block_sketch", f"tb {key}", data, tb, r4, s)
         (s,) = yield encoder, [(s, np.float32, (n, n_pixels, rp))]
         s = s.astype(np.float64)
-        w_uo = np.zeros((n, n_pixels, rp), dtype=np.float32)
         uo = [None] * n
         # the blocks with the same number of rows of tb, their SVDs in one call
         rows_tb = np.array([0 if a is None else a.shape[0] for a in a_tb])
@@ -547,39 +592,31 @@ class Compressor(GPUComputation):
                     empty[i] = True
                     continue
                 uo[i] = u_i[:, s_i != 0]
-                w_uo[i, :, : uo[i].shape[1]] = uo[i]
 
-        # the final projection P2 = Uo^T Y and masknmf's SVD of it through its Gram matrices: the spatial components
-        # Uo L and the temporal components L^T P2 of the nonzero singular values
-        w_uo_buffer = self._buffer(f"w_uo {key}", w_uo.nbytes)
-        device.queue.write_buffer(w_uo_buffer, 0, w_uo)
-        p2 = self._buffer(f"p2 {key}", 4 * n * rp * n_frames_padded)
-        gram_p2 = self._buffer(f"gram_p2 {key}", 4 * n * rp * rp)
-        encoder = self._new_encoder()
-        encoder.clear_buffer(p2, 0, 4 * n * rp * n_frames_padded)
-        self._encode_block_products(encoder, "block_projection", f"uo {key}", data, w_uo_buffer, r4, p2)
-        self._encode_block_gram(encoder, f"p2 {key}", p2, n, rp, gram_p2)
-        (gram_p2,) = yield encoder, [(gram_p2, np.float32, (n, rp, rp))]
-        gram_p2 = gram_p2.astype(np.float64)
+        # masknmf's final projection onto the temporal basis, (Uo^T S) tb, and its SVD from M = Uo^T S [k2, k1]: the
+        # spatial components Uo U_M and the temporal components Sigma_M V_M^T tb of the nonzero singular values
         spatial = [np.zeros((n_pixels, 1))] * n
-        l_t = [None] * n
-        # the blocks with the same number of columns of Uo, their eigendecompositions in one call
+        coefficients = [None] * n
+        # the blocks with the same numbers of columns of Uo and rows of tb, their SVDs in one call
         columns_uo = np.array([0 if u is None else u.shape[1] for u in uo])
-        for k2 in np.unique(columns_uo[~empty]):
-            blocks = np.flatnonzero(~empty & (columns_uo == k2))
-            eigenvalues_2, left = np.linalg.eigh(gram_p2[blocks, :k2, :k2])
-            eigenvalues_2, left = eigenvalues_2[:, ::-1], left[:, :, ::-1]
-            nonzero = np.sqrt(np.maximum(eigenvalues_2, 0.0)) != 0
-            for i, left_i, nonzero_i in zip(blocks, left, nonzero):
-                if not np.any(nonzero_i):
+        for k2, k1 in np.unique(np.stack([columns_uo, rows_tb], axis=1)[~empty], axis=0):
+            blocks = np.flatnonzero(~empty & (columns_uo == k2) & (rows_tb == k1))
+            left, singular, right = np.linalg.svd(
+                np.stack([uo[i].T @ s[i, :, :k1] for i in blocks]), full_matrices=False
+            )
+            for i, left_i, singular_i, right_i in zip(blocks, left, singular, right):
+                nonzero = singular_i != 0
+                if not np.any(nonzero):
                     continue
-                spatial[i] = uo[i] @ left_i[:, nonzero_i]
-                l_t[i] = left_i[:, nonzero_i].T
+                spatial[i] = uo[i] @ left_i[:, nonzero]
+                coefficients[i] = singular_i[nonzero, None] * right_i[nonzero]
 
         temporal = self._buffer(f"temporal {key}", 4 * n * rp * n_frames_padded)
         sums = self._buffer(f"roughness {key}", 16 * n * rp)
         encoder = self._new_encoder()
-        self._encode_rows_combination(encoder, f"temporal {key}", get_csr(l_t, rp, rp), p2, temporal, n * rp)
+        self._encode_rows_combination(
+            encoder, f"temporal {key}", get_csr(coefficients, rp, rp), tb, temporal, n * rp
+        )
         self._encode_row_roughness(encoder, f"temporal {key}", temporal, n * rp, sums)
         (roughness_sums,) = yield encoder, [(sums, np.float32, (n, rp, 4))]
         return BlockDecomposition(spatial, temporal, rp, roughness_sums.astype(np.float64))

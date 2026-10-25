@@ -1,9 +1,11 @@
 """
 Compare the WGSL local correlation image (LocalCorrelationImage) against masknmf's get_local_correlation_structure, with
-the real compression results U, V, the signals of sanity_check_merge.py and the ring term of rank 40 from the WGSL
-fluctuating background update, for the MAD thresholds 1 (masknmf's default, the end of a pass), 2 with the sign
-positive, and 0. masknmf runs on the last 3 rows of cells and the row above them, its image compared on those 3 rows of
-cells, the WGSL image computed for the whole fov.
+the compression of small_movie.tif by the Compressor, the signals of sanity_check_merge.py scaled to its field of view
+and a ring term of rank 10 from the WGSL fluctuating background update, for the MAD thresholds 1 (masknmf's default,
+the end of a pass), 2 with the sign positive, and 0, and 1 with the sign positive and the residual traces detrended by
+the 1p pipeline's detrender of the demixing at 11 frames per second (SplineDetrender, masknmf's MaximinSplineDetrend).
+masknmf runs on the last 3 rows of cells and the row above them, its image compared on those 3 rows of cells, the WGSL
+image computed for the whole fov.
 
 The images are compared to masknmf in float32 and to its algorithm in float64 (exact lower medians). The WGSL values
 must be at least as close to float64 as masknmf's float32 values are, within a factor of 2. The statistics of the
@@ -15,15 +17,20 @@ of 0 the mean is over all frames, where the residual sums to nearly 0 and the fl
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+import tifffile
 import torch
+from scipy.ndimage import maximum_filter1d, minimum_filter1d
 
 import fastplotlib as fpl
+from masknmf.compression.preprocessing import MaximinSplineDetrend
 from masknmf.demixing.signal_demixer import get_local_correlation_structure
 
-from project import select_adapter, load_compression, CompressionBuffers
+from project import select_adapter, get_compression, CompressionBuffers
+from project._compressor import Compressor
 from project._hals import SignalBuffers, read_buffer
 from project._background import FluctuatingBaseline
 from project._correlation import CorrelationImages
+from project._detrend import SplineDetrender
 from project._local_correlation import LocalCorrelationImage
 
 adapter = fpl.enumerate_adapters()[0]
@@ -31,20 +38,19 @@ print(adapter.info.device)
 select_adapter(adapter)
 torch.set_num_threads(16)
 
-dmr_path = "./demix_new.hdf5"
-n_signals = 400
+n_signals = 40
 
-compression = load_compression(dmr_path)
+compression = get_compression(Compressor().compress(tifffile.imread("./small_movie.tif")))
 u = compression["u"].coalesce()
 v = compression["v"]
 n_frames, height, width = compression["shape"]
 rank = v.shape[0]
 n_pixels = height * width
 
-gpu_compression = CompressionBuffers(dmr_path)
+gpu_compression = CompressionBuffers(compression)
 cell_size = gpu_compression.cell_size
 correlation = CorrelationImages(gpu_compression)
-noise = correlation.set_robust_noise(np.random.default_rng(0).choice(n_frames, size=5000, replace=False))
+noise = correlation.robust_noise
 
 # the signals of sanity_check_merge.py and a ring term for them
 rng = np.random.default_rng(1)
@@ -71,13 +77,14 @@ a_csr = sp.csr_matrix((values, (pixels, signal_indices)), shape=(n_pixels, n_sig
 weights = np.asarray((a_csr.T @ u_csr).todense()) / np.asarray(a_csr.sum(axis=0)).T
 c = (torch.from_numpy(weights.astype(np.float32)) @ v).numpy().T.copy()
 signals = SignalBuffers(gpu_compression, a, c, np.zeros(n_pixels, dtype=np.float32))
-background = FluctuatingBaseline(gpu_compression, u)
+# the background downsampled by 5, the default of 20 leaves 3 x 4 bins of this field of view
+background = FluctuatingBaseline(gpu_compression, u, downsampling_factor=5)
 background.set_signals(signals)
-background.update(40)
+ring_rank = background.update(10)
 rrp = signals.ring_rank_padded
-q0 = read_buffer(signals.buffers["ring_left"], np.float32, (rank, rrp))[:, :40].copy()
+q0 = read_buffer(signals.buffers["ring_left"], np.float32, (rank, rrp))[:, :ring_rank].copy()
 q1 = read_buffer(signals.buffers["ring_right"], np.float32, (rrp, gpu_compression.n_frames_padded))[
-    :40, :n_frames
+    :ring_rank, :n_frames
 ].copy()
 
 # the crop: the row above the last 3 rows of cells, then those
@@ -125,15 +132,41 @@ def normalized_row(r: np.ndarray, mad_threshold: int, sign: str) -> tuple[np.nda
     return y * inv[:, None], np.stack([median, threshold, mean, inv], axis=1)
 
 
-def image_float64(mad_threshold: int, sign: str) -> tuple[np.ndarray, np.ndarray]:
+# the 1p pipeline's detrender of the demixing (spline_detrender: a window of 20 s, a knot every 20 s, sigma 0.3 s)
+frame_rate = 11.0
+detrender_parameters = {
+    "num_knots": max(4, int(n_frames / frame_rate / 20)),
+    "window": int(20 * frame_rate),
+    "sigma": max(2.0, 0.3 * frame_rate),
+}
+masknmf_detrender = MaximinSplineDetrend(n_frames, **detrender_parameters)
+basis64 = MaximinSplineDetrend._build_basis(
+    n_frames, MaximinSplineDetrend._resolve_interior_knots(detrender_parameters["num_knots"], None), 3
+)
+solve64 = np.linalg.solve(basis64.T @ basis64, basis64.T)
+
+
+def detrend_row(r: np.ndarray) -> np.ndarray:
+    """masknmf's detrending of the traces r [width, n_frames] in float64, with masknmf's Gaussian and window"""
+    weights = masknmf_detrender.gaussian_kernel.view(-1).numpy().astype(np.float64)
+    radius = (weights.size - 1) // 2
+    padded = np.pad(r, ((0, 0), (radius, radius)), mode="reflect")
+    smoothed = sum(weights[k] * padded[:, k : k + n_frames] for k in range(weights.size))
+    envelope = minimum_filter1d(smoothed, masknmf_detrender.window, axis=1, mode="mirror")
+    envelope = maximum_filter1d(envelope, masknmf_detrender.window, axis=1, mode="mirror")
+    return r - (envelope @ solve64.T) @ basis64.T
+
+
+def image_float64(mad_threshold: int, sign: str, detrend: bool) -> tuple[np.ndarray, np.ndarray]:
     """masknmf's local correlation image of the crop in float64, [crop_height, width], and the statistics of the last
-    row of cells"""
+    row of cells, the residual traces detrended if detrend"""
     sums = np.zeros((crop_height, width))
     counts = np.zeros((crop_height, width))
     previous = None
     last_stats = []
     for i, row in enumerate(range(first_row, height)):
-        y, row_stats = normalized_row(residual_row(row), mad_threshold, sign)
+        r = residual_row(row)
+        y, row_stats = normalized_row(detrend_row(r) if detrend else r, mad_threshold, sign)
         if row >= height - cell_size:
             last_stats.append(row_stats)
         horizontal = (y[1:] * y[:-1]).sum(axis=1)
@@ -159,13 +192,19 @@ def relative_error(x: np.ndarray, reference: np.ndarray) -> float:
 
 
 local = LocalCorrelationImage(gpu_compression)
+wgsl_detrender = SplineDetrender(n_frames, **detrender_parameters)
 results = []
-for mad_threshold, sign in ((1, "unconstrained"), (2, "positive"), (0, "unconstrained")):
-    local.compute(noise, mad_threshold, sign, signals)
+for mad_threshold, sign, detrend in (
+    (1, "unconstrained", False),
+    (2, "positive", False),
+    (0, "unconstrained", False),
+    (1, "positive", True),
+):
+    local.compute(noise, mad_threshold, sign, signals, wgsl_detrender if detrend else None)
     image_wgsl = local.get_image()[first_row + 1 :]
     stats_wgsl = read_buffer(local._stats, np.float32, (cell_size * width, 4))
     image_masknmf = get_local_correlation_structure(
-        u_crop,
+        u_crop.to_sparse_csr(),
         v,
         (crop_height, width, n_frames),
         mad_threshold,
@@ -175,11 +214,12 @@ for mad_threshold, sign in ((1, "unconstrained"), (2, "positive"), (0, "unconstr
         c=torch.from_numpy(c),
         fluctuating_background_term1=torch.from_numpy(q0),
         fluctuating_background_term2=torch.from_numpy(q1),
+        detrender=masknmf_detrender if detrend else None,
         sign=sign,
     )[1:]
-    image64, stats64 = image_float64(mad_threshold, sign)
+    image64, stats64 = image_float64(mad_threshold, sign, detrend)
     image64 = image64[1:]
-    case = f"mad_threshold {mad_threshold}, {sign}"
+    case = f"mad_threshold {mad_threshold}, {sign}" + (", detrended" if detrend else "")
     results.append(
         {
             "case": case,

@@ -10,7 +10,9 @@
 // its data before the next one (RADV).
 //
 // Split-K: workgroup z computes the partial product over its range of K and writes it to out[z].
-// gemm_nt_reduce sums the partial products in a fixed order, so the result is deterministic.
+// gemm_nt_reduce sums the partial products in a fixed order, so the result is deterministic. With accumulate,
+// the splits are dispatched one after another and each adds its partial product into out, the same additions
+// in the same order, without the buffer of partial products.
 // Stream-K style in-kernel fixup is not used since WebGPU has no forward progress guarantee between
 // workgroups.
 
@@ -42,10 +44,15 @@ struct Params {
     // 1 if workgroup x indexes the tiles along M, so that consecutive workgroups share a tile of B, otherwise
     // along N so that they share a tile of A
     m_fastest: u32,
+    // the split of workgroup z = 0, the split of the dispatch with accumulate
+    first_split: u32,
 }
 
 @group(0) @binding(4)
 var<uniform> params: Params;
+
+// each split adds its partial product into out after the first split, one dispatch per split
+override accumulate: bool = false;
 
 const BM: u32 = 128u;
 const BN: u32 = 128u;
@@ -205,18 +212,29 @@ fn chunk_fma(x: RegisterTile, tx: u32, ty: u32) -> RegisterTile {
     return steps_fma(y, 24u, tx, ty);
 }
 
-// writes cols n:n + 4 from row0 and n + 64:n + 68 from row1 of row m, N is a multiple of 4 so each vec4 is either
-// within N or beyond it
+// writes cols n:n + 4 from row0 and n + 64:n + 68 from row1 of row m, or adds them to it with accumulate after the
+// first split, N is a multiple of 4 so each vec4 is either within N or beyond it
 fn write_row(m: u32, n: u32, split: u32, row0: vec4<f32>, row1: vec4<f32>) {
     if (m >= params.M) {
         return;
     }
     let base = (split * params.M + m) * params.ldc;
+    let add = accumulate && params.first_split > 0u;
     if (n < params.N) {
-        out[(base + n) / 4u] = row0;
+        let i = (base + n) / 4u;
+        if (add) {
+            out[i] += row0;
+        } else {
+            out[i] = row0;
+        }
     }
     if (n + 64u < params.N) {
-        out[(base + n + 64u) / 4u] = row1;
+        let i = (base + n + 64u) / 4u;
+        if (add) {
+            out[i] += row1;
+        } else {
+            out[i] = row1;
+        }
     }
 }
 
@@ -224,7 +242,7 @@ fn write_row(m: u32, n: u32, split: u32, row0: vec4<f32>, row1: vec4<f32>) {
 fn gemm_nt(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
     let m0 = select(wid.y, wid.x, params.m_fastest == 1u) * BM;
     let n0 = select(wid.x, wid.y, params.m_fastest == 1u) * BN;
-    let k_start = wid.z * params.k_per_split;
+    let k_start = (params.first_split + wid.z) * params.k_per_split;
     let k_end = min(params.K, k_start + params.k_per_split);
 
     // register tile: rows 4 * ty:4 * ty + 4 and 64 + 4 * ty:64 + 4 * ty + 4, cols likewise with tx, so that

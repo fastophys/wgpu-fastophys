@@ -96,7 +96,7 @@ def update():
         pmd = compressor.compress(registration)
         seconds = time.perf_counter() - start
         show_compression(pmd)
-        status = f"compressed in {seconds:.1f} s, rank {pmd.u.shape[1]}"
+        status = f"compressed in {seconds:.1f} s, rank {pmd.compression_rank}"
         request = None
 
     if corrected_frames.t != t:

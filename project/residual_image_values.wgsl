@@ -1,14 +1,14 @@
-// masknmf's residual correlation image of each signal (ResidualCorrelationImages.getitem_tensor) at given pixels: for
-// each entry (p, i) of a list of (pixel, signal) coordinates sorted by signal, the support value of the entry (p, i) of
-// a if a has one (residual_support_values.wgsl), otherwise
+// masknmf's residual correlation image of each signal at given pixels, as its mask expansion reads them
+// (_mask_expansion_routine): for each entry (p, i) of a list of (pixel, signal) coordinates sorted by signal, the
+// support value of the entry (p, i) of a if a has one (residual_support_values.wgsl), otherwise
+// (_evaluate_global_residual_correlation)
 //
-//     (u_p^T W'_i - sum_s a_ps c_s . c~_i - mean_p s_i) / normalizer_p,        0 where normalizer_p is 0
+//     (u_p^T W'_i - sum_s a_ps c_s . c~_i) / normalizer_p,        0 where normalizer_p is 0
 //
-// with W' = V' c~, mean_p and normalizer_p from residual_pixels.wgsl (0 where masknmf's normalizer is nan, which its
-// nan_to_num turns into 0 as it does the values over a normalizer of 0), s_i the sum of c~_i (standardize.wgsl) and
-// the sum over the signals s with an entry of a at p, whose products trace_products.wgsl computes for a graph with
-// them among the neighbors of i (compute_dilated_overlap_graph). One workgroup per signal, a strided set of its
-// entries per invocation.
+// with W' = V' c~, normalizer_p from residual_pixels.wgsl (masknmf's nan_to_num turns its values over a normalizer of
+// 0 into 0) and the sum over the signals s with an entry of a at p, whose products trace_products.wgsl computes for a
+// graph with them among the neighbors of i (compute_dilated_overlap_graph). One workgroup per signal, a strided set
+// of its entries per invocation.
 
 // the entries of signal i are entry_pixels[entry_ptr[i]:entry_ptr[i + 1]]
 @group(0) @binding(0)
@@ -28,30 +28,25 @@ var<storage, read> tiles: array<f32>;
 @group(0) @binding(6)
 var<storage, read> w: array<f32>;
 @group(0) @binding(7)
-var<storage, read> mean: array<f32>;
-@group(0) @binding(8)
 var<storage, read> normalizer: array<f32>;
-// (m, n, sum of c~, sum of c) per signal
-@group(0) @binding(9)
-var<storage, read> stats: array<vec4<f32>>;
 // the pixel-major view of a, see compute_signal_structures
-@group(0) @binding(10)
+@group(0) @binding(8)
 var<storage, read> pixel_ptr: array<u32>;
-@group(0) @binding(11)
+@group(0) @binding(9)
 var<storage, read> pixel_entries: array<u32>;
-@group(0) @binding(12)
+@group(0) @binding(10)
 var<storage, read> pixel_signals: array<u32>;
-@group(0) @binding(13)
+@group(0) @binding(11)
 var<storage, read> a_values: array<f32>;
-@group(0) @binding(14)
+@group(0) @binding(12)
 var<storage, read> neighbor_ptr: array<u32>;
-@group(0) @binding(15)
+@group(0) @binding(13)
 var<storage, read> neighbors: array<u32>;
-@group(0) @binding(16)
+@group(0) @binding(14)
 var<storage, read> products: array<f32>;
-@group(0) @binding(17)
+@group(0) @binding(15)
 var<storage, read> support_values: array<f32>;
-@group(0) @binding(18)
+@group(0) @binding(16)
 var<storage, read_write> values: array<f32>;
 
 struct Sizes {
@@ -60,7 +55,7 @@ struct Sizes {
 }
 
 // uniforms, since they change with the signals
-@group(0) @binding(19)
+@group(0) @binding(17)
 var<uniform> sizes: Sizes;
 
 override cell_size: u32;
@@ -97,7 +92,6 @@ fn residual_image_values(
     }
     let n_cell_pixels = cell_size * cell_size;
     let width = n_cells_x * cell_size;
-    let tilde_sum = stats[i].z;
     for (var e = entry_ptr[i] + lid; e < entry_ptr[i + 1u]; e += wg_size) {
         let entry = a_entries[e];
         if (entry != no_entry) {
@@ -124,7 +118,6 @@ fn residual_image_values(
         for (var e2 = pixel_ptr[p]; e2 < pixel_ptr[p + 1u]; e2++) {
             a_c = fma(a_values[pixel_entries[e2]], product(i, pixel_signals[e2]), a_c);
         }
-        let numerator = x - a_c - mean[p] * tilde_sum;
-        values[e] = select(0.0, numerator / normalizer[p], normalizer[p] > 0.0);
+        values[e] = select(0.0, (x - a_c) / normalizer[p], normalizer[p] > 0.0);
     }
 }

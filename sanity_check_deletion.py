@@ -1,15 +1,16 @@
 """
 Compare the WGSL deletion of the support update (CorrelationImages.get_signals_to_keep, SignalBuffers.index_select)
-against masknmf's _flag_components_for_deletion and the index_select of a, mask_ab and c in support_update_routine,
-with the real compression results U, V and the signals of sanity_check_residual.py after the WGSL merge, with a ring
-term of rank 40 from the WGSL fluctuating background update. The deletion thresholds are 0.2 and the middle of the
-per-signal maxima of the support values, the min brightness None and a quarter of the way up the brightnesses.
+against masknmf's _flag_components_for_deletion and the index_select of a and c in support_update_routine, with the
+compression of small_movie.tif by the Compressor and the signals of sanity_check_residual.py after the WGSL merge, with
+a ring term of rank 10 from the WGSL fluctuating background update. The deletion thresholds are 0.2 and the middle of
+the per-signal maxima of the support values, the min brightness None and a quarter of the way up the brightnesses.
 
 The signals to keep must be the same as masknmf's, and the brightnesses max |a| max |c| identical. The signals where
 WGSL or masknmf and float64 are on different sides of a threshold are reported with their distance to it. After a
 deletion, a, c and the groups of the kept signals must be identical to masknmf's, and their residual correlation images,
 with W gathered from the previous ones, at least as close to masknmf's formulas in float64 as masknmf's float32 values
-are, within a factor of 2. index_select is also compared on signals with a mask_ab that differs from the support of a.
+are, within a factor of 2. The mean of U V' is measured against |U| |V'| 1 / T with errors below one float32 spacing of
+it counting as one spacing, as in sanity_check_residual.py.
 """
 
 import contextlib
@@ -19,6 +20,7 @@ import types
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+import tifffile
 import torch
 
 import fastplotlib as fpl
@@ -29,8 +31,9 @@ from masknmf.demixing.signal_demixer import (
     _compute_residual_correlation_image,
 )
 
-from project import select_adapter, load_compression, CompressionBuffers
+from project import select_adapter, get_compression, CompressionBuffers
 from project._compression import compute_cell_tiles
+from project._compressor import Compressor
 from project._hals import SignalBuffers, read_buffer
 from project._background import FluctuatingBaseline
 from project._correlation import CorrelationImages
@@ -41,19 +44,18 @@ print(adapter.info.device)
 select_adapter(adapter)
 torch.set_num_threads(16)
 
-dmr_path = "./demix_new.hdf5"
-n_signals = 400
+n_signals = 40
 
-compression = load_compression(dmr_path)
+compression = get_compression(Compressor().compress(tifffile.imread("./small_movie.tif")))
 u = compression["u"].coalesce()
 v = compression["v"]
 n_frames, height, width = compression["shape"]
 rank = v.shape[0]
 n_pixels = height * width
 
-gpu_compression = CompressionBuffers(dmr_path)
+gpu_compression = CompressionBuffers(compression)
 correlation = CorrelationImages(gpu_compression)
-noise = correlation.set_robust_noise(np.random.default_rng(0).choice(n_frames, size=5000, replace=False))
+noise = correlation.robust_noise
 noise_std = torch.full((n_pixels,), noise)
 
 # the signals of sanity_check_merge.py
@@ -85,15 +87,16 @@ merged, preserved = SignalMerger(gpu_compression).merge(signals, correlation.get
 n = merged.n_signals
 print(f"{n} signals after the merge")
 
-# a ring term for the merged signals, the uv_norms of the pass with it
-background = FluctuatingBaseline(gpu_compression, u)
+# a ring term for the merged signals and the uv_norms with it. The background is downsampled by 5, the default of 20
+# leaves 3 x 4 bins of this field of view
+background = FluctuatingBaseline(gpu_compression, u, downsampling_factor=5)
 background.set_signals(merged)
-background.update(40)
+ring_rank = background.update(10)
 correlation.set_uv_norms(merged)
 rrp = merged.ring_rank_padded
 ring_left = read_buffer(merged.buffers["ring_left"], np.float32, (rank, rrp))
 ring_right = read_buffer(merged.buffers["ring_right"], np.float32, (rrp, gpu_compression.n_frames_padded))
-ring_term = (ring_left[:, :40].copy(), ring_right[:40, :n_frames].copy())
+ring_term = (ring_left[:, :ring_rank].copy(), ring_right[:ring_rank, :n_frames].copy())
 ring_torch = tuple(torch.from_numpy(q) for q in ring_term)
 
 # diag(U V V^T U^T) in float64 from the Gram matrices of the cells, for uv_norms
@@ -111,8 +114,9 @@ for cell in range(cell_col_ptr.size - 1):
 
 
 def residual_float64(a_signals: torch.Tensor, c_signals: np.ndarray, blocks) -> tuple:
-    """masknmf's _compute_residual_correlation_image in float64 with the ring term: mean, normalizer, support values
-    [n_entries] in the order of the entries sorted by (signal, pixel)"""
+    """masknmf's _compute_residual_correlation_image in float64 with the ring term: the mean of U V', normalizer,
+    support values [n_entries] in the order of the entries sorted by (signal, pixel), and |U| |V'| 1 / T, the size of
+    the terms of the mean of U V'. mean is the mean of the residual at each pixel"""
     n_signals = c_signals.shape[1]
     A = sp.csr_matrix(
         (a_signals.values().numpy().astype(np.float64), a_signals.indices().numpy()), shape=(n_pixels, n_signals)
@@ -126,7 +130,9 @@ def residual_float64(a_signals: torch.Tensor, c_signals: np.ndarray, blocks) -> 
     with np.errstate(invalid="ignore", divide="ignore"):
         c_tilde = np.nan_to_num(c_bar / c_norm, nan=0.0, posinf=0.0, neginf=0.0)
 
-    mean = u_csr @ (v_new_sum / n_frames) - A @ c_mean
+    uv_mean = u_csr @ (v_new_sum / n_frames)
+    uv_mean_scale = abs(u_csr) @ (np.abs(V - L @ R).sum(axis=1) / n_frames)
+    mean = uv_mean - A @ c_mean
     norms = -2 * (u_csr @ v_new_sum) * mean + 2 * (A @ C.sum(axis=0)) * mean + n_frames * mean**2
     v_new_c = V @ C - L @ (R @ C)
     norms += -2 * np.asarray(A.multiply(u_csr @ v_new_c).sum(axis=1)).ravel()
@@ -151,12 +157,12 @@ def residual_float64(a_signals: torch.Tensor, c_signals: np.ndarray, blocks) -> 
             numerator = np.nan_to_num(cumulator[p, i] / c_norm[i], nan=0.0)
         numerator += np.asarray((A[:, block] @ (c_bar[:, block].T @ c_tilde[:, block]))[p, j]).ravel()
         support[np.searchsorted(keys, i * n_pixels + p)] = numerator / denominator
-    return mean, normalizer, support
+    return uv_mean, normalizer, support, uv_mean_scale
 
 
-def relative_error(x: np.ndarray, reference: np.ndarray) -> float:
-    """max error relative to the max of the reference"""
-    return float(np.abs(x - reference).max() / np.abs(reference).max())
+def relative_error(x: np.ndarray, reference: np.ndarray, scale: float) -> float:
+    """max error relative to scale"""
+    return float(np.abs(x - reference).max() / scale)
 
 
 def get_groups(signal_buffers: SignalBuffers) -> list[list[int]]:
@@ -176,35 +182,34 @@ def is_identical(x: torch.Tensor, y: torch.Tensor) -> bool:
 # masknmf's residual correlation images of the merged signals as its support update computes them
 a_merged = merged.get_a()
 c_merged = merged.get_c()
-blocks = _compute_hals_schedule(a_merged.bool(), "cpu", frame_batch_size=10**9)
+u_csr_torch = u.to_sparse_csr()
+blocks = _compute_hals_schedule(a_merged, "cpu", frame_batch_size=10**9)
 with contextlib.redirect_stdout(io.StringIO()):
-    residual, uv_norms = _compute_residual_correlation_image(
-        u,
+    residual = _compute_residual_correlation_image(
+        u_csr_torch,
         v,
         ring_torch,
-        a_merged,
+        a_merged.to_sparse_csr(),
         torch.from_numpy(c_merged),
         (height, width),
-        uv_norms=None,
         blocks=blocks,
         noise_std=noise_std,
-        batch_size=1000,
     )
 
 # the maxima of the support values per signal, as masknmf's _mask_expansion_routine computes them, and the
 # brightnesses
 a_ptr = merged.structures["a_ptr"].astype(np.int64)
 has_entries = np.diff(a_ptr) > 0
-support_masknmf = residual.resid_corr_img_support_values.coalesce()
+support_masknmf = residual.residual_correlation_image_support_values.coalesce()
 max_masknmf = (
     torch.zeros(n)
     .scatter_reduce_(0, support_masknmf.indices()[1], support_masknmf.values(), "amax", include_self=False)
     .numpy()
 )
-_, _, support64 = residual_float64(a_merged, c_merged, blocks)
+_, _, support64, _ = residual_float64(a_merged, c_merged, blocks)
 max64 = np.zeros(n)
 max64[has_entries] = np.maximum.reduceat(support64, a_ptr[:-1][has_entries])
-_, brightness_masknmf = brightness_order(a_merged, torch.from_numpy(c_merged))
+_, brightness_masknmf = brightness_order(a_merged.to_sparse_csr(), torch.from_numpy(c_merged))
 brightness_masknmf = brightness_masknmf.numpy()
 a_max64 = np.zeros(n)
 np.maximum.at(a_max64, a_merged.indices()[1].numpy(), np.abs(a_merged.values().numpy()).astype(np.float64))
@@ -237,7 +242,7 @@ for case_index, case in enumerate(cases.itertuples(index=False)):
     same_brightness &= np.array_equal(maxima[:, 1], brightness_masknmf)
     state = types.SimpleNamespace(
         residual_correlation_image=residual,
-        a=a_merged,
+        a=a_merged.to_sparse_csr(),
         c=torch.from_numpy(c_merged),
         detrender=None,
         device="cpu",
@@ -284,9 +289,7 @@ for case_index, case in enumerate(cases.itertuples(index=False)):
     keep_torch = torch.from_numpy(keep_wgsl)
     a_kept = torch.index_select(a_merged, 1, keep_torch).coalesce()
     c_kept = c_merged[:, keep_wgsl]
-    blocks_kept = _compute_hals_schedule(
-        torch.index_select(a_merged.bool(), 1, keep_torch).coalesce(), "cpu", frame_batch_size=10**9
-    )
+    blocks_kept = _compute_hals_schedule(a_kept, "cpu", frame_batch_size=10**9)
     selection = (
         is_identical(kept.get_a(), a_kept),
         np.array_equal(kept.get_c(), c_kept),
@@ -296,65 +299,53 @@ for case_index, case in enumerate(cases.itertuples(index=False)):
     same_selection &= all(selection)
     correlation.update_residual(kept, keep_wgsl)
     with contextlib.redirect_stdout(io.StringIO()):
-        residual_kept, _ = _compute_residual_correlation_image(
-            u,
+        residual_kept = _compute_residual_correlation_image(
+            u_csr_torch,
             v,
             ring_torch,
-            a_kept,
+            a_kept.to_sparse_csr(),
             torch.from_numpy(c_kept),
             (height, width),
-            uv_norms=uv_norms,
             blocks=blocks_kept,
             noise_std=noise_std,
-            batch_size=1000,
         )
-    kept_support_masknmf = residual_kept.resid_corr_img_support_values.coalesce()
+    kept_support_masknmf = residual_kept.residual_correlation_image_support_values.coalesce()
     masknmf_rows, masknmf_cols = kept_support_masknmf.indices().numpy()
     order = np.argsort(masknmf_cols * n_pixels + masknmf_rows)
-    mean64, normalizer64, kept_support64 = residual_float64(a_kept, c_kept, blocks_kept)
-    for quantity, wgsl, masknmf_value, reference in (
-        ("mean", correlation.get_resid_corr_img_mean(), residual_kept.resid_corr_img_mean.numpy(), mean64),
+    mean64, normalizer64, kept_support64, mean_scale64 = residual_float64(a_kept, c_kept, blocks_kept)
+    for quantity, wgsl, masknmf_value, reference, scale in (
+        (
+            "mean",
+            correlation.get_resid_corr_img_mean(),
+            residual_kept.residual_correlation_image_mean.numpy(),
+            mean64,
+            mean_scale64.max(),
+        ),
         (
             "normalizer",
             correlation.get_resid_corr_img_normalizer(),
-            residual_kept.resid_corr_img_normalizer.numpy(),
+            residual_kept.residual_correlation_image_normalizer.numpy(),
             normalizer64,
+            np.abs(normalizer64).max(),
         ),
         (
             "support values",
             correlation.get_resid_corr_img_support_values(),
             kept_support_masknmf.values().numpy()[order],
             kept_support64,
+            np.abs(kept_support64).max(),
         ),
     ):
         residual_results.append(
             {
                 "case": name,
                 "quantity": quantity,
-                "wgsl": relative_error(wgsl, reference),
-                "torch_float32": relative_error(masknmf_value, reference),
+                "wgsl": relative_error(wgsl, reference, scale),
+                "torch_float32": relative_error(masknmf_value, reference, scale),
+                # the mean: errors below one float32 spacing of the size of its terms count as one spacing
+                "floor": np.spacing(np.float32(scale)) / scale if quantity == "mean" else 0.0,
             }
         )
-
-# index_select with a mask_ab smaller than the support of a: the entries of a above the median of its values
-above = a_merged.values() > a_merged.values().median()
-mask_ab = torch.sparse_coo_tensor(
-    a_merged.indices()[:, above], torch.ones(int(above.sum()), dtype=torch.bool), a_merged.shape
-).coalesce()
-masked = SignalBuffers(gpu_compression, a_merged, c_merged, np.zeros(n_pixels, dtype=np.float32), mask_ab=mask_ab)
-subset = np.flatnonzero(np.arange(n) % 3 != 0)
-selected = masked.index_select(subset)
-subset_torch = torch.from_numpy(subset)
-blocks_selected = _compute_hals_schedule(
-    torch.index_select(mask_ab, 1, subset_torch).coalesce(), "cpu", frame_batch_size=10**9
-)
-selection = (
-    is_identical(selected.get_a(), torch.index_select(a_merged, 1, subset_torch).coalesce()),
-    np.array_equal(selected.get_c(), c_merged[:, subset]),
-    get_groups(selected) == [block.tolist() for block in blocks_selected],
-)
-print(f"index_select with a mask_ab: {subset.size} of {n} signals identical to masknmf's (a, c, groups): {selection}")
-same_selection &= all(selection)
 
 keep_df = pd.DataFrame(keep_results)
 print(keep_df.to_string(index=False))
@@ -367,6 +358,6 @@ if not keep_df["same as masknmf"].all() or not same_brightness:
     raise AssertionError("WGSL deletion keeps different signals than masknmf")
 if not same_selection:
     raise AssertionError("WGSL index_select differs from masknmf's")
-if not (residual_df["wgsl"] <= 2 * residual_df["torch_float32"]).all():
+if not (residual_df["wgsl"] <= 2 * np.maximum(residual_df["torch_float32"], residual_df["floor"])).all():
     raise AssertionError("WGSL residual correlation images of the kept signals differ from masknmf")
 print("passed")

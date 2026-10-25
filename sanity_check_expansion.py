@@ -1,14 +1,15 @@
 """
 Compare the WGSL mask expansion of the support update (CorrelationImages.expand_masks) against masknmf's
-_mask_expansion_routine, with the real compression results U, V and the signals of sanity_check_deletion.py kept at
-the deletion threshold 0.2, with a ring term of rank 40 from the WGSL fluctuating background update.
+_mask_expansion_routine, with the compression of small_movie.tif by the Compressor and the signals of
+sanity_check_merge.py scaled to its field of view, merged and kept at the deletion threshold 0.2, with a ring term of
+rank 10 from the WGSL fluctuating background update.
 
-The dilated supports must be the same as masknmf's sparse_dilation_routine gives, and masknmf's new masks must be its
-residual correlation images above its thresholds at them. The images at the dilated pixels must be at least as close
-to masknmf's formulas in float64 as masknmf's float32 values are, within a factor of 2. The entries where WGSL or
-masknmf and float64 are on different sides of the threshold are reported with their distance to it, and the entries
-where the WGSL and masknmf masks differ. a, mask_ab and the groups of the new signals must be what masknmf constructs
-from the WGSL masks, and c unchanged.
+The dilated supports must be the same as masknmf's _dilate_support_keys gives, and masknmf's new a must be its
+residual correlation images at or above its thresholds, and the max of each support. The images at the dilated pixels
+must be at least as close to masknmf's formulas in float64 as masknmf's float32 values are, within a factor of 2. The
+entries where WGSL or masknmf and float64 are on different sides of the threshold are reported with their distance to
+it, and the entries where the WGSL and masknmf supports differ. a and the groups of the new signals must be what
+masknmf constructs from the WGSL supports, and c unchanged.
 """
 
 import contextlib
@@ -17,6 +18,7 @@ import types
 
 import numpy as np
 import scipy.sparse as sp
+import tifffile
 import torch
 
 import fastplotlib as fpl
@@ -24,11 +26,13 @@ from masknmf.demixing.signal_demixer import (
     DemixingState,
     _compute_hals_schedule,
     _compute_residual_correlation_image,
-    sparse_dilation_routine,
+    _dilate_support_keys,
+    _evaluate_global_residual_correlation,
 )
 
-from project import select_adapter, load_compression, CompressionBuffers
+from project import select_adapter, get_compression, CompressionBuffers
 from project._compression import compute_cell_tiles
+from project._compressor import Compressor
 from project._hals import SignalBuffers, read_buffer
 from project._background import FluctuatingBaseline
 from project._correlation import CorrelationImages, dilate_supports
@@ -39,20 +43,19 @@ print(adapter.info.device)
 select_adapter(adapter)
 torch.set_num_threads(16)
 
-dmr_path = "./demix_new.hdf5"
-n_signals = 400
+n_signals = 40
 support_threshold = 0.9
 
-compression = load_compression(dmr_path)
+compression = get_compression(Compressor().compress(tifffile.imread("./small_movie.tif")))
 u = compression["u"].coalesce()
 v = compression["v"]
 n_frames, height, width = compression["shape"]
 rank = v.shape[0]
 n_pixels = height * width
 
-gpu_compression = CompressionBuffers(dmr_path)
+gpu_compression = CompressionBuffers(compression)
 correlation = CorrelationImages(gpu_compression)
-noise = correlation.set_robust_noise(np.random.default_rng(0).choice(n_frames, size=5000, replace=False))
+noise = correlation.robust_noise
 noise_std = torch.full((n_pixels,), noise)
 
 # the signals of sanity_check_merge.py
@@ -82,15 +85,16 @@ c = (torch.from_numpy(weights.astype(np.float32)) @ v).numpy().T.copy()
 signals = SignalBuffers(gpu_compression, a, c, np.zeros(n_pixels, dtype=np.float32))
 merged, preserved = SignalMerger(gpu_compression).merge(signals, correlation.get_merge_pairs(signals))
 
-# a ring term for the merged signals, the uv_norms of the pass with it, the deletion at 0.2
-background = FluctuatingBaseline(gpu_compression, u)
+# a ring term for the merged signals, the uv_norms of the pass with it, the deletion at 0.2. The background is
+# downsampled by 5, the default of 20 leaves 3 x 4 bins of this field of view
+background = FluctuatingBaseline(gpu_compression, u, downsampling_factor=5)
 background.set_signals(merged)
-background.update(40)
+ring_rank = background.update(10)
 correlation.set_uv_norms(merged)
 rrp = merged.ring_rank_padded
 ring_left = read_buffer(merged.buffers["ring_left"], np.float32, (rank, rrp))
 ring_right = read_buffer(merged.buffers["ring_right"], np.float32, (rrp, gpu_compression.n_frames_padded))
-ring_term = (ring_left[:, :40].copy(), ring_right[:40, :n_frames].copy())
+ring_term = (ring_left[:, :ring_rank].copy(), ring_right[:ring_rank, :n_frames].copy())
 ring_torch = tuple(torch.from_numpy(q) for q in ring_term)
 correlation.update_residual(merged, preserved)
 keep = correlation.get_signals_to_keep(0.2)
@@ -113,48 +117,65 @@ dilated_ptr = np.concatenate([[0], np.cumsum(np.bincount(dilated_signals, minlen
 values_wgsl = read_buffer(correlation._buffers["dilated_values"], np.float32, (n_dilated,)).copy()
 dilated_keys = dilated_signals * n_pixels + dilated_pixels
 
-# masknmf's dilation, residual correlation images and expansion
-masknmf_rows, masknmf_cols, masknmf_signals = (
-    x.numpy() for x in sparse_dilation_routine(height, width, a_kept.bool().coalesce(), expansion_radius=5)
-)
-same_dilation = np.array_equal(
-    np.unique(masknmf_signals * n_pixels + masknmf_rows * width + masknmf_cols), dilated_keys
-)
-blocks = _compute_hals_schedule(a_kept.bool().coalesce(), "cpu", frame_batch_size=10**9)
+# masknmf's dilation, residual correlation images and expansion, all signals in one batch of _mask_expansion_routine
+u_csr_torch = u.to_sparse_csr()
+a_kept_csr = a_kept.to_sparse_csr()
+c_kept_torch = torch.from_numpy(c_kept)
+same_dilation = np.array_equal(_dilate_support_keys(a_kept_csr, height, width, 5).numpy(), dilated_keys)
+blocks = _compute_hals_schedule(a_kept, "cpu", frame_batch_size=10**9)
 with contextlib.redirect_stdout(io.StringIO()):
-    residual, _ = _compute_residual_correlation_image(
-        u,
+    residual = _compute_residual_correlation_image(
+        u_csr_torch,
         v,
         ring_torch,
-        a_kept,
-        torch.from_numpy(c_kept),
+        a_kept_csr,
+        c_kept_torch,
         (height, width),
-        uv_norms=None,
         blocks=blocks,
         noise_std=noise_std,
-        batch_size=1000,
     )
-values_masknmf = np.empty(n_dilated, dtype=np.float32)
-batch = 32
-for start in range(0, n, batch):
-    images = residual.getitem_tensor(slice(start, min(n, start + batch))).numpy()
-    sl = slice(dilated_ptr[start], dilated_ptr[min(n, start + batch)])
-    values_masknmf[sl] = images[dilated_signals[sl] - start, dilated_pixels[sl] // width, dilated_pixels[sl] % width]
-state = types.SimpleNamespace(frame_batch_size=100, device="cpu", shape=(height, width, n_frames))
-state.greedy_connected_comps = types.MethodType(DemixingState.greedy_connected_comps, state)
-mask_masknmf, _ = DemixingState._mask_expansion_routine(
-    state, support_threshold, a_kept.bool().coalesce(), a_kept, residual
+state = types.SimpleNamespace(
+    device="cpu",
+    shape=(height, width, n_frames),
+    spatial_compressed=u_csr_torch,
+    temporal_compressed=v,
+    factorized_ring_term=ring_torch,
+    a=a_kept_csr,
+    c=c_kept_torch,
+    residual_correlation_image=residual,
 )
-mask_rows, mask_cols = mask_masknmf.indices().numpy()
-in_mask_masknmf = np.isin(dilated_keys, mask_cols * n_pixels + mask_rows)
-support_masknmf = residual.resid_corr_img_support_values.coalesce()
+state.greedy_connected_comps = types.MethodType(DemixingState.greedy_connected_comps, state)
+_, a_masknmf = DemixingState._mask_expansion_routine(state, support_threshold, a_kept_csr, residual, n)
+masknmf_rows, masknmf_cols = a_masknmf.to_sparse_coo().coalesce().indices().numpy()
+in_a_masknmf = np.isin(dilated_keys, masknmf_cols * n_pixels + masknmf_rows)
+
+# masknmf's images at the dilated pixels as its expansion reads them: the support values on the supports,
+# _evaluate_global_residual_correlation elsewhere
+support_masknmf = residual.residual_correlation_image_support_values.coalesce()
+support_rows, support_cols = support_masknmf.indices().numpy()
+values_masknmf = np.empty(n_dilated, dtype=np.float32)
+values_masknmf[on_support] = support_masknmf.values().numpy()[np.argsort(support_cols * n_pixels + support_rows)]
+values_masknmf[~on_support] = _evaluate_global_residual_correlation(
+    u_csr_torch,
+    v,
+    *ring_torch,
+    a_kept_csr,
+    c_kept_torch,
+    residual.residual_correlation_image_normalizer,
+    c_kept_torch,
+    torch.from_numpy(dilated_pixels[~on_support]),
+    torch.from_numpy(dilated_signals[~on_support]),
+).numpy()
 max_masknmf = (
-    torch.zeros(n)
-    .scatter_reduce_(0, support_masknmf.indices()[1], support_masknmf.values(), "amax", include_self=False)
+    torch.full((n,), float("-inf"))
+    .scatter_reduce_(0, torch.from_numpy(support_cols), support_masknmf.values(), "amax", include_self=True)
     .numpy()
 )
+thresholds_masknmf = max_masknmf * np.float32(support_threshold)
 masknmf_consistent = np.array_equal(
-    in_mask_masknmf, values_masknmf > (max_masknmf * np.float32(support_threshold))[dilated_signals]
+    in_a_masknmf,
+    (values_masknmf >= thresholds_masknmf[dilated_signals])
+    | (on_support & (values_masknmf == max_masknmf[dilated_signals])),
 )
 
 
@@ -230,7 +251,8 @@ for i in range(n):
         values64[dilated_ptr[i] : dilated_ptr[i + 1]] = np.where(normalizer64[p] > 0, numerator / normalizer64[p], 0.0)
 values64[on_support] = support64
 max64 = np.maximum.reduceat(support64, np.concatenate([[0], np.cumsum(np.bincount(kept_signals, minlength=n))])[:-1])
-in_mask64 = values64 > (max64 * support_threshold)[dilated_signals]
+thresholds64 = max64 * support_threshold
+in_a64 = (values64 >= thresholds64[dilated_signals]) | (on_support & (values64 == max64[dilated_signals]))
 
 
 def relative_error(x: np.ndarray, reference: np.ndarray) -> float:
@@ -238,34 +260,39 @@ def relative_error(x: np.ndarray, reference: np.ndarray) -> float:
     return float(np.abs(x - reference).max() / np.abs(reference).max())
 
 
-# the WGSL masks, as expand_masks stored them, among the dilated entries: its images above its thresholds
-mask_pixels, mask_signals = expanded._mask_entries
-in_mask_wgsl = np.isin(dilated_keys, mask_signals * n_pixels + mask_pixels)
-thresholds_wgsl = read_buffer(correlation._signal_maxima, np.float32, (n, 2))[:, 0] * np.float32(support_threshold)
-wgsl_consistent = np.array_equal(in_mask_wgsl, values_wgsl > thresholds_wgsl[dilated_signals])
+# the new a of WGSL among the dilated entries: its images at or above its thresholds, and the max of each support
+a_wgsl = expanded.get_a()
+wgsl_pixels, wgsl_signals = a_wgsl.indices().numpy()
+in_a_wgsl = np.isin(dilated_keys, wgsl_signals * n_pixels + wgsl_pixels)
+max_wgsl = read_buffer(correlation._signal_maxima, np.float32, (n, 2))[:, 0]
+thresholds_wgsl = max_wgsl * np.float32(support_threshold)
+wgsl_consistent = np.array_equal(
+    in_a_wgsl,
+    (values_wgsl >= thresholds_wgsl[dilated_signals]) | (on_support & (values_wgsl == max_wgsl[dilated_signals])),
+)
 print(f"dilated supports identical to masknmf's: {same_dilation} ({n_dilated} entries)")
-print(f"masknmf's masks are its images above its thresholds: {masknmf_consistent}, the WGSL ones: {wgsl_consistent}")
+print(
+    f"masknmf's new a is its images at or above its thresholds and the maxima: {masknmf_consistent}, the WGSL one: "
+    f"{wgsl_consistent}"
+)
 error_wgsl, error_masknmf = relative_error(values_wgsl, values64), relative_error(values_masknmf, values64)
 print(f"images at the dilated pixels, errors relative to float64: wgsl {error_wgsl:.2e}, masknmf {error_masknmf:.2e}")
-for name, in_mask in (("wgsl", in_mask_wgsl), ("masknmf", in_mask_masknmf)):
-    differ = in_mask != in_mask64
-    distance = np.abs(values64 - (max64 * support_threshold)[dilated_signals])[differ].max(initial=0.0)
+for name, in_a in (("wgsl", in_a_wgsl), ("masknmf", in_a_masknmf)):
+    differ = in_a != in_a64
+    distance = np.abs(values64 - thresholds64[dilated_signals])[differ].max(initial=0.0)
     print(
         f"{name}: {differ.sum()} of {n_dilated} entries on the other side of the threshold than float64, within "
-        f"{distance:.2e} of it, {in_mask.sum()} in the masks"
+        f"{distance:.2e} of it, {in_a.sum()} in the new a"
     )
-print(f"masks of wgsl and masknmf differ at {np.sum(in_mask_wgsl != in_mask_masknmf)} entries")
+print(f"new a of wgsl and masknmf differ at {np.sum(in_a_wgsl != in_a_masknmf)} entries")
 
-# what masknmf constructs from the WGSL masks: a with zeros at the new pixels, the groups of the masks
-mask_wgsl = torch.sparse_coo_tensor(
-    np.stack([mask_pixels, mask_signals]), torch.ones(mask_pixels.size), a_kept.shape
-).coalesce()
+# what masknmf constructs from the WGSL selection: the kept entries of a with their values, zeros at the new pixels,
+# and the groups of the new a
+old_values = np.zeros(n_dilated, dtype=np.float32)
+old_values[on_support] = a_kept.values().numpy()[order]
 a_expected = torch.sparse_coo_tensor(
-    torch.cat([a_kept.indices(), mask_wgsl.indices()], dim=1),
-    torch.cat([a_kept.values(), torch.zeros(mask_pixels.size)]),
-    a_kept.shape,
+    np.stack([dilated_pixels[in_a_wgsl], dilated_signals[in_a_wgsl]]), old_values[in_a_wgsl], a_kept.shape
 ).coalesce()
-a_wgsl = expanded.get_a()
 same_a = np.array_equal(a_wgsl.indices().numpy(), a_expected.indices().numpy()) and np.array_equal(
     a_wgsl.values().numpy(), a_expected.values().numpy()
 )
@@ -273,7 +300,7 @@ s = expanded.structures
 groups = [
     s["group_signals"][s["group_ptr"][g] : s["group_ptr"][g + 1]].tolist() for g in range(s["group_ptr"].size - 1)
 ]
-same_groups = groups == [block.tolist() for block in _compute_hals_schedule(mask_wgsl, "cpu", frame_batch_size=10**9)]
+same_groups = groups == [block.tolist() for block in _compute_hals_schedule(a_wgsl, "cpu", frame_batch_size=10**9)]
 same_c = np.array_equal(expanded.get_c(), c_kept)
 print(f"a, groups and c of the new signals as masknmf constructs them: {same_a}, {same_groups}, {same_c}")
 print(f"{a_kept.values().numel()} entries of a before, {a_wgsl.values().numel()} after")

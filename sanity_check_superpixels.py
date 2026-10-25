@@ -78,7 +78,7 @@ def masknmf_pure(peaks: np.ndarray, c_superpixels: torch.Tensor) -> np.ndarray:
     """masknmf's pure superpixels (superpixel_init) from the traces [n_frames, n_superpixels] of the superpixels at
     peaks, indices of the superpixels"""
     peak_coords = torch.from_numpy(np.stack([peaks // width, peaks % width], axis=1)).to(masknmf_device)
-    _, connectivity, _ = superpixel_adapter(peak_coords, (height, width, n_frames), "C")
+    _, connectivity, _ = superpixel_adapter(peak_coords, (height, width, n_frames))
     pure = []
     for i in range(-(-height // patch_size[0])):
         for j in range(-(-width // patch_size[1])):
@@ -128,15 +128,21 @@ def compare_initialization(case: str, carry_background: bool) -> dict:
             exclude_border=True,
         )
         peaks_masknmf = (peak_coords[:, 0] * width + peak_coords[:, 1]).cpu().numpy()
-        a_ini, _, _ = superpixel_adapter(peak_coords, (height, width, n_frames), "C")
-        a_previous = None if signals is None else signals.get_a().to(masknmf_device)
+        a_ini, _, _ = superpixel_adapter(peak_coords, (height, width, n_frames))
+        a_previous = None if signals is None else signals.get_a().to_sparse_csr().to(masknmf_device)
         c_previous = None if signals is None else torch.from_numpy(signals.get_c()).to(masknmf_device)
         c_masknmf, a_masknmf = spatial_temporal_ini_uv(
-            u, v, (height, width, n_frames), a_ini, a=a_previous, c=c_previous, frame_batch_size=frame_batch_size
+            u.to_sparse_csr(),
+            v,
+            (height, width, n_frames),
+            a_ini,
+            a=a_previous,
+            c=c_previous,
+            frame_batch_size=frame_batch_size,
         )
         pure_from_wgsl = masknmf_pure(peaks, torch.from_numpy(c_superpixels).to(masknmf_device))
         pure_masknmf = masknmf_pure(peaks, c_masknmf)
-    a_masknmf = a_masknmf.coalesce().cpu()
+    a_masknmf = a_masknmf.to_sparse_coo().coalesce().cpu()
     c_masknmf = c_masknmf.cpu().numpy()
     same_update_support = torch.equal(a_masknmf.indices(), a_new.indices())
 

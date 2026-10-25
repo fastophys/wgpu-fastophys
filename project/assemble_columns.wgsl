@@ -1,6 +1,6 @@
 // out [n_rows, out_stride]: column j < n_gathered is column columns[j] of x [n_rows, x_stride], the next n_y columns
 // are the columns of y [n_rows, y_stride], the others 0. One invocation per entry of out, workgroups along x cover a
-// row.
+// row, the rows are indexed over y and z as dispatch_grid's 2D grids.
 
 @group(0) @binding(0)
 var<storage, read> x: array<f32>;
@@ -26,9 +26,9 @@ var<uniform> sizes: Sizes;
 override n_rows: u32;
 
 @compute @workgroup_size(256)
-fn assemble_columns(@builtin(global_invocation_id) gid: vec3u) {
+fn assemble_columns(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
     let j = gid.x;
-    let i = gid.y;
+    let i = gid.z * nwg.y + gid.y;
     if (j >= sizes.out_stride || i >= n_rows) {
         return;
     }

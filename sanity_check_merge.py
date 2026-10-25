@@ -1,9 +1,9 @@
 """
 Compare the WGSL merge test and merge (CorrelationImages.get_merge_pairs, SignalMerger.merge) against masknmf's
-_compute_indices_to_merge and merge_components, with the real compression results U, V and synthetic spatial
-footprints (gaussian discs), every fourth followed by a near-duplicate so that pairs merge. The temporal trace of each
-footprint is the mean movie trace over it, so that its correlation image is high around it. Both use the same robust
-noise term.
+_compute_indices_to_merge and merge_components, with the compression of small_movie.tif by the Compressor and
+synthetic spatial footprints (gaussian discs), every fourth followed by a near-duplicate so that pairs merge. The
+temporal trace of each footprint is the mean movie trace over it, so that its correlation image is high around it.
+Both use the same robust noise term.
 
 The pairs to merge must be the same. The areas and overlaps of the thresholded images of the candidate pairs are
 compared as well, and the pixels where WGSL or masknmf and the float64 images are on different sides of the threshold
@@ -18,6 +18,7 @@ import io
 import networkx as nx
 import numpy as np
 import scipy.sparse as sp
+import tifffile
 import torch
 
 import fastplotlib as fpl
@@ -27,7 +28,8 @@ from masknmf.demixing.signal_demixer import (
     merge_components,
 )
 
-from project import select_adapter, load_compression, CompressionBuffers
+from project import select_adapter, get_compression, CompressionBuffers
+from project._compressor import Compressor
 from project._hals import SignalBuffers, read_buffer, round_up
 from project._correlation import CorrelationImages
 from project._merge import SignalMerger
@@ -37,21 +39,20 @@ print(adapter.info.device)
 select_adapter(adapter)
 torch.set_num_threads(16)
 
-dmr_path = "./demix_new.hdf5"
 merge_threshold = 0.8
 overlap_threshold = 0.4
-n_signals = 400
+n_signals = 40
 
-compression = load_compression(dmr_path)
+compression = get_compression(Compressor().compress(tifffile.imread("./small_movie.tif")))
 u = compression["u"].coalesce()
 v = compression["v"]
 n_frames, height, width = compression["shape"]
 rank = v.shape[0]
 n_pixels = height * width
 
-gpu_compression = CompressionBuffers(dmr_path)
+gpu_compression = CompressionBuffers(compression)
 correlation = CorrelationImages(gpu_compression)
-noise = correlation.set_robust_noise(np.random.default_rng(0).choice(n_frames, size=5000, replace=False))
+noise = correlation.robust_noise
 
 rng = np.random.default_rng(1)
 rows, cols = np.mgrid[:height, :width]
@@ -84,10 +85,10 @@ pairs_wgsl = correlation.get_merge_pairs(signals, merge_threshold, overlap_thres
 candidates, overlaps_wgsl, areas_wgsl = correlation.get_merge_candidates()
 
 standard = _compute_standard_correlation_image(
-    u, v, torch.from_numpy(c), (height, width), noise_std=torch.full((height, width), noise), frame_batch_size=1000
+    u.to_sparse_csr(), v, torch.from_numpy(c), (height, width), noise_std=torch.full((height, width), noise)
 )
 rows_masknmf, cols_masknmf = _compute_indices_to_merge(
-    a, standard, merge_threshold, overlap_threshold, frame_batch_size=500
+    a.to_sparse_csr(), standard, merge_threshold, overlap_threshold, frame_batch_size=500
 )
 pairs_masknmf = np.stack([rows_masknmf.numpy(), cols_masknmf.numpy()], axis=1)
 
@@ -117,8 +118,8 @@ above_wgsl[:, (cell_rows * width + cell_cols).ravel()] = cell_bits.reshape(n_sig
 c64 = c.astype(np.float64)
 c_centered = c64 - c64.mean(axis=0)
 c_tilde = c_centered / np.linalg.norm(c_centered, axis=0)
-mean64 = standard.std_corr_img_mean.numpy().astype(np.float64)
-normalizer64 = standard.std_corr_img_normalizer.numpy().astype(np.float64)
+mean64 = standard.standard_correlation_image_mean.numpy().astype(np.float64)
+normalizer64 = standard.standard_correlation_image_normalizer.numpy().astype(np.float64)
 images64 = (u_csr @ (v.numpy().astype(np.float64) @ c_tilde) - mean64[:, None] * c_tilde.sum(axis=0)).T
 images64 /= normalizer64[None, :]
 above64 = images64 > merge_threshold
@@ -142,8 +143,9 @@ if not np.array_equal(pairs_wgsl, pairs_masknmf):
 merged, preserved = SignalMerger(gpu_compression).merge(signals, pairs_wgsl)
 with contextlib.redirect_stdout(io.StringIO()):
     a_masknmf, c_masknmf, _, _ = merge_components(
-        a, torch.from_numpy(c), standard, merge_threshold, overlap_threshold, frame_batch_size=500
+        a.to_sparse_csr(), torch.from_numpy(c), standard, merge_threshold, overlap_threshold, frame_batch_size=500
     )
+a_masknmf = a_masknmf.to_sparse_coo()
 c_masknmf = c_masknmf.numpy()
 a_wgsl = merged.get_a()
 c_wgsl = merged.get_c()
@@ -185,10 +187,10 @@ def rank_1_fit_float64(members: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.
     return union, s, t
 
 
-# the merged signals, in the order of masknmf's components
+# the merged signals, in the order of masknmf's components, their members sorted
 graph = nx.Graph()
 graph.add_edges_from(list(zip(pairs_wgsl[:, 0], pairs_wgsl[:, 1])))
-components = [np.array(list(component)) for component in nx.connected_components(graph)]
+components = [np.array(sorted(component)) for component in nx.connected_components(graph)]
 supports_differ = 0
 errors = {"wgsl s": [], "masknmf s": [], "wgsl t": [], "masknmf t": []}
 for g, members in enumerate(components):

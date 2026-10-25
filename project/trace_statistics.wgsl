@@ -30,7 +30,9 @@ override mad_threshold: f32;
 // 0: unconstrained, 1: positive, 2: negative
 override sign: u32;
 
-const wg_size: u32 = 1024u;
+// the smallest power of two of at least 64 invocations that hold the trace in at most max_slots vec4s each, set by
+// LocalCorrelationImage: the counts wait on each other, smaller workgroups keep more traces in flight
+override wg_size: u32;
 const max_slots: u32 = 8u;
 const tol: f32 = 1e-6;
 const no_key: u32 = 0xffffffffu;

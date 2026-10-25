@@ -7,6 +7,7 @@ import pygfx
 import wgpu
 
 from ._compression import CompressionBuffers
+from ._detrend import SplineDetrender
 from ._hals import (
     GPUComputation,
     SignalBuffers,
@@ -16,6 +17,7 @@ from ._hals import (
     read_buffer,
     dispatch_grid,
     get_subgroup_size,
+    next_power_of_two,
     round_up,
 )
 
@@ -30,10 +32,10 @@ class LocalCorrelationImage(GPUComputation):
     residual correlation image.
 
     Band by band, one row of cells at a time: the residual traces of the band (residual_traces.wgsl, with
-    V - q0 q1 from subtract_ring.wgsl in a buffer of the size of V for the call), the statistics of each trace
-    (trace_statistics.wgsl) and the correlations with the pixels to the left and above (neighbor_correlations.wgsl,
-    the row above from the previous band), then the means (neighbor_average.wgsl). Needs subgroups of at least 32
-    invocations and at most 32768 frames.
+    V - q0 q1 from subtract_ring.wgsl in a buffer of the size of V for the call), detrended by a SplineDetrender if
+    given, the statistics of each trace (trace_statistics.wgsl) and the correlations with the pixels to the left and
+    above (neighbor_correlations.wgsl, the row above from the previous band), then the means (neighbor_average.wgsl).
+    Needs subgroups of at least 32 invocations and at most 32768 frames.
 
     Parameters
     ----------
@@ -74,14 +76,18 @@ class LocalCorrelationImage(GPUComputation):
         mad_threshold: int = 1,
         sign: str = "unconstrained",
         signals: SignalBuffers | None = None,
+        detrender: SplineDetrender | None = None,
     ):
         """
         The local correlation image of the residual U V - a c^T - U q0 q1 of signals with their ring term, or of U V
-        without signals, with masknmf's robust noise term noise (``CorrelationImages.robust_noise``). A mad_threshold of
-        0 keeps all frames whatever the sign, as masknmf does.
+        without signals, with masknmf's robust noise term noise (``CorrelationImages.robust_noise``), the residual
+        traces detrended by detrender if given. A mad_threshold of 0 keeps all frames whatever the sign, as masknmf
+        does.
         """
         device = pygfx.renderers.wgpu.get_shared().device
         comp = self._compression
+        if detrender is not None and detrender.basis.shape[0] != comp.n_frames:
+            raise ValueError(f"the detrender is for {detrender.basis.shape[0]} frames, not {comp.n_frames}")
         tiles = comp.spatial_compressed
         height, width = comp.fov_shape
         cell_size = comp.cell_size
@@ -132,12 +138,15 @@ class LocalCorrelationImage(GPUComputation):
         )
         traces.set_uniform(10, bands)
         statistics = self._shader("trace_statistics")
+        # invocations per trace, the smallest power of two of at least 64 with at most 8 vec4s of frames each
+        wg_size = max(64, next_power_of_two(-(-n4 // 8)))
         set_constants_and_resources(
             statistics,
             {
+                "wg_size": wg_size,
                 "n_frames": comp.n_frames,
                 "n4": n4,
-                "n_slots": -(-n4 // 1024),
+                "n_slots": -(-n4 // wg_size),
                 "mad_threshold": float(mad_threshold),
                 "sign": sign_index,
             },
@@ -164,6 +173,8 @@ class LocalCorrelationImage(GPUComputation):
         last_row = (cell_size - 1) * width
         for band in range(n_cells_y):
             traces.encode(encoder, -(-n4 // 8), n_cells_x, uniform_entry=band)
+            if detrender is not None:
+                detrender.encode(encoder, self._traces, n_band_pixels)
             statistics.encode(encoder, *dispatch_grid(n_band_pixels))
             correlations.encode(encoder, self._n_groups, n_cells_x, uniform_entry=band)
             # the band's last row for the next band

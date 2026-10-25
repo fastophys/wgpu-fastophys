@@ -1,5 +1,6 @@
 // out[i, f] = x[i, columns[f]] for f < n_columns and 0 for n_columns <= f < n_out_cols, x is [n_rows, x_stride] and
-// out [n_rows, n_out_cols], both row-major. One invocation per entry of out, workgroups along x cover a row.
+// out [n_rows, n_out_cols], both row-major. One invocation per entry of out, workgroups along x cover a row, the rows
+// are indexed over y and z as dispatch_grid's 2D grids.
 
 @group(0) @binding(0)
 var<storage, read> x: array<f32>;
@@ -14,9 +15,9 @@ override n_columns: u32;
 override n_out_cols: u32;
 
 @compute @workgroup_size(256)
-fn gather_columns(@builtin(global_invocation_id) gid: vec3u) {
+fn gather_columns(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
     let f = gid.x;
-    let i = gid.y;
+    let i = gid.z * nwg.y + gid.y;
     if (f >= n_out_cols || i >= n_rows) {
         return;
     }

@@ -6,10 +6,9 @@
 // The epilogue gives the outputs:
 //
 //     0: masknmf's standard correlation image mean and normalizer, M_c the Gram matrix of the rows of V and s their
-//        sums: out0 = sqrt(-2 y_p m_p + m_p^2 n_sum + x_p + noise_term), 0 where masknmf's is nan (a negative
-//        radicand), out1 = m_p = y_p / n_sum
-//     1: masknmf's robust noise std per pixel (_sketch_robust_variance_term), M_c the Gram matrix over the sampled
-//        frames and s the sums over the last frame batch: out0 = sqrt(max(x_p / n_sum - (y_p / n_sum)^2, 0))
+//        sums: out0 = sqrt(max(x_p - n_sum m_p^2 + noise_term, 0)), out1 = m_p = y_p / n_sum
+//     1: masknmf's std of U V per pixel of the robust noise term (_sketch_robust_variance_term), with the same M_c
+//        and s: out0 = sqrt(max(x_p / n_sum - (y_p / n_sum)^2, 0))
 //     2: out0 = sqrt(x_p), the norm of the pixel's row of U V' for M_c the Gram matrix of the rows of V'
 //
 // out0 and out1 are images, pixels in row-major order. One workgroup per cell, each invocation computes 4 horizontally
@@ -44,7 +43,7 @@ override n_cells_x: u32;
 override n_cells_y: u32;
 override max_cell_cols: u32;
 override epilogue: u32;
-// number of frames of the sums: the frames (epilogue 0) or the sampled frames (epilogue 1)
+// number of frames of the sums
 override n_sum: f32;
 
 // vec4 columns of M_c per panel
@@ -147,11 +146,8 @@ fn cell_quadratic_form(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocat
 
     if (epilogue == 0u) {
         let mean = y / n_sum;
-        var norm = -2.0 * y * mean;
-        norm += mean * mean * n_sum;
-        norm += x;
-        norm += noise_term.x;
-        out0[p4] = select(vec4<f32>(), sqrt(norm), norm > vec4<f32>());
+        let norm = x - n_sum * (mean * mean) + noise_term.x;
+        out0[p4] = sqrt(max(norm, vec4<f32>()));
         out1[p4] = mean;
     } else if (epilogue == 1u) {
         let mean = y / n_sum;

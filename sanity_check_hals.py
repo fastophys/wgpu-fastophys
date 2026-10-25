@@ -1,82 +1,78 @@
 """
-Compare the WGSL HALS updates against masknmf's regression_update, with the real compression results U, V
-and synthetic spatial footprints (gaussian discs). The temporal traces are fitted to the footprints and the
-movie by masknmf's temporal update in float64, so the updates start from a consistent state.
+Compare the WGSL HALS updates and their groups against masknmf's regression_update and _compute_hals_schedule, with
+the compression of small_movie.tif by the Compressor and synthetic spatial footprints (gaussian discs). The temporal
+traces are fitted to the footprints and the movie by masknmf's temporal update in float64, so the updates start from
+a consistent state.
 
-Each case is compared to masknmf in float32 and float64. The WGSL result must be at least as close to the
-float64 result as masknmf's float32 result is, within a factor of 2.
+The groups must be masknmf's blocks. Each case is compared to masknmf in float32 and float64. The WGSL result must be
+at least as close to the float64 result as masknmf's float32 result is, within a factor of 2.
 """
 
 import numpy as np
 import pandas as pd
+import tifffile
 import torch
 
 import fastplotlib as fpl
 from masknmf.demixing import regression_update
 from masknmf.demixing.signal_demixer import _compute_hals_schedule
 
-from project import select_adapter, load_compression, CompressionBuffers
+from project import select_adapter, get_compression, CompressionBuffers
+from project._compressor import Compressor
 from project._hals import SignalBuffers, HALS
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)
 select_adapter(adapter)
 
-dmr_path = "./demix_new.hdf5"
-
-compression = load_compression(dmr_path)
+compression = get_compression(Compressor().compress(tifffile.imread("./small_movie.tif")))
 u = compression["u"].coalesce()
 v = compression["v"]
 n_frames, height, width = compression["shape"]
 rank = v.shape[0]
 
-gpu_compression = CompressionBuffers(dmr_path)
+gpu_compression = CompressionBuffers(compression)
 
-# n_clustered signals are placed in an 80 x 80 pixel region: many signals per block and many color groups.
+# n_clustered signals are placed in a 20 x 20 pixel region: many signals per block and many color groups.
 # superblock_size is the side of the superblocks of the temporal partial products, in blocks of U.
-# mask_fraction > 0 removes that fraction of each signal's pixels from mask_ab, as after a support update,
-# so the signals of a group can overlap in a. frame_batch_size splits the colors into groups.
+# frame_batch_size splits the colors into groups.
 cases = pd.DataFrame(
     [
         {
             "name": "sparse",
-            "n_signals": 200,
+            "n_signals": 20,
             "n_clustered": 0,
             "zero_fraction": 0.0,
             "superblock_size": 1,
             "c_nonneg": True,
-            "mask_fraction": 0.0,
             "frame_batch_size": None,
         },
         {
             "name": "dense",
-            "n_signals": 600,
-            "n_clustered": 300,
+            "n_signals": 120,
+            "n_clustered": 60,
             "zero_fraction": 0.05,
             "superblock_size": 3,
             "c_nonneg": True,
-            "mask_fraction": 0.0,
             "frame_batch_size": None,
         },
         {
             "name": "dense, c unconstrained",
-            "n_signals": 600,
-            "n_clustered": 300,
+            "n_signals": 120,
+            "n_clustered": 60,
             "zero_fraction": 0.05,
             "superblock_size": 2,
             "c_nonneg": False,
-            "mask_fraction": 0.0,
             "frame_batch_size": None,
         },
         {
-            "name": "dense, mask_ab smaller than a",
-            "n_signals": 600,
-            "n_clustered": 300,
+            "name": "dense, groups of at most 8 signals",
+            "n_signals": 120,
+            "n_clustered": 60,
             "zero_fraction": 0.05,
             "superblock_size": 4,
             "c_nonneg": True,
-            "mask_fraction": 0.3,
-            "frame_batch_size": 64,
+            "frame_batch_size": 8,
         },
     ]
 )
@@ -90,7 +86,7 @@ def make_footprints(
     entries = []
     for i in range(n_signals):
         if i < n_clustered:
-            r0, c0 = rng.uniform(200, 280), rng.uniform(200, 280)
+            r0, c0 = rng.uniform(height / 2 - 10, height / 2 + 10), rng.uniform(width / 2 - 10, width / 2 + 10)
         else:
             r0, c0 = rng.uniform(12, height - 12), rng.uniform(12, width - 12)
         radius = rng.uniform(3, 7)
@@ -110,12 +106,12 @@ def make_footprints(
 def masknmf_update(a, c, b, q, blocks, c_nonneg, dtype):
     """one spatial and temporal update with masknmf, returns the values of a and c"""
     # copies: to(), coalesce() and from_numpy() can share memory with the inputs, which spatial_update_hals
-    # and temporal_update_hals update in place
-    a_ref = a.clone().to(dtype).coalesce()
+    # and temporal_update_hals update in place. Both take U and a as CSR tensors
+    a_ref = a.clone().to(dtype).coalesce().to_sparse_csr()
     c_ref = torch.from_numpy(c.copy()).to(dtype)
     b_ref = torch.from_numpy(b).to(dtype)[:, None]
     q_ref = tuple(torch.from_numpy(x).to(dtype) for x in q)
-    u_ref, v_ref = u.to(dtype), v.to(dtype)
+    u_ref, v_ref = u.to(dtype).to_sparse_csr(), v.to(dtype)
 
     a_ref = regression_update.spatial_update_hals(
         u_ref, v_ref, a_ref, c_ref, b_ref, q=q_ref, blocks=blocks, frame_batch_size=10**9
@@ -123,7 +119,7 @@ def masknmf_update(a, c, b, q, blocks, c_nonneg, dtype):
     c_ref = regression_update.temporal_update_hals(
         u_ref, v_ref, a_ref, c_ref, b_ref, q=q_ref, c_nonneg=c_nonneg, blocks=blocks
     )
-    return a_ref.coalesce().values().numpy(), c_ref.numpy()
+    return a_ref.to_sparse_coo().coalesce().values().numpy(), c_ref.numpy()
 
 
 results = []
@@ -140,21 +136,8 @@ for case in cases.itertuples():
     # pandas stores the missing frame_batch_size as nan
     frame_batch_size = None if pd.isna(case.frame_batch_size) else int(case.frame_batch_size)
 
-    # mask_ab without a fraction of each signal's pixels, at least one pixel of each signal is kept
-    mask_ab = None
-    if case.mask_fraction > 0:
-        keep_entry = rng.random(a.indices().shape[1]) >= case.mask_fraction
-        _, first_entry = np.unique(a.indices()[1].numpy(), return_index=True)
-        keep_entry[first_entry] = True
-        mask_ab = torch.sparse_coo_tensor(
-            a.indices()[:, torch.from_numpy(keep_entry)],
-            torch.ones(int(keep_entry.sum())),
-            a.shape,
-        ).coalesce()
-
     def masknmf_blocks():
-        mask = a.bool() if mask_ab is None else mask_ab
-        return _compute_hals_schedule(mask, "cpu", frame_batch_size=frame_batch_size or 10**9)
+        return _compute_hals_schedule(a, "cpu", frame_batch_size=frame_batch_size or 10**9)
 
     blocks = masknmf_blocks()
 
@@ -162,7 +145,7 @@ for case in cases.itertuples():
     c = torch.zeros(n_frames, case.n_signals, dtype=torch.float64)
     for _ in range(3):
         c = regression_update.temporal_update_hals(
-            u.double(),
+            u.double().to_sparse_csr(),
             v.double(),
             a.double().coalesce(),
             c,
@@ -180,8 +163,6 @@ for case in cases.itertuples():
     if n_dropped > 0:
         a = torch.index_select(a, 1, torch.from_numpy(keep)).coalesce()
         c = np.ascontiguousarray(c[:, keep])
-        if mask_ab is not None:
-            mask_ab = torch.index_select(mask_ab, 1, torch.from_numpy(keep)).coalesce()
         blocks = masknmf_blocks()
 
     gpu_signals = SignalBuffers(
@@ -190,7 +171,6 @@ for case in cases.itertuples():
         c,
         b,
         factorized_ring_term=q,
-        mask_ab=mask_ab,
         frame_batch_size=frame_batch_size,
     )
     hals = HALS(
@@ -204,8 +184,6 @@ for case in cases.itertuples():
         for g in range(s["group_ptr"].size - 1)
     ]
     assert groups == [blk.tolist() for blk in blocks], "groups do not match masknmf blocks"
-    if mask_ab is not None:
-        assert s["group_overlaps"].any(), "no group overlaps in a, the deferred update is not tested"
 
     a32, c32 = masknmf_update(a, c, b, q, blocks, case.c_nonneg, torch.float32)
     a64, c64 = masknmf_update(a, c, b, q, blocks, case.c_nonneg, torch.float64)
@@ -223,7 +201,7 @@ for case in cases.itertuples():
             "case": case.name,
             "dropped_signals": n_dropped,
             "groups": len(groups),
-            "overlapping_groups": int(s["group_overlaps"].sum()),
+            "largest_group": max(len(group) for group in groups),
             "max_superblock_signals": hals.diff_structures["max_superblock_signals"],
             "superblock_size": case.superblock_size,
             "partial_rows": hals.superblock_structures["n_partial_rows"],

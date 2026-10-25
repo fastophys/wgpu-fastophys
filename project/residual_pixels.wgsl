@@ -5,13 +5,14 @@
 //     mean_p = u_p^T v' / T - sum_i a_pi m_i
 //     norm2_p = -2 (u_p^T v') mean_p + 2 (sum_i a_pi S_i) mean_p + T mean_p^2
 //               - 2 sum_i a_pi u_p^T V' c_i + sum_i a_pi sum_s a_ps c_s . c_i + uv_norms_p^2
-//     normalizer_p = sqrt(norm2_p + noise_term)
+//     normalizer_p = sqrt(max(norm2_p + noise_term, 0))
 //
-// in masknmf's order of the terms, v' = V' 1 the sums of the rows of V'. The traces enter through their standardized
-// versions (standardize.wgsl: m the mean, n the norm of c - m, S the sum of c): u_p^T V' c_i = n_i x_i + m_i u_p^T v'
-// with x_i = u_p^T W'_i, W' = V' c~, and c_s . c_i = n_i (c_s . c~_i) + m_i S_s with the products of
-// trace_products.wgsl. x_i is also written for each entry of a, for residual_support_values.wgsl. The normalizer is 0
-// where masknmf's is nan (norm2_p + noise_term < 0). One workgroup per cell, one pixel per invocation.
+// with v' = V' 1 the sums of the rows of V': mean_p is the mean of R at p and norm2_p the squared norm of R - mean_p,
+// which masknmf sums from the centered traces. uv_mean_p = u_p^T v' / T is masknmf's residual_correlation_image_mean.
+// The traces enter through their standardized versions (standardize.wgsl: m the mean, n the norm of c - m, S the sum
+// of c): u_p^T V' c_i = n_i x_i + m_i u_p^T v' with x_i = u_p^T W'_i, W' = V' c~, and c_s . c_i = n_i (c_s . c~_i) +
+// m_i S_s with the products of trace_products.wgsl. x_i is also written for each entry of a, for
+// residual_support_values.wgsl. One workgroup per cell, one pixel per invocation.
 
 @group(0) @binding(0)
 var<storage, read> cell_col_ptr: array<u32>;
@@ -48,7 +49,7 @@ var<storage, read> self_products: array<f32>;
 @group(0) @binding(14)
 var<storage, read> uv_norms: array<f32>;
 @group(0) @binding(15)
-var<storage, read_write> mean: array<f32>;
+var<storage, read_write> uv_mean: array<f32>;
 @group(0) @binding(16)
 var<storage, read_write> normalizer: array<f32>;
 @group(0) @binding(17)
@@ -150,7 +151,7 @@ fn residual_pixels(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_
     n += quadratic;
     n += uv_norms[p] * uv_norms[p];
 
-    mean[p] = m;
+    uv_mean[p] = y / n_frames;
     norm2[p] = n;
     normalizer[p] = select(0.0, sqrt(n + sizes.noise_term), n + sizes.noise_term > 0.0);
 }

@@ -1,4 +1,5 @@
-// out[indices[i]] = x[i] for i < n, one invocation per entry, indexed as dispatch_grid's 2D grids.
+// out[indices[i]] = x[i] for i < n where indices[i] is not no_index, one invocation per entry, indexed as
+// dispatch_grid's 2D grids.
 
 @group(0) @binding(0)
 var<storage, read> x: array<f32>;
@@ -11,6 +12,7 @@ var<storage, read_write> out: array<f32>;
 var<uniform> sizes: vec4<u32>;
 
 const wg_size: u32 = 256u;
+const no_index: u32 = 0xffffffffu;
 
 @compute @workgroup_size(wg_size)
 fn scatter(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
@@ -18,5 +20,8 @@ fn scatter(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) n
     if (i >= sizes.x) {
         return;
     }
-    out[indices[i]] = x[i];
+    let index = indices[i];
+    if (index != no_index) {
+        out[index] = x[i];
+    }
 }

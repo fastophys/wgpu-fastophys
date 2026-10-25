@@ -22,13 +22,6 @@ from ._hals import (
 )
 
 
-def sample_noise_frames(n_frames: int, n_samples: int = 5000) -> np.ndarray:
-    """the frames of masknmf's robust noise term: all frames if there are at most n_samples, else np.random.choice"""
-    if n_frames <= n_samples:
-        return np.arange(n_frames)
-    return np.random.choice(n_frames, size=n_samples, replace=False)
-
-
 def dilate_supports(
     pixels: np.ndarray, signals: np.ndarray, n_signals: int, fov_shape: tuple[int, int], radius: int = 5
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -138,12 +131,13 @@ class CorrelationImages(GPUComputation):
     The parts of masknmf's correlation images that depend on the compression and the ring term only.
 
     Per dataset: the Gram matrix of the rows of V for the columns of U of each cell (see compute_cell_tiles), and the
-    row sums of V. diag(U V V^T U^T) and U V 1 are quadratic and linear forms of the rows of U with them.
+    row sums of V. diag(U V V^T U^T) and U V 1 are quadratic and linear forms of the rows of U with them. From them the
+    robust noise term (``robust_noise``) and the mean and normalizer of the standard correlation images, which depend on
+    U V only: masknmf computes them again for each pass (a DemixingState), with the same values.
 
-    Per pass (a DemixingState in masknmf): the robust noise term and with it the mean and normalizer of the standard
-    correlation images (``set_robust_noise``), and the norms of the rows of U (V - q0 q1) with the ring term at the
-    start of the pass (``set_uv_norms``), part of the normalizer of the residual correlation images. At the end of a
-    pass: the mean and normalizer of the background movie U q0 q1 (``set_background_images``).
+    With the ring term of the signals: the norms of the rows of U (V - q0 q1) (``set_uv_norms``), part of the
+    normalizer of the residual correlation images. At the end of a pass: the mean and normalizer of the background
+    movie U q0 q1 (``set_background_images``).
 
     Parameters
     ----------
@@ -178,24 +172,47 @@ class CorrelationImages(GPUComputation):
         # (max of the support values, brightness) per signal, see residual_support_values.wgsl
         self._signal_maxima = None
         self._residual_signals = None
-        # c~, stats and W' of the last update_residual, for expand_masks
+        # c~ and W' of the last update_residual, for expand_masks
         self._residual_buffers = None
         # bound to the outputs that an epilogue of cell_quadratic_form does not write
         self._unused = create_empty_buffer(device, 16)
-        self._robust_noise = None
         self._merge_candidates = None
         # W = V c~ of the signals of the last get_merge_pairs or update_residual and its columns, in one of two buffers
         self._w = None
         self._w_turn = 0
 
-        # the Gram matrices of the rows of V and the row sums
+        # the Gram matrices of the rows of V and the row sums, and with them the std of U V at each pixel
         self._gram = create_empty_buffer(device, 4 * self._gram_size)
         self._v_sums = create_empty_buffer(device, 4 * compression.rank)
+        noise_std = create_empty_buffer(device, 4 * n_pixels)
         encoder = self._new_encoder()
         v = compression.temporal_compressed
+        n_frames = compression.n_frames
         n_frames_padded = compression.n_frames_padded
         self._encode_cell_gram(encoder, "v", v, v, n_frames_padded, n_frames_padded, self._gram, symmetric=True)
-        self._encode_row_sums(encoder, "v", v, n_frames_padded, 0, compression.n_frames, self._v_sums, compression.rank)
+        self._encode_row_sums(encoder, "v", v, n_frames_padded, 0, n_frames, self._v_sums, compression.rank)
+        self._encode_quadratic_form(
+            encoder, "noise_std", self._gram, self._v_sums, 1, n_frames, noise_std, self._unused
+        )
+        self._submit(encoder)
+
+        # masknmf's robust noise term (DemixingState._sketch_robust_variance_term), one value for all pixels: the 0.1
+        # quantile over the pixels of the std of U V. Then the mean and normalizer of the standard correlation images,
+        # which include it (_compute_standard_correlation_image).
+        self._robust_noise = float(np.quantile(read_buffer(noise_std, np.float32, (n_pixels,)), 0.1))
+        noise_term = np.float32(n_frames) * np.float32(self._robust_noise) ** 2
+        encoder = self._new_encoder()
+        self._encode_quadratic_form(
+            encoder,
+            "standard",
+            self._gram,
+            self._v_sums,
+            0,
+            n_frames,
+            self._std_corr_img_normalizer,
+            self._std_corr_img_mean,
+            float(noise_term),
+        )
         self._submit(encoder)
 
     def _encode_cell_gram(
@@ -273,65 +290,13 @@ class CorrelationImages(GPUComputation):
         shader.set_uniform(8, np.array([noise_term, 0.0, 0.0, 0.0], dtype=np.float32))
         shader.encode(encoder, comp.n_cells[0] * comp.n_cells[1])
 
-    def set_robust_noise(self, frames: np.ndarray, frame_batch_size: int = 5000) -> float:
-        """
-        masknmf's robust noise term (DemixingState._sketch_robust_variance_term), one value for all pixels: the 0.1
-        quantile over the pixels of the std of U V over the given frames (see ``sample_noise_frames``), where masknmf
-        takes the mean over the last batch of frame_batch_size frames only. Then the mean and normalizer of the standard
-        correlation images, which include it (_compute_standard_correlation_image).
-
-        Returns the robust noise term.
-        """
-        device = pygfx.renderers.wgpu.get_shared().device
-        comp = self._compression
-        frames = np.asarray(frames, dtype=np.int64)
-        n = frames.size
-        n4 = round_up(n, 4)
-        # masknmf's last frame batch, columns last:n of the sampled frames in its order
-        last = (-(-n // frame_batch_size) - 1) * frame_batch_size
-
-        encoder = self._new_encoder()
-        sampled = self._buffer("sampled", 4 * comp.rank * n4)
-        shader = self._shader("gather_columns", "sampled")
-        set_constants_and_resources(
-            shader,
-            {"n_rows": comp.rank, "x_stride": comp.n_frames_padded, "n_columns": n, "n_out_cols": n4},
-            {0: comp.temporal_compressed, 1: create_buffer(device, frames.astype(np.uint32)), 2: sampled},
-        )
-        shader.encode(encoder, -(-n4 // 256), comp.rank)
-        sampled_gram = self._buffer("sampled_gram", 4 * self._gram_size)
-        self._encode_cell_gram(encoder, "sampled", sampled, sampled, n4, n4, sampled_gram, symmetric=True)
-        last_sums = self._buffer("last_sums", 4 * comp.rank)
-        self._encode_row_sums(encoder, "last", sampled, n4, last, n, last_sums, comp.rank)
-        noise_std = self._buffer("noise_std", 4 * self._n_pixels)
-        self._encode_quadratic_form(encoder, "noise_std", sampled_gram, last_sums, 1, n, noise_std, self._unused)
-        self._submit(encoder)
-
-        self._robust_noise = float(np.quantile(read_buffer(noise_std, np.float32, (self._n_pixels,)), 0.1))
-
-        encoder = self._new_encoder()
-        noise_term = np.float32(comp.n_frames) * np.float32(self._robust_noise) ** 2
-        self._encode_quadratic_form(
-            encoder,
-            "standard",
-            self._gram,
-            self._v_sums,
-            0,
-            comp.n_frames,
-            self._std_corr_img_normalizer,
-            self._std_corr_img_mean,
-            float(noise_term),
-        )
-        self._submit(encoder)
-        return self._robust_noise
-
     def set_uv_norms(self, signals: SignalBuffers):
         """
-        The norms of the rows of U (V - q0 q1) with the ring term of signals: masknmf's uv_norms of
-        _compute_residual_correlation_image, which a pass computes once with the ring term at its start and reuses after
-        the ring term changes (DemixingState.precompute_quantities resets it). From the Gram matrices of the cells:
-        (V - q0 q1)(V - q0 q1)^T = V V^T + q0 (q0 H)^T - 2 q0 X^T on the rows that the quadratic forms read, with
-        X = V q1^T and H = q1 q1^T.
+        The norms of the rows of U (V - q0 q1) with the ring term of signals, for the residual correlation images of
+        ``update_residual`` with that ring term: masknmf's norms of U V and the terms of the ring term in
+        _compute_residual_correlation_image, which it computes with the current ring term each time. From the Gram
+        matrices of the cells: (V - q0 q1)(V - q0 q1)^T = V V^T + q0 (q0 H)^T - 2 q0 X^T on the rows that the
+        quadratic forms read, with X = V q1^T and H = q1 q1^T.
         """
         comp = self._compression
         rrp = signals.ring_rank_padded
@@ -409,7 +374,7 @@ class CorrelationImages(GPUComputation):
             {"n_rows": comp.rank, "x_stride": 4, "n_columns": 1, "n_out_cols": 1},
             {0: ring_v, 1: create_buffer(device, np.zeros(1, dtype=np.uint32)), 2: background_sums},
         )
-        shader.encode(encoder, 1, comp.rank)
+        shader.encode(encoder, 1, *dispatch_grid(comp.rank))
 
         self._encode_quadratic_form(
             encoder,
@@ -474,8 +439,9 @@ class CorrelationImages(GPUComputation):
         self._residual_buffers = None
         w = self._next_w(4 * comp.rank * n4)
         # 8 splits of the frames: the residual normalizer cancels much of each pixel's energy, with 1 split its error
-        # was 5 times masknmf's (sanity_check_residual.py)
-        g = self._gemm("w", n_splits=8)
+        # was 5 times masknmf's (sanity_check_residual.py). The splits add into W, their partial products would be
+        # 8 times its size
+        g = self._gemm("w", n_splits=8, accumulate_splits=True)
         g.set_arguments(comp.temporal_compressed, c_tilde, w, comp.rank, n4, comp.n_frames_padded)
         g.encode(encoder)
         self._w = (w, n4)
@@ -504,7 +470,7 @@ class CorrelationImages(GPUComputation):
             },
         )
         shader.set_uniform(8, np.array([n, n4, 0, 0], dtype=np.uint32))
-        shader.encode(encoder, n_cells, -(-n // 64))
+        shader.encode(encoder, -(-n // 64), n_cells)
         self._submit(encoder)
 
         # the candidate pairs on the host while the GPU computes, and each of their signals with itself for the areas
@@ -547,9 +513,9 @@ class CorrelationImages(GPUComputation):
     def update_residual(self, signals: SignalBuffers, preserved: np.ndarray | None = None):
         """
         masknmf's residual correlation images (_compute_residual_correlation_image) of signals, with their ring term,
-        the robust noise term of ``set_robust_noise`` and the uv_norms of ``set_uv_norms``: the mean and normalizer of
-        the residual at each pixel and the values of each signal's image on its support, with their max per signal for
-        the support update (``get_signals_to_keep``).
+        the robust noise term and the uv_norms of ``set_uv_norms``, which must have their ring term: masknmf's mean of
+        U V' and the normalizer of the residual at each pixel and the values of each signal's image on its support, with
+        their max per signal for the support update (``get_signals_to_keep``).
 
         W = V c~ of the signals of the previous ``get_merge_pairs`` or ``update_residual`` is reused: signal j <
         preserved.size is signal preserved[j] there, W is computed for the signals after them. preserved None: the same
@@ -582,7 +548,7 @@ class CorrelationImages(GPUComputation):
             )
             w_added = self._buffer("w_added", 4 * rank * added_n4)
             # 8 splits as for W in get_merge_pairs, the default target gives 1 split for 257 or more signals
-            g = self._gemm("w_added", n_splits=8)
+            g = self._gemm("w_added", n_splits=8, accumulate_splits=True)
             g.set_arguments(comp.temporal_compressed, added_c_tilde, w_added, rank, added_n4, n_frames_padded)
             g.encode(encoder)
         w = self._next_w(4 * rank * n4)
@@ -593,7 +559,7 @@ class CorrelationImages(GPUComputation):
             {0: source, 1: create_buffer(device, preserved.astype(np.uint32)), 2: w_added, 3: w},
         )
         shader.set_uniform(4, np.array([source_n4, added_n4, n4, preserved.size, n_added, 0, 0, 0], dtype=np.uint32))
-        shader.encode(encoder, -(-n4 // 256), rank)
+        shader.encode(encoder, -(-n4 // 256), *dispatch_grid(rank))
         self._w = (w, n4)
 
         # W' = V' c~ and v' = V' 1 with V' = V - q0 q1
@@ -678,9 +644,6 @@ class CorrelationImages(GPUComputation):
         shader.set_uniform(19, sizes)
         shader.encode(encoder, comp.n_cells[0] * comp.n_cells[1])
 
-        # the group of each signal
-        signal_groups = np.empty(n, dtype=np.uint32)
-        signal_groups[s["group_signals"]] = np.repeat(np.arange(s["group_ptr"].size - 1), np.diff(s["group_ptr"]))
         self._resid_corr_img_support_values = self._buffer("support_values", 4 * s["a_pixels"].size)
         self._signal_maxima = self._buffer("signal_maxima", 8 * n)
         shader = self._shader("residual_support_values", reductions=True)
@@ -694,25 +657,23 @@ class CorrelationImages(GPUComputation):
                 3: b["pixel_ptr"],
                 4: b["pixel_entries"],
                 5: b["pixel_signals"],
-                6: create_buffer(device, signal_groups),
-                7: stats,
-                8: max_abs,
-                9: b["neighbor_ptr"],
-                10: b["neighbors"],
-                11: products,
-                12: self_products,
-                13: self._resid_corr_img_mean,
-                14: norm2,
-                15: x_entries,
-                16: self._resid_corr_img_support_values,
-                17: self._signal_maxima,
+                6: stats,
+                7: max_abs,
+                8: b["neighbor_ptr"],
+                9: b["neighbors"],
+                10: products,
+                11: self_products,
+                12: norm2,
+                13: x_entries,
+                14: self._resid_corr_img_support_values,
+                15: self._signal_maxima,
             },
         )
-        shader.set_uniform(18, np.array([n, sizes[1]], dtype=np.uint32))
+        shader.set_uniform(16, np.array([n, sizes[1]], dtype=np.uint32))
         shader.encode(encoder, *dispatch_grid(n))
         self._submit(encoder)
         self._residual_signals = signals
-        self._residual_buffers = {"c_tilde": c_tilde, "stats": stats, "w_prime": w_prime}
+        self._residual_buffers = {"c_tilde": c_tilde, "w_prime": w_prime}
 
     def get_resid_corr_img_mean(self) -> np.ndarray:
         return read_buffer(self._resid_corr_img_mean, np.float32, (self._n_pixels,)).copy()
@@ -754,11 +715,12 @@ class CorrelationImages(GPUComputation):
 
     def expand_masks(self, support_threshold: float = 0.9, frame_batch_size: int | None = None) -> SignalBuffers:
         """
-        masknmf's mask expansion (_mask_expansion_routine) of the signals of the last ``update_residual``: the new
-        mask_ab of each signal is the pixels of its support dilated by an 11 x 11 box where its residual correlation
-        image is above support_threshold times the max of its support values, compared in float32 as torch does, and a
-        has its old entries and zeros at the new pixels. The new signals share c, b and the ring term buffers with the
-        old ones, their groups are computed from the new mask_ab with frame_batch_size, see ``SignalBuffers``.
+        masknmf's mask expansion (_mask_expansion_routine) of the signals of the last ``update_residual``, with the
+        threshold support_threshold times the max of each signal's support values, compared in float32 as torch does:
+        a keeps the entries of the support at or above the threshold and those at the max, with their values, and has
+        zeros at the new pixels, the pixels of the support dilated by an 11 x 11 box where the signal's residual
+        correlation image is at or above the threshold. The new signals share c, b and the ring term buffers with the
+        old ones, their groups are computed from the new a with frame_batch_size, see ``SignalBuffers``.
         """
         if self._residual_buffers is None:
             raise RuntimeError("expand_masks needs an update_residual after get_merge_pairs")
@@ -814,31 +776,32 @@ class CorrelationImages(GPUComputation):
                 4: tiles.cell_cols,
                 5: tiles.tiles,
                 6: self._residual_buffers["w_prime"],
-                7: self._resid_corr_img_mean,
-                8: self._resid_corr_img_normalizer,
-                9: self._residual_buffers["stats"],
-                10: b["pixel_ptr"],
-                11: b["pixel_entries"],
-                12: b["pixel_signals"],
-                13: b["a_values"],
-                14: neighbor_ptr_buffer,
-                15: neighbors_buffer,
-                16: products,
-                17: self._resid_corr_img_support_values,
-                18: values,
+                7: self._resid_corr_img_normalizer,
+                8: b["pixel_ptr"],
+                9: b["pixel_entries"],
+                10: b["pixel_signals"],
+                11: b["a_values"],
+                12: neighbor_ptr_buffer,
+                13: neighbors_buffer,
+                14: products,
+                15: self._resid_corr_img_support_values,
+                16: values,
             },
         )
-        shader.set_uniform(19, np.array([n, round_up(n, 4), 0, 0], dtype=np.uint32))
+        shader.set_uniform(17, np.array([n, round_up(n, 4), 0, 0], dtype=np.uint32))
         shader.encode(encoder, *dispatch_grid(n))
         self._submit(encoder)
 
-        # the new masks and supports, both among the dilated entries, and the place of each old entry among the new
+        # the new supports among the dilated entries, and the place of each old entry among the new ones, no_index
+        # (see scatter.wgsl) for the old entries that are dropped
+        dilated_values = read_buffer(values, np.float32, (pixels.size,))
         thresholds = support_maxima * np.float32(support_threshold)
-        in_mask = read_buffer(values, np.float32, (pixels.size,)) > thresholds[dilated_signals]
-        in_support = on_support | in_mask
-        places = (np.cumsum(in_support) - 1)[on_support]
+        in_support = (dilated_values >= thresholds[dilated_signals]) | (
+            on_support & (dilated_values == support_maxima[dilated_signals])
+        )
+        places = np.where(in_support[on_support], np.cumsum(in_support)[on_support] - 1, 0xFFFFFFFF)
 
-        # the old values of a at their places, zeros at the new entries
+        # the values of the kept old entries at their places, zeros at the new entries
         a_values = create_empty_buffer(device, 4 * int(np.count_nonzero(in_support)))
         encoder = self._new_encoder()
         shader = self._shader("scatter")
@@ -857,16 +820,14 @@ class CorrelationImages(GPUComputation):
             a_values,
             b["temporal_demixed"],
             b["b"],
-            pixels[in_mask],
-            dilated_signals[in_mask],
             frame_batch_size,
         )
         expanded.set_ring_term_buffers(b["ring_left"], b["ring_right"], b["ring_right_t"], signals.ring_rank)
         return expanded
 
     @property
-    def robust_noise(self) -> float | None:
-        """masknmf's robust noise term, see ``set_robust_noise``"""
+    def robust_noise(self) -> float:
+        """masknmf's robust noise term: the 0.1 quantile over the pixels of the std of U V"""
         return self._robust_noise
 
     @property

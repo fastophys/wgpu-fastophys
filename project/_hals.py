@@ -134,19 +134,20 @@ def compute_hals_schedule(
     """
     Groups of signals that are updated together, the ``blocks`` of masknmf's HALS updates.
 
-    Same as masknmf's ``_compute_hals_schedule`` on ``mask_ab``: ``networkx.coloring.greedy_color(graph,
-    strategy="largest_first")`` on the overlap graph of the masks, nodes are sorted by degree, ties in node
-    order, where a self loop adds 2 to the degree of every signal with a non-empty mask. Each node gets the
-    smallest color not used by its neighbors. The signals of each color, in coloring order, are split into
-    groups of at most ``frame_batch_size`` signals. Groups are in color order.
+    Same as masknmf's ``_compute_hals_schedule`` on ``a``: ``networkx.coloring.greedy_color(graph,
+    strategy="largest_first")`` on the overlap graph of the entries of a, explicit zeros included, nodes are
+    sorted by degree, ties in node order, where a self loop adds 2 to the degree of every signal with entries.
+    Each node gets the smallest color not used by its neighbors. The signals of each color, sorted, are split
+    into groups of at most ``frame_batch_size`` signals. Groups are in color order. No two signals of a group
+    overlap in a.
 
     Parameters
     ----------
     has_support: np.ndarray
-        [n_signals] bool, whether the mask of each signal has any entries
+        [n_signals] bool, whether each signal has any entries in a
 
     neighbor_ptr, neighbors: np.ndarray
-        overlap graph of the masks, see ``compute_overlap_graph``
+        overlap graph of a, see ``compute_overlap_graph``
 
     frame_batch_size: int, optional
         max number of signals of a group, ``None`` does not split the colors
@@ -176,11 +177,9 @@ def compute_hals_schedule(
             color += 1
         colors[u] = color
 
-    # signals of each color in coloring order
-    colored = colors[order]
-    by_color = np.argsort(colored, kind="stable")
-    group_signals = order[by_color].astype(np.uint32)
-    color_ptr = np.searchsorted(colored[by_color], np.arange(colored.max() + 2))
+    # signals of each color in index order
+    group_signals = np.argsort(colors, kind="stable").astype(np.uint32)
+    color_ptr = np.searchsorted(colors[group_signals], np.arange(colors.max() + 2))
 
     # split each color into groups of at most frame_batch_size signals
     group_ptr = []
@@ -238,18 +237,11 @@ def compute_signal_structures(
     signals: np.ndarray,
     n_signals: int,
     compression: CompressionBuffers,
-    mask_pixels: np.ndarray | None = None,
-    mask_signals: np.ndarray | None = None,
     frame_batch_size: int | None = None,
 ) -> dict[str, np.ndarray | int]:
     """
     Index structures of the spatial footprints ``a``, from the (pixel, signal) coordinates of its entries.
     Recomputed whenever the support of ``a`` changes.
-
-    The groups of signals that are updated together are computed from the (pixel, signal) coordinates of the
-    entries of ``mask_ab`` if given, otherwise from those of ``a``. masknmf's ``mask_ab`` has the support of
-    ``a`` at initialization, after a support update it is smaller: the signals of a group never overlap in
-    ``mask_ab`` but they can overlap in ``a``.
 
     Returns a dict with:
 
@@ -265,8 +257,6 @@ def compute_signal_structures(
       values in the per-pair buffers (one value per column of U in the block)
     - "n_pair_values"
     - "group_ptr", "group_signals": see ``compute_hals_schedule``
-    - "group_overlaps": [n_groups] bool, whether any two signals of the group overlap in ``a``
-    - "max_overlapping_group": number of signals of the largest group that overlaps in ``a``, 0 if none does
     - "max_signal_pairs", "max_neighbors"
 
     """
@@ -318,29 +308,8 @@ def compute_signal_structures(
     pair_n_values = np.diff(block_col_ptr).astype(np.int64)[pair_blocks]
     pair_value_offsets = np.concatenate([[0], np.cumsum(pair_n_values)])
 
-    # groups of signals that are updated together, from the overlap graph of mask_ab
-    if mask_pixels is None:
-        has_support = np.diff(a_ptr) > 0
-        mask_neighbor_ptr, mask_neighbors = neighbor_ptr, edge_j
-    else:
-        mask_pixels = np.asarray(mask_pixels, dtype=np.int64)
-        mask_signals = np.asarray(mask_signals, dtype=np.int64)
-        has_support = np.bincount(mask_signals, minlength=n_signals) > 0
-        mask_neighbor_ptr, mask_neighbors = compute_overlap_graph(
-            mask_pixels, mask_signals, n_signals, n_pixels
-        )
-    group_ptr, group_signals = compute_hals_schedule(
-        has_support, mask_neighbor_ptr, mask_neighbors, frame_batch_size
-    )
-
-    # groups whose signals overlap in a
-    n_groups = group_ptr.size - 1
-    group_sizes = np.diff(group_ptr).astype(np.int64)
-    signal_group = np.empty(n_signals, dtype=np.int64)
-    signal_group[group_signals] = np.repeat(np.arange(n_groups), group_sizes)
-    same_group = signal_group[edge_i] == signal_group[edge_j]
-    group_overlaps = np.zeros(n_groups, dtype=bool)
-    group_overlaps[signal_group[edge_i[same_group]]] = True
+    # groups of signals that are updated together
+    group_ptr, group_signals = compute_hals_schedule(np.diff(a_ptr) > 0, neighbor_ptr, edge_j, frame_batch_size)
 
     u32 = lambda x: np.asarray(x, dtype=np.uint32)
 
@@ -363,8 +332,6 @@ def compute_signal_structures(
         "n_pair_values": int(pair_value_offsets[-1]),
         "group_ptr": group_ptr,
         "group_signals": group_signals,
-        "group_overlaps": group_overlaps,
-        "max_overlapping_group": int(group_sizes[group_overlaps].max(initial=0)),
         "max_signal_pairs": int(max(np.diff(pair_ptr).max(initial=0), 1)),
         "max_neighbors": int(max(np.diff(neighbor_ptr).max(initial=0), 1)),
     }
@@ -391,17 +358,19 @@ def compute_superblock_structures(
     Index structures of the temporal partial products, from the (signal, block) pairs of
     ``compute_signal_structures``.
 
-    A superblock is a square of ``superblock_size`` x ``superblock_size`` blocks of U, the superblocks partition
-    the grid of blocks, and the columns of U of a superblock are the columns of its blocks. temporal_hals_partials
-    writes one partial row per (signal, superblock) pair where the signal overlaps a block of the superblock. Its
-    work items are a superblock and up to 16 of its signals, with dense weights: [column of the superblock,
-    16 signals], zero where a signal does not overlap the column's block.
+    A superblock is a square of ``superblock_size`` x ``superblock_size`` blocks of U, and the superblocks partition
+    the grid of blocks. temporal_hals_partials writes one partial row per (signal, superblock) pair where the signal
+    overlaps a block of the superblock. Its work items are up to 32 of the signals of a superblock, and the columns of
+    a work item are those of the blocks that its signals overlap, block after block in block order, so that a work
+    item reads only the rows of V that it uses. The weights of a work item are one slab [column of the item,
+    16 signals] per 16 of its signals, zero where a signal does not overlap the column's block.
 
     Returns a dict with:
 
-    - "superblock_block_ptr", "superblock_blocks": blocks of each superblock, in the order of its columns
-    - "items": [n_items, 4] (superblock, first partial row, number of partial rows, start of the weights in vec4s)
-      of each work item, the partial rows of a work item are consecutive
+    - "items": [n_items, 6] (first partial row, number of partial rows, start of the weights in vec4s, start and end
+      of the item's blocks in ``item_blocks``, number of columns) of each work item, the partial rows of a work item
+      are consecutive
+    - "item_blocks": the blocks of each work item
     - "w_offsets": [n_pairs] start of the weights of each (signal, block) pair in the weights of the work items,
       the weight of column r of the block is at ``w_offsets + 16 * r``
     - "n_w": number of weights of all work items
@@ -417,21 +386,6 @@ def compute_superblock_structures(
     pair_blocks = structures["pair_blocks"].astype(np.int64)
     block_superblock, n_superblocks = compute_block_superblocks(compression, superblock_size)
 
-    # blocks of each superblock, and where the columns of each block start in the columns of its superblock
-    superblock_blocks = np.argsort(block_superblock, kind="stable")
-    superblock_block_ptr = np.searchsorted(
-        block_superblock[superblock_blocks], np.arange(n_superblocks + 1)
-    )
-    n_superblock_cols = np.bincount(
-        block_superblock, weights=n_block_cols, minlength=n_superblocks
-    ).astype(np.int64)
-    sorted_col_starts = np.cumsum(n_block_cols[superblock_blocks]) - n_block_cols[superblock_blocks]
-    superblock_col_starts = np.cumsum(n_superblock_cols) - n_superblock_cols
-    block_col_offsets = np.empty(n_blocks, dtype=np.int64)
-    block_col_offsets[superblock_blocks] = (
-        sorted_col_starts - superblock_col_starts[block_superblock[superblock_blocks]]
-    )
-
     # partial rows: (signal, superblock) pairs sorted by (superblock, signal)
     partial_keys, pair_partial_rows = np.unique(
         block_superblock[pair_blocks] * n_signals + pair_signals, return_inverse=True
@@ -439,26 +393,38 @@ def compute_superblock_structures(
     partial_superblocks = partial_keys // n_signals
     partial_signals = partial_keys % n_signals
 
-    # work items of each superblock: its partial rows in groups of 16
+    # work items of each superblock: its partial rows in groups of 32
     superblock_row_ptr = np.searchsorted(partial_superblocks, np.arange(n_superblocks + 1))
-    n_superblock_items = -(-np.diff(superblock_row_ptr) // 16)
+    n_superblock_items = -(-np.diff(superblock_row_ptr) // 32)
     item_superblocks = np.repeat(np.arange(n_superblocks), n_superblock_items)
     item_first_rows = (
         superblock_row_ptr[item_superblocks]
-        + concatenated_ranges(np.zeros(n_superblocks), n_superblock_items) * 16
+        + concatenated_ranges(np.zeros(n_superblocks), n_superblock_items) * 32
     )
-    item_n_rows = np.minimum(16, superblock_row_ptr[item_superblocks + 1] - item_first_rows)
-    item_n_w = 16 * n_superblock_cols[item_superblocks]
-    item_w_starts = np.cumsum(item_n_w) - item_n_w
+    item_n_rows = np.minimum(32, superblock_row_ptr[item_superblocks + 1] - item_first_rows)
+    n_items = item_superblocks.size
+    pair_items = np.repeat(np.arange(n_items), item_n_rows)[pair_partial_rows]
 
-    # weights of each (signal, block) pair: work item and slot of its partial row, column of its block
-    row_items = np.repeat(np.arange(item_superblocks.size), item_n_rows)
-    pair_items = row_items[pair_partial_rows]
+    # blocks of each work item, in block order, and where their columns start in the columns of the item
+    item_block_keys = np.unique(pair_items * n_blocks + pair_blocks)
+    item_block_items = item_block_keys // n_blocks
+    item_blocks = item_block_keys % n_blocks
+    item_block_ptr = np.searchsorted(item_block_items, np.arange(n_items + 1))
+    item_block_cols = n_block_cols[item_blocks]
+    item_n_cols = np.bincount(item_block_items, weights=item_block_cols, minlength=n_items).astype(np.int64)
+    col_starts = np.cumsum(item_block_cols) - item_block_cols
+    col_starts = col_starts - col_starts[item_block_ptr[item_block_items]]
+
+    # weights of each (signal, block) pair: slab and slot of its partial row in its work item, columns of its block
+    item_n_w = 16 * -(-item_n_rows // 16) * item_n_cols
+    item_w_starts = np.cumsum(item_n_w) - item_n_w
+    pair_rows_in_items = pair_partial_rows - item_first_rows[pair_items]
+    pair_item_blocks = np.searchsorted(item_block_keys, pair_items * n_blocks + pair_blocks)
     w_offsets = (
         item_w_starts[pair_items]
-        + 16 * block_col_offsets[pair_blocks]
-        + pair_partial_rows
-        - item_first_rows[pair_items]
+        + 16 * (pair_rows_in_items // 16) * item_n_cols[pair_items]
+        + 16 * col_starts[pair_item_blocks]
+        + pair_rows_in_items % 16
     )
 
     signal_partials = np.argsort(partial_signals, kind="stable")
@@ -469,11 +435,20 @@ def compute_superblock_structures(
     u32 = lambda x: np.asarray(x, dtype=np.uint32)
 
     return {
-        "superblock_block_ptr": u32(superblock_block_ptr),
-        "superblock_blocks": u32(superblock_blocks),
         "items": u32(
-            np.stack([item_superblocks, item_first_rows, item_n_rows, item_w_starts // 4], axis=1)
+            np.stack(
+                [
+                    item_first_rows,
+                    item_n_rows,
+                    item_w_starts // 4,
+                    item_block_ptr[:-1],
+                    item_block_ptr[1:],
+                    item_n_cols,
+                ],
+                axis=1,
+            )
         ),
+        "item_blocks": u32(item_blocks),
         "w_offsets": u32(w_offsets),
         "n_w": int(item_n_w.sum()),
         "signal_partial_ptr": u32(signal_partial_ptr),
@@ -573,6 +548,29 @@ def compute_diff_structures(
     }
 
 
+def compute_spatial_items(structures: dict) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Work items of spatial_hals, from the groups and the entries of ``compute_signal_structures``: up to 64 entries of
+    one signal, so that the entries of a large signal are spread over many workgroups.
+
+    Returns
+    -------
+    items: np.ndarray
+        [n_items, 2] uint32, (signal, first entry) of each work item, the items of a group in the order of its signals
+
+    group_items: np.ndarray
+        [n_groups, 2] uint32, (first work item, number of work items) of each group
+    """
+    a_ptr = structures["a_ptr"].astype(np.int64)
+    signals = structures["group_signals"].astype(np.int64)
+    n_items = -(-np.diff(a_ptr)[signals] // 64)
+    first_entries = np.repeat(a_ptr[signals], n_items) + concatenated_ranges(np.zeros(signals.size), n_items) * 64
+    items = np.stack([np.repeat(signals, n_items), first_entries], axis=1)
+    item_ptr = np.concatenate([[0], np.cumsum(n_items)])[structures["group_ptr"].astype(np.int64)]
+    group_items = np.stack([item_ptr[:-1], np.diff(item_ptr)], axis=1)
+    return items.astype(np.uint32), group_items.astype(np.uint32)
+
+
 class SignalBuffers:
     """
     Spatial footprints ``a``, temporal traces ``c``, static baseline ``b`` and the factorized ring term on
@@ -594,10 +592,6 @@ class SignalBuffers:
     factorized_ring_term: tuple[np.ndarray | torch.Tensor, np.ndarray | torch.Tensor] | None
         (q0 [rank, ring_rank], q1 [ring_rank, n_frames]), the fluctuating background is U q0 q1
 
-    mask_ab: torch.Tensor, optional
-        sparse COO tensor [n_pixels, n_signals], masknmf's ``mask_ab``, its entries define the groups of
-        signals that are updated together. Defaults to the support of ``a``
-
     frame_batch_size: int, optional
         masknmf's ``frame_batch_size``, the max number of signals of a group. ``None`` does not split
         the groups
@@ -611,7 +605,6 @@ class SignalBuffers:
         c: np.ndarray | torch.Tensor,
         b: np.ndarray | torch.Tensor,
         factorized_ring_term: tuple | None = None,
-        mask_ab: torch.Tensor | None = None,
         frame_batch_size: int | None = None,
     ):
         device = pygfx.renderers.wgpu.get_shared().device
@@ -619,10 +612,7 @@ class SignalBuffers:
         a = a.coalesce()
         pixels, signals = a.indices().cpu().numpy()
         values = a.values().cpu().numpy().astype(np.float32)
-        mask_pixels, mask_signals = (
-            (None, None) if mask_ab is None else mask_ab.coalesce().indices().cpu().numpy()
-        )
-        self._set_structures(compression, pixels, signals, a.shape[1], mask_pixels, mask_signals, frame_batch_size)
+        self._set_structures(compression, pixels, signals, a.shape[1], frame_batch_size)
         self._buffers["a_values"] = create_buffer(device, values[self._structures["order"]])
 
         n_frames, n_frames_padded = compression.n_frames, compression.n_frames_padded
@@ -646,21 +636,16 @@ class SignalBuffers:
         a_values: wgpu.GPUBuffer,
         temporal_demixed: wgpu.GPUBuffer,
         b: wgpu.GPUBuffer,
-        mask_pixels: np.ndarray | None = None,
-        mask_signals: np.ndarray | None = None,
         frame_batch_size: int | None = None,
     ) -> "SignalBuffers":
         """
         Signals from the (pixel, signal) coordinates of the entries of ``a``, sorted by (signal, pixel), and its
         values, ``c`` and ``b`` on the GPU as ``buffers`` holds them: a_values in the order of the entries,
-        temporal_demixed [n_signals, n_frames_padded] and b [n_pixels]. The groups are computed from the (pixel,
-        signal) coordinates (mask_pixels, mask_signals) of the entries of masknmf's ``mask_ab`` if given, otherwise
-        from those of ``a``. Without a ring term, see ``set_ring_term_buffers``.
+        temporal_demixed [n_signals, n_frames_padded] and b [n_pixels]. Without a ring term, see
+        ``set_ring_term_buffers``.
         """
         signal_buffers = cls.__new__(cls)
-        signal_buffers._set_structures(
-            compression, pixels, signals, n_signals, mask_pixels, mask_signals, frame_batch_size
-        )
+        signal_buffers._set_structures(compression, pixels, signals, n_signals, frame_batch_size)
         if not np.array_equal(signal_buffers._structures["order"], np.arange(len(pixels))):
             raise ValueError("the entries must be sorted by (signal, pixel), the order of a_values")
         signal_buffers._buffers["a_values"] = a_values
@@ -675,28 +660,14 @@ class SignalBuffers:
         pixels: np.ndarray,
         signals: np.ndarray,
         n_signals: int,
-        mask_pixels: np.ndarray | None,
-        mask_signals: np.ndarray | None,
         frame_batch_size: int | None,
     ):
         """the index structures of a (see compute_signal_structures) on the host and in buffers"""
         device = pygfx.renderers.wgpu.get_shared().device
         self._compression = compression
         self._n_signals = n_signals
-        # the (pixel, signal) coordinates of the entries of mask_ab, None for the support of a
-        self._mask_entries = (
-            None
-            if mask_pixels is None
-            else (np.asarray(mask_pixels, dtype=np.int64), np.asarray(mask_signals, dtype=np.int64))
-        )
         self._structures = compute_signal_structures(
-            pixels,
-            signals,
-            n_signals,
-            compression,
-            mask_pixels=mask_pixels,
-            mask_signals=mask_signals,
-            frame_batch_size=frame_batch_size,
+            pixels, signals, n_signals, compression, frame_batch_size=frame_batch_size
         )
         self._buffers = {
             name: create_buffer(device, self._structures[name])
@@ -767,19 +738,10 @@ class SignalBuffers:
         self._buffers["ring_right_t"] = ring_right_t
         self._ring_rank = ring_rank
 
-    def reset_mask(self):
-        """
-        masknmf's mask_ab = a.bool() with the groups unchanged, as after a merge test without merges: merge_components
-        returns a.bool(), the blocks are recomputed only after merges. A later ``index_select`` computes the groups from
-        the support of a.
-        """
-        self._mask_entries = None
-
     def index_select(self, indices: np.ndarray, frame_batch_size: int | None = None) -> "SignalBuffers":
         """
-        The signals ``indices`` (sorted), as masknmf's index_select of a, mask_ab and c: their entries of a and of
-        mask_ab and their traces in new buffers, with the same b and ring term buffers. The groups are computed from
-        the selected entries of mask_ab, or of a without one.
+        The signals ``indices`` (sorted), as masknmf's index_select of a and c: their entries of a and their traces
+        in new buffers, with the same b and ring term buffers.
         """
         device = pygfx.renderers.wgpu.get_shared().device
         indices = np.asarray(indices, dtype=np.int64)
@@ -787,14 +749,6 @@ class SignalBuffers:
         counts = np.diff(a_ptr)[indices]
         pixels = self._structures["a_pixels"][concatenated_ranges(a_ptr[indices], counts)].astype(np.int64)
         entry_signals = np.repeat(np.arange(indices.size), counts)
-
-        mask_pixels, mask_signals = None, None
-        if self._mask_entries is not None:
-            new_indices = np.full(self._n_signals, -1, dtype=np.int64)
-            new_indices[indices] = np.arange(indices.size)
-            mask_pixels, mask_signals = self._mask_entries
-            selected = new_indices[mask_signals] >= 0
-            mask_pixels, mask_signals = mask_pixels[selected], new_indices[mask_signals[selected]]
 
         a_values = create_empty_buffer(device, 4 * pixels.size)
         temporal_demixed = create_empty_buffer(device, 4 * indices.size * self._compression.n_frames_padded)
@@ -810,8 +764,6 @@ class SignalBuffers:
             a_values,
             temporal_demixed,
             self._buffers["b"],
-            mask_pixels,
-            mask_signals,
             frame_batch_size,
         )
         signal_buffers.set_ring_term_buffers(
@@ -922,32 +874,45 @@ class SignalBuffers:
         return q0[:, : self._ring_rank].copy(), q1[: self._ring_rank, : compression.n_frames].copy()
 
 
+def compute_split_k(
+    m: int, n: int, k: int, target_workgroups: int = 512, n_splits: int | None = None
+) -> tuple[int, int]:
+    """
+    GEMM's split of k for out [m, n]: ``n_splits``, or as many as give about ``target_workgroups`` workgroups of
+    128 x 128, of at least 256 columns each. Returns the number of splits and the columns per split, a multiple of 32
+    """
+    tiles = -(-m // 128) * -(-n // 128)
+    n_splits = n_splits if n_splits is not None else target_workgroups // tiles
+    n_splits = int(min(max(1, n_splits), max(1, k // 256)))
+    k_per_split = -(-(-(-k // n_splits)) // 32) * 32
+    return -(-k // k_per_split), k_per_split
+
+
 class GEMM:
     """
     out = a @ b^T with gemm_nt.wgsl, a is [m, k] and b is [n, k], both row-major. Split-K is chosen to reach
     ``target_workgroups``, or ``n_splits`` if given (shorter sums in each split, for accuracy), gemm_nt_reduce sums the
-    partial products of the splits.
+    partial products of the splits. With ``accumulate_splits`` the splits are dispatched one after another and each
+    adds its partial product into out, the same additions in the same order, without the buffer of partial products.
     """
 
-    def __init__(self, label: str, target_workgroups: int = 512, n_splits: int | None = None):
-        device = pygfx.renderers.wgpu.get_shared().device
+    def __init__(
+        self, label: str, target_workgroups: int = 512, n_splits: int | None = None, accumulate_splits: bool = False
+    ):
         self._target_workgroups = target_workgroups
         self._n_splits = n_splits
+        self._accumulate_splits = accumulate_splits
 
         self._gemm = load_shader("gemm_nt.wgsl", entry_point="gemm_nt", label=f"gemm_nt {label}")
+        self._gemm.set_constant("accumulate", accumulate_splits)
         self._reduce = load_shader(
             "gemm_nt.wgsl", entry_point="gemm_nt_reduce", label=f"gemm_nt_reduce {label}"
         )
 
-        self._params = device.create_buffer(
-            size=48, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST
-        )
-        self._gemm.set_resource(4, self._params)
-        self._reduce.set_resource(4, self._params)
-
         # partial products of the splits
         self._partial = None
         self._gemm_grid = None
+        self._n_dispatches = 1
         self._reduce_grid = None
 
     def set_arguments(
@@ -960,44 +925,99 @@ class GEMM:
         k: int,
     ):
         """n and k must be multiples of 4"""
-        device = pygfx.renderers.wgpu.get_shared().device
-
-        tiles = -(-m // 128) * -(-n // 128)
-        n_splits = self._n_splits if self._n_splits is not None else self._target_workgroups // tiles
-        n_splits = int(min(max(1, n_splits), max(1, k // 256)))
-        k_per_split = -(-(-(-k // n_splits)) // 32) * 32
-        n_splits = -(-k // k_per_split)
+        n_splits, k_per_split = compute_split_k(m, n, k, self._target_workgroups, self._n_splits)
 
         # consecutive workgroups use the same tile of the larger operand, so that each of its tiles is read from
         # memory once instead of once per workgroup
         m_fastest = n > m
 
-        # M, N, K, lda, ldb, ldc, k_per_split, n_splits, m_fastest
-        params = np.array(
-            [m, n, k, k, k, n, k_per_split, n_splits, m_fastest], dtype=np.uint32
-        )
-        device.queue.write_buffer(self._params, 0, params)
+        # M, N, K, lda, ldb, ldc, k_per_split, n_splits, m_fastest, first_split: one row, or with accumulate_splits
+        # one row per split and dispatch
+        self._n_dispatches = n_splits if self._accumulate_splits else 1
+        row = np.array([m, n, k, k, k, n, k_per_split, n_splits, m_fastest, 0], dtype=np.uint32)
+        params = np.tile(row, (self._n_dispatches, 1))
+        params[:, 9] = np.arange(self._n_dispatches)
+        self._gemm.set_uniform(4, params)
 
         self._gemm.set_resource(0, a)
         self._gemm.set_resource(1, b)
         m_tiles, n_tiles = -(-m // 128), -(-n // 128)
-        self._gemm_grid = (
-            (m_tiles, n_tiles, n_splits) if m_fastest else (n_tiles, m_tiles, n_splits)
-        )
+        n_z = 1 if self._accumulate_splits else n_splits
+        self._gemm_grid = (m_tiles, n_tiles, n_z) if m_fastest else (n_tiles, m_tiles, n_z)
 
-        if n_splits == 1:
+        if n_splits == 1 or self._accumulate_splits:
             self._gemm.set_resource(2, out)
             self._reduce_grid = None
             return
 
         self._partial = check_buffer_size(self._partial, 4 * n_splits * m * n)
         self._gemm.set_resource(2, self._partial)
+        self._reduce.set_uniform(4, params)
         self._reduce.set_resource(2, self._partial)
         self._reduce.set_resource(3, out)
         self._reduce_grid = (*dispatch_grid(-(-(m * n // 4) // 256)), 1)
 
     def encode(self, command_encoder: wgpu.GPUCommandEncoder):
-        self._gemm.encode(command_encoder, *self._gemm_grid)
+        for split in range(self._n_dispatches):
+            self._gemm.encode(command_encoder, *self._gemm_grid, uniform_entry=split)
+        if self._reduce_grid is not None:
+            self._reduce.encode(command_encoder, *self._reduce_grid)
+
+
+class Gram:
+    """
+    out = x @ x^T with gram.wgsl, x is [n_rows, n_cols] row-major, n_rows a multiple of 8 and n_cols a multiple of 4.
+    The columns are split as GEMM splits k and gemm_nt_reduce sums the partial products, so out is bitwise equal to
+    GEMM's with a = b = x, from about half the FMAs. For more rows than ``supports`` takes, use GEMM.
+    """
+
+    def __init__(self, label: str, target_workgroups: int = 512):
+        self._target_workgroups = target_workgroups
+        self._gram = load_shader("gram.wgsl", label=f"gram {label}")
+        self._reduce = load_shader("gemm_nt.wgsl", entry_point="gemm_nt_reduce", label=f"gemm_nt_reduce {label}")
+
+        # partial products of the splits
+        self._partial = None
+        self._gram_grid = None
+        self._reduce_grid = None
+
+    @staticmethod
+    def supports(n_rows: int) -> bool:
+        """
+        whether gram.wgsl takes n_rows on the shared device: one invocation per tile of the upper triangle, at least
+        n_rows, and 2 * n_tiles slots of 33 vec4s in workgroup memory. Up to 352 rows on the 780M
+        """
+        limits = pygfx.renderers.wgpu.get_shared().device.limits
+        n_tiles = n_rows // 8
+        wg_size = -(-max(n_tiles * (n_tiles + 1) // 2, n_rows) // 64) * 64
+        return (
+            wg_size <= limits["max-compute-invocations-per-workgroup"]
+            and 2 * n_tiles * 33 * 16 <= limits["max-compute-workgroup-storage-size"]
+        )
+
+    def set_arguments(self, x: wgpu.GPUBuffer, out: wgpu.GPUBuffer, n_rows: int, n_cols: int):
+        n_splits, k_per_split = compute_split_k(n_rows, n_rows, n_cols, self._target_workgroups)
+        self._gram_grid = (n_splits, 1, 1)
+        if n_splits == 1:
+            partial = out
+            self._reduce_grid = None
+        else:
+            self._partial = check_buffer_size(self._partial, 4 * n_splits * n_rows * n_rows)
+            partial = self._partial
+            # gemm_nt's M, N, K, lda, ldb, ldc, k_per_split, n_splits, m_fastest, first_split
+            row = np.array(
+                [n_rows, n_rows, n_cols, n_cols, n_cols, n_rows, k_per_split, n_splits, 0, 0], dtype=np.uint32
+            )
+            self._reduce.set_uniform(4, row)
+            self._reduce.set_resource(2, partial)
+            self._reduce.set_resource(3, out)
+            self._reduce_grid = (*dispatch_grid(-(-(n_rows * n_rows // 4) // 256)), 1)
+        set_constants_and_resources(
+            self._gram, {"n_rows": n_rows, "n_cols": n_cols, "cols_per_split": k_per_split}, {0: x, 1: partial}
+        )
+
+    def encode(self, command_encoder: wgpu.GPUCommandEncoder):
+        self._gram.encode(command_encoder, *self._gram_grid)
         if self._reduce_grid is not None:
             self._reduce.encode(command_encoder, *self._reduce_grid)
 
@@ -1050,6 +1070,7 @@ class GPUComputation:
     def __init__(self):
         self._shaders = {}
         self._gemms = {}
+        self._grams = {}
         self._buffers = {}
 
     def _shader(self, name: str, key=None, reductions: bool = False, random: bool = False) -> ComputeShader:
@@ -1059,10 +1080,18 @@ class GPUComputation:
             self._shaders[(name, key)] = load_shader(f"{name}.wgsl", reductions=reductions, random=random)
         return self._shaders[(name, key)]
 
-    def _gemm(self, name: str, target_workgroups: int = 512, n_splits: int | None = None) -> GEMM:
+    def _gemm(
+        self, name: str, target_workgroups: int = 512, n_splits: int | None = None, accumulate_splits: bool = False
+    ) -> GEMM:
         if name not in self._gemms:
-            self._gemms[name] = GEMM(name, target_workgroups, n_splits)
+            self._gemms[name] = GEMM(name, target_workgroups, n_splits, accumulate_splits)
         return self._gemms[name]
+
+    def _gram(self, name: str, n_rows: int) -> Gram:
+        """one Gram per name and number of rows, whose constants they are, see ``_shader``"""
+        if (name, n_rows) not in self._grams:
+            self._grams[(name, n_rows)] = Gram(name)
+        return self._grams[(name, n_rows)]
 
     def _buffer(self, name: str, nbytes: int) -> wgpu.GPUBuffer:
         self._buffers[name] = check_buffer_size(self._buffers.get(name), nbytes)
@@ -1117,7 +1146,8 @@ class GPUComputation:
         set_constants_and_resources(
             shader, {"x_stride4": stride // 4, "first": first, "last": last}, {0: x, 1: out}
         )
-        shader.encode(encoder, n_rows)
+        shader.set_uniform(2, np.array([n_rows, 0, 0, 0], dtype=np.uint32))
+        shader.encode(encoder, *dispatch_grid(n_rows))
 
     def _new_encoder(self) -> wgpu.GPUCommandEncoder:
         return pygfx.renderers.wgpu.get_shared().device.create_command_encoder()
@@ -1142,8 +1172,8 @@ class HALS:
     """
 
     default_tuning = {
-        # tuned for the Radeon 780M with tune_hals.py
-        "partials_wg_size": 128,
+        # tuned for the Radeon 780M with tune_hals.py; pairs of frames per workgroup of temporal_hals_partials
+        "partials_wg_size": 256,
         # side of the superblocks in blocks of U
         "partials_superblock_size": 4,
         # frames per chunk staged through workgroup memory, in vec4s, a power of two
@@ -1176,11 +1206,12 @@ class HALS:
         self._workgroup_array_sizes = {"max_signal_pairs": 1, "max_neighbors": 1}
 
         # temporary buffers that are reused by set_signals when they are large enough
-        self._temp = {"ring_term": None, "c_group": None, "partial": None}
+        self._temp = {"ring_term": None, "partial": None}
 
         self._temporal_gram = load_shader("temporal_gram.wgsl", reductions=True)
         self._spatial_hals_diff = load_shader("spatial_hals_diff.wgsl")
         self._spatial_hals = load_shader("spatial_hals.wgsl")
+        self._temporal_hals_w = load_shader("temporal_hals_w.wgsl")
         self._temporal_hals_projection = load_shader(
             "temporal_hals_projection.wgsl", reductions=True
         )
@@ -1188,10 +1219,6 @@ class HALS:
         self._temporal_hals_shaders = {
             c_nonneg: load_shader("temporal_hals.wgsl") for c_nonneg in (True, False)
         }
-        # writes the new rows of c of a group whose signals overlap in a into c
-        self._temporal_hals_copy = load_shader(
-            "temporal_hals.wgsl", entry_point="temporal_hals_copy"
-        )
         # ring_c = c q1^T, reduction over frames, split-K
         self._ring_c_gemm = GEMM("ring_c")
         # ring term of the cumulator = ring_w q1, read by temporal_hals: gemm_nn with q1 for subgroups of 64,
@@ -1228,9 +1255,8 @@ class HALS:
         sb_buf = {
             name: create_buffer(device, sb[name])
             for name in (
-                "superblock_block_ptr",
-                "superblock_blocks",
                 "items",
+                "item_blocks",
                 "w_offsets",
                 "signal_partial_ptr",
                 "signal_partials",
@@ -1243,6 +1269,9 @@ class HALS:
             name: create_buffer(device, self._diff_structures[name])
             for name in ("items", "item_signals", "item_pair_offsets")
         }
+
+        # work items of spatial_hals, and the first work item and number of work items of each group
+        spatial_items, self._spatial_groups = compute_spatial_items(s)
 
         self._temp.update(
             {
@@ -1258,8 +1287,6 @@ class HALS:
                 "w": create_empty_buffer(device, 4 * sb["n_w"]),
                 "ring_c": create_empty_buffer(device, 4 * n_signals * max(rrp, 1)),
                 "ring_w": create_empty_buffer(device, 4 * n_signals * max(rrp, 1)),
-                # values of a before the group that is updated, read by spatial_hals
-                "a_before": create_empty_buffer(device, 4 * s["a_pixels"].size),
             }
         )
 
@@ -1270,18 +1297,11 @@ class HALS:
         self._temp["partial"] = check_buffer_size(
             self._temp["partial"], 4 * sb["n_partial_rows"] * n_frames_padded
         )
-        # new rows of c of a group whose signals overlap in a, written back after the whole group
-        self._temp["c_group"] = check_buffer_size(
-            self._temp["c_group"], 4 * s["max_overlapping_group"] * n_frames_padded
-        )
 
         # uniform with a row per dispatch, so that an update is recorded without writing to buffers:
-        # (start in group_signals, number of signals, whether the signals overlap in a) of each group
+        # (start in group_signals, number of signals) of each group
         group_ptr = s["group_ptr"].astype(np.int64)
-        groups = np.zeros((group_ptr.size - 1, 4), dtype=np.uint32)
-        groups[:, 0] = group_ptr[:-1]
-        groups[:, 1] = np.diff(group_ptr)
-        groups[:, 2] = s["group_overlaps"]
+        groups = np.stack([group_ptr[:-1], np.diff(group_ptr)], axis=1).astype(np.uint32)
 
         # max_signal_pairs and max_neighbors set the sizes of workgroup arrays. They are
         # rounded up to a power of two and never decreased, so that the pipelines are only recreated when one
@@ -1335,7 +1355,7 @@ class HALS:
                 "max_neighbors": sizes["max_neighbors"],
             },
             {
-                1: buf["group_signals"],
+                1: create_buffer(device, spatial_items),
                 2: buf["a_ptr"],
                 3: buf["a_pixels"],
                 4: buf["a_values"],
@@ -1357,19 +1377,37 @@ class HALS:
                 20: self._temp["c_sum"],
                 21: self._temp["c_sq"],
                 22: buf["b"],
-                23: self._temp["a_before"],
             },
         )
-        self._spatial_hals.set_uniform(0, groups)
+        self._spatial_hals.set_uniform(0, self._spatial_groups)
 
         set_constants_and_resources(
-            self._temporal_hals_projection,
+            self._temporal_hals_w,
             {
                 "cell_size": compression.cell_size,
                 "fov_width": compression.fov_shape[1],
-                "max_signal_pairs": sizes["max_signal_pairs"],
-                "max_block_cols": compression.max_block_cols,
+                "max_block_cells": compression.max_block_cells,
             },
+            {
+                0: buf["a_ptr"],
+                1: buf["a_pixels"],
+                2: buf["a_values"],
+                3: tiles.cell_col_ptr,
+                4: tiles.cell_cols,
+                5: tiles.tiles,
+                6: compression.block_col_ptr,
+                7: compression.block_rects,
+                8: buf["pair_signals"],
+                9: buf["pair_blocks"],
+                10: sb_buf["w_offsets"],
+                11: self._temp["w"],
+            },
+        )
+        self._temporal_hals_w.set_uniform(12, np.array([s["pair_blocks"].size], dtype=np.uint32))
+
+        set_constants_and_resources(
+            self._temporal_hals_projection,
+            {},
             {
                 0: buf["a_ptr"],
                 1: buf["a_pixels"],
@@ -1377,26 +1415,22 @@ class HALS:
                 3: buf["pixel_ptr"],
                 4: buf["pixel_entries"],
                 5: buf["pixel_signals"],
-                6: tiles.cell_col_ptr,
-                7: tiles.cell_cols,
-                8: tiles.tiles,
-                9: compression.block_col_ptr,
-                10: compression.block_rects,
-                11: buf["pair_ptr"],
-                12: buf["pair_blocks"],
-                13: sb_buf["w_offsets"],
-                14: self._temp["w"],
-                15: buf["ring_left"],
-                16: self._temp["ring_w"],
-                17: buf["b"],
-                18: self._temp["atb"],
-                19: self._temp["a_sq"],
-                20: buf["neighbor_ptr"],
-                21: buf["neighbors"],
-                22: self._temp["ata"],
+                6: compression.block_col_ptr,
+                7: buf["pair_ptr"],
+                8: buf["pair_blocks"],
+                9: sb_buf["w_offsets"],
+                10: self._temp["w"],
+                11: buf["ring_left"],
+                12: self._temp["ring_w"],
+                13: buf["b"],
+                14: self._temp["atb"],
+                15: self._temp["a_sq"],
+                16: buf["neighbor_ptr"],
+                17: buf["neighbors"],
+                18: self._temp["ata"],
             },
         )
-        self._temporal_hals_projection.set_uniform(23, np.array([rrp], dtype=np.uint32))
+        self._temporal_hals_projection.set_uniform(19, np.array([rrp], dtype=np.uint32))
 
         set_constants_and_resources(
             self._temporal_hals_partials,
@@ -1408,10 +1442,9 @@ class HALS:
                 0: sb_buf["items"],
                 1: compression.temporal_compressed,
                 2: compression.block_col_ptr,
-                3: sb_buf["superblock_block_ptr"],
-                4: sb_buf["superblock_blocks"],
-                5: self._temp["w"],
-                6: self._temp["partial"],
+                3: sb_buf["item_blocks"],
+                4: self._temp["w"],
+                5: self._temp["partial"],
             },
         )
 
@@ -1432,31 +1465,14 @@ class HALS:
                     5: buf["neighbors"],
                     6: self._temp["ata"],
                     7: self._temp["a_sq"],
-                    8: self._temp["c_group"],
-                    9: self._temp["partial"],
-                    10: sb_buf["signal_partial_ptr"],
-                    11: sb_buf["signal_partials"],
-                    12: self._temp["atb"],
+                    8: self._temp["partial"],
+                    9: sb_buf["signal_partial_ptr"],
+                    10: sb_buf["signal_partials"],
+                    11: self._temp["atb"],
                 },
             )
             shader.set_uniform(0, groups)
-            shader.set_uniform(13, np.array([rrp], dtype=np.uint32))
-
-        set_constants_and_resources(
-            self._temporal_hals_copy,
-            {
-                "n_frames": compression.n_frames,
-                "n_frames_padded": n_frames_padded,
-                "c_nonneg": True,
-                "wg_size": tuning["temporal_hals_wg_size"],
-            },
-            {
-                1: buf["group_signals"],
-                2: buf["temporal_demixed"],
-                8: self._temp["c_group"],
-            },
-        )
-        self._temporal_hals_copy.set_uniform(0, groups)
+            shader.set_uniform(12, np.array([rrp], dtype=np.uint32))
 
         if rrp > 0:
             self._ring_c_gemm.set_arguments(
@@ -1487,11 +1503,11 @@ class HALS:
         return self._diff_structures
 
     def _groups(self):
-        """(start in group_signals, number of signals, whether the signals overlap in a) of each group"""
+        """(start in group_signals, number of signals) of each group"""
         s = self._signals.structures
         for g in range(s["group_ptr"].size - 1):
             start, end = int(s["group_ptr"][g]), int(s["group_ptr"][g + 1])
-            yield start, end - start, bool(s["group_overlaps"][g])
+            yield start, end - start
 
     def spatial_update(self, command_encoder: wgpu.GPUCommandEncoder | None = None):
         """
@@ -1500,7 +1516,6 @@ class HALS:
         """
         device = pygfx.renderers.wgpu.get_shared().device
         encoder = device.create_command_encoder() if command_encoder is None else command_encoder
-        a_values = self._signals.buffers["a_values"]
         n_signals = self._signals.n_signals
 
         self._temporal_gram.encode(encoder, *dispatch_grid(n_signals))
@@ -1512,12 +1527,9 @@ class HALS:
         if n_items > 0:
             self._spatial_hals_diff.encode(encoder, *dispatch_grid(n_items))
 
-        # like masknmf, every signal of a group is updated from the values of a before the group: if the
-        # signals of a group overlap in a, spatial_hals reads them from a copy made before the group
-        for group, (_, count, overlaps) in enumerate(self._groups()):
-            if overlaps:
-                encoder.copy_buffer_to_buffer(a_values, 0, self._temp["a_before"], 0, a_values.size)
-            self._spatial_hals.encode(encoder, count, uniform_entry=group)
+        for group, (_, count) in enumerate(self._spatial_groups):
+            if count > 0:
+                self._spatial_hals.encode(encoder, *dispatch_grid(int(count)), uniform_entry=group)
 
         if command_encoder is None:
             device.queue.submit([encoder.finish()])
@@ -1535,6 +1547,9 @@ class HALS:
         n_signals = self._signals.n_signals
         n4 = compression.n_frames_padded // 4
 
+        n_pairs = self._signals.structures["pair_blocks"].size
+        if n_pairs > 0:
+            self._temporal_hals_w.encode(encoder, *dispatch_grid(n_pairs))
         self._temporal_hals_projection.encode(encoder, *dispatch_grid(n_signals))
 
         if self._signals.ring_rank_padded > 0:
@@ -1543,19 +1558,13 @@ class HALS:
         n_items = self._superblock_structures["items"].shape[0]
         if n_items > 0:
             self._temporal_hals_partials.encode(
-                encoder, n_items, -(-n4 // self._tuning["partials_wg_size"])
+                encoder, -(-compression.n_frames_padded // 2 // self._tuning["partials_wg_size"]), n_items
             )
 
-        # like masknmf, every signal of a group is updated from the values of c before the group: if the
-        # signals of a group overlap in a their new rows are written to c_group and copied into c afterwards
         shader = self._temporal_hals_shaders[c_nonneg]
         n_workgroups_frames = -(-n4 // self._tuning["temporal_hals_wg_size"])
-        for group, (_, count, overlaps) in enumerate(self._groups()):
+        for group, (_, count) in enumerate(self._groups()):
             shader.encode(encoder, n_workgroups_frames, count, uniform_entry=group)
-            if overlaps:
-                self._temporal_hals_copy.encode(
-                    encoder, n_workgroups_frames, count, uniform_entry=group
-                )
 
         if command_encoder is None:
             device.queue.submit([encoder.finish()])

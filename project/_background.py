@@ -1,17 +1,19 @@
 """
 masknmf's fluctuating_baseline_update on the GPU: the ring model of the fluctuating background, the factorized ring
-term (q0, q1) of the background U q0 q1 that HALS reads, and the multiunit factorization of the residual at the end of a
-pass, see FluctuatingBaseline
+term (q0, q1) of the background U q0 q1 that HALS reads, and its reassignment to the signals, see FluctuatingBaseline
 """
 
 import numpy as np
 import pygfx
+import scipy.sparse as sp
 import torch
 import wgpu
 
+from ._spmv import ComputeShader
 from ._compression import CompressionBuffers
 from ._hals import (
     GPUComputation,
+    Gram,
     SignalBuffers,
     load_shader,
     set_constants_and_resources,
@@ -32,6 +34,78 @@ def ring_taps(radius: int) -> np.ndarray:
     return np.stack([dy[ring], dx[ring]], axis=1).astype(np.int32)
 
 
+# rows of a tile of the ring kernel of ring_wgsl
+RING_TILE_HEIGHT = 16
+
+
+def ring_wgsl(radius: int) -> str:
+    """
+    WGSL of masknmf's ring model with unit weights and support (RingModel.forward) for the taps of ring_taps(radius):
+    wx[j, p] is the sum of x[j] over the ring of pixels around p, zero outside the field of view, for x and wx
+    [n_j, height * width], a row-major image per row.
+
+    One workgroup, a single wave, per tile of 64 columns and RING_TILE_HEIGHT rows of image j = workgroup z, each
+    invocation the pixels of one column. The rows of x that the rings of the tile cross, the tile's columns and radius
+    columns on each side, zero outside the field of view, are staged one at a time through two alternating buffers of
+    workgroup memory, from which each pixel whose ring crosses the row adds its taps, in the order of the taps (by dy,
+    then dx). The statements are generated per row and tap, with the taps at constant offsets: in a loop over the taps
+    most of the instructions load the taps and run the loop. A loop over j would keep the masks and addresses of all
+    the rows in registers, the weights of lowrank_ring_update are computed by ring_weights.wgsl.
+    """
+    taps = ring_taps(radius)
+    # the staged columns from x0 - radius: the tile's 64 columns and radius on each side, n_loads per invocation
+    n_loads = -(-(64 + 2 * radius) // 64)
+    span = 64 * n_loads
+
+    lines = []
+    for i in range(n_loads):
+        lines += [f"let xx_{i} = i32(x0 + l) + {64 * i - radius};", f"let col_ok_{i} = u32(xx_{i}) < width;"]
+    lines += [f"var s_{m} = 0.0;" for m in range(RING_TILE_HEIGHT)]
+    for k in range(RING_TILE_HEIGHT + 2 * radius):
+        buffer = (k % 2) * span
+        block = [
+            f"let yy = i32(y0) + {k - radius};",
+            "let base = image + u32(yy) * width;",
+            "let row_ok = u32(yy) < height;",
+        ]
+        block += [
+            f"rows[{buffer + 64 * i}u + l] = select(0.0, x[base + u32(xx_{i})], row_ok && col_ok_{i});"
+            for i in range(n_loads)
+        ]
+        block.append("workgroupBarrier();")
+        # pixel row m of the tile crosses the row at dy = k - radius - m
+        for m in range(RING_TILE_HEIGHT):
+            block += [f"s_{m} += rows[{buffer + radius + dx}u + l];" for dx in taps[taps[:, 0] == k - radius - m, 1]]
+        lines += ["{", *(f"    {s}" for s in block), "}"]
+    for m in range(RING_TILE_HEIGHT):
+        lines += [
+            f"if (y0 + {m}u < height && col < width) {{",
+            f"    wx[image + (y0 + {m}u) * width + col] = s_{m};",
+            "}",
+        ]
+    body = "\n".join(f"    {line}" for line in lines)
+    return f"""@group(0) @binding(0)
+var<storage, read> x: array<f32>;
+@group(0) @binding(1)
+var<storage, read_write> wx: array<f32>;
+
+override height: u32;
+override width: u32;
+
+// two buffers of one staged row
+var<workgroup> rows: array<f32, {2 * span}>;
+
+@compute @workgroup_size(64)
+fn ring(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l: u32) {{
+    let image = wid.z * height * width;
+    let x0 = wid.x * 64u;
+    let y0 = wid.y * {RING_TILE_HEIGHT}u;
+    let col = x0 + l;
+{body}
+}}
+"""
+
+
 def downsample_bins(pixels: np.ndarray, fov_shape: tuple[int, int], factor: int) -> np.ndarray:
     """bin of each pixel of masknmf's spatial downsampling by factor x factor bins, -1 beyond the last full bin"""
     height, width = fov_shape
@@ -39,6 +113,33 @@ def downsample_bins(pixels: np.ndarray, fov_shape: tuple[int, int], factor: int)
     w = width // factor
     inside = (rows // factor < height // factor) & (cols // factor < w)
     return np.where(inside, (rows // factor) * w + cols // factor, -1)
+
+
+def apply_laplacian(a_t: sp.csr_matrix, fov_shape: tuple[int, int], offset: int) -> sp.csr_matrix:
+    """
+    masknmf's _sparse_transpose_times_laplacian: a^T L [n_signals, n_pixels] for a^T [n_signals, n_pixels], with L the
+    graph Laplacian of the 8 neighbors of each pixel at offset rows and columns in the fov: (a^T L)[k, p] is
+    deg_p a[p, k] minus the sum of a[q, k] over the neighbors q of p. Duplicate entries summed, pixels sorted.
+    """
+    height, width = fov_shape
+    a_t = a_t.tocoo()
+    rows, cols = a_t.col // width, a_t.col % width
+    degree = np.zeros(a_t.nnz)
+    signals, pixels, values = [], [], []
+    # masknmf's order of the neighbors
+    for dy, dx in ((0, 1), (1, 0), (-1, 0), (0, -1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+        neighbor_rows, neighbor_cols = rows + dy * offset, cols + dx * offset
+        inside = (neighbor_rows >= 0) & (neighbor_rows < height) & (neighbor_cols >= 0) & (neighbor_cols < width)
+        degree += inside
+        signals.append(a_t.row[inside])
+        pixels.append((neighbor_rows * width + neighbor_cols)[inside])
+        values.append(-a_t.data[inside])
+    signals.append(a_t.row)
+    pixels.append(a_t.col)
+    values.append(degree * a_t.data)
+    return sp.csr_matrix(
+        (np.concatenate(values), (np.concatenate(signals), np.concatenate(pixels))), shape=a_t.shape
+    )
 
 
 class FluctuatingBaseline(GPUComputation):
@@ -49,8 +150,7 @@ class FluctuatingBaseline(GPUComputation):
     weights) turns into the factorized ring term, projected onto the spatial basis with U's local projector.
 
     The downsampled movie of U V is computed once. The QR and the SVDs of masknmf's lowrank_background_svd are
-    computed from Gram matrices on the GPU and factorizations of (rank + 5) x (rank + 5) matrices on the CPU, as are
-    those of the randomized SVD of the full residual for the multiunit factorization (``get_multiunit_factorization``).
+    computed from Gram matrices on the GPU and factorizations of (rank + 5) x (rank + 5) matrices on the CPU.
 
     Parameters
     ----------
@@ -75,7 +175,6 @@ class FluctuatingBaseline(GPUComputation):
         device = pygfx.renderers.wgpu.get_shared().device
         self._compression = compression
         self._factor = downsampling_factor
-        self._radius = ring_radius
         self._background_sketch = background_sketch
 
         height, width = compression.fov_shape
@@ -84,16 +183,24 @@ class FluctuatingBaseline(GPUComputation):
         self._n_bins4 = round_up(self._n_bins, 4)
         self._n4 = compression.n_frames_padded // 4
 
-        # U downsampled as masknmf's downsample_sparse, CSR over the bins
+        # U downsampled as masknmf's downsample_sparse, CSR over the bins: the indicator of the pixels of each bin
+        # times U / factor^2, whose coalesced entries are sorted by pixel, then column. Sums that are exactly 0 are
+        # dropped
+        n_pixels = height * width
+        pixel_bins = downsample_bins(np.arange(n_pixels), compression.fov_shape, downsampling_factor)
+        in_bins = np.flatnonzero(pixel_bins >= 0)
+        indicator = sp.csr_matrix(
+            (np.ones(in_bins.size), (pixel_bins[in_bins], in_bins)), shape=(self._n_bins4, n_pixels)
+        )
         u = u.coalesce()
         pixels, cols = u.indices().cpu().numpy()
         values = u.values().cpu().numpy().astype(np.float64)
-        bins = downsample_bins(pixels, compression.fov_shape, downsampling_factor)
-        keep = bins >= 0
-        keys, inverse = np.unique(bins[keep] * compression.rank + cols[keep], return_inverse=True)
-        u_ds_values = np.zeros(keys.size)
-        np.add.at(u_ds_values, inverse, values[keep] / downsampling_factor**2)
-        u_ds_ptr = np.searchsorted(keys // compression.rank, np.arange(self._n_bins4 + 1))
+        u_scaled = sp.csr_matrix(
+            (values / downsampling_factor**2, cols, np.searchsorted(pixels, np.arange(n_pixels + 1))),
+            shape=(n_pixels, compression.rank),
+        )
+        u_ds = indicator @ u_scaled
+        u_ds.sort_indices()
 
         # the downsampled movie of U V, [n_bins4, n_frames_padded]
         self._movie_ds = create_empty_buffer(device, 16 * self._n_bins4 * self._n4)
@@ -102,9 +209,9 @@ class FluctuatingBaseline(GPUComputation):
             shader,
             {"n4": self._n4},
             {
-                0: create_buffer(device, u_ds_ptr.astype(np.uint32)),
-                1: create_buffer(device, (keys % compression.rank).astype(np.uint32)),
-                2: create_buffer(device, u_ds_values.astype(np.float32)),
+                0: create_buffer(device, u_ds.indptr.astype(np.uint32)),
+                1: create_buffer(device, u_ds.indices.astype(np.uint32)),
+                2: create_buffer(device, u_ds.data.astype(np.float32)),
                 3: compression.temporal_compressed,
                 4: create_empty_buffer(device, 16 * self._n_bins4 * self._n4),
                 5: self._movie_ds,
@@ -120,9 +227,7 @@ class FluctuatingBaseline(GPUComputation):
         self._col_tile_ptr = create_buffer(device, col_tile_ptr.astype(np.uint32))
         self._n_tile_cols = cell_cols.size
 
-        taps = ring_taps(ring_radius)
-        self._taps = create_buffer(device, taps)
-        self._n_taps = taps.shape[0]
+        self._ring = ComputeShader(ring_wgsl(ring_radius), entry_point="ring", label="ring")
 
         self._ones = create_buffer(device, np.ones(height * width, dtype=np.float32))
         self._seed = device.create_buffer(size=16, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST)
@@ -194,8 +299,12 @@ class FluctuatingBaseline(GPUComputation):
         """eigenvalues (descending) and eigenvectors of the Gram matrix of the first k rows of x [n_rows, n_cols],
         submits the encoder"""
         gram = self._buffer(f"{name}_gram", 4 * n_rows * n_rows)
-        g = self._gemm(f"{name}_gram")
-        g.set_arguments(x, x, gram, n_rows, n_rows, n_cols)
+        if Gram.supports(n_rows):
+            g = self._gram(f"{name}_gram", n_rows)
+            g.set_arguments(x, gram, n_rows, n_cols)
+        else:
+            g = self._gemm(f"{name}_gram")
+            g.set_arguments(x, x, gram, n_rows, n_rows, n_cols)
         g.encode(encoder)
         self._submit(encoder)
         h = read_buffer(gram, np.float32, (n_rows, n_rows))[:k, :k].astype(np.float64)
@@ -334,7 +443,7 @@ class FluctuatingBaseline(GPUComputation):
             {"cell_size": comp.cell_size, "n_cells_x": comp.n_cells[1], "n_cells_y": comp.n_cells[0], "n_j": n_j},
             {0: tiles.cell_col_ptr, 1: tiles.tiles, 2: x, 3: scale, 4: partial},
         )
-        shader.encode(encoder, -(-n_j // 32), comp.n_cells[0] * comp.n_cells[1])
+        shader.encode(encoder, -(-n_j // 64), comp.n_cells[0] * comp.n_cells[1])
         shader = self._shader("col_reduce", (n_j, n_out, out_stride))
         set_constants_and_resources(
             shader,
@@ -410,13 +519,11 @@ class FluctuatingBaseline(GPUComputation):
         wx_t = self._buffer("wx_t", 4 * r8 * n_pixels)
         weights = self._buffer("weights", 4 * n_pixels)
         height, width = comp.fov_shape
-        shader = self._shader("ring", r8)
-        set_constants_and_resources(
-            shader,
-            {"height": height, "width": width, "n_j": r8, "n_taps": self._n_taps, "radius": self._radius},
-            {0: x_t, 1: wx_t, 2: weights, 3: self._taps},
-        )
-        shader.encode(encoder, -(-width // 16), -(-height // 16))
+        set_constants_and_resources(self._ring, {"height": height, "width": width}, {0: x_t, 1: wx_t})
+        self._ring.encode(encoder, -(-width // 64), -(-height // RING_TILE_HEIGHT), r8)
+        shader = self._shader("ring_weights", r8)
+        set_constants_and_resources(shader, {"n_pixels": n_pixels, "n_j": r8}, {0: x_t, 1: wx_t, 2: weights})
+        shader.encode(encoder, *dispatch_grid(-(-n_pixels // 256)))
         self._encode_projection(encoder, projector, wx_t, weights, r8, r, rrp, q0, "q0")
         g = self._gemm("q1")
         g.set_arguments(bg_buffer, self._buffers["movie_t"], q1, rrp, comp.n_frames_padded, self._n_bins4)
@@ -429,158 +536,74 @@ class FluctuatingBaseline(GPUComputation):
         self._signals.set_ring_term_buffers(q0, q1, q1_t, r)
         return r
 
-    def get_multiunit_factorization(
-        self, test_rank: int = 200, num_oversamples: int = 5, seed: int = 0, omega: np.ndarray | None = None
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def reassign_background_to_signal(self, laplacian_offset: int, c_nonneg: bool = True):
         """
-        masknmf's extract_multiunit_factorization at the end of a pass, for the signals of ``set_signals`` with their
-        ring term: a randomized SVD of the residual R = U V - a c^T - U q0 q1 (b is 0 in masknmf's demix loop) with
-        test_rank + num_oversamples random columns, each pixel's row of R Omega centered as masknmf does, truncated to
-        the rank whose singular values explain 99% of the variance of the first test_rank. The QR and the SVD are
-        computed from Gram matrices on the GPU and factorizations on the CPU. The random matrix is drawn on the GPU
-        from seed, or given as omega [n_frames, test_rank + num_oversamples].
-
-        Returns masknmf's multiunit_basis_term1 [rank, r], the left singular vectors projected onto the spatial basis
-        with U's local projector, and multiunit_basis_term2 [r, n_frames], the right singular vectors times the
-        singular values.
+        masknmf's reassign_background_to_signal for the signals of ``set_signals`` and their ring term: the part of the
+        background U q0 q1 that the Laplacian L of ``apply_laplacian`` attributes to the signals is moved into c,
+        c += (X q1)^T with X = (a^T L a)^-1 a^T L U q0, clipped at 0 if c_nonneg. a^T L and a^T L a are computed in
+        float64 on the CPU, (U q0)^T and a^T L U q0 on the GPU, X in float64 on the CPU (masknmf solves in float32),
+        and c on the GPU.
         """
         device = pygfx.renderers.wgpu.get_shared().device
         comp = self._compression
-        b = self._signals.buffers
-        n = self._signals.n_signals
+        signals = self._signals
+        s = signals.structures
+        b = signals.buffers
+        n = signals.n_signals
+        r = signals.ring_rank
+        rrp = signals.ring_rank_padded
+        r8 = round_up(r, 8)
         n_frames_padded = comp.n_frames_padded
         n_pixels = comp.fov_shape[0] * comp.fov_shape[1]
-        rank4 = round_up(comp.rank, 4)
-        n4 = round_up(n, 4)
-        rrp = self._signals.ring_rank_padded
-        k = test_rank + num_oversamples
-        k8 = round_up(k, 8)
 
-        # Y = R Omega: Y^T = (U phi - a psi)^T with phi = V Omega - q0 q1 Omega and psi = c Omega, and its Gram matrix
+        # a^T L and a^T L a
+        a_values = read_buffer(b["a_values"], np.float32, (s["a_pixels"].size,)).astype(np.float64)
+        a_t = sp.csr_matrix((a_values, s["a_pixels"], s["a_ptr"]), shape=(n, n_pixels))
+        atl = apply_laplacian(a_t, comp.fov_shape, laplacian_offset)
+        atla = (atl @ a_t.T).toarray()
+
+        # a^T L U q0: q0 in r8 columns for cell_spmm, (U q0)^T [r8, n_pixels] in the buffer of X^T of update
         encoder = self._new_encoder()
-        omega_t = self._encode_omega(encoder, k, k8, omega, seed)
-        phi = self._buffer("multiunit_phi", 4 * comp.rank * k8)
-        g = self._gemm("multiunit_phi")
-        g.set_arguments(comp.temporal_compressed, omega_t, phi, comp.rank, k8, n_frames_padded)
-        g.encode(encoder)
-        if rrp > 0:
-            q1_omega_t = self._buffer("multiunit_q1_omega_t", 4 * k8 * rrp)
-            g = self._gemm("multiunit_q1_omega_t")
-            g.set_arguments(omega_t, b["ring_right"], q1_omega_t, k8, rrp, n_frames_padded)
-            g.encode(encoder)
-            ring_phi = self._buffer("multiunit_ring_phi", 4 * comp.rank * k8)
-            g = self._gemm("multiunit_ring_phi")
-            g.set_arguments(b["ring_left"], q1_omega_t, ring_phi, comp.rank, k8, rrp)
-            g.encode(encoder)
-            phi_prime = self._buffer("multiunit_phi_prime", 4 * comp.rank * k8)
-            self._encode_x_sub_y(encoder, "multiunit_phi", phi, ring_phi, phi_prime, comp.rank * k8, 1)
-            phi = phi_prime
-        psi = self._buffer("multiunit_psi", 4 * n * k8)
-        g = self._gemm("multiunit_psi")
-        g.set_arguments(b["temporal_demixed"], omega_t, psi, n, k8, n_frames_padded)
-        g.encode(encoder)
-        y_t = self._buffer("multiunit_y_t", 4 * k8 * n_pixels)
-        self._encode_cell_spmm(encoder, phi, psi, y_t, k8, with_signals=True)
-        y_gram = self._buffer("multiunit_y_gram", 4 * k8 * k8)
-        g = self._gemm("multiunit_y_gram")
-        g.set_arguments(y_t, y_t, y_gram, k8, k8, n_pixels)
-        g.encode(encoder)
-
-        # P = U^T Y, U_proj^T Y [rank, k8] and S = a^T Y [n, k8]
-        p = self._buffer("multiunit_p", 4 * comp.rank * k8)
-        self._encode_projection(encoder, comp.spatial_compressed, y_t, self._ones, k8, k8, k8, p, "multiunit_p")
-        p_proj = self._buffer("multiunit_p_proj", 4 * comp.rank * k8)
-        projector = comp.spatial_compressed_local_projector
-        self._encode_projection(encoder, projector, y_t, self._ones, k8, k8, k8, p_proj, "multiunit_p_proj")
-        s_y = self._buffer("multiunit_s", 4 * n * k8)
-        shader = self._shader("a_spmm_t", k8)
+        q0_padded = self._buffer("reassign_q0", 4 * comp.rank * r8)
+        shader = self._shader("gather_columns", "reassign_q0")
         set_constants_and_resources(
             shader,
-            {"n_pixels": n_pixels, "n_j": k8},
-            {0: b["a_ptr"], 1: b["a_pixels"], 2: b["a_values"], 3: y_t, 4: s_y},
+            {"n_rows": comp.rank, "x_stride": rrp, "n_columns": r, "n_out_cols": r8},
+            {0: b["ring_left"], 1: create_buffer(device, np.arange(r, dtype=np.uint32)), 2: q0_padded},
+        )
+        shader.encode(encoder, -(-r8 // 256), *dispatch_grid(comp.rank))
+        u_q0_t = self._buffer("x_t", 4 * r8 * n_pixels)
+        self._encode_cell_spmm(encoder, q0_padded, q0_padded, u_q0_t, r8, with_signals=False)
+        atl_u_q0 = self._buffer("reassign_atl_u_q0", 4 * n * r8)
+        shader = self._shader("a_spmm_t", "reassign")
+        set_constants_and_resources(
+            shader,
+            {"n_pixels": n_pixels, "n_j": r8},
+            {
+                0: create_buffer(device, atl.indptr.astype(np.uint32)),
+                1: create_buffer(device, atl.indices.astype(np.uint32)),
+                2: create_buffer(device, atl.data.astype(np.float32)),
+                3: u_q0_t,
+                4: atl_u_q0,
+            },
         )
         shader.set_uniform(5, np.array([n, 0, 0, 0], dtype=np.uint32))
-        shader.encode(encoder, -(-k8 // 256), n)
-
-        # X = Y^T R = P^T V - (P^T q0) q1 - S^T c [k8, n_frames_padded] and its Gram matrix. The contractions over the
-        # rows of V, q0 and c are GEMMs of their transposes, padded to multiples of 4
-        p_t = self._buffer("multiunit_p_t", 4 * k8 * rank4)
-        encoder.clear_buffer(p_t)
-        self._encode_transpose(encoder, "multiunit_p", p, comp.rank, k8, p_t, rank4)
-        v_t = create_empty_buffer(device, 4 * n_frames_padded * rank4)
-        self._encode_transpose(encoder, "v", comp.temporal_compressed, comp.rank, n_frames_padded, v_t, rank4)
-        x = self._buffer("multiunit_x", 4 * k8 * n_frames_padded)
-        g = self._gemm("multiunit_x")
-        g.set_arguments(p_t, v_t, x, k8, n_frames_padded, rank4)
-        g.encode(encoder)
-        if rrp > 0:
-            q0_t = self._buffer("multiunit_q0_t", 4 * rrp * rank4)
-            encoder.clear_buffer(q0_t)
-            self._encode_transpose(encoder, "q0", b["ring_left"], comp.rank, rrp, q0_t, rank4)
-            z_t = self._buffer("multiunit_z_t", 4 * k8 * rrp)
-            g = self._gemm("multiunit_z_t")
-            g.set_arguments(p_t, q0_t, z_t, k8, rrp, rank4)
-            g.encode(encoder)
-            ring_x = self._buffer("multiunit_ring_x", 4 * k8 * n_frames_padded)
-            g = self._gemm("multiunit_ring_x")
-            g.set_arguments(z_t, b["ring_right_t"], ring_x, k8, n_frames_padded, rrp)
-            g.encode(encoder)
-            x_ring = self._buffer("multiunit_x_ring", 4 * k8 * n_frames_padded)
-            self._encode_x_sub_y(encoder, "multiunit_x_ring", x, ring_x, x_ring, k8 * n_frames_padded, 1)
-            x = x_ring
-        s_t = self._buffer("multiunit_s_t", 4 * k8 * n4)
-        encoder.clear_buffer(s_t)
-        self._encode_transpose(encoder, "multiunit_s", s_y, n, k8, s_t, n4)
-        c_t = self._buffer("multiunit_c_t", 4 * n_frames_padded * n4)
-        encoder.clear_buffer(c_t)
-        self._encode_transpose(encoder, "c", b["temporal_demixed"], n, n_frames_padded, c_t, n4)
-        signal_x = self._buffer("multiunit_signal_x", 4 * k8 * n_frames_padded)
-        g = self._gemm("multiunit_signal_x")
-        g.set_arguments(s_t, c_t, signal_x, k8, n_frames_padded, n4)
-        g.encode(encoder)
-        x_signals = self._buffer("multiunit_x_signals", 4 * k8 * n_frames_padded)
-        self._encode_x_sub_y(encoder, "multiunit_x_signals", x, signal_x, x_signals, k8 * n_frames_padded, 1)
-        x = x_signals
-        x_gram = self._buffer("multiunit_x_gram", 4 * k8 * k8)
-        g = self._gemm("multiunit_x_gram")
-        g.set_arguments(x, x, x_gram, k8, k8, n_frames_padded)
-        g.encode(encoder)
+        shader.encode(encoder, -(-r8 // 256), n)
         self._submit(encoder)
 
-        # Q = Y_c A_q with Y_c = Y C the centered rows and A_q = C W L^-1/2 from the Gram matrix of Y_c, masknmf's
-        # orth_qr up to a rotation. Directions that a float32 Gram matrix cannot resolve are dropped, among them the
-        # one of the centering
-        y_gram = read_buffer(y_gram, np.float32, (k8, k8))[:k, :k].astype(np.float64)
-        centering = np.eye(k) - 1.0 / k
-        eigenvalues, w = np.linalg.eigh(centering @ ((y_gram + y_gram.T) / 2) @ centering)
-        eigenvalues, w = eigenvalues[::-1], w[:, ::-1]
-        resolved = eigenvalues > eigenvalues[0] * np.finfo(np.float32).eps
-        a_q = centering @ w[:, resolved] / np.sqrt(eigenvalues[resolved])
-        # the right term Q^T R = A_q^T X, its left singular vectors B and squared singular values from its Gram matrix
-        x_gram = read_buffer(x_gram, np.float32, (k8, k8))[:k, :k].astype(np.float64)
-        s2, left = np.linalg.eigh(a_q.T @ ((x_gram + x_gram.T) / 2) @ a_q)
-        s2, left = np.maximum(s2[::-1][:test_rank], 0.0), left[:, ::-1]
-        r = int(np.argmax(np.cumsum(s2) / np.sum(s2) >= 0.99)) + 1
-        # term1 = U_proj^T Q B = U_proj^T Y A_q B and term2 = B^T Q^T R = (A_q B)^T X
-        r4 = round_up(r, 4)
-        coefficients_t = np.zeros((r4, k8), dtype=np.float32)
-        coefficients_t[:r, :k] = (a_q @ left[:, :r]).T
-        coefficients_t_buffer = self._buffer("multiunit_coefficients_t", coefficients_t.nbytes)
-        device.queue.write_buffer(coefficients_t_buffer, 0, coefficients_t)
-
+        # X, in the columns of q0, and c += (X q1)^T
+        atl_u_q0 = read_buffer(atl_u_q0, np.float32, (n, r8))[:, :r].astype(np.float64)
+        x = np.zeros((n, rrp), dtype=np.float32)
+        x[:, :r] = np.linalg.lstsq(atla, atl_u_q0, rcond=None)[0]
+        x_buffer = self._buffer("reassign_x", x.nbytes)
+        device.queue.write_buffer(x_buffer, 0, x)
         encoder = self._new_encoder()
-        term1 = self._buffer("multiunit_term1", 4 * comp.rank * r4)
-        g = self._gemm("multiunit_term1")
-        g.set_arguments(p_proj, coefficients_t_buffer, term1, comp.rank, r4, k8)
+        x_q1 = self._buffer("reassign_x_q1", 4 * n * n_frames_padded)
+        g = self._gemm("reassign_x_q1")
+        g.set_arguments(x_buffer, b["ring_right_t"], x_q1, n, n_frames_padded, rrp)
         g.encode(encoder)
-        x_t = self._buffer("multiunit_x_t", 4 * n_frames_padded * k8)
-        self._encode_transpose(encoder, "multiunit_x", x, k8, n_frames_padded, x_t, k8)
-        term2 = self._buffer("multiunit_term2", 4 * r4 * n_frames_padded)
-        g = self._gemm("multiunit_term2")
-        g.set_arguments(coefficients_t_buffer, x_t, term2, r4, n_frames_padded, k8)
-        g.encode(encoder)
+        shader = self._shader("x_add_y", c_nonneg)
+        set_constants_and_resources(shader, {"nonneg": c_nonneg}, {0: b["temporal_demixed"], 1: x_q1})
+        shader.set_uniform(2, np.array([n * n_frames_padded, 0, 0, 0], dtype=np.uint32))
+        shader.encode(encoder, *dispatch_grid(-(-n * n_frames_padded // 256)))
         self._submit(encoder)
-        return (
-            read_buffer(term1, np.float32, (comp.rank, r4))[:, :r].copy(),
-            read_buffer(term2, np.float32, (r4, n_frames_padded))[:r, : comp.n_frames].copy(),
-        )

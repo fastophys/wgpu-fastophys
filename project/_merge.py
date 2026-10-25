@@ -41,9 +41,8 @@ class SignalMerger(GPUComputation):
     def merge(self, signals: SignalBuffers, pairs: np.ndarray) -> tuple[SignalBuffers, np.ndarray]:
         """
         Merge the signals of the pairs [n_pairs, 2]. The new signals keep the ring term and b of signals, their groups
-        are computed from the new a, as masknmf does after a merge (mask_ab = a.bool()). Without pairs, signals and all
-        their indices are returned, signals with masknmf's mask_ab = a.bool() and their groups (see
-        ``SignalBuffers.reset_mask``).
+        are computed from the new a, as masknmf does after a merge. Without pairs, signals and all their indices are
+        returned.
 
         Returns the new signals and the old index of each of the first ``preserved.size`` new signals.
         """
@@ -51,18 +50,17 @@ class SignalMerger(GPUComputation):
         comp = self._compression
         n = signals.n_signals
         if len(pairs) == 0:
-            signals.reset_mask()
             return signals, np.arange(n)
         s = signals.structures
         a_ptr = s["a_ptr"].astype(np.int64)
         a_pixels = s["a_pixels"].astype(np.int64)
         n4 = comp.n_frames_padded // 4
 
-        # masknmf's components and the order of their members
+        # masknmf's components, their members sorted
         pairs = np.asarray(pairs, dtype=np.int64)
         graph = nx.Graph()
         graph.add_edges_from(list(zip(pairs[:, 0], pairs[:, 1])))
-        components = [np.array(list(component), dtype=np.int64) for component in nx.connected_components(graph)]
+        components = [np.array(sorted(component), dtype=np.int64) for component in nx.connected_components(graph)]
         preserved = np.setdiff1d(np.arange(n), np.unique(pairs))
 
         # the union of the members' pixels and the index in a_values of each member's entry at each of them

@@ -19,15 +19,21 @@ var<storage, read_write> out: array<vec4<f32>>;
 
 // vec4s per row of rows, base and out
 override n4: u32;
+// rows of out, for a dispatch of more rows than workgroup y indexes
+override n_rows: u32 = 4294967295u;
 
 const wg_size: u32 = 256u;
 
-// workgroup x indexes chunks of wg_size vec4s of a row, workgroup y the rows of out
+// workgroup x indexes chunks of wg_size vec4s of a row, workgroups y and z the rows of out as dispatch_grid's 2D grids
 @compute @workgroup_size(wg_size)
-fn rows_combination(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
-    let i = wid.y;
+fn rows_combination(
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(num_workgroups) nwg: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let i = wid.z * nwg.y + wid.y;
     let t4 = wid.x * wg_size + lid;
-    if (t4 >= n4) {
+    if (i >= n_rows || t4 >= n4) {
         return;
     }
     var sum = base[i * n4 + t4];

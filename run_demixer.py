@@ -8,13 +8,19 @@ On top: the frames of masknmf's PMD array, the local correlation image of the la
 click a signal in the PMD, AC or residual image to show its trace below, outside the signals to clear it.
 """
 
+import os
+
+# the ring model's SVDs factorize matrices of a few hundred rows on the CPU between GPU passes, about 10 times slower
+# with numpy's default OpenBLAS threads within the demixing (msCam: 3.7 s against 0.6 s)
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import numpy as np
 import torch
 import fastplotlib as fpl
 from fastplotlib.ui import ImguiColorbar
 from imgui_bundle import imgui
 from masknmf.demixing import NoSignalsDetectedError
-from masknmf.demixing.demixing_arrays.ac_array import ACArray
+from masknmf.demixing.demixing_arrays import SignalsArray
 from masknmf.visualization.imgui import component_at_pixel
 
 from project import select_adapter, load_compression, CompressionBuffers
@@ -76,7 +82,7 @@ pure_markers = None
 
 # the signals shown: of initialize_signals before a pass, of the demixer during and after it
 signals = None
-# masknmf's ACArray of the signals for the contours and the centers
+# masknmf's SignalsArray of the signals for the contours and the centers
 rois = None
 selected = None
 # the demix pass while it runs, and the action requested from the controls
@@ -104,7 +110,7 @@ def select(signal: int | None):
 def update_rois():
     """masknmf's contours and centers of the signals, which clears the selection of the contours"""
     global rois
-    rois = ACArray.from_tensors((height, width), signals.get_a(), torch.from_numpy(signals.get_c()))
+    rois = SignalsArray.from_tensors((height, width), signals.get_a(), torch.from_numpy(signals.get_c()))
     highlight.selection_options = {"pixels": rois.contours}
 
 
@@ -167,7 +173,7 @@ def pick_signal(ev):
     """masknmf's picking: the signal whose footprint contains the pixel, of those the one with the nearest center"""
     if rois is None:
         return
-    select(component_at_pixel(rois.a, rois.centers, (height, width), ev.pick_info["index"]))
+    select(component_at_pixel(rois.spatial_demixed, rois.centers, (height, width), ev.pick_info["index"]))
     if selected is not None:
         figure["traces"].auto_scale(maintain_aspect=False)
 

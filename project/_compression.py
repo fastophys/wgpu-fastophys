@@ -1,3 +1,4 @@
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,31 +40,36 @@ def select_adapter(adapter: wgpu.GPUAdapter):
 
 def load_compression(path: str | Path) -> dict:
     """
-    Load the compression results from a demixing results file.
+    Load the compression results from a demixing results file, masknmf's DemixingResults.
 
-    Returns a dict with the keys "shape", "u", "v", "mean_img", "var_img" and "u_local_projector"
+    Returns a dict with the keys "shape", "u", "v", "mean_img", "var_img", "u_local_projector", and
+    "spatial_trend_basis" and "temporal_trend_basis", None without a trend
     """
     d = load_dict(path, "DemixingResults")
 
     return {
         "shape": tuple(int(i) for i in d["shape"]),
-        "u": d["u"],
-        "v": d["v"],
-        "mean_img": d["pmd_mean_img"],
-        "var_img": d["pmd_var_img"],
-        "u_local_projector": d["pmd_u_projector"],
+        "u": d["spatial_compressed"],
+        "v": d["temporal_compressed"],
+        "mean_img": d["mean_image"],
+        "var_img": d["noise_variance_image"],
+        "u_local_projector": d["spatial_compressed_local_projector"],
+        "spatial_trend_basis": d.get("spatial_trend_basis"),
+        "temporal_trend_basis": d.get("temporal_trend_basis"),
     }
 
 
-def get_compression(pmd_array) -> dict:
-    """the compression results of a masknmf PMDArray, as load_compression returns them"""
+def get_compression(compression_array) -> dict:
+    """the compression results of a masknmf CompressionArray, as load_compression returns them"""
     return {
-        "shape": tuple(int(i) for i in pmd_array.shape),
-        "u": pmd_array.u,
-        "v": pmd_array.v,
-        "mean_img": pmd_array.mean_img,
-        "var_img": pmd_array.var_img,
-        "u_local_projector": pmd_array.u_local_projector,
+        "shape": tuple(int(i) for i in compression_array.shape),
+        "u": compression_array.spatial_compressed,
+        "v": compression_array.temporal_compressed,
+        "mean_img": compression_array.mean_image,
+        "var_img": compression_array.noise_variance_image,
+        "u_local_projector": compression_array.spatial_compressed_local_projector,
+        "spatial_trend_basis": compression_array.spatial_trend_basis,
+        "temporal_trend_basis": compression_array.temporal_trend_basis,
     }
 
 
@@ -274,10 +280,30 @@ class CompressionBuffers:
         block_col_ptr, col_block, block_rects = compute_blocks(
             compression["u"], self.fov_shape
         )
+
+        # the columns of a cell are all columns of each block that contains the cell, a block's columns consecutive and
+        # in order: spatial_hals walks the columns of a cell one block at a time, temporal_hals_w reads a block's
+        # columns from where the first one is
+        tile_blocks = col_block[cell_cols].astype(np.int64)
+        tile_cells = np.repeat(np.arange(cell_col_ptr.size - 1), np.diff(cell_col_ptr.astype(np.int64)))
+        run_starts = np.flatnonzero((np.diff(tile_blocks, prepend=-1) != 0) | (np.diff(tile_cells, prepend=-1) != 0))
+        run_lengths = np.diff(np.append(run_starts, tile_blocks.size))
+        run_blocks = tile_blocks[run_starts]
+        run_cols = np.repeat(block_col_ptr[run_blocks].astype(np.int64) - run_starts, run_lengths) + np.arange(
+            tile_blocks.size
+        )
+        if not (
+            np.array_equal(run_lengths, np.diff(block_col_ptr.astype(np.int64))[run_blocks])
+            and np.array_equal(cell_cols.astype(np.int64), run_cols)
+        ):
+            raise ValueError("the columns of U of a block must all be columns of each cell of the block")
+
         # kept on the host to build the signal structures
         self._cell_structure = (cell_col_ptr, cell_cols)
         self._block_structure = (block_col_ptr, col_block, block_rects)
         self._max_block_cols = int(np.diff(block_col_ptr).max())
+        block_sizes = (block_rects[:, 2:] - block_rects[:, :2]).astype(np.int64) // cell_size
+        self._max_block_cells = int((block_sizes[:, 0] * block_sizes[:, 1]).max())
 
         self._block_col_ptr = create_storage_buffer(device, block_col_ptr)
         self._col_block = create_storage_buffer(device, col_block)
@@ -361,6 +387,11 @@ class CompressionBuffers:
         return self._max_block_cols
 
     @property
+    def max_block_cells(self) -> int:
+        """max number of cells in one block"""
+        return self._max_block_cells
+
+    @property
     def block_col_ptr(self) -> wgpu.GPUBuffer:
         """[n_blocks + 1], the columns of block b are ``block_col_ptr[b]:block_col_ptr[b + 1]``"""
         return self._block_col_ptr
@@ -395,6 +426,21 @@ class CompressionBuffers:
     @property
     def noise_variance_image(self) -> wgpu.GPUBuffer:
         return self._noise_variance_image
+
+    def with_temporal(
+        self, temporal_compressed: wgpu.GPUBuffer, mean_image: np.ndarray, noise_variance_image: np.ndarray
+    ) -> "CompressionBuffers":
+        """the compression with U, its local projector and their structures of this one, the temporal buffer
+        temporal_compressed [rank, n_frames_padded] and the images [height, width], as the compression filters make
+        them"""
+        device = pygfx.renderers.wgpu.get_shared().device
+        compression = copy.copy(self)
+        compression._temporal_compressed = temporal_compressed
+        compression._mean_image = create_storage_buffer(device, np.ascontiguousarray(mean_image, np.float32))
+        compression._noise_variance_image = create_storage_buffer(
+            device, np.ascontiguousarray(noise_variance_image, np.float32)
+        )
+        return compression
 
 
 class UVImage:

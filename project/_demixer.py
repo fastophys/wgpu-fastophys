@@ -1,5 +1,5 @@
 """
-masknmf's superpixel initialization and demixing loop on the GPU, see Demixer
+masknmf's superpixel and custom initializations and demixing loop on the GPU, see Demixer
 """
 
 import itertools
@@ -7,6 +7,8 @@ from collections.abc import Iterator
 
 import numpy as np
 import pygfx
+import scipy.sparse as sp
+import torch
 import wgpu
 from masknmf.demixing import NoSignalsDetectedError
 from masknmf.demixing.demixing_results import DemixingResults
@@ -21,9 +23,14 @@ from ._hals import (
     create_empty_buffer,
     read_buffer,
     dispatch_grid,
+    round_up,
+    concatenated_ranges,
+    compute_overlap_graph,
+    compute_hals_schedule,
 )
 from ._background import FluctuatingBaseline
-from ._correlation import CorrelationImages, sample_noise_frames
+from ._correlation import CorrelationImages
+from ._detrend import SplineDetrender
 from ._merge import SignalMerger
 from ._local_correlation import LocalCorrelationImage
 from ._results import get_demixing_results
@@ -33,9 +40,9 @@ from ._superpixels import get_patches, get_patch_pairs, select_pure_superpixels
 class Demixer(GPUComputation):
     """
     masknmf's demixing of a dataset (InitializingState, DemixingState) on the GPU: ``initialize_signals`` finds new
-    signals in the residual of the signals by superpixels, ``demix`` runs a pass from initial signals one iteration at a
-    time, the signals of the current iteration in ``signals``, and computes masknmf's outputs at the end of the pass,
-    which ``get_results`` exports.
+    signals in the residual of the signals by superpixels, ``initialize_signals_custom`` fits given footprints and
+    traces, ``demix`` runs a pass from initial signals one iteration at a time, the signals of the current iteration in
+    ``signals``, and computes masknmf's outputs at the end of the pass, which ``get_results`` exports.
 
     Parameters
     ----------
@@ -45,8 +52,7 @@ class Demixer(GPUComputation):
         the compression results, see ``load_compression``: U for the ring model and the tensors of the export
 
     frame_batch_size: int
-        masknmf's frame_batch_size (SignalDemixer's default), the max number of signals of a group and the frames per
-        batch of the robust noise term
+        masknmf's frame_batch_size (SignalDemixer's default), the max number of signals of a group
     """
 
     def __init__(self, compression: CompressionBuffers, compression_results: dict, frame_batch_size: int = 5000):
@@ -65,7 +71,8 @@ class Demixer(GPUComputation):
         self._hals = None
         self._signals = None
         self._background_rank = None
-        self._multiunit = None
+        # whether the outputs of the last pass of demix are computed, see get_results
+        self._pass_done = False
         # (mad_threshold, carry_background) of the local correlation image of initialize_signals, None after a pass
         self._initialization_image = None
         # the local correlation image, superpixels and pure superpixels of the last initialize_signals
@@ -80,14 +87,16 @@ class Demixer(GPUComputation):
         min_peak_distance: int = 3,
         residual_threshold: float = 0.3,
         patch_size: tuple[int, int] = (100, 100),
+        detrender: SplineDetrender | None = None,
         sign: str = "unconstrained",
         carry_background: bool = False,
     ) -> SignalBuffers:
         """
         masknmf's superpixel initialization (InitializingState._initialize_signals_superpixels, superpixel_init) on the
         residual of ``signals``, the signals of the last pass of ``demix``, with their ring term if carry_background, or
-        on U V before the first pass. The local correlation image of the residual with mad_threshold and sign is
-        computed again after a pass or when mad_threshold or carry_background change, masknmf ignores a change of sign.
+        on U V before the first pass. The local correlation image of the residual with mad_threshold and sign, its
+        traces detrended by detrender if given, is computed again after a pass or when mad_threshold or
+        carry_background change, masknmf ignores a change of sign or detrender.
         Its peaks above mad_correlation_threshold, the max of their windows of min_peak_distance pixels around them,
         are one-pixel signals, updated with the signals by one temporal and one spatial HALS update without a ring term.
         Of them the pure superpixels of each patch of patch_size pixels are selected by successive projection with
@@ -97,16 +106,12 @@ class Demixer(GPUComputation):
         carry_background. The signals of the Demixer do not change. Raises NoSignalsDetectedError without peaks or
         pure superpixels.
         """
-        comp = self._compression
         correlation = self._correlation
-        # the robust noise term of the last pass, before the first pass drawn as masknmf's InitializingState draws it
-        if correlation.robust_noise is None:
-            correlation.set_robust_noise(sample_noise_frames(comp.n_frames), self._frame_batch_size)
         signals = self._signals
         if signals is not None and not carry_background and signals.ring_rank > 0:
             signals = self._without_ring_term(signals)
         if self._initialization_image != (mad_threshold, carry_background):
-            self._local_correlation.compute(correlation.robust_noise, mad_threshold, sign, signals)
+            self._local_correlation.compute(correlation.robust_noise, mad_threshold, sign, signals, detrender)
             self._initialization_image = (mad_threshold, carry_background)
 
         peaks = self._get_superpixels(mad_correlation_threshold, min_peak_distance)
@@ -128,6 +133,118 @@ class Demixer(GPUComputation):
                 ring["ring_left"], ring["ring_right"], ring["ring_right_t"], signals.ring_rank
             )
         return initialized
+
+    def initialize_signals_custom(
+        self,
+        spatial_footprints: torch.Tensor,
+        temporal_footprints: np.ndarray | torch.Tensor,
+        c_nonneg: bool = True,
+    ) -> SignalBuffers:
+        """
+        masknmf's custom initialization (InitializingState._initialize_signals_custom, process_custom_signals) from
+        spatial footprints, a sparse COO tensor [n_pixels, n] whose entries (explicit zeros included) are the supports,
+        and their traces [n_frames, n]: the traces scaled by masknmf's affine fit (``_fit_affine_scales``), the signals
+        whose scaled trace is 0 dropped. Not ported: masknmf's initialization without traces.
+
+        Returns the signals of the last pass of ``demix``, unchanged and without their ring term, followed by the
+        custom signals (masknmf's append_signals). The signals of the Demixer do not change.
+        """
+        comp = self._compression
+        height, width = comp.fov_shape
+        a = spatial_footprints.coalesce().cpu()
+        c = np.asarray(temporal_footprints, dtype=np.float32)
+        if c.shape[1] != a.shape[1]:
+            raise ValueError(f"Provided different number of temporal ({c.shape[1]}) vs spatial ({a.shape[1]}) signals.")
+        if c.shape[0] != comp.n_frames:
+            raise ValueError(
+                f"Data mismatch: Temporal footprints have {c.shape[0]} time points and video data has {comp.n_frames} "
+                f"time points"
+            )
+
+        c = c * self._fit_affine_scales(a, c, c_nonneg).astype(np.float32)
+        keep = np.flatnonzero(np.linalg.norm(c, axis=0))
+        a = torch.index_select(a, 1, torch.from_numpy(keep)).coalesce()
+        c = c[:, keep]
+        if self._signals is not None:
+            a = torch.cat([self._signals.get_a(), a], dim=1).coalesce()
+            c = np.concatenate([self._signals.get_c(), c], axis=1)
+        b = np.zeros(height * width, dtype=np.float32)
+        return SignalBuffers(comp, a, c, b, frame_batch_size=self._frame_batch_size)
+
+    def _fit_affine_scales(self, a: torch.Tensor, c: np.ndarray, c_nonneg: bool) -> np.ndarray:
+        """
+        masknmf's alternating_least_squares_affine_fit of the traces c [n_frames, n] to the footprints a: the scales m
+        [n] of the traces, nonnegative if c_nonneg, and the baseline b that minimize ||U V - a diag(m) c^T - b 1^T||, by
+        25 rounds of a coordinate descent on m in masknmf's groups of signals (color_and_get_tensors, groups of at most
+        1500) and the b of m. In float64 from sums over the supports or the frames: c_i . (a^T U V)_i = (a_i^T U) W_i
+        with W = V c^T from a GEMM over the frames, a^T a and c^T c on the overlapping signals, the sums of c, and a^T b
+        from a^T 1 (b starts at 1) and a^T (U v_mean). Returns m.
+        """
+        device = pygfx.renderers.wgpu.get_shared().device
+        comp = self._compression
+        n_frames, n_frames_padded = comp.n_frames, comp.n_frames_padded
+        n_pixels = comp.fov_shape[0] * comp.fov_shape[1]
+        n = a.shape[1]
+        n4 = round_up(n, 4)
+        pixels, signals = a.indices().numpy()
+        a_t = sp.csr_matrix((a.values().numpy().astype(np.float64), (signals, pixels)), shape=(n, n_pixels))
+
+        # W = V c^T [rank, n4]
+        c_t = np.zeros((n4, n_frames_padded), dtype=np.float32)
+        c_t[:n, :n_frames] = c.T
+        c_t_buffer = self._buffer("custom_c_t", c_t.nbytes)
+        device.queue.write_buffer(c_t_buffer, 0, c_t)
+        w = self._buffer("custom_w", 4 * comp.rank * n4)
+        encoder = self._new_encoder()
+        g = self._gemm("custom_w", n_splits=8, accumulate_splits=True)
+        g.set_arguments(comp.temporal_compressed, c_t_buffer, w, comp.rank, n4, n_frames_padded)
+        g.encode(encoder)
+        self._submit(encoder)
+        w = read_buffer(w, np.float32, (comp.rank, n4))
+
+        # c_i . (a^T U V)_i = (a_i^T U) W_i, a^T U from the rows of U at the pixels of a, the entries of U sorted by row
+        u = self._compression_results["u"].coalesce()
+        u_rows, u_cols = u.indices().numpy()
+        u_ptr = np.searchsorted(u_rows, np.arange(n_pixels + 1))
+        support = np.unique(pixels)
+        lengths = np.diff(u_ptr)[support]
+        entries = concatenated_ranges(u_ptr[support], lengths)
+        support_ptr = np.concatenate([[0], np.cumsum(lengths)])
+        u_support = sp.csr_matrix(
+            (u.values().numpy()[entries].astype(np.float64), u_cols[entries], support_ptr),
+            shape=(support.size, comp.rank),
+        )
+        atu = (a_t[:, support] @ u_support).tocoo()
+        ctauv = np.bincount(atu.row, weights=atu.data * w[atu.col, atu.row], minlength=n)
+
+        # a^T a, c^T c where a^T a is used, the sums of c and a^T (U v_mean)
+        ata = (a_t @ a_t.T).tocsr()
+        c64 = c.astype(np.float64)
+        ctc = c64.T @ c64
+        ata_ctc = ata.multiply(ctc).tocsr()
+        a_sq = ata.diagonal()
+        c_sq = np.diagonal(ctc)
+        c_sums = c64.sum(axis=0)
+        a_uv_mean = a_t @ self._correlation.get_std_corr_img_mean().astype(np.float64)
+
+        # masknmf's groups: the colors of the overlap graph of a, in groups of at most 1500 signals
+        has_support = np.bincount(signals, minlength=n) > 0
+        neighbor_ptr, neighbors = compute_overlap_graph(pixels, signals, n, n_pixels)
+        group_ptr, group_signals = compute_hals_schedule(has_support, neighbor_ptr, neighbors, 1500)
+        groups = np.split(group_signals.astype(np.int64), group_ptr[1:-1].astype(np.int64))
+
+        m = np.ones(n)
+        atb = np.asarray(a_t.sum(axis=1)).ravel()
+        for _ in range(25):
+            catb_one = atb * c_sums
+            for group in groups:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    step = (ctauv[group] - catb_one[group] - ata_ctc[group] @ m) / (c_sq[group] * a_sq[group])
+                m[group] += np.nan_to_num(step, nan=0.0)
+                if c_nonneg:
+                    m[group] = np.maximum(m[group], 0.0)
+            atb = a_uv_mean - ata @ (m * c_sums / n_frames)
+        return m
 
     def _without_ring_term(self, signals: SignalBuffers) -> SignalBuffers:
         """signals with the buffers of a, c and b of signals, without a ring term"""
@@ -332,18 +449,26 @@ class Demixer(GPUComputation):
         merge_overlap_threshold: float = 0.4,
         update_frequency: int = 4,
         c_nonneg: bool = True,
+        reassign_background: bool = False,
+        detrender: SplineDetrender | None = None,
         sign: str = "unconstrained",
         seed: int = 0,
+        carry_background: bool = False,
     ) -> Iterator[int]:
         """
         A pass of masknmf's demix from signals, with its parameters: a generator that yields each iteration after it
         and computes the outputs of the pass after the last one, the residual and background-to-signal correlation
-        images, the global residual correlation image and the multiunit factorization. b of signals is set to 0, as
-        masknmf's static baseline is in its loop. The random matrices of the ring model and of the multiunit
-        factorization are drawn on the GPU from seed. Not ported: reassign_background, detrender and denoise, which is
-        a no-op in masknmf.
+        images and the global residual correlation image, its traces detrended by detrender if given. b of signals is
+        set to 0, as masknmf's static baseline is in its loop. With reassign_background, the background is reassigned
+        to the signals before the ring update of the last iteration
+        (``FluctuatingBaseline.reassign_background_to_signal``), if the ring model runs and the signals have a ring
+        term, and the support updates after it do not merge. The random matrices of the ring model are drawn on the GPU
+        from seed. The pass starts from the ring term of signals and its rank with carry_background, as masknmf's
+        SignalDemixer.demix, otherwise without a ring term. Not ported: denoise, which is a no-op in masknmf.
         """
         comp = self._compression
+        if not carry_background and signals.ring_rank > 0:
+            signals = self._without_ring_term(signals)
 
         # masknmf's schedules
         if isinstance(support_threshold, (list, tuple)):
@@ -358,10 +483,9 @@ class Demixer(GPUComputation):
         min_brightness_list = [None] * maxiter if min_brightness is None else np.linspace(0, min_brightness, maxiter)
 
         # the start of the pass, masknmf's DemixingState and the start of its demix
-        self._multiunit = None
+        self._pass_done = False
         # the end of the pass writes the global residual correlation image over the image of initialize_signals
         self._initialization_image = None
-        self._correlation.set_robust_noise(sample_noise_frames(comp.n_frames), self._frame_batch_size)
         encoder = self._new_encoder()
         encoder.clear_buffer(signals.buffers["b"])
         self._submit(encoder)
@@ -372,17 +496,23 @@ class Demixer(GPUComputation):
             self._background_parameters = (background_downsampling_factor, ring_radius)
         self._set_signals(signals)
         self._background_rank = signals.ring_rank if signals.ring_rank > 0 else None
-        self._correlation.set_uv_norms(signals)
         # update uses seed and seed + 1 when it estimates the background rank
         seeds = itertools.count(seed, 2)
 
         background_enabled = False
+        background_reassigned = False
+        # whether W and the uv norms of the last support update are those of the current c and ring term
+        supports_current = False
         for iteration in range(maxiter):
             if ring_model_start_pt is not None and iteration >= ring_model_start_pt:
                 background_enabled = True
             if background_enabled:
+                if reassign_background and iteration == maxiter - 1 and self._signals.ring_rank > 0:
+                    self._background.reassign_background_to_signal(max(1, ring_radius // 2), c_nonneg)
+                    background_reassigned = True
                 self._update_ring_term(next(seeds))
             self._update_signals(c_nonneg)
+            supports_current = False
             if update_frequency and (iteration + 1) % update_frequency == 0:
                 self._update_supports(
                     merge_threshold,
@@ -390,15 +520,22 @@ class Demixer(GPUComputation):
                     support_threshold[iteration],
                     deletion_threshold,
                     min_brightness_list[iteration],
+                    merge=not background_reassigned,
                 )
+                supports_current = True
             yield iteration
 
-        # the outputs of the pass, with W for the last c
+        # the outputs of the pass, with W for the last c and the uv norms for the last ring term: those of the support
+        # update of the last iteration if it had one, its merges, deletions and expansion keep c and the ring term
         signals = self._signals
-        self._correlation.update_residual(signals, np.zeros(0, dtype=np.int64))
+        if supports_current:
+            self._correlation.update_residual(signals)
+        else:
+            self._correlation.set_uv_norms(signals)
+            self._correlation.update_residual(signals, np.zeros(0, dtype=np.int64))
         self._correlation.set_background_images(signals)
-        self._local_correlation.compute(self._correlation.robust_noise, 1, sign, signals)
-        self._multiunit = self._background.get_multiunit_factorization(seed=next(seeds))
+        self._local_correlation.compute(self._correlation.robust_noise, 1, sign, signals, detrender)
+        self._pass_done = True
 
     def _set_signals(self, signals: SignalBuffers):
         """the signals of the HALS updates and the ring model"""
@@ -465,8 +602,8 @@ class Demixer(GPUComputation):
 
     def _delete_zero_signals(self, sums: wgpu.GPUBuffer) -> bool:
         """
-        masknmf's delete_comp of the signals whose sums are 0 and its update_hals_scheduler: index_select keeps their
-        mask_ab. Returns whether signals were deleted.
+        masknmf's delete_comp of the signals whose sums are 0 and its update_hals_scheduler. Returns whether signals
+        were deleted.
         """
         signals = self._signals
         keep = np.flatnonzero(read_buffer(sums, np.float32, (signals.n_signals,)) != 0)
@@ -484,11 +621,20 @@ class Demixer(GPUComputation):
         support_threshold: float,
         deletion_threshold: float,
         min_brightness: float | None,
+        merge: bool,
     ):
-        """masknmf's merge_signals and support_update_routine"""
+        """
+        masknmf's merge_signals, if merge, and support_update_routine. The ring term is the one of this iteration for
+        both of its residual correlation images, merges and deletions keep it.
+        """
         correlation = self._correlation
-        pairs = correlation.get_merge_pairs(self._signals, merge_threshold, merge_overlap_threshold)
-        signals, preserved = self._merger.merge(self._signals, pairs)
+        correlation.set_uv_norms(self._signals)
+        if merge:
+            pairs = correlation.get_merge_pairs(self._signals, merge_threshold, merge_overlap_threshold)
+            signals, preserved = self._merger.merge(self._signals, pairs)
+        else:
+            # no W of get_merge_pairs to reuse, W of all signals
+            signals, preserved = self._signals, np.zeros(0, dtype=np.int64)
         correlation.update_residual(signals, preserved)
         keep = correlation.get_signals_to_keep(deletion_threshold, min_brightness)
         # masknmf estimates the background rank again after a deletion test with min_brightness
@@ -518,8 +664,6 @@ class Demixer(GPUComputation):
 
     def get_results(self) -> DemixingResults:
         """masknmf's DemixingResults of the last pass of ``demix``, see ``get_demixing_results``"""
-        if self._multiunit is None:
+        if not self._pass_done:
             raise RuntimeError("get_results needs a finished pass of demix")
-        return get_demixing_results(
-            self._compression_results, self._signals, self._correlation, self._local_correlation, self._multiunit
-        )
+        return get_demixing_results(self._compression_results, self._signals, self._correlation, self._local_correlation)

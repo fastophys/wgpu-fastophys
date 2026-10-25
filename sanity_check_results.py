@@ -1,16 +1,16 @@
 """
-Check the export of the end-of-pass results to masknmf's DemixingResults (get_demixing_results), with the real
-compression results U, V, the signals of sanity_check_merge.py and the ring term of rank 40 from the WGSL fluctuating
-background update, as in the other end-of-pass checks. The reference is a DemixingResults built from masknmf's own
-image routines on the same inputs (_compute_standard_correlation_image of U V and of U q0 q1,
-_compute_residual_correlation_image), given the WGSL global residual correlation image and multiunit terms, which have
-their own checks.
+Check the export of the end-of-pass results to masknmf's DemixingResults (get_demixing_results), with the
+compression of small_movie.tif by the Compressor, the signals of sanity_check_merge.py scaled to its field of view and
+a ring term of rank 10 from the WGSL fluctuating background update, as in the other end-of-pass checks. The reference
+is a DemixingResults built from masknmf's own image routines on the same inputs (_compute_standard_correlation_image
+of U V and of U q0 q1, _compute_residual_correlation_image), given the WGSL global residual correlation image, which
+has its own check. Neither has a multiunit factorization, which masknmf computes on request.
 
 Asserted: every exported tensor is bitwise equal to the GPU data it came from; shapes, dtypes and sparse index sets
-are those of the reference; masknmf's PMD, AC, background, residual and multiunit arrays and the ROI averages are
-bitwise identical between the two, since they only use shared tensors; an export -> from_hdf5 round trip is bitwise.
-Reported: the differences of the stored image tensors and of the standard, residual and background-to-signal
-correlation image arrays from the reference, whose accuracy the component checks cover.
+are those of the reference, and the same fields are absent; masknmf's compression, signals, background and residual
+arrays and the ROI averages are bitwise identical between the two, since they only use shared tensors; an export ->
+from_hdf5 round trip is bitwise. Reported: the differences of the stored image tensors and of the standard, residual
+and background-to-signal correlation image arrays from the reference, whose accuracy the component checks cover.
 """
 
 import os
@@ -19,6 +19,7 @@ import time
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+import tifffile
 import torch
 
 import fastplotlib as fpl
@@ -30,7 +31,8 @@ from masknmf.demixing.signal_demixer import (
     _compute_standard_correlation_image,
 )
 
-from project import select_adapter, load_compression, CompressionBuffers
+from project import select_adapter, get_compression, CompressionBuffers
+from project._compressor import Compressor
 from project._hals import SignalBuffers, read_buffer
 from project._background import FluctuatingBaseline
 from project._correlation import CorrelationImages
@@ -42,20 +44,19 @@ print(adapter.info.device)
 select_adapter(adapter)
 torch.set_num_threads(16)
 
-dmr_path = "./demix_new.hdf5"
 export_path = "./sanity_check_results.hdf5"
-n_signals = 400
+n_signals = 40
 
-compression = load_compression(dmr_path)
+compression = get_compression(Compressor().compress(tifffile.imread("./small_movie.tif")))
 u = compression["u"].coalesce()
 v = compression["v"]
 n_frames, height, width = compression["shape"]
 rank = v.shape[0]
 n_pixels = height * width
 
-gpu_compression = CompressionBuffers(dmr_path)
+gpu_compression = CompressionBuffers(compression)
 correlation = CorrelationImages(gpu_compression)
-noise = correlation.set_robust_noise(np.random.default_rng(0).choice(n_frames, size=5000, replace=False))
+noise = correlation.robust_noise
 
 # the signals of sanity_check_merge.py and a ring term for them
 rng = np.random.default_rng(1)
@@ -82,13 +83,14 @@ a_csr = sp.csr_matrix((values, (pixels, signal_indices)), shape=(n_pixels, n_sig
 weights = np.asarray((a_csr.T @ u_csr).todense()) / np.asarray(a_csr.sum(axis=0)).T
 c = (torch.from_numpy(weights.astype(np.float32)) @ v).numpy().T.copy()
 signals = SignalBuffers(gpu_compression, a, c, np.zeros(n_pixels, dtype=np.float32))
-background = FluctuatingBaseline(gpu_compression, u)
+# the background downsampled by 5, the default of 20 leaves 3 x 4 bins of this field of view
+background = FluctuatingBaseline(gpu_compression, u, downsampling_factor=5)
 background.set_signals(signals)
-background.update(40)
+ring_rank = background.update(10)
 rrp = signals.ring_rank_padded
-q0 = read_buffer(signals.buffers["ring_left"], np.float32, (rank, rrp))[:, :40].copy()
+q0 = read_buffer(signals.buffers["ring_left"], np.float32, (rank, rrp))[:, :ring_rank].copy()
 q1 = read_buffer(signals.buffers["ring_right"], np.float32, (rrp, gpu_compression.n_frames_padded))[
-    :40, :n_frames
+    :ring_rank, :n_frames
 ].copy()
 
 # the end of a pass on the GPU, then the export
@@ -98,32 +100,28 @@ correlation.update_residual(signals)
 correlation.set_background_images(signals)
 local = LocalCorrelationImage(gpu_compression)
 local.compute(noise, 1, "unconstrained", signals)
-multiunit = background.get_multiunit_factorization()
 start = time.perf_counter()
-results = get_demixing_results(compression, signals, correlation, local, multiunit)
+results = get_demixing_results(compression, signals, correlation, local)
 print(f"get_demixing_results: {time.perf_counter() - start:.2f} s")
 
 # the reference from masknmf's routines
 c_torch = torch.from_numpy(c)
 q0_torch, q1_torch = torch.from_numpy(q0), torch.from_numpy(q1)
+u_csr_torch = u.to_sparse_csr()
 standard = _compute_standard_correlation_image(
-    u, v, c_torch, (height, width), noise_std=torch.full((height, width), noise), frame_batch_size=1000
+    u_csr_torch, v, c_torch, (height, width), noise_std=torch.full((height, width), noise)
 )
-residual, _ = _compute_residual_correlation_image(
-    u,
+residual = _compute_residual_correlation_image(
+    u_csr_torch,
     v,
     (q0_torch, q1_torch),
-    a,
+    a.to_sparse_csr(),
     c_torch,
     (height, width),
-    uv_norms=None,
-    blocks=_compute_hals_schedule(a.bool(), "cpu", frame_batch_size=10**9),
+    blocks=_compute_hals_schedule(a, "cpu", frame_batch_size=10**9),
     noise_std=torch.full((n_pixels,), noise),
-    batch_size=1000,
 )
-background_images = _compute_standard_correlation_image(
-    u, q0_torch @ q1_torch, c_torch, (height, width), frame_batch_size=1000
-)
+background_images = _compute_standard_correlation_image(u_csr_torch, q0_torch @ q1_torch, c_torch, (height, width))
 start = time.perf_counter()
 reference = DemixingResults(
     (n_frames, height, width),
@@ -131,29 +129,29 @@ reference = DemixingResults(
     v,
     a,
     c_torch,
-    mean_img=compression["mean_img"],
-    var_img=compression["var_img"],
-    u_local_projector=compression["u_local_projector"],
-    factorized_bkgd_term1=q0_torch,
-    factorized_bkgd_term2=q1_torch,
-    b=torch.zeros(n_pixels),
-    std_corr_img_mean=standard.std_corr_img_mean,
-    std_corr_img_normalizer=standard.std_corr_img_normalizer,
-    resid_corr_img_support_values=residual.resid_corr_img_support_values,
-    resid_corr_img_mean=residual.resid_corr_img_mean,
-    resid_corr_img_normalizer=residual.resid_corr_img_normalizer,
-    bkgd_corr_img_mean=background_images.std_corr_img_mean,
-    bkgd_corr_img_normalizer=background_images.std_corr_img_normalizer,
+    mean_image=compression["mean_img"],
+    noise_variance_image=compression["var_img"],
+    spatial_compressed_local_projector=compression["u_local_projector"],
+    factorized_background_term1=q0_torch,
+    factorized_background_term2=q1_torch,
+    static_baseline=torch.zeros(n_pixels),
+    standard_correlation_image_mean=standard.standard_correlation_image_mean,
+    standard_correlation_image_normalizer=standard.standard_correlation_image_normalizer,
+    residual_correlation_image_support_values=residual.residual_correlation_image_support_values,
+    residual_correlation_image_mean=residual.residual_correlation_image_mean,
+    residual_correlation_image_normalizer=residual.residual_correlation_image_normalizer,
+    background_correlation_image_mean=background_images.standard_correlation_image_mean,
+    background_correlation_image_normalizer=background_images.standard_correlation_image_normalizer,
     global_residual_correlation_image=torch.from_numpy(local.get_image()),
-    multiunit_basis_term1=torch.from_numpy(multiunit[0]),
-    multiunit_basis_term2=torch.from_numpy(multiunit[1]),
     device="cpu",
 )
 print(f"DemixingResults of the reference (its ROI averages included): {time.perf_counter() - start:.2f} s")
 
 
 def same_bits(x, y) -> bool:
-    """bitwise equality of two dense or sparse COO tensors or arrays, with their shapes and dtypes"""
+    """bitwise equality of two dense or sparse COO tensors or arrays, with their shapes and dtypes, or both None"""
+    if x is None or y is None:
+        return x is None and y is None
     x, y = (torch.as_tensor(t) for t in (x, y))
     if x.is_sparse != y.is_sparse or x.shape != y.shape or x.dtype != y.dtype:
         return False
@@ -181,26 +179,52 @@ support = torch.sparse_coo_tensor(
 )
 gpu_data = pd.DataFrame(
     [
-        ("u", results.u, u),
-        ("v", results.v, v),
-        ("mean_img", results.mean_img, compression["mean_img"]),
-        ("var_img", results.var_img, compression["var_img"]),
-        ("u_local_projector", results.u_local_projector, compression["u_local_projector"].coalesce()),
-        ("a", results.a, a),
-        ("c", results.c, c),
-        ("b", results.b, np.zeros(n_pixels, dtype=np.float32)),
-        ("factorized_bkgd_term1", results.factorized_bkgd_term1, q0),
-        ("factorized_bkgd_term2", results.factorized_bkgd_term2, q1),
-        ("std_corr_img_mean", results.std_corr_img_mean, correlation.get_std_corr_img_mean()),
-        ("std_corr_img_normalizer", results.std_corr_img_normalizer, correlation.get_std_corr_img_normalizer()),
-        ("resid_corr_img_support_values", results.resid_corr_img_support_values, support),
-        ("resid_corr_img_mean", results.resid_corr_img_mean, correlation.get_resid_corr_img_mean()),
-        ("resid_corr_img_normalizer", results.resid_corr_img_normalizer, correlation.get_resid_corr_img_normalizer()),
-        ("bkgd_corr_img_mean", results.bkgd_corr_img_mean, correlation.get_bkgd_corr_img_mean()),
-        ("bkgd_corr_img_normalizer", results.bkgd_corr_img_normalizer, correlation.get_bkgd_corr_img_normalizer()),
+        ("spatial_compressed", results.spatial_compressed, u),
+        ("temporal_compressed", results.temporal_compressed, v),
+        ("mean_image", results.mean_image, compression["mean_img"]),
+        ("noise_variance_image", results.noise_variance_image, compression["var_img"]),
+        (
+            "spatial_compressed_local_projector",
+            results.spatial_compressed_local_projector,
+            compression["u_local_projector"].coalesce(),
+        ),
+        ("spatial_demixed", results.spatial_demixed, a),
+        ("temporal_demixed", results.temporal_demixed, c),
+        ("static_baseline", results.static_baseline, np.zeros(n_pixels, dtype=np.float32)),
+        ("factorized_background_term1", results.factorized_background_term1, q0),
+        ("factorized_background_term2", results.factorized_background_term2, q1),
+        (
+            "standard_correlation_image_mean",
+            results.standard_correlation_image_mean,
+            correlation.get_std_corr_img_mean(),
+        ),
+        (
+            "standard_correlation_image_normalizer",
+            results.standard_correlation_image_normalizer,
+            correlation.get_std_corr_img_normalizer(),
+        ),
+        ("residual_correlation_image_support_values", results.residual_correlation_image_support_values, support),
+        (
+            "residual_correlation_image_mean",
+            results.residual_correlation_image_mean,
+            correlation.get_resid_corr_img_mean(),
+        ),
+        (
+            "residual_correlation_image_normalizer",
+            results.residual_correlation_image_normalizer,
+            correlation.get_resid_corr_img_normalizer(),
+        ),
+        (
+            "background_correlation_image_mean",
+            results.background_correlation_image_mean,
+            correlation.get_bkgd_corr_img_mean(),
+        ),
+        (
+            "background_correlation_image_normalizer",
+            results.background_correlation_image_normalizer,
+            correlation.get_bkgd_corr_img_normalizer(),
+        ),
         ("global_residual_correlation_image", results.global_residual_correlation_image, local.get_image()),
-        ("multiunit_basis_term1", results.multiunit_basis_term1, multiunit[0]),
-        ("multiunit_basis_term2", results.multiunit_basis_term2, multiunit[1]),
     ],
     columns=["name", "exported", "source"],
 )
@@ -214,6 +238,9 @@ for name in sorted(DemixingResults._serialized):
     x, r = getattr(results, name), getattr(reference, name)
     if name == "shape":
         layouts.append((name, tuple(x) == tuple(r), "", ""))
+        continue
+    if x is None or r is None:
+        layouts.append((name, x is None and r is None, "absent", ""))
         continue
     same_layout = x.shape == r.shape and x.dtype == r.dtype and x.is_sparse == r.is_sparse
     if same_layout and x.is_sparse:
@@ -229,18 +256,17 @@ arrays = pd.DataFrame(
     [
         (name, same_bits(getattr(results, name)[frames], getattr(reference, name)[frames]))
         for name in (
-            "pmd_array",
-            "ac_array",
+            "compression_array",
+            "signals_array",
             "fluctuating_background_array",
             "residual_array",
-            "multiunit_background_array",
         )
     ]
     # the static background is an image
     + [("static_background_array", same_bits(results.static_background_array[:], reference.static_background_array[:]))]
     + [
         (name, same_bits(getattr(results, name), getattr(reference, name)))
-        for name in ("pmd_roi_averages", "fluctuating_background_roi_averages", "residual_roi_averages")
+        for name in ("compression_array_roi_averages", "fluctuating_background_roi_averages", "residual_roi_averages")
     ],
     columns=["name", "identical"],
 )
@@ -287,13 +313,13 @@ def array_difference(ours, theirs, n_items: int, batch: int = 100) -> float:
 differences = [
     (name, relative_difference(stored(results, name), stored(reference, name)))
     for name in (
-        "std_corr_img_mean",
-        "std_corr_img_normalizer",
-        "resid_corr_img_mean",
-        "resid_corr_img_normalizer",
-        "resid_corr_img_support_values",
-        "bkgd_corr_img_mean",
-        "bkgd_corr_img_normalizer",
+        "standard_correlation_image_mean",
+        "standard_correlation_image_normalizer",
+        "residual_correlation_image_mean",
+        "residual_correlation_image_normalizer",
+        "residual_correlation_image_support_values",
+        "background_correlation_image_mean",
+        "background_correlation_image_normalizer",
     )
 ]
 image_arrays = {

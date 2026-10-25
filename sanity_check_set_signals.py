@@ -51,15 +51,13 @@ cases = pd.DataFrame(
             "n_signals": 200,
             "n_clustered": 0,
             "ring_rank": 6,
-            "mask_fraction": 0.0,
             "frame_batch_size": None,
         },
         {
-            "name": "dense, mask_ab smaller than a",
+            "name": "dense, groups of at most 64 signals",
             "n_signals": 600,
             "n_clustered": 300,
             "ring_rank": 10,
-            "mask_fraction": 0.3,
             "frame_batch_size": 64,
         },
         {
@@ -67,7 +65,6 @@ cases = pd.DataFrame(
             "n_signals": 600,
             "n_clustered": 300,
             "ring_rank": 0,
-            "mask_fraction": 0.0,
             "frame_batch_size": None,
         },
         {
@@ -75,7 +72,6 @@ cases = pd.DataFrame(
             "n_signals": 1500,
             "n_clustered": 0,
             "ring_rank": 168,
-            "mask_fraction": 0.0,
             "frame_batch_size": None,
         },
     ]
@@ -87,12 +83,8 @@ def make_signals(
     n_signals: int,
     n_clustered: int,
     ring_rank: int,
-    mask_fraction: float,
 ) -> dict:
-    """
-    gaussian discs for a, n_clustered of them in an 80 x 80 pixel region, random c, b and factorized ring
-    term, and mask_ab without mask_fraction of each signal's pixels if mask_fraction > 0
-    """
+    """gaussian discs for a, n_clustered of them in an 80 x 80 pixel region, random c, b and factorized ring term"""
     rows, cols = np.mgrid[:height, :width]
     entries = []
     for i in range(n_signals):
@@ -119,23 +111,11 @@ def make_signals(
             rng.standard_normal((ring_rank, compression.n_frames)).astype(np.float32),
         )
 
-    mask_ab = None
-    if mask_fraction > 0:
-        keep_entry = rng.random(a.indices().shape[1]) >= mask_fraction
-        _, first_entry = np.unique(a.indices()[1].numpy(), return_index=True)
-        keep_entry[first_entry] = True
-        mask_ab = torch.sparse_coo_tensor(
-            a.indices()[:, torch.from_numpy(keep_entry)],
-            torch.ones(int(keep_entry.sum())),
-            a.shape,
-        ).coalesce()
-
     return {
         "a": a,
         "c": np.abs(rng.standard_normal((compression.n_frames, n_signals))).astype(np.float32),
         "b": (0.1 * rng.standard_normal(height * width)).astype(np.float32),
         "factorized_ring_term": factorized_ring_term,
-        "mask_ab": mask_ab,
     }
 
 
@@ -149,7 +129,7 @@ def run_updates(hals: HALS):
 
 # the reused HALS, its pipelines are created by a first run of the updates
 hals = HALS(
-    compression, SignalBuffers(compression, **make_signals(np.random.default_rng(1), 200, 0, 6, 0.0))
+    compression, SignalBuffers(compression, **make_signals(np.random.default_rng(1), 200, 0, 6))
 )
 run_updates(hals)
 
@@ -160,7 +140,6 @@ for case in cases.itertuples():
         case.n_signals,
         case.n_clustered,
         case.ring_rank,
-        case.mask_fraction,
     )
     # pandas stores the missing frame_batch_size as nan
     frame_batch_size = None if pd.isna(case.frame_batch_size) else int(case.frame_batch_size)
@@ -193,13 +172,11 @@ for case in cases.itertuples():
     run_updates(hals)
     t8 = time.perf_counter()
 
-    s = signals.structures
     results.append(
         {
             "case": case.name,
             "n_signals": case.n_signals,
             "ring_rank": case.ring_rank,
-            "overlapping_groups": int(s["group_overlaps"].sum()),
             "max_superblock_signals": hals.diff_structures["max_superblock_signals"],
             "identical": np.array_equal(a, a_new) and np.array_equal(c, c_new),
             "signal_buffers_ms": 1e3 * (t1 - t0),
