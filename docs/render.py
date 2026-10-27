@@ -1,6 +1,8 @@
-"""Render docs/pipeline.md into a standalone HTML page: Markdown with mistune, code with Pygments, math with KaTeX and
-diagrams with Mermaid (both loaded from jsDelivr when the page is opened)."""
+"""Render docs/pipeline.md into a standalone HTML page: Markdown with mistune, code with Pygments, math with KaTeX
+(loaded from jsDelivr when the page is opened), and the SVG figures of docs/figures inlined as data URIs, so that the
+page is a single file."""
 
+import base64
 import html
 import re
 import sys
@@ -24,10 +26,14 @@ def get_slug(text: str, seen: dict) -> str:
 
 
 class Renderer(mistune.HTMLRenderer):
+    def image(self, text: str, url: str, title: str | None = None) -> str:
+        if not url.endswith(".svg"):
+            return super().image(text, url, title)
+        data = base64.b64encode((source.parent / url).read_bytes()).decode()
+        return f'<img class="figure" src="data:image/svg+xml;base64,{data}" alt="{html.escape(text)}">'
+
     def block_code(self, code: str, info: str | None = None) -> str:
         language = (info or "").split()[0] if info else ""
-        if language == "mermaid":
-            return f'<div class="diagram"><pre class="mermaid">{html.escape(code)}</pre></div>\n'
         if language == "math":
             return f'<div class="math display">{html.escape(code.strip())}</div>\n'
         if language in ("python", "wgsl"):
@@ -120,8 +126,7 @@ table {{ border-collapse: collapse; font-size: 0.92em; }}
 th, td {{ border: 1px solid var(--border); padding: 6px 12px; vertical-align: top; text-align: left; }}
 th {{ background: var(--code-bg); }}
 .math.display {{ overflow-x: auto; overflow-y: hidden; margin: 1em 0; }}
-.diagram {{ overflow-x: auto; margin: 1em 0; }}
-pre.mermaid {{ background: transparent; text-align: center; }}
+img.figure {{ display: block; max-width: 100%; height: auto; margin: 1.5em auto 0.5em; }}
 {get_pygments_css("default")}
 @media (prefers-color-scheme: dark) {{
 {get_pygments_css("github-dark")}
@@ -151,12 +156,6 @@ document.addEventListener("DOMContentLoaded", () => {{
     }});
   }}
 }});
-</script>
-<script type="module">
-import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
-const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-mermaid.initialize({{ startOnLoad: false, theme: dark ? "dark" : "default" }});
-await mermaid.run({{ querySelector: "pre.mermaid" }});
 </script>
 </body>
 </html>

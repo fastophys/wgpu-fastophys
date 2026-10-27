@@ -1,0 +1,196 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="734.4pt" height="207.36pt" viewBox="0 0 734.4 207.36" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.0, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 207.36 
+L 734.4 207.36 
+L 734.4 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 120.96 38.88 
+L 250.56 38.88 
+L 250.56 64.8 
+L 120.96 64.8 
+z
+" clip-path="url(#p5b6e517004)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 250.56 38.88 
+L 380.16 38.88 
+L 380.16 64.8 
+L 250.56 64.8 
+z
+" clip-path="url(#p5b6e517004)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 380.16 38.88 
+L 509.76 38.88 
+L 509.76 64.8 
+L 380.16 64.8 
+z
+" clip-path="url(#p5b6e517004)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 509.76 38.88 
+L 639.36 38.88 
+L 639.36 64.8 
+L 509.76 64.8 
+z
+" clip-path="url(#p5b6e517004)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 133.92 120.96 
+L 220.32 120.96 
+L 220.32 146.88 
+L 133.92 146.88 
+z
+" clip-path="url(#p5b6e517004)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 280.8 120.96 
+L 367.2 120.96 
+L 367.2 146.88 
+L 280.8 146.88 
+z
+" clip-path="url(#p5b6e517004)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_8">
+    <path d="M 419.04 120.96 
+L 505.44 120.96 
+L 505.44 146.88 
+L 419.04 146.88 
+z
+" clip-path="url(#p5b6e517004)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_9">
+    <path d="M 544.32 120.96 
+L 630.72 120.96 
+L 630.72 146.88 
+L 544.32 146.88 
+z
+" clip-path="url(#p5b6e517004)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="line2d_1">
+    <path d="M 120.96 120.96 
+L 665.28 120.96 
+" clip-path="url(#p5b6e517004)" style="fill: none; stroke: #000000; stroke-width: 0.6; stroke-linecap: square"/>
+   </g>
+   <g id="line2d_2">
+    <path d="M 120.96 146.88 
+L 665.28 146.88 
+" clip-path="url(#p5b6e517004)" style="fill: none; stroke: #000000; stroke-width: 0.6; stroke-linecap: square"/>
+   </g>
+   <g id="text_1">
+    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: end" x="114.48" y="53.918438" transform="rotate(-0 114.48 53.918438)">at pixel x</text>
+   </g>
+   <g id="text_2">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(147.18832 49.28751)">tile columns 0 to 19:</text>
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(144.585586 58.289561)">the block at cell (0, 0)</text>
+   </g>
+   <g id="text_3">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(274.402383 49.28751)">tile columns 20 to 39:</text>
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(274.185586 58.289561)">the block at cell (0, 1)</text>
+   </g>
+   <g id="text_4">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(404.002383 49.28751)">tile columns 40 to 59:</text>
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(403.785586 58.289561)">the block at cell (1, 0)</text>
+   </g>
+   <g id="text_5">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(533.602383 49.28751)">tile columns 60 to 79:</text>
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(533.385586 58.289561)">the block at cell (1, 1)</text>
+   </g>
+   <g id="text_6">
+    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: end" x="114.48" y="135.998437" transform="rotate(-0 114.48 135.998437)">diff</text>
+   </g>
+   <g id="text_7">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(149.217891 131.537676)">the pair of i and</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(138.690547 139.93959)">the block at cell (0, 0)</text>
+   </g>
+   <g id="patch_10">
+    <path d="M 185.76 64.8 
+Q 181.44 92.88 177.308779 119.732937 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 180.243483 115.125604 
+L 177.308779 119.732937 
+L 175.894647 114.456552 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_8">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(296.097891 131.537676)">the pair of i and</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(285.570547 139.93959)">the block at cell (0, 1)</text>
+   </g>
+   <g id="patch_11">
+    <path d="M 315.36 64.8 
+Q 319.68 92.88 323.811221 119.732937 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 325.225353 114.456552 
+L 323.811221 119.732937 
+L 320.876517 115.125604 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_9">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(434.337891 131.537676)">the pair of i and</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(423.810547 139.93959)">the block at cell (1, 0)</text>
+   </g>
+   <g id="patch_12">
+    <path d="M 444.96 64.8 
+Q 453.6 92.88 461.874892 119.7734 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 462.507177 114.347516 
+L 461.874892 119.7734 
+L 458.301749 115.641494 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_10">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(559.617891 131.537676)">the pair of i and</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(549.090547 139.93959)">the block at cell (1, 1)</text>
+   </g>
+   <g id="patch_13">
+    <path d="M 574.56 64.8 
+Q 581.04 92.88 587.240837 119.750293 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 588.2602 114.383646 
+L 587.240837 119.750293 
+L 583.972879 115.373028 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_11">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="673.92" y="136.257891" transform="rotate(-0 673.92 136.257891)">...</text>
+   </g>
+   <g id="text_12">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="120.96" y="170.68834" transform="rotate(-0 120.96 170.68834)">Each pair holds 20 values, one for each column of its block, and the 20 values of the pixel multiply them in order.</text>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="p5b6e517004">
+   <rect x="0" y="0" width="734.4" height="207.36"/>
+  </clipPath>
+ </defs>
+</svg>

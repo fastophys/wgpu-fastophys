@@ -1,0 +1,187 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="531.36pt" height="228.96pt" viewBox="0 0 531.36 228.96" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.0, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 228.96 
+L 531.36 228.96 
+L 531.36 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 43.2 30.24 
+L 99.36 30.24 
+L 99.36 86.4 
+L 43.2 86.4 
+z
+" clip-path="url(#pbdc089f3b5)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 99.36 30.24 
+L 155.52 30.24 
+L 155.52 86.4 
+L 99.36 86.4 
+z
+" clip-path="url(#pbdc089f3b5)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 155.52 30.24 
+L 211.68 30.24 
+L 211.68 86.4 
+L 155.52 86.4 
+z
+" clip-path="url(#pbdc089f3b5)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 43.2 86.4 
+L 99.36 86.4 
+L 99.36 142.56 
+L 43.2 142.56 
+z
+" clip-path="url(#pbdc089f3b5)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 99.36 86.4 
+L 155.52 86.4 
+L 155.52 142.56 
+L 99.36 142.56 
+z
+" clip-path="url(#pbdc089f3b5)" style="fill: #8a8a8a; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 155.52 86.4 
+L 211.68 86.4 
+L 211.68 142.56 
+L 155.52 142.56 
+z
+" clip-path="url(#pbdc089f3b5)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_8">
+    <path d="M 43.2 142.56 
+L 99.36 142.56 
+L 99.36 198.72 
+L 43.2 198.72 
+z
+" clip-path="url(#pbdc089f3b5)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_9">
+    <path d="M 99.36 142.56 
+L 155.52 142.56 
+L 155.52 198.72 
+L 99.36 198.72 
+z
+" clip-path="url(#pbdc089f3b5)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_10">
+    <path d="M 155.52 142.56 
+L 211.68 142.56 
+L 211.68 198.72 
+L 155.52 198.72 
+z
+" clip-path="url(#pbdc089f3b5)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="text_1">
+    <text style="font-weight: 700; font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="71.28" y="44.068242" transform="rotate(-0 71.28 44.068242)">x − w − 1</text>
+   </g>
+   <g id="text_2">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(63.400078 62.417402)">at x:</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(60.058672 70.819316)">up left</text>
+   </g>
+   <g id="text_3">
+    <text style="font-weight: 700; font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="127.44" y="44.068242" transform="rotate(-0 127.44 44.068242)">x − w</text>
+   </g>
+   <g id="text_4">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(119.560078 62.417676)">at x:</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(122.999922 70.819043)">up</text>
+   </g>
+   <g id="text_5">
+    <text style="font-weight: 700; font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="183.6" y="44.068242" transform="rotate(-0 183.6 44.068242)">x − w + 1</text>
+   </g>
+   <g id="text_6">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(175.720078 62.417402)">at x:</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(169.824219 70.819316)">up right</text>
+   </g>
+   <g id="text_7">
+    <text style="font-weight: 700; font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="71.28" y="100.228242" transform="rotate(-0 71.28 100.228242)">x − 1</text>
+   </g>
+   <g id="text_8">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(63.400078 118.577402)">at x:</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(65.611094 126.979316)">left</text>
+   </g>
+   <g id="text_9">
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle; fill: #ffffff" x="127.44" y="117.337422" transform="rotate(-0 127.44 117.337422)">x</text>
+   </g>
+   <g id="text_10">
+    <text style="font-weight: 700; font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="183.6" y="100.228242" transform="rotate(-0 183.6 100.228242)">x + 1</text>
+   </g>
+   <g id="text_11">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(168.335625 118.577402)">at x + 1:</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(177.931094 126.979316)">left</text>
+   </g>
+   <g id="text_12">
+    <text style="font-weight: 700; font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="71.28" y="156.388242" transform="rotate(-0 71.28 156.388242)">x + w − 1</text>
+   </g>
+   <g id="text_13">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(47.995703 174.737402)">at x + w − 1:</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(57.504219 183.139316)">up right</text>
+   </g>
+   <g id="text_14">
+    <text style="font-weight: 700; font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="127.44" y="156.388242" transform="rotate(-0 127.44 156.388242)">x + w</text>
+   </g>
+   <g id="text_15">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(111.731562 174.737676)">at x + w:</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(122.999922 183.139043)">up</text>
+   </g>
+   <g id="text_16">
+    <text style="font-weight: 700; font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="183.6" y="156.388242" transform="rotate(-0 183.6 156.388242)">x + w + 1</text>
+   </g>
+   <g id="text_17">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(160.315703 174.737402)">at x + w + 1:</text>
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(172.378672 183.139316)">up left</text>
+   </g>
+   <g id="text_18">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="237.6" y="45.40834" transform="rotate(-0 237.6 45.40834)">Each box is a pixel, and w is the number of pixels in a row.</text>
+   </g>
+   <g id="text_19">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="237.6" y="61.60834" transform="rotate(-0 237.6 61.60834)">A box gives the pixel that stores the sum of the box's pixel</text>
+   </g>
+   <g id="text_20">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="237.6" y="77.80834" transform="rotate(-0 237.6 77.80834)">with x, and which of the four sums of that pixel it is.</text>
+   </g>
+   <g id="text_21">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="237.6" y="110.20834" transform="rotate(-0 237.6 110.20834)">neighbor_correlations computes the four sums of x with</text>
+   </g>
+   <g id="text_22">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="237.6" y="126.40834" transform="rotate(-0 237.6 126.40834)">the gray pixels. Each of the other four sums of x is a</text>
+   </g>
+   <g id="text_23">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="237.6" y="142.60834" transform="rotate(-0 237.6 142.60834)">sum of a neighbor of x, stored at that neighbor.</text>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="pbdc089f3b5">
+   <rect x="0" y="0" width="531.36" height="228.96"/>
+  </clipPath>
+ </defs>
+</svg>

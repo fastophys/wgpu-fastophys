@@ -1,0 +1,249 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="669.6pt" height="250.56pt" viewBox="0 0 669.6 250.56" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.0, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 250.56 
+L 669.6 250.56 
+L 669.6 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 194.4 38.88 
+L 289.44 38.88 
+L 289.44 56.16 
+L 194.4 56.16 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #ffffff; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 289.44 38.88 
+L 384.48 38.88 
+L 384.48 56.16 
+L 289.44 56.16 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #8a8a8a; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 384.48 38.88 
+L 479.52 38.88 
+L 479.52 56.16 
+L 384.48 56.16 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #c8c8c8; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 479.52 38.88 
+L 574.56 38.88 
+L 574.56 56.16 
+L 479.52 56.16 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #ffffff; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 194.4 56.16 
+L 289.44 56.16 
+L 289.44 73.44 
+L 194.4 73.44 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #ffffff; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 289.44 56.16 
+L 384.48 56.16 
+L 384.48 73.44 
+L 289.44 73.44 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #8a8a8a; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_8">
+    <path d="M 384.48 56.16 
+L 479.52 56.16 
+L 479.52 73.44 
+L 384.48 73.44 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #c8c8c8; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_9">
+    <path d="M 479.52 56.16 
+L 574.56 56.16 
+L 574.56 73.44 
+L 479.52 73.44 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #ffffff; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_10">
+    <path d="M 194.4 90.72 
+L 289.44 90.72 
+L 289.44 108 
+L 194.4 108 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #ffffff; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_11">
+    <path d="M 289.44 90.72 
+L 384.48 90.72 
+L 384.48 108 
+L 289.44 108 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #8a8a8a; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_12">
+    <path d="M 384.48 90.72 
+L 479.52 90.72 
+L 479.52 108 
+L 384.48 108 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #c8c8c8; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_13">
+    <path d="M 479.52 90.72 
+L 574.56 90.72 
+L 574.56 108 
+L 479.52 108 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #ffffff; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_14">
+    <path d="M 194.4 125.28 
+L 289.44 125.28 
+L 289.44 142.56 
+L 194.4 142.56 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #ffffff; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_15">
+    <path d="M 289.44 125.28 
+L 384.48 125.28 
+L 384.48 142.56 
+L 289.44 142.56 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #8a8a8a; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_16">
+    <path d="M 384.48 125.28 
+L 479.52 125.28 
+L 479.52 142.56 
+L 384.48 142.56 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #c8c8c8; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_17">
+    <path d="M 479.52 125.28 
+L 574.56 125.28 
+L 574.56 142.56 
+L 479.52 142.56 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #ffffff; stroke: #000000; stroke-width: 0.6; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_18">
+    <path d="M 21.6 156.6 
+L 41.04 156.6 
+L 41.04 171.72 
+L 21.6 171.72 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_19">
+    <path d="M 21.6 178.2 
+L 41.04 178.2 
+L 41.04 193.32 
+L 21.6 193.32 
+z
+" clip-path="url(#p3a881cff47)" style="fill: #8a8a8a; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="text_1">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(228.846562 23.367803)">frames</text>
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(226.228008 32.369268)">0 to 255</text>
+   </g>
+   <g id="text_2">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(323.886562 23.367803)">frames</text>
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(316.496133 32.369268)">256 to 259</text>
+   </g>
+   <g id="text_3">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(418.926562 23.367803)">frames</text>
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(411.536133 32.369268)">260 to 511</text>
+   </g>
+   <g id="text_4">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(513.966563 23.367803)">frames</text>
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(503.531602 32.369268)">512 to T − 1</text>
+   </g>
+   <g id="text_5">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: end" x="187.92" y="49.468535" transform="rotate(-0 187.92 49.468535)">C: row i</text>
+   </g>
+   <g id="text_6">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: end" x="187.92" y="66.748535" transform="rotate(-0 187.92 66.748535)">C: row of a neighbor j</text>
+   </g>
+   <g id="text_7">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: end" x="187.92" y="84.028242" transform="rotate(-0 187.92 84.028242)">...</text>
+   </g>
+   <g id="text_8">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="241.92" y="83.898359" transform="rotate(-0 241.92 83.898359)">...</text>
+   </g>
+   <g id="text_9">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="336.96" y="83.898359" transform="rotate(-0 336.96 83.898359)">...</text>
+   </g>
+   <g id="text_10">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="432" y="83.898359" transform="rotate(-0 432 83.898359)">...</text>
+   </g>
+   <g id="text_11">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="527.04" y="83.898359" transform="rotate(-0 527.04 83.898359)">...</text>
+   </g>
+   <g id="text_12">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: end" x="187.92" y="101.308535" transform="rotate(-0 187.92 101.308535)">partial row of i and a superblock</text>
+   </g>
+   <g id="text_13">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: end" x="187.92" y="118.588242" transform="rotate(-0 187.92 118.588242)">...</text>
+   </g>
+   <g id="text_14">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="241.92" y="118.458359" transform="rotate(-0 241.92 118.458359)">...</text>
+   </g>
+   <g id="text_15">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="336.96" y="118.458359" transform="rotate(-0 336.96 118.458359)">...</text>
+   </g>
+   <g id="text_16">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="432" y="118.458359" transform="rotate(-0 432 118.458359)">...</text>
+   </g>
+   <g id="text_17">
+    <text style="font-size: 7px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="527.04" y="118.458359" transform="rotate(-0 527.04 118.458359)">...</text>
+   </g>
+   <g id="text_18">
+    <text style="font-size: 7.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: end" x="187.92" y="135.868535" transform="rotate(-0 187.92 135.868535)">ring_term: row i</text>
+   </g>
+   <g id="text_19">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="49.68" y="166.498242" transform="rotate(-0 49.68 166.498242)">read by workgroup (1, y): frames 256 to 511, and written in row i of C</text>
+   </g>
+   <g id="text_20">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="49.68" y="188.098242" transform="rotate(-0 49.68 188.098242)">read by its invocation 0: one vec4 of each row</text>
+   </g>
+   <g id="text_21">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="21.6" y="209.56834" transform="rotate(-0 21.6 209.56834)">The rows are far apart in memory.</text>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="p3a881cff47">
+   <rect x="0" y="0" width="669.6" height="250.56"/>
+  </clipPath>
+ </defs>
+</svg>

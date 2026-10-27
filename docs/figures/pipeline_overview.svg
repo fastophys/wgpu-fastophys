@@ -1,0 +1,416 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="777.6pt" height="596.16pt" viewBox="0 0 777.6 596.16" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.0, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 596.16 
+L 777.6 596.16 
+L 777.6 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 285.12 10.8 
+L 509.76 10.8 
+Q 522.72 10.8 522.72 23.76 
+L 522.72 32.4 
+Q 522.72 45.36 509.76 45.36 
+L 285.12 45.36 
+Q 272.16 45.36 272.16 32.4 
+L 272.16 23.76 
+Q 272.16 10.8 285.12 10.8 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 272.16 61.56 
+L 522.72 61.56 
+L 522.72 96.12 
+L 272.16 96.12 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 272.16 112.32 
+L 522.72 112.32 
+L 522.72 146.88 
+L 272.16 146.88 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 272.16 163.08 
+L 522.72 163.08 
+L 522.72 197.64 
+L 272.16 197.64 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 285.12 213.84 
+L 509.76 213.84 
+Q 522.72 213.84 522.72 226.8 
+L 522.72 235.44 
+Q 522.72 248.4 509.76 248.4 
+L 285.12 248.4 
+Q 272.16 248.4 272.16 235.44 
+L 272.16 226.8 
+Q 272.16 213.84 285.12 213.84 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 272.16 264.6 
+L 522.72 264.6 
+L 522.72 299.16 
+L 272.16 299.16 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_8">
+    <path d="M 272.16 315.36 
+L 522.72 315.36 
+L 522.72 349.92 
+L 272.16 349.92 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_9">
+    <path d="M 272.16 366.12 
+L 522.72 366.12 
+L 522.72 400.68 
+L 272.16 400.68 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_10">
+    <path d="M 272.16 416.88 
+L 522.72 416.88 
+L 522.72 451.44 
+L 272.16 451.44 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_11">
+    <path d="M 272.16 467.64 
+L 522.72 467.64 
+L 522.72 502.2 
+L 272.16 502.2 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_12">
+    <path d="M 285.12 518.4 
+L 509.76 518.4 
+Q 522.72 518.4 522.72 531.36 
+L 522.72 540 
+Q 522.72 552.96 509.76 552.96 
+L 285.12 552.96 
+Q 272.16 552.96 272.16 540 
+L 272.16 531.36 
+Q 272.16 518.4 285.12 518.4 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_13">
+    <path d="M 570.24 264.6 
+L 768.96 264.6 
+L 768.96 299.16 
+L 570.24 299.16 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_14">
+    <path d="M 570.24 315.36 
+L 768.96 315.36 
+L 768.96 349.92 
+L 570.24 349.92 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_15">
+    <path d="M 10.8 366.12 
+L 226.8 366.12 
+L 226.8 400.68 
+L 10.8 400.68 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_16">
+    <path d="M 10.8 570.24 
+L 38.88 570.24 
+L 38.88 587.52 
+L 10.8 587.52 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_17">
+    <path d="M 237.6 570.24 
+L 265.68 570.24 
+L 265.68 587.52 
+L 237.6 587.52 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_18">
+    <path d="M 390.96 570.24 
+L 401.76 570.24 
+Q 410.4 570.24 410.4 578.88 
+L 410.4 578.88 
+Q 410.4 587.52 401.76 587.52 
+L 390.96 587.52 
+Q 382.32 587.52 382.32 578.88 
+L 382.32 578.88 
+Q 382.32 570.24 390.96 570.24 
+z
+" clip-path="url(#p1c62efcc31)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="line2d_1">
+    <path d="M 272.16 281.88 
+L 118.8 281.88 
+" clip-path="url(#p1c62efcc31)" style="fill: none; stroke: #000000; stroke-linecap: square"/>
+   </g>
+   <g id="text_1">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="397.44" y="30.28834" transform="rotate(-0 397.44 30.28834)">raw movie, int16 frames</text>
+   </g>
+   <g id="text_2">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="397.44" y="81.04834" transform="rotate(-0 397.44 81.04834)">MotionCorrection (Section 3)</text>
+   </g>
+   <g id="patch_19">
+    <path d="M 397.44 45.36 
+Q 397.44 53.46 397.44 60.3185 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 399.64 55.3185 
+L 397.44 60.3185 
+L 395.24 55.3185 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_3">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(331.61082 126.707178)">motion corrected movie, int16,</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(328.961211 136.909502)">in tiles of 16 pixels (Section 2.1)</text>
+   </g>
+   <g id="patch_20">
+    <path d="M 397.44 96.12 
+Q 397.44 104.22 397.44 111.0785 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 399.64 106.0785 
+L 397.44 111.0785 
+L 395.24 106.0785 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_4">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="397.44" y="182.56834" transform="rotate(-0 397.44 182.56834)">Compressor (Section 4)</text>
+   </g>
+   <g id="patch_21">
+    <path d="M 397.44 146.88 
+Q 397.44 154.98 397.44 161.8385 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 399.64 156.8385 
+L 397.44 161.8385 
+L 395.24 156.8385 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_5">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="397.44" y="233.32834" transform="rotate(-0 397.44 233.32834)">U and V: a masknmf CompressionArray</text>
+   </g>
+   <g id="patch_22">
+    <path d="M 397.44 197.64 
+Q 397.44 205.74 397.44 212.5985 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 399.64 207.5985 
+L 397.44 212.5985 
+L 395.24 207.5985 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_6">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(324.750391 278.987178)">CompressionBuffers (Section 2.2):</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(351.273047 289.189502)">U per 16-by-16 cell, V</text>
+   </g>
+   <g id="patch_23">
+    <path d="M 397.44 248.4 
+Q 397.44 256.5 397.44 263.3585 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 399.64 258.3585 
+L 397.44 263.3585 
+L 395.24 258.3585 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_7">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="397.44" y="334.84834" transform="rotate(-0 397.44 334.84834)">Demixer.initialize_signals (Section 5)</text>
+   </g>
+   <g id="patch_24">
+    <path d="M 397.44 299.16 
+Q 397.44 307.26 397.44 314.1185 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 399.64 309.1185 
+L 397.44 314.1185 
+L 395.24 309.1185 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_8">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(339.272109 380.507178)">SignalBuffers (Section 2.3):</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(359.261055 390.709502)">A, C, b, q0 and q1</text>
+   </g>
+   <g id="patch_25">
+    <path d="M 397.44 349.92 
+Q 397.44 358.02 397.44 364.8785 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 399.64 359.8785 
+L 397.44 364.8785 
+L 395.24 359.8785 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_9">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(313.825234 431.267178)">Demixer.demix (Section 6): ring model,</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(348.711758 441.469502)">HALS, support updates</text>
+   </g>
+   <g id="text_10">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="397.44" y="487.12834" transform="rotate(-0 397.44 487.12834)">Demixer.get_results</text>
+   </g>
+   <g id="patch_26">
+    <path d="M 397.44 451.44 
+Q 397.44 459.54 397.44 466.3985 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 399.64 461.3985 
+L 397.44 466.3985 
+L 395.24 461.3985 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_11">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="397.44" y="537.88834" transform="rotate(-0 397.44 537.88834)">masknmf DemixingResults</text>
+   </g>
+   <g id="patch_27">
+    <path d="M 397.44 502.2 
+Q 397.44 510.3 397.44 517.1585 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 399.64 512.1585 
+L 397.44 517.1585 
+L 395.24 512.1585 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="patch_28">
+    <path d="M 365.04 400.68 
+Q 365.04 408.78 365.04 415.6385 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 367.24 410.6385 
+L 365.04 415.6385 
+L 362.84 410.6385 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="patch_29">
+    <path d="M 429.84 416.88 
+Q 429.84 408.78 429.84 401.9215 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 427.64 406.9215 
+L 429.84 401.9215 
+L 432.04 406.9215 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_12">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="669.6" y="284.08834" transform="rotate(-0 669.6 284.08834)">CompressionFilters (Section 4)</text>
+   </g>
+   <g id="text_13">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(609.021562 329.747178)">filtered CompressionBuffers:</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(625.541445 339.949502)">the same U, a new V</text>
+   </g>
+   <g id="patch_30">
+    <path d="M 522.72 281.88 
+Q 546.48 281.88 568.9985 281.88 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 563.9985 279.68 
+L 568.9985 281.88 
+L 563.9985 284.08 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="patch_31">
+    <path d="M 669.6 299.16 
+Q 669.6 307.26 669.6 314.1185 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 671.8 309.1185 
+L 669.6 314.1185 
+L 667.4 309.1185 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="patch_32">
+    <path d="M 570.24 332.64 
+Q 546.48 332.64 523.9615 332.64 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 528.9615 334.84 
+L 523.9615 332.64 
+L 528.9615 330.44 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_14">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(57.104609 380.507178)">DemixingFrames (Section 8):</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(75.576836 390.709502)">frames into textures</text>
+   </g>
+   <g id="patch_33">
+    <path d="M 118.8 281.88 
+Q 118.8 324 118.8 364.8785 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 121 359.8785 
+L 118.8 364.8785 
+L 116.6 359.8785 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="patch_34">
+    <path d="M 272.16 383.4 
+Q 249.48 383.4 228.0415 383.4 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 233.0415 385.6 
+L 228.0415 383.4 
+L 233.0415 381.2 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_15">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="47.52" y="581.08834" transform="rotate(-0 47.52 581.08834)">a class or a method that runs kernels</text>
+   </g>
+   <g id="text_16">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="274.32" y="581.08834" transform="rotate(-0 274.32 581.08834)">buffers on the GPU</text>
+   </g>
+   <g id="text_17">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="419.04" y="581.08834" transform="rotate(-0 419.04 581.08834)">data on the CPU</text>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="p1c62efcc31">
+   <rect x="0" y="0" width="777.6" height="596.16"/>
+  </clipPath>
+ </defs>
+</svg>

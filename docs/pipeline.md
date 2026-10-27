@@ -1,123 +1,354 @@
 # How the WGSL masknmf pipeline runs
 
-This document describes how the code in `project/` runs masknmf's motion correction, compression, initialization and
-demixing on the GPU, and masknmf's one-photon pipeline, which combines them (Section 7). For each step it gives the
-math, the WGSL kernels that compute it, and the Python classes that set up and run those kernels. Section 1 describes
-the small framework that all classes use to run kernels: the parts I started with, and the parts I added during the
-project. The diagrams are Mermaid and the math is LaTeX, which GitHub renders. This diagram shows the steps, the
-buffers that connect them, and the sections that describe them:
+This document explains how the code in `project/` runs masknmf on the GPU with WebGPU. masknmf processes a calcium
+imaging movie in four steps: motion correction, compression, initialization and demixing. Its one-photon pipeline
+combines these steps (Section 7). For each step, this document presents the math, the WGSL kernels that perform it, and
+the Python classes that run these kernels.
 
-```mermaid
-flowchart TD
-    raw[("raw movie: int16 frames")] --> mc["MotionCorrection (3)"]
-    mc --> tiles[("motion corrected movie in tiles of 16 pixels (2.1)")]
-    tiles --> comp["Compressor (4)"]
-    comp --> pmd("U, V: masknmf CompressionArray on the CPU")
-    pmd --> cb[("CompressionBuffers (2.2)<br/>U per 16 x 16 cell, V: r x T")]
-    cb --> filt["CompressionFilters (4)"]
-    filt --> cbf[("filtered CompressionBuffers<br/>the same U, a new V")]
-    cb --> init["Demixer.initialize_signals (5)"]
-    cbf --> init
-    init --> sig[("SignalBuffers (2.3)<br/>A, C: k x T, b<br/>ring term q0: r x r_q, q1: r_q x T")]
-    sig --> demix["Demixer.demix (6)<br/>ring model, HALS, support updates"]
-    demix --> sig
-    demix --> res("Demixer.get_results: masknmf DemixingResults")
-    cb --> view["DemixingFrames (8): frames into textures"]
-    sig --> view
-```
+The first two parts present the concepts that the rest of the document relies on.
+[Compute Shaders](#compute-shaders) explains how a kernel is executed by invocations organized into workgroups, and
+[Matrices](#matrices) explains how this document denotes matrices and how they're stored in buffers. Section 1 presents
+the Python code that runs the kernels, and the kernels that multiply matrices. Figure 1 shows the steps of the pipeline,
+the buffers that connect them, and the sections that describe them.
 
-1. [Running kernels](#1-running-kernels)
+![The steps of the pipeline](figures/pipeline_overview.svg)
+
+**Figure 1** The steps of the pipeline.
+
+1. [Running Kernels](#1-running-kernels)
 2. [Data on the GPU](#2-data-on-the-gpu)
-3. [Motion correction](#3-motion-correction)
+3. [Motion Correction](#3-motion-correction)
 4. [Compression](#4-compression)
 5. [Initialization](#5-initialization)
 6. [Demixing](#6-demixing)
-7. [The 1p pipeline](#7-the-1p-pipeline)
-8. [Viewers and scripts](#8-viewers-and-scripts)
-9. [Kernel index](#9-kernel-index)
+7. [The 1p Pipeline](#7-the-1p-pipeline)
+8. [Viewers and Scripts](#8-viewers-and-scripts)
+9. [Kernel Index](#9-kernel-index)
 
-## Notation
+## Compute Shaders
 
-A movie has $T$ frames of $p$ pixels, and the pixels of a frame are numbered row by row. $t$ denotes a frame, $x$ a
-pixel, $i$ and $j$ signals, and $l$ a column of $\mathbf{U}$, which is also a row of $\mathbf{V}$.
+Every kernel in this project is a compute shader: a program written in the WebGPU Shading Language (WGSL) that reads
+data from buffers, computes, and writes its results to buffers. Compute shaders are executed by invocations organized
+into workgroups, and how a kernel divides its processing among invocations and workgroups is the main subject of this
+document. This part explains invocations and workgroups, the memory they can access, and the built-in variables that
+identify them.
 
-| Symbol | Meaning |
-|---|---|
-| $\mathbf{Y}$ | The motion corrected movie, $p \times T$. $y_x(t)$ is the value of pixel $x$ in frame $t$. |
-| $\mathbf{U}$, $\mathbf{V}$, $r$ | The compression $\mathbf{U}\mathbf{V}$ of the normalized movie. $\mathbf{U}$ is $p \times r$ and sparse, $\mathbf{V}$ is $r \times T$, and $r$ is the rank. $u_x$ is the row of $\mathbf{U}$ for pixel $x$. |
-| $\mathbf{A}$, $k$ | The spatial footprints of $k$ signals, $p \times k$. $a_i$ is the footprint of signal $i$, and $a_{xi}$ its value at pixel $x$. |
-| $\mathbf{C}$ | The temporal traces, $k \times T$. $c_i$ is the trace of signal $i$, row $i$ of $\mathbf{C}$, and $c_i(t)$ its value in frame $t$. |
-| $b$ | The static baseline, $b_x$ at pixel $x$. masknmf's demixing loop sets it to 0. |
-| $q_0$, $q_1$, $r_q$ | masknmf's factorized ring term. The background movie is $\mathbf{U} q_0 q_1$, $q_0$ is $r \times r_q$, $q_1$ is $r_q \times T$, and $r_q$ is the background rank. |
-| $\eta$ | masknmf's robust noise term, one value for all pixels. |
-| $\mathbf{1}$ | A vector of ones. |
+### Workgroups and Invocations
 
-A bar over a trace denotes its mean over the frames, for example $\bar{c}_i$. Bold capital letters are the movie and the
-matrices of the compression and the demixing. Every other symbol is defined where it is used and holds only in that
+To understand how compute shaders execute, you need to be familiar with two terms:
+
+- an invocation is a single execution of a compute shader
+- a workgroup is a collection of invocations
+
+The Python code sets the number of workgroups, and the compute shader sets the number of invocations in each workgroup.
+If there are 40 workgroups and each workgroup contains 256 invocations, the compute shader executes 10,240 times.
+
+Workgroups are important for two reasons: memory and synchronization. Every invocation can read and write the storage
+buffers, which are stored in the memory of the GPU. In addition, the invocations of a workgroup can access the workgroup
+memory of that workgroup. Workgroup memory is much smaller than the memory of the GPU, but invocations can access it
+much faster, so it's a good place to store data that several invocations of a workgroup need. Figure 2 shows what this
+looks like.
+
+![Invocations and workgroups](figures/workgroups_and_invocations.svg)
+
+**Figure 2** Invocations and workgroups.
+
+When an invocation starts, it uses its IDs ([Built-in Variables](#built-in-variables)) to find the data it needs in the
+storage buffers. Then it works with the other invocations of its workgroup to process the data, through workgroup
+memory. Once the processing is finished, the invocation writes its portion of the result to a storage buffer.
+
+In this document, memory without an adjective is the memory of the GPU, which holds the storage buffers.
+
+### Dispatching Workgroups
+
+The Python code runs a kernel by recording a dispatch: one execution of the kernel by a grid of workgroups. The method
+`encode(encoder, nx, ny, nz)` of the class `ComputeShader` (Section 1.1) records a dispatch into a command encoder by
+calling wgpu's `dispatch_workgroups(nx, ny, nz)`. The three arguments specify how many workgroups the grid has in each
+dimension, and `ny` and `nz` are 1 by default. For example, the following code records a dispatch of a 4-by-3 grid of
+workgroups:
+
+```python
+shader.encode(encoder, 4, 3)
+```
+
+A grid can't have more than 65,535 workgroups in any dimension. Many kernels in this project create one workgroup for
+each row of a matrix, and a matrix can have more rows than that. For these kernels, the Python code calls the function
+`dispatch_grid(n)`, which returns a grid of n workgroups with at most 65,535 workgroups in the x dimension and as many
+as needed in the y dimension. The kernel computes the index of its workgroup from its built-in variables. For example,
+`row_sums.wgsl` computes the index `i` of its workgroup as `wid.y * nwg.x + wid.x`, and returns immediately if `i` is
+`n_rows` or greater.
+
+WebGPU makes no guarantees regarding when one workgroup executes relative to another, and the invocations of different
+workgroups can't wait for each other. But each dispatch sees everything that the dispatches recorded before it wrote to
+the storage buffers. For this reason, when a step of a computation needs the results of all the workgroups of the step
+before it, the two steps are recorded as separate dispatches.
+
+### An Example Kernel
+
+The kernel `x_sub_y.wgsl` shows how a compute shader accesses storage buffers and built-in variables. It computes
+`out[i] = x[i] - y[i * y_stride]` for `i` from 0 to n − 1, and each invocation computes one element of `out`. Its code
+is given as follows:
+
+```wgsl
+@group(0) @binding(0)
+var<storage, read> x: array<f32>;
+@group(0) @binding(1)
+var<storage, read> y: array<f32>;
+@group(0) @binding(2)
+var<storage, read_write> out: array<f32>;
+// x: n, y: y_stride; uniforms, since they change with the signals
+@group(0) @binding(3)
+var<uniform> sizes: vec4<u32>;
+
+const wg_size: u32 = 256u;
+
+@compute @workgroup_size(wg_size)
+fn x_sub_y(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+    let i = gid.y * nwg.x * wg_size + gid.x;
+    if (i >= sizes.x) {
+        return;
+    }
+    out[i] = x[i] - y[i * sizes.y];
+}
+```
+
+As shown, the kernel accesses three storage buffers: `x`, `y` and `out`. Because the declaration of `out` contains the
+keyword `read_write`, the kernel can write to `out`, and it can only read `x` and `y`. The uniform buffer `sizes` holds
+n and `y_stride`. A uniform buffer is a small buffer of parameters, and the Python code writes it with the method
+`set_uniform` of `ComputeShader`.
+
+The entry point, `x_sub_y`, is preceded by `@compute` and `@workgroup_size(wg_size)`, and `wg_size` is 256, so each
+workgroup contains 256 invocations. The Python code dispatches `dispatch_grid(⌈n / 256⌉)` workgroups. As a result,
+there is one invocation for each element of `out`, and the invocations whose index `i` is n or greater return without
+writing. Each invocation computes `i` from the built-in variables `gid` and `nwg`, which the following discussion
+explains.
+
+### Built-in Variables
+
+A compute shader accesses information about its invocation and its workgroup through built-in variables, which the
+entry point declares as parameters with `@builtin`. Table 1 lists the built-in variables that the kernels of this
+project use, and the names that the kernels give them.
+
+**Table 1** Built-in variables in the kernels
+
+| Built-in variable | Name in the kernels | Data type | Description |
+|---|---|---|---|
+| `workgroup_id` | `wid` | `vec3<u32>` | ID of the invocation's workgroup in the grid |
+| `local_invocation_index` | `lid` | `u32` | Index of the invocation in its workgroup, from 0 |
+| `global_invocation_id` | `gid` | `vec3<u32>` | ID of the invocation across all invocations |
+| `num_workgroups` | `nwg` | `vec3<u32>` | Number of workgroups in each dimension of the grid |
+
+In two kernels, `transpose.wgsl` and `spmv_csr_vector.wgsl`, `lid` is `local_invocation_id` instead: the
+three-dimensional ID of the invocation in its workgroup. `spmv_csr_vector.wgsl` also names `workgroup_id` `wgid`.
+`gemm_nn.wgsl` and `trace_statistics.wgsl` also use the built-in variables of subgroups ([Subgroups](#subgroups)).
+
+An example will make these IDs clear. Suppose the Python code dispatches 2 workgroups of a kernel whose workgroups
+contain 4 invocations. Then `wid.x` runs from 0 to 1, `lid` runs from 0 to 3, and `gid.x` runs from 0 to 7. Two
+invocations in different workgroups can have the same `lid`, but no two invocations have the same `gid`. If each
+invocation writes the element of `out` given by its `gid.x`, as `x_sub_y` does, the invocations write the elements
+shown in Figure 3.
+
+![The IDs of the invocations of two workgroups](figures/invocation_ids.svg)
+
+**Figure 3** The IDs of the invocations of two workgroups.
+
+In general, `gid` is `wid` multiplied by the size of a workgroup, plus the ID of the invocation in its workgroup, in
+each dimension. In `x_sub_y`, a workgroup has 256 invocations, so `gid.x` is `256 * wid.x + lid`, and
+`gid.y * nwg.x * wg_size + gid.x` numbers the invocations of all the workgroups of a grid from `dispatch_grid` one after
+another.
+
+In this document, "workgroup (1, 0)" is the workgroup whose `wid.x` is 1 and whose `wid.y` is 0, and "invocation 33" is
+the invocation whose `lid` is 33 in its workgroup. The text of a kernel can also name workgroups with letters that say
+what they count. For example, workgroup (x, c) of `cell_spmm` in Section 2.4 is the workgroup whose `wid.x` is x and
+whose `wid.y` is c, where c is a cell. The text of each kernel defines its letters, and they hold only for that kernel.
+
+### Workgroup Size and Overridden Variables
+
+The values inside the parentheses of `@workgroup_size` set the size of a workgroup. Most kernels in this project declare
+the size as a constant named `wg_size`, which is usually 256. The size of a workgroup is limited. WebGPU's default limit
+is 256 invocations, and on the Radeon 780M, a workgroup can contain up to 1,024 invocations. `select_adapter`
+(Section 1.3) requests the limit of the device, because `trace_statistics.wgsl` uses 1,024 invocations in a workgroup.
+
+A kernel can also declare overridden variables, whose values are set when the compute pipeline is created. For example,
+`row_sums.wgsl` sums the elements of each row of a matrix from column `first` up to, but not including, column `last`.
+It declares these columns and the number of vec4s in a row, `x_stride4`, as overridden variables:
+
+```wgsl
+override x_stride4: u32;
+// columns of the sums, first <= last <= 4 x_stride4 and at most 4 wg_size^2 columns
+override first: u32;
+override last: u32;
+```
+
+Because these declarations start with `override`, the Python code sets their values with the method `set_constant` of
+`ComputeShader`. A new value creates a new compute pipeline, so overridden variables hold values that rarely change,
+such as sizes. Values that change often, such as the number of signals, are stored in uniform buffers. Ten kernels
+declare `wg_size` as an overridden variable, so that the size of their workgroups is set when the compute pipeline is
+created.
+
+### Workgroup Memory and Barriers
+
+A kernel declares workgroup memory with `var<workgroup>`. For example, `gemm_nt.wgsl` (Section 1.5) declares the
+following variable, which holds 32 rows of 33 vectors of four floating-point values:
+
+```wgsl
+var<workgroup> a_tile: array<array<vec4<f32>, a_row>, BK>;
+```
+
+Every invocation of a workgroup can access the workgroup memory of its workgroup, but not the workgroup memory of other
+workgroups. The Python code can't write workgroup memory, and the content of workgroup memory is lost when the workgroup
+finishes, so a kernel writes its results to a storage buffer before it ends.
+
+Workgroup memory is limited. On the Radeon 780M, a workgroup can have at most 65,536 bytes of workgroup memory.
+wgpu-native doesn't check this limit, and a kernel that exceeded it hung the Radeon 780M. For this reason,
+`ComputeShader` computes the size of the workgroup memory of a kernel from its `var<workgroup>` declarations, and raises
+an error instead of creating a compute pipeline that exceeds the limit.
+
+Normally, there's no way to know when one invocation executes relative to another. WGSL's `workgroupBarrier` makes it
+possible to synchronize the invocations of a workgroup. When an invocation reaches `workgroupBarrier`, it halts until
+every invocation of its workgroup has reached it. After the barrier, the invocation can read what the other invocations
+wrote to workgroup memory before the barrier. Many kernels perform three steps: each invocation writes a value to
+workgroup memory, the invocations call `workgroupBarrier`, and each invocation reads values that other invocations
+wrote. WGSL also provides `storageBarrier` for storage buffers, but no kernel in this project uses it.
+
+### Subgroups
+
+The GPU executes the invocations of a workgroup in groups called subgroups, and the invocations of a subgroup execute
+the same instruction at the same time. On the Radeon 780M, a subgroup contains 64 invocations, and on the RTX A1000, it
+contains 32. WGSL's subgroup functions, such as `subgroupAdd`, make it possible for the invocations of a subgroup to
+combine their values without workgroup memory or barriers. Subgroups are an optional feature of WebGPU, and two kernels
+rely on them: `trace_statistics.wgsl` calls `subgroupAdd`, and `gemm_nn.wgsl` assigns 8 rows of its output to each
+subgroup (Section 1.5). `get_subgroup_size` (Section 1.3) returns the size of the subgroups of the device.
+
+## Matrices
+
+Most of the data of this pipeline is stored in matrices, and most of its kernels operate on matrices. This part
+presents the notation for matrices, shows how a matrix is stored in a buffer, and lists the matrices of masknmf.
+
+### Overview of Matrices
+
+A matrix is a grid of numbers. Figure 4 depicts a typical matrix and the notation used for its rows and columns.
+
+![Notation for matrix rows and columns](figures/matrix_notation.svg)
+
+**Figure 4** Notation for matrix rows and columns.
+
+If a matrix has m rows and n columns, it's referred to as an m-by-n matrix. The numbers that make up a matrix are called
+elements, and each element is identified by its row and its column. In this document, as in the code, the rows and the
+columns are numbered from 0. The element $x_{12}$ of the matrix $X$ in Figure 4 belongs to row 1 and column 2, and this
+document calls it element (1, 2) of $X$. In this part, $X$ and $A$ are example matrices, written in italics. The
+matrices of masknmf, such as the bold $\mathbf{A}$, are listed in [The Matrices of masknmf](#the-matrices-of-masknmf).
+
+The transpose of a matrix $X$, denoted $X^\mathsf{T}$, is obtained by reflecting each element across the diagonal, so
+that element (i, j) of $X$ becomes element (j, i) of $X^\mathsf{T}$. After a transpose, rows become columns and columns
+become rows. Figure 5 shows this for the matrix of Figure 4: column 2 of $X$ becomes row 2 of $X^\mathsf{T}$.
+
+![Matrix transposition](figures/matrix_transpose.svg)
+
+**Figure 5** Matrix transposition.
+
+Two matrices can be multiplied if the number of columns of the first matrix equals the number of rows of the second.
+Each element of the product is the dot product of a row of the first matrix and a column of the second: element (i, j)
+of the product is the dot product of row i of the first matrix and column j of the second. Figure 6 shows this for a
+4-by-3 matrix $A$ and the 3-by-4 matrix $X$. Element (1, 2) of their product is
+$a_{10} x_{02} + a_{11} x_{12} + a_{12} x_{22}$.
+
+![Matrix multiplication](figures/matrix_product.svg)
+
+**Figure 6** Matrix multiplication.
+
+The product has the rows of the first matrix and the columns of the second, so $AX$ is a 4-by-4 matrix.
+
+### Storing a Matrix in a Buffer
+
+A buffer is a one-dimensional array, so a matrix must be flattened before it can be stored in a buffer. The dense
+matrices of this project, such as $\mathbf{V}$ and $\mathbf{C}$ ([The Matrices of masknmf](#the-matrices-of-masknmf)),
+are stored row by row: the elements of row 0 come first, followed by the elements of row 1, and so on. Section 2
+explains how the movie and the sparse matrices $\mathbf{U}$ and $\mathbf{A}$ are stored.
+
+Many kernels declare their storage buffers as arrays of `vec4<f32>`, vectors of four floating-point values, so that one
+read loads four consecutive elements of a row. For this reason, the number of values in each row of a buffer is a
+multiple of 4. A matrix with one column for each frame of the movie has `n_frames_padded` values in each row of its
+buffer: the number of frames rounded up to a multiple of 4. Figure 7 shows how a 2-by-6 matrix $\mathbf{V}$, the
+compression of a movie of 6 frames, is stored.
+
+![A 2-by-6 matrix stored row by row](figures/buffer_layout.svg)
+
+**Figure 7** A 2-by-6 matrix stored row by row, with each row padded to 8 values.
+
+As shown, element (i, j) of $\mathbf{V}$ is at index 8i + j of the buffer, and the last two values of each row are
+zeros. In general, element (i, j) of a matrix whose rows have `n_frames_padded` values is at index
+i × `n_frames_padded` + j, which is component j % 4 of vec4 (i × `n_frames_padded` + j) / 4.
+
+### The Matrices of masknmf
+
+masknmf treats a movie as a matrix. The pixels of a frame are numbered row by row: pixel 0 is the first pixel of the
+top row of the image, and the pixels of each row of the image follow those of the row above it. The movie is a
+$p$-by-$T$ matrix $\mathbf{Y}$, where $p$ is the number of pixels in a frame and $T$ is the number of frames. Column
+$t$ of $\mathbf{Y}$ holds the $p$ pixels of frame $t$, and row $x$ holds pixel $x$ in all $T$ frames. Figure 8 shows
+this for a movie of 4 frames of 2-by-3 pixels.
+
+![The movie as a matrix](figures/movie_matrix.svg)
+
+**Figure 8** A movie of 4 frames of 6 pixels as a 6-by-4 matrix.
+
+The following list presents the symbols and the matrices that this document uses throughout. In it, $x$ denotes a
+pixel, $t$ a frame, and $i$ and $j$ signals.
+
+- $p$—the number of pixels in a frame
+- $T$—the number of frames
+- $\mathbf{Y}$—the motion corrected movie, a $p$-by-$T$ matrix. Its element ($x$, $t$), $y_x(t)$, is the value of
+  pixel $x$ in frame $t$.
+- $\mathbf{U}$, $\mathbf{V}$, $r$—the compression $\mathbf{U}\mathbf{V}$ of the normalized movie. $\mathbf{U}$ is a
+  sparse $p$-by-$r$ matrix, $\mathbf{V}$ is an $r$-by-$T$ matrix, and $r$ is the rank of the compression. $u_x$ is row
+  $x$ of $\mathbf{U}$, and $l$ denotes a column of $\mathbf{U}$, which is also a row of $\mathbf{V}$.
+- $\mathbf{A}$, $k$—the spatial footprints of the $k$ signals, a $p$-by-$k$ matrix. Column $i$ of $\mathbf{A}$, $a_i$,
+  is the footprint of signal $i$, and $a_{xi}$ is its value at pixel $x$.
+- $\mathbf{C}$—the temporal traces of the signals, a $k$-by-$T$ matrix. Row $i$ of $\mathbf{C}$, $c_i$, is the trace of
+  signal $i$, and $c_i(t)$ is its value in frame $t$.
+- $b$—the static baseline, one value $b_x$ for each pixel $x$. masknmf's demixing loop sets it to 0.
+- $q_0$, $q_1$, $r_q$—masknmf's factorized ring term. The background movie is $\mathbf{U} q_0 q_1$, where $q_0$ is an
+  $r$-by-$r_q$ matrix, $q_1$ is an $r_q$-by-$T$ matrix, and $r_q$ is the rank of the background.
+- $\eta$—masknmf's robust noise term, one value for all pixels
+- $\mathbf{1}$—a vector of ones
+
+A bar over a trace denotes its mean over the frames, for example $\bar{c}_i$. Bold capital letters are the movie and
+the matrices of the compression and the demixing. Every other symbol is defined where it's used and holds only in that
 section. The same letter can mean different things in different sections, such as $X$ in Sections 2.4, 4 and 6.2, and
-each section defines it again. In the code, rows over the frames are padded to `n_frames_padded`, a multiple of 4, so
-that kernels can read them as vec4s.
-
-## Reading the diagrams
-
-A kernel runs as a dispatch, a grid of workgroups. A workgroup is a group of invocations that run at the same time and
-share workgroup memory, a small memory that is much faster than the memory of the GPU. An invocation is one thread of
-the kernel. The Radeon 780M runs the invocations of a workgroup in subgroups of 64, and the invocations of a subgroup
-execute the same instruction together. In CUDA terms, an invocation is a thread, a subgroup is a warp, a workgroup is a
-block, and workgroup memory is shared memory. Memory without an adjective is the memory of the GPU: it holds the
-buffers, and every invocation can read and write it.
-
-The invocations of a workgroup are numbered from 0, and invocation `lid` is the invocation with number `lid`
-(`local_invocation_index` in WGSL). The workgroups of a dispatch are numbered along the x, y and z axes of its grid. The
-text names a workgroup by its numbers, with letters that say what they count: workgroup (x, c) of `cell_spmm` in Section
-2.4 is number x along the x axis and number c along the y axis, where c is a cell. The text of each kernel defines its
-letters, and they hold only for that kernel.
-
-The flowcharts show the order of the kernels and the buffers that connect them. A rectangle is a kernel or a method that
-records kernels, a cylinder is a buffer, and a rounded box is work on the CPU:
-
-```mermaid
-flowchart LR
-    v[("a buffer")] --> k["a kernel"] --> o[("a buffer that the kernel writes")] --> c("work on the CPU")
-```
-
-The block diagrams show where data is. A box is a part of a buffer or of workgroup memory, and its label says what the
-part holds. The boxes of a row follow each other in memory, and the last box of a row is followed by the first box of
-the next row, unless the diagram says otherwise. In the diagrams of a kernel, the colors say who reads or writes a box:
-
-```mermaid
-block-beta
-  columns 4
-  m["in memory"] wg["one workgroup"] inv["one invocation of that workgroup"] wm["in workgroup memory"]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  classDef wmc fill:#54a24b,color:#fff
-  class wg wgc
-  class inv invc
-  class wm wmc
-```
-
-The orange boxes of an invocation are part of the boxes of its workgroup, which are blue where no single invocation is
-shown. A diagram shows one workgroup and one of its invocations, and the other workgroups and invocations do the same on
-the other boxes.
+each section defines it again.
 
 ---
 
-## 1. Running kernels
+## 1. Running Kernels
 
-### 1.1 The starting point
+This section presents the Python code that runs the kernels: the class `ComputeShader` and what I added to it, the
+helper functions, the base class `GPUComputation`, the classes that multiply matrices, the WGSL code that several
+kernels include, and the timing of compute passes.
 
-The project started from the code of my previous report. `project/_spmv.py` contained `ComputeShader`, a class I adapted
-from pygfx, the helper `create_storage_buffer`, the dataclass `MatrixCSR` and the viewer `SpMVImage`. The kernels were
-`spmv_csr_scalar.wgsl`, `spmv_csr_vector.wgsl`, `matvec.wgsl` and `matvec_coalesced.wgsl`.
+### 1.1 The Starting Point
 
-`ComputeShader` wraps one entry point of a WGSL module. `set_constant` sets an override constant, `set_resource` binds a
-buffer or a texture, and `set_uniform` writes a small uniform buffer. `dispatch(nx, ny, nz)` creates the shader module,
-the compute pipeline and the bind group if they do not exist yet, records one compute pass into a new command encoder,
-and submits it. A compute pass is WebGPU's unit of recorded compute work: `begin_compute_pass` opens it on a command
-encoder, the pipeline, the bind group and the dispatch are set in it, and `end` closes it. The pipeline is created again
-only when a constant changes, and the bind group only when a resource changes. With `report_time=True`, `dispatch` waits
-for the GPU and returns the time in milliseconds.
+The project started from the code of my previous report. `project/_spmv.py` contained the class `ComputeShader`, which I
+adapted from pygfx, the function `create_storage_buffer`, the dataclass `MatrixCSR` and the viewer `SpMVImage`. Its
+kernels were `spmv_csr_scalar.wgsl`, `spmv_csr_vector.wgsl`, `matvec.wgsl` and `matvec_coalesced.wgsl`.
+
+A `ComputeShader` holds one entry point of a WGSL module, the values of its overridden variables, and the buffers and
+textures that it accesses. Table 2 lists the methods that it had at the start of the project.
+
+**Table 2** Methods of `ComputeShader` at the start of the project
+
+| Method | Description |
+|---|---|
+| `set_constant(name, value)` | Sets the value of an overridden variable |
+| `set_resource(index, resource)` | Binds a buffer or a texture to `@binding(index)` |
+| `set_uniform(index, data)` | Writes a small uniform buffer for `@binding(index)` with `queue.write_buffer` |
+| `dispatch(nx, ny, nz)` | Runs the kernel on an nx-by-ny-by-nz grid of workgroups |
+
+`dispatch` creates the shader module, the compute pipeline and the bind group if they don't exist yet. Then it records
+one compute pass into a new command encoder, and submits the command encoder to the queue of the device. A compute pass
+is a sequence of compute commands in a command encoder: `begin_compute_pass` opens it, `set_pipeline` and
+`set_bind_group` set the compute pipeline and the bind group, `dispatch_workgroups` dispatches the workgroups, and `end`
+closes it. The compute pipeline is created again only when the value of an overridden variable changes, and the bind
+group only when a resource changes. The following code shows how a `ComputeShader` is used:
 
 ```python
 shader = ComputeShader(wgsl, entry_point="spmv_csr", report_time=True)
@@ -127,87 +358,104 @@ shader.set_uniform(4, np.array([t], np.uint32))  # written with queue.write_buff
 ms = shader.dispatch(nx, ny)                     # waits for the GPU because of report_time
 ```
 
+As shown, with `report_time=True`, `dispatch` waits for the GPU and returns the elapsed time in milliseconds.
+
 `SpMVImage` computes the frame $\mathbf{A}\mathbf{C}_{:,t}$ with one of the CSR kernels. It writes the frame into the
 texture of a fastplotlib `TextureArray` created with `cpu_buffer=False` and `STORAGE_BINDING` usage, and an
 `ImageGraphic` renders this texture, so the frame never leaves the GPU. All viewers of this project work this way
 (Section 8).
 
-### 1.2 What I added to `ComputeShader`
+### 1.2 What I Added to `ComputeShader`
 
-I added three things to `ComputeShader` during the project.
+I added three things to `ComputeShader` during the project: the method `encode`, uniform buffers with one row for each
+dispatch, and a check of the size of the workgroup memory.
 
 `encode(encoder, nx, ny, nz, uniform_entry=0)` records the dispatch as one compute pass into a command encoder that the
-caller creates, and `dispatch` now calls `encode` and submits. With it, a whole HALS iteration, a stage of the
+caller creates, and `dispatch` now calls `encode` and submits. With `encode`, a whole HALS iteration, a stage of the
 compression or the correction of 64 frames of the movie (Section 3) is recorded into one command encoder and submitted
-once.
+once. Figure 9 shows the objects that a `ComputeShader` creates and the compute pass that `encode` records.
 
-`set_uniform` also takes a 2D array, with one row of parameters per dispatch. HALS needs this because masknmf updates
-the signals in groups. Signals whose footprints do not overlap can be updated at the same time, so masknmf colors the
-graph of overlapping signals and updates the signals of one color at a time, each group from the values that the groups
-before it wrote. masknmf calls these groups blocks; the code calls them groups, because blocks are the $32 \times 32$
-pixel blocks of $\mathbf{U}$ (Section 2.2). `HALS.temporal_update` records one dispatch of `temporal_hals.wgsl` per
-group, and each dispatch needs its own parameters: where the group starts in the list of signals and how many signals it
-has. The local correlation image likewise records one dispatch per band of 16 rows of pixels, and each needs the index
-of its band.
+![The objects of a ComputeShader](figures/compute_shader_objects.svg)
 
-All these dispatches are recorded into one command encoder and run in one submission, so a uniform buffer cannot be
+**Figure 9** The objects of a `ComputeShader` and the compute pass that `encode` records.
+
+As shown, the WGSL code becomes a shader module, and the shader module and the values of the overridden variables
+become a compute pipeline. The storage and uniform buffers become bind groups, which tell the compute pipeline which
+buffer each `@binding` of the kernel accesses. The compute pass sets the compute pipeline and a bind group and
+dispatches the workgroups, and the GPU executes it when the command encoder is submitted to the queue.
+
+`set_uniform` also accepts a 2D array, with one row of parameters for each dispatch. HALS needs this because masknmf
+updates the signals in groups. Signals whose footprints don't overlap can be updated at the same time, so masknmf colors
+the graph of overlapping signals and updates the signals of one color at a time, each group from the values that the
+groups before it wrote. masknmf calls these groups blocks, but the code calls them groups, because blocks are the
+32-by-32 pixel blocks of $\mathbf{U}$ (Section 2.2). `HALS.temporal_update` records one dispatch of `temporal_hals.wgsl`
+for each group, and each dispatch needs its own parameters: where the group starts in the list of signals and how many
+signals it has. The local correlation image likewise records one dispatch for each band of 16 rows of pixels, and each
+dispatch needs the index of its band.
+
+All these dispatches are recorded into one command encoder and run in one submission, so a uniform buffer can't be
 rewritten between them: `queue.write_buffer` takes effect before the submission starts, and every dispatch would read
-the last value written. `set_uniform` therefore writes all rows into one buffer, each at an offset that is a multiple of
-`min-uniform-buffer-offset-alignment` (32 bytes on the Radeon 780M), and creates one bind group per row.
-`encode(encoder, nx, ny, nz, uniform_entry=g)` binds the bind group of row `g`, so dispatch `g` reads its own row.
+the last value written. For this reason, `set_uniform` writes all rows into one buffer, each at an offset that is a
+multiple of `min-uniform-buffer-offset-alignment`, 32 bytes on the Radeon 780M, and creates one bind group for each row.
+`encode(encoder, nx, ny, nz, uniform_entry=g)` sets the bind group of row g, so dispatch g reads its own row. Figure 10
+shows this for the two groups of the example of Section 2.3: signals 0 and 2, then signal 1.
 
-Before it creates a pipeline, `ComputeShader` computes the workgroup memory of the module with
-`get_workgroup_storage_size`, from its `var<workgroup>` declarations and the override constants, and raises an error if
-it exceeds `max-compute-workgroup-storage-size`. wgpu-native does not check this limit, and a pipeline above it hung the
-Radeon 780M.
+![A uniform buffer with one row for each dispatch](figures/uniform_rows.svg)
 
-```mermaid
-flowchart LR
-    src["WGSL file<br/>load_shader prepends reductions.wgsl, random.wgsl"] --> cs["ComputeShader"]
-    cs -- "set_constant" --> pipe["pipeline<br/>after the workgroup memory check"]
-    cs -- "set_resource, set_uniform" --> bg["bind groups<br/>one per uniform row"]
-    pipe --> enc["encode(encoder, nx, ny, nz, uniform_entry)<br/>one compute pass"]
-    bg --> enc
-    enc --> sub["queue.submit<br/>GPUComputation._submit"]
-```
+**Figure 10** A uniform buffer with one row for each dispatch.
 
-### 1.3 Helper functions
+As shown, each row of the uniform buffer `group` of `temporal_hals.wgsl` holds two values: `start`, the position of the
+group's first signal in the list `group_signals`, and `count`, the number of signals of the group. `set_uniform` rounds
+the size of a row up to a multiple of 16 bytes, so each row takes 16 bytes, and the next row starts at the next multiple
+of 32 bytes. The dispatch of a group has `count` rows of workgroups, and workgroup (x, y) updates the signal
+`group_signals[start + y]`.
 
-`_hals.py` holds the helper functions that all classes use.
+Before it creates a compute pipeline, `ComputeShader` computes the size of the workgroup memory of the module with
+`get_workgroup_storage_size`, from its `var<workgroup>` declarations and the values of the overridden variables. It
+raises an error if the size exceeds `max-compute-workgroup-storage-size`
+([Workgroup Memory and Barriers](#workgroup-memory-and-barriers)).
 
-| Function | What it does |
+### 1.3 Helper Functions
+
+`_hals.py` holds the helper functions that all classes use. Table 3 lists them.
+
+**Table 3** Helper functions in `_hals.py`
+
+| Function | Description |
 |---|---|
-| `create_empty_buffer(device, nbytes)` | Creates a zeroed storage buffer with `STORAGE`, `COPY_DST` and `COPY_SRC` usage. It is at least 16 bytes long, so that an empty array can still be bound. `create_buffer(device, data)` also writes `data` into it. |
-| `check_buffer_size(buffer, nbytes)` | Returns the buffer if it holds `nbytes`. Otherwise it returns a new buffer of 1.5 times `nbytes`, so that a buffer whose size changes often is not created again every time. |
+| `create_empty_buffer(device, nbytes)` | Creates a zeroed storage buffer with `STORAGE`, `COPY_DST` and `COPY_SRC` usage. It's at least 16 bytes long, so that an empty array can still be bound. `create_buffer(device, data)` also writes `data` into it. |
+| `check_buffer_size(buffer, nbytes)` | Returns the buffer if it holds `nbytes`. Otherwise it returns a new buffer: of `nbytes` if `buffer` is None, and of 1.5 times `nbytes` if it's too small, so that a buffer whose size changes often isn't created again every time. |
 | `read_buffer(buffer, dtype, shape)` | Reads a buffer back into a numpy array. It waits for the GPU. |
-| `load_shader(filename, entry_point, reductions, random)` | Creates a `ComputeShader` from a file in `project/`. With `reductions` or `random` it prepends `reductions.wgsl` or `random.wgsl`. |
-| `set_constants_and_resources(shader, constants, resources)` | Sets constants and resources together. Only the values that changed recreate the pipeline or the bind group. |
-| `dispatch_grid(n)` | Splits `n` workgroups into a 2D grid when `n` is above the limit of 65,535 per dimension. The kernel computes its workgroup index as `wid.y * nwg.x + wid.x`. |
-| `round_up(n, m)`, `next_power_of_two(n)`, `concatenated_ranges(starts, lengths)` | Index arithmetic for the structures that are built on the CPU. |
-| `get_subgroup_size()` | Runs a small probe kernel once and returns the subgroup size of compute shaders. It is 64 on the Radeon 780M, whose RADV driver runs compute shaders in wave64, 32 on the RTX A1000, and None without the subgroups feature. |
+| `load_shader(filename, entry_point=None, reductions=False, label=None, random=False)` | Creates a `ComputeShader` from a file in `project/`. With `reductions` or `random`, it prepends `reductions.wgsl` or `random.wgsl` (Section 1.6). |
+| `set_constants_and_resources(shader, constants, resources)` | Sets overridden variables and resources together. Only the values that changed create the compute pipeline or the bind group again. |
+| `dispatch_grid(n)` | Returns a grid of n workgroups with at most 65,535 workgroups in the x dimension ([Dispatching Workgroups](#dispatching-workgroups)) |
+| `round_up(n, m)`, `next_power_of_two(n)`, `concatenated_ranges(starts, lengths)` | Index arithmetic for the structures that are built on the CPU |
+| `get_subgroup_size()` | Runs a small kernel once and returns the size of the subgroups of compute shaders: 64 on the Radeon 780M, 32 on the RTX A1000, and None without the subgroups feature |
 
 `select_adapter(adapter)` in `_compression.py` must be called before a fastplotlib `Figure` is created. It selects the
-adapter for fastplotlib, and raises the device limits that pygfx requests to those of the adapter for buffer sizes,
-storage buffers per shader stage and workgroup size, since `trace_statistics.wgsl` uses up to 1024 invocations. It also
-enables the subgroups feature when the adapter has it, which wgpu-native calls `subgroup`.
+adapter for fastplotlib, and requests the limits of the adapter for the size of buffers, the number of storage buffers
+per shader stage and the size of workgroups, because `trace_statistics.wgsl` uses up to 1,024 invocations in a
+workgroup. It also enables the subgroups feature when the adapter has it, which wgpu-native calls `subgroup`.
 
 ### 1.4 `GPUComputation`
 
 `GPUComputation` in `_hals.py` is the base class of every class that runs several kernels: `MotionCorrection`,
 `Compressor`, `CompressionFilters`, `SplineDetrender`, `FluctuatingBaseline`, `CorrelationImages`, `SignalMerger`,
 `LocalCorrelationImage` and `Demixer`. It keeps the shaders, GEMMs and scratch buffers of a computation by name, and
-creates each of them the first time it is used.
+creates each of them the first time it's used. Table 4 lists its methods.
 
-| Method | What it does |
+**Table 4** Methods of `GPUComputation`
+
+| Method | Description |
 |---|---|
-| `_shader(name, key=None, reductions=False, random=False)` | Returns the `ComputeShader` of the kernel `name.wgsl` for `key`. Two uses of one kernel with different constants get different keys, so that each keeps its own pipeline. |
-| `_gemm(name, target_workgroups=512, n_splits=None, accumulate_splits=False)` | Returns the `GEMM` of `name`. |
-| `_gram(name, n_rows)` | Returns the `Gram` of `name` for `n_rows` rows, one per number of rows, because the rows are override constants of its kernel. |
-| `_buffer(name, nbytes)` | Returns the scratch buffer of `name`, made larger with `check_buffer_size` when needed. |
-| `_encode_x_sub_y`, `_encode_transpose`, `_encode_row_sums` | Record the small kernels that several steps use: `x_sub_y.wgsl`, `transpose.wgsl` and `row_sums.wgsl`. |
+| `_shader(name, key=None, reductions=False, random=False)` | Returns the `ComputeShader` of the kernel `name.wgsl` for `key`. Two uses of one kernel with different values of its overridden variables get different keys, so that each keeps its own compute pipeline. |
+| `_gemm(name, target_workgroups=512, n_splits=None, accumulate_splits=False)` | Returns the `GEMM` of `name` (Section 1.5) |
+| `_gram(name, n_rows)` | Returns the `Gram` of `name` for `n_rows` rows, one for each number of rows, because the number of rows is an overridden variable of its kernel (Section 1.5) |
+| `_buffer(name, nbytes)` | Returns the scratch buffer of `name`, made larger with `check_buffer_size` when needed |
+| `_encode_x_sub_y`, `_encode_transpose`, `_encode_row_sums` | Record the small kernels that several steps use: `x_sub_y.wgsl`, `transpose.wgsl` and `row_sums.wgsl` |
 | `_new_encoder()`, `_submit(encoder)` | Create a command encoder and submit it. `TimedFluctuatingBaseline` in `benchmark_background.py` overrides them to time each compute pass. |
 
-Every computation is written in the same way. This is the merge test, shortened from
+Every computation is written in the same way. The following code shows the merge test of Section 6.5, shortened from
 `CorrelationImages._encode_standardize` and `CorrelationImages.get_merge_pairs`:
 
 ```python
@@ -228,638 +476,753 @@ self._submit(encoder)                                             # the GPU star
 counts = read_buffer(overlap_counts, np.uint32, (n_pairs,))       # waits for the GPU
 ```
 
-### 1.5 GEMMs
+As shown, the computation records the dispatches of several kernels into one command encoder and submits it once.
+`_submit` doesn't wait for the GPU, so the CPU goes on while the GPU executes the commands, and `read_buffer` waits for
+the GPU when the CPU needs the results.
 
-Three classes in `_hals.py` compute dense matrix products of row-major buffers. `set_arguments` binds the buffers and
-sets the shapes, and `encode(encoder)` records the dispatches.
+### 1.5 Matrix Multiplication
 
-**`GEMM`** computes `out = a @ b.T` for `a` of shape [m, k] and `b` of shape [n, k] with `gemm_nt.wgsl`. In this
-section m, n and k are the sizes of a product, the arguments of `set_arguments`: k is the length of its sums, not the
-number of signals. `GEMM(label, target_workgroups=512, n_splits=None, accumulate_splits=False)` creates it, and
-`set_arguments(a, b, out, m, n, k)` writes the shapes into a uniform buffer, `n` and `k` multiples of 4. A workgroup has
-256 invocations and computes a submatrix of 128 × 128 values of `out` from 128 rows of `a` and 128 rows of `b`. In this
-diagram, the workgroup of the blue submatrix reads the blue rows:
+Many steps of this pipeline multiply matrices, such as the filtered compression, the ring model of the background, the
+HALS updates, the correlation images and the detrending. Three classes in `_hals.py` multiply matrices that are stored
+row by row: `GEMM`, `GEMMNN` and `Gram`. Each class has two methods. `set_arguments` sets the buffers and the sizes of a
+product, and `encode(encoder)` records the dispatches of the product into a command encoder. This section explains
+`GEMM` and its kernel, `gemm_nt.wgsl`, and then presents `GEMMNN` and `Gram`.
 
-```mermaid
-block-beta
-  columns 3
-  block:ga
-    columns 1
-    ah["a, m x k"]
-    a0["rows 0 to 127"]
-    a1["rows 128 to 255"]
-    a2["..."]
-  end
-  block:gb
-    columns 1
-    bh["b, n x k"]
-    b0["rows 0 to 127"]
-    b1["rows 128 to 255"]
-    b2["..."]
-  end
-  block:gout
-    columns 3
-    oh["out, m x n"]:3
-    o00["rows 0 to 127, cols 0 to 127"] o01["rows 0 to 127, cols 128 to 255"] o02["..."]
-    o10["rows 128 to 255, cols 0 to 127"] o11["rows 128 to 255, cols 128 to 255"] o12["..."]
-    o20["..."] o21["..."] o22["..."]
-  end
-  classDef wgc fill:#4c78a8,color:#fff
-  class a1,b0,o10 wgc
+#### What `gemm_nt` Computes
+
+`GEMM` multiplies an $M$-by-$K$ matrix `a` by the transpose of an $N$-by-$K$ matrix `b`. That is, it computes the
+$M$-by-$N$ matrix $\texttt{out} = \texttt{a}\,\texttt{b}^\mathsf{T}$. In this section, $M$, $N$ and $K$ are the sizes of
+a product, the arguments `m`, `n` and `k` of `set_arguments`, and $K$ isn't the number of signals.
+
+Row j of `b` is column j of $\texttt{b}^\mathsf{T}$, so element (i, j) of `out` is the dot product of row i of `a` and
+row j of `b`. Figure 11 shows what this looks like for element (1, 2) of a product of 4-by-4 matrices.
+
+![Matrix multiplication with gemm_nt](figures/gemm_nt_product.svg)
+
+**Figure 11** Matrix multiplication with `gemm_nt`.
+
+As a result, the kernel reads both `a` and `b` row by row, and the $K$ elements of each dot product are consecutive in
+both buffers. The following code shows how the Python code uses `GEMM`:
+
+```python
+g = GEMM("w")                          # the label of the compute pipelines
+g.set_arguments(a, b, out, m, n, k)    # n and k must be multiples of 4
+g.encode(encoder)                      # records the dispatches of gemm_nt.wgsl
 ```
 
-The workgroup reads its rows of `a` and `b` in chunks of 32 columns, which it stores transposed in workgroup memory. A
-row of `a_tile` holds one column of the chunk for the workgroup's 128 rows of `a`, 4 rows per vec4, and one vec4 of
-padding against bank conflicts when the invocations store the chunk. `b_tile` holds the rows of `b` in the same way:
+As shown, the constructor accepts a label, which identifies the compute pipelines of the `GEMM` in error messages and
+in the timings of Section 1.7. `set_arguments` accepts the three buffers and the three sizes, and `encode` records the
+dispatches. The constructor has three more arguments, `GEMM(label, target_workgroups=512, n_splits=None,
+accumulate_splits=False)`, which [Splitting the Sums](#splitting-the-sums) explains.
 
-```mermaid
-block-beta
-  columns 7
-  k0a["column 0: rows 0 to 3"] k0b["rows 4 to 7"] k0c["..."] k0d["rows 64 to 67"] k0e["..."] k0f["rows 124 to 127"] k0g["padding"]
-  k1a["column 1: rows 0 to 3"] k1b["rows 4 to 7"] k1c["..."] k1d["rows 64 to 67"] k1e["..."] k1f["rows 124 to 127"] k1g["padding"]
-  kna["..."] knb["..."] knc["..."] knd["..."] kne["..."] knf["..."] kng["..."]
-  k31a["column 31: rows 0 to 3"] k31b["rows 4 to 7"] k31c["..."] k31d["rows 64 to 67"] k31e["..."] k31f["rows 124 to 127"] k31g["padding"]
-  classDef wmc fill:#54a24b,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class k0b,k0c,k0e,k0f,k0g,k1b,k1c,k1e,k1f,k1g,kna,knb,knc,knd,kne,knf,kng,k31b,k31c,k31e,k31f,k31g wmc
-  class k0a,k0d,k1a,k1d,k31a,k31d invc
+#### The Buffers
+
+`gemm_nt.wgsl` accesses the four storage buffers listed in Table 5. `GEMM` binds the buffer `out` of `set_arguments`
+to the kernel's `out`, except when the kernel writes the partial products of several splits
+([Splitting the Sums](#splitting-the-sums)). In that case, `GEMM` binds a buffer of partial products to the kernel's
+`out`, and the buffer `out` of `set_arguments` to the kernel's `result`.
+
+**Table 5** Storage buffers of `gemm_nt.wgsl`
+
+| Buffer | Description |
+|---|---|
+| `a` | The $M$-by-$K$ matrix `a`, read as vec4s |
+| `b` | The $N$-by-$K$ matrix `b`, read as vec4s |
+| `out` | The $M$-by-$N$ product, or the partial products of the splits, one $M$-by-$N$ matrix after another |
+| `result` | The sum of the partial products, written by the second entry point of the kernel, `gemm_nt_reduce` |
+
+The kernel reads the sizes of the product from the uniform buffer `params`, whose fields are listed in Table 6.
+`set_arguments` writes `params` with `set_uniform`. Because the sizes are in a uniform buffer and not in overridden
+variables, one compute pipeline serves every product of a `GEMM`.
+
+**Table 6** Fields of the uniform buffer `params`
+
+| Field | Description |
+|---|---|
+| `M`, `N`, `K` | The sizes of the matrices. `N` and `K` are multiples of 4. |
+| `lda`, `ldb`, `ldc` | The number of values in a row of `a`, `b` and `out`. `GEMM` sets them to `K`, `K` and `N`. |
+| `k_per_split` | The number of columns of `a` and `b` in each split, a multiple of 32 |
+| `n_splits` | The number of splits |
+| `m_fastest` | 1 if `wid.x` selects the rows of the submatrix of a workgroup and `wid.y` its columns, 0 if it's the other way around |
+| `first_split` | The split of the workgroups whose `wid.z` is 0 |
+
+The kernel also declares the constants and the overridden variable listed in Table 7.
+
+**Table 7** Constants and the overridden variable of `gemm_nt.wgsl`
+
+| Variable | Value | Description |
+|---|---|---|
+| `BM`, `BN` | 128 | The number of rows and columns of `out` that a workgroup computes |
+| `BK` | 32 | The number of columns of `a` and `b` in a chunk ([Workgroup Memory](#workgroup-memory)) |
+| `TM`, `TN` | 8 | The number of rows and columns of `out` that an invocation computes |
+| `wg_size` | 256 | The number of invocations in a workgroup |
+| `accumulate` | false | Overridden variable. If it's true, every split after the first adds its partial product to `out`. |
+
+#### Workgroups
+
+`gemm_nt` divides `out` into submatrices of 128 rows and 128 columns, and each workgroup computes one submatrix. To
+compute its submatrix, a workgroup needs 128 rows of `a` and 128 rows of `b`. Figure 12 shows this for an `out` of 384
+rows and 640 columns, which has 3-by-5 submatrices and is computed by 15 workgroups.
+
+![The submatrices of out and the workgroups that compute them](figures/gemm_nt_workgroups.svg)
+
+**Figure 12** The submatrices of `out` and the workgroups that compute them.
+
+`set_arguments` chooses the grid of workgroups. If `out` has more columns than rows, as in Figure 12, `wid.x` selects
+the rows of a submatrix and `wid.y` its columns. Otherwise, it's the other way around. Either way, the workgroups with
+consecutive `wid.x` and the same `wid.y` read the same rows of the larger of `a` and `b`. GPUs generally start the
+workgroups of a grid in the order of `wid.x`, so these workgroups run at about the same time, and the rows that they
+share can be read from memory once instead of once for each workgroup.
+
+#### Invocations
+
+Each workgroup contains 256 invocations, and each invocation computes 64 elements of the submatrix of its workgroup,
+in 8 rows and 8 columns. These elements form four submatrices of 4 rows and 4 columns. With
+$\texttt{tx} = \texttt{lid} \,\%\, 16$ and $\texttt{ty} = \texttt{lid} / 16$, invocation `lid` computes rows
+$4\,\texttt{ty}$ to $4\,\texttt{ty} + 3$ and $64 + 4\,\texttt{ty}$ to $64 + 4\,\texttt{ty} + 3$ of the submatrix, in
+columns $4\,\texttt{tx}$ to $4\,\texttt{tx} + 3$ and $64 + 4\,\texttt{tx}$ to $64 + 4\,\texttt{tx} + 3$. Figure 13
+shows the submatrix of a workgroup as 32-by-32 squares of 4-by-4 elements, numbered with the `lid` of the invocation
+that computes them.
+
+![The invocations of a workgroup and the elements of its submatrix](figures/gemm_nt_invocations.svg)
+
+**Figure 13** The invocations of a workgroup and the elements of its submatrix that they compute.
+
+For example, invocation 33 has `tx` = 1 and `ty` = 2, so it computes rows 8 to 11 and 72 to 75 of the submatrix, in
+columns 4 to 7 and 68 to 71. These are the four dark squares of Figure 13. The invocation keeps its 64 elements in
+registers, in the 16 vec4s of the struct `RegisterTile`, until it has computed them. Then it writes them to `out`.
+
+#### Workgroup Memory
+
+A dot product runs over the $K$ columns of `a` and `b`, and $K$ can be thousands of columns, such as the frames of the
+movie. The 128 rows of `a` and the 128 rows of `b` that a workgroup needs don't fit in workgroup memory. For this
+reason, the workgroup processes the columns in chunks of 32. It loads a chunk of its rows of `a` and `b` into workgroup
+memory, and its invocations update their elements with the 32 columns of the chunk. Then the workgroup moves on to the
+next chunk. Table 8 lists the workgroup variables that hold a chunk.
+
+**Table 8** Workgroup variables of `gemm_nt.wgsl`
+
+| Workgroup variable | Description |
+|---|---|
+| `a_tile` | The chunk of the workgroup's 128 rows of `a`: 32 rows of 33 vec4s, one row for each column of the chunk |
+| `b_tile` | The chunk of the workgroup's 128 rows of `b`, stored in the same way |
+
+Each invocation loads 4 rows and 4 columns of the chunk of `a`, and the same rows and columns of the chunk of `b`.
+Invocation `lid` loads rows $4\,(\texttt{lid} / 8)$ to $4\,(\texttt{lid} / 8) + 3$ of the workgroup's rows, in columns
+$4\,(\texttt{lid} \,\%\, 8)$ to $4\,(\texttt{lid} \,\%\, 8) + 3$ of the chunk, so the 256 invocations load the 128 rows
+and 32 columns of the chunk between them. Figure 14 shows the 4-by-4 submatrices of a chunk of `a`, numbered with the
+`lid` of the invocation that loads them. Invocation 33, in dark gray, loads rows 16 to 19 of columns 4 to 7.
+
+![The invocations that load a chunk of a](figures/gemm_nt_loads.svg)
+
+**Figure 14** The invocations that load a chunk of `a`.
+
+The invocations store a chunk transposed. Row `kk` of `a_tile` holds column `kk` of the chunk: its first vec4 holds
+rows 0 to 3 of the workgroup's rows, its second vec4 rows 4 to 7, and so on, so its first 32 vec4s hold the 128 rows.
+Figure 15 shows `a_tile`, where invocation 33 stores its 4-by-4 submatrix of `a`, and the vec4s that invocation 33
+reads.
+
+![a_tile in workgroup memory](figures/gemm_nt_a_tile.svg)
+
+**Figure 15** `a_tile` in workgroup memory.
+
+Each row of `a_tile` has a 33rd vec4 of padding. Workgroup memory is divided into banks, and when the invocations of a
+subgroup access different addresses in the same bank, the accesses happen one after another. The padding shifts each
+row of `a_tile` by one vec4 relative to the row above it, so that the vec4s that the invocations store at the same time
+are spread over more banks.
+
+#### The Steps of an Invocation
+
+While executing `gemm_nt`, each invocation performs four steps:
+
+1. It determines the first row `m0` and the first column `n0` of its workgroup's submatrix from `wid.x` and `wid.y`,
+   the columns `k_start` to `k_end` of its split from `wid.z` ([Splitting the Sums](#splitting-the-sums)), and its `tx`
+   and `ty` from `lid`.
+2. It loads its 4-by-4 submatrices of the first chunk of `a` and `b` into registers.
+3. For each chunk of the split, it performs five operations:
+   1. It stores the values it loaded in `a_tile` and `b_tile`, transposed. The values of rows beyond $M$ or $N$, and of
+      columns beyond `k_end`, are stored as zeros.
+   2. It calls `workgroupBarrier`, so that the whole chunk is in workgroup memory before any invocation reads it.
+   3. It loads its 4-by-4 submatrices of the next chunk into registers. The GPU reads them from memory while the
+      invocation performs the next operation.
+   4. For each of the 32 columns `kk` of the chunk, it reads vec4s `ty` and `ty` + 16 of row `kk` of `a_tile`, and vec4s
+      `tx` and `tx` + 16 of row `kk` of `b_tile`. It multiplies each of the 8 values from `a_tile` by each of the 8
+      values from `b_tile`, and adds the 64 products to its 64 elements.
+   5. It calls `workgroupBarrier`, so that no invocation stores the next chunk while other invocations still read this
+      one.
+4. It writes its 64 elements to `out`.
+
+In operation 4, the invocation performs 64 fused multiply-adds (FMAs) for each 4 reads of workgroup memory. An FMA
+multiplies two values and adds a third in one instruction. The following code presents the entry point of the kernel:
+
+```wgsl
+@compute @workgroup_size(wg_size)
+fn gemm_nt(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
+    let m0 = select(wid.y, wid.x, params.m_fastest == 1u) * BM;
+    let n0 = select(wid.x, wid.y, params.m_fastest == 1u) * BN;
+    let k_start = (params.first_split + wid.z) * params.k_per_split;
+    let k_end = min(params.K, k_start + params.k_per_split);
+
+    // register tile: rows 4 * ty:4 * ty + 4 and 64 + 4 * ty:64 + 4 * ty + 4, cols likewise with tx, so that
+    // adjacent invocations read adjacent vec4s of workgroup memory without bank conflicts
+    let tx = lid % 16u;
+    let ty = lid / 16u;
+    var acc = RegisterTile();
+
+    let a_valid = valid_rows(m0, params.M, lid);
+    let b_valid = valid_rows(n0, params.N, lid);
+
+    var ra = load_a(m0, k_start, k_end, lid);
+    var rb = load_b(n0, k_start, k_end, lid);
+
+    for (var k = k_start; k < k_end; k += BK) {
+        // zero the rows beyond M and N and the vec4s beyond the end of the split
+        let k_valid = vec4<bool>(k + 4u * (lid % 8u) < k_end);
+        store_chunk(masked(ra, a_valid & k_valid), masked(rb, b_valid & k_valid), lid);
+        workgroupBarrier();
+
+        // prefetch the next chunk while this one is used, after the last chunk this reads its last vec4s again
+        ra = load_a(m0, k + BK, k_end, lid);
+        rb = load_b(n0, k + BK, k_end, lid);
+
+        acc = chunk_fma(acc, tx, ty);
+        workgroupBarrier();
+    }
+
+    write_row(m0 + 4u * ty + 0u, n0 + 4u * tx, wid.z, acc.a00, acc.a01);
+    write_row(m0 + 4u * ty + 1u, n0 + 4u * tx, wid.z, acc.a10, acc.a11);
+    write_row(m0 + 4u * ty + 2u, n0 + 4u * tx, wid.z, acc.a20, acc.a21);
+    write_row(m0 + 4u * ty + 3u, n0 + 4u * tx, wid.z, acc.a30, acc.a31);
+    write_row(m0 + 64u + 4u * ty + 0u, n0 + 4u * tx, wid.z, acc.a40, acc.a41);
+    write_row(m0 + 64u + 4u * ty + 1u, n0 + 4u * tx, wid.z, acc.a50, acc.a51);
+    write_row(m0 + 64u + 4u * ty + 2u, n0 + 4u * tx, wid.z, acc.a60, acc.a61);
+    write_row(m0 + 64u + 4u * ty + 3u, n0 + 4u * tx, wid.z, acc.a70, acc.a71);
+}
 ```
 
-Each invocation computes 8 rows and 8 columns of the submatrix, 64 values that stay in registers. Invocation number
-`lid` has `tx = lid % 16` and `ty = lid / 16`, and computes these values of the submatrix, its rows counted from 0:
+As shown, `m0` and `n0` are the first row and the first column of the workgroup's submatrix. WGSL's
+`select(f, t, c)` returns `t` if `c` is true and `f` otherwise, so `wid.x` selects the rows of the submatrix if
+`m_fastest` is 1. `k_start` is the first column of the workgroup's split, and `k_end` is the column after its last
+column.
 
-```mermaid
-block-beta
-  columns 3
-  space c0["cols 4 tx to 4 tx + 3"] c1["cols 64 + 4 tx to 64 + 4 tx + 3"]
-  r0["rows 4 ty to 4 ty + 3"] e00["4 x 4 values"] e01["4 x 4 values"]
-  r1["rows 64 + 4 ty to 64 + 4 ty + 3"] e10["4 x 4 values"] e11["4 x 4 values"]
-  classDef invc fill:#f58518,color:#fff
-  class e00,e01,e10,e11 invc
-```
+The functions `load_a` and `load_b` return the 4-by-4 submatrices of `a` and `b` that an invocation loads, as the struct
+`Rows` of four vec4s. They don't check whether a row is beyond $M$ or $N$, or a column beyond `k_end`. Instead, they
+clamp the row to the last row of the matrix and the column to the last vec4 of the split, and `masked` replaces the
+values of these rows and columns with zeros before `store_chunk` stores them. With a check, the Radeon 780M waited for
+each load to finish before it started the next one. Without one, the 8 loads of an invocation are in flight at the same
+time.
 
-For each column of the chunk, the invocation reads the vec4s `ty` and `ty + 16` of `a_tile`, orange above for
-`ty = 0`, and the vec4s `tx` and `tx + 16` of `b_tile`, and adds their outer product to its 64 values: 64 FMAs for 4
-reads of workgroup memory. Adjacent invocations read adjacent vec4s of `b_tile`, and the 16 invocations of one `ty` read
-the same vec4 of `a_tile`. While the workgroup multiplies one chunk, each invocation loads 4 rows and 4 columns of the
-next chunk of `a` and of `b` into registers, so that the loads from memory overlap the FMAs.
+`chunk_fma` performs operation 4 for the 32 columns of a chunk. Its 32 steps are written out instead of a loop, so that
+`kk` is a constant in each step, and each read of workgroup memory is at a fixed offset from one of four addresses. As a
+loop, which the compiler didn't unroll, each step also executed 12 vector instructions to compute addresses, and 9
+scalar instructions and 3 branches of loop control.
 
-The grid of workgroups covers the submatrices of `out`. The workgroup number along the x axis indexes the submatrices
-along the side of the smaller operand, so that consecutive workgroups read the same rows of the larger one. When `out`
-has few submatrices, the sum over `k` is split into parts, the splits, so that about `target_workgroups` workgroups run
-(`compute_split_k`), and the workgroups with number z along the z axis compute their submatrices over split z. Each
-split writes its partial product to a separate buffer, and the entry point `gemm_nt_reduce` adds the splits in a fixed
-order. `n_splits` sets the number of splits directly, for products whose sums must be short to be accurate. With
-`accumulate_splits`, the splits run in one dispatch each, one after another, and each adds its partial product into
-`out`: the same additions in the same order, without the buffer of partial products, which for the merge test would be 8
-times the size of `out`.
+The two groups of 4 rows of an invocation are 64 rows apart, and so are its two groups of 4 columns. As a result, the
+16 invocations with the same `ty` read the same two vec4s of `a_tile` in each step, and invocations with consecutive
+`tx` read consecutive vec4s of `b_tile`.
 
-**`GEMMNN`** computes `out = a @ b` for `a` of shape [m, k] and `b` of shape [k, n] with `gemm_nn.wgsl`, with m, n and
-k the sizes of the product as for `GEMM`. `GEMMNN(label)` creates it, and `set_arguments(a, b, out, m, n, k)` writes the
-shapes into a uniform buffer, `n` and `k` multiples of 4. It is only used when the subgroup size is 64. A workgroup has
-4 subgroups and computes 32 rows and 512 columns of `out`. Each subgroup computes 8 rows, so the values of `a` that a
-step uses are the same for all its invocations: they are read with scalar loads and are the scalar operands of the FMAs.
-Each invocation computes 8 columns of these rows, the vec4s `lane` and `lane + 64` of the workgroup's 128 vec4s, where
-`lane` is the number of the invocation in its subgroup, 0 to 63:
+`write_row` writes 8 elements of a row of `out`: the 4 elements from column $\texttt{n0} + 4\,\texttt{tx}$ and the 4
+elements from column $\texttt{n0} + 64 + 4\,\texttt{tx}$. It skips the rows beyond $M$ and the columns beyond $N$.
 
-```mermaid
-block-beta
-  columns 4
-  space h0["cols 0 to 3 and 256 to 259"] h1["..."] h2["cols 252 to 255 and 508 to 511"]
-  s0["rows 0 to 7, subgroup 0"] e00["invocation 0"] e01["..."] e02["invocation 63"]
-  s1["rows 8 to 15, subgroup 1"] e10["invocation 0"] e11["..."] e12["invocation 63"]
-  s2["rows 16 to 23, subgroup 2"] e20["invocation 0"] e21["..."] e22["invocation 63"]
-  s3["rows 24 to 31, subgroup 3"] e30["invocation 0"] e31["..."] e32["invocation 63"]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class e01,e02,e10,e11,e12,e20,e21,e22,e30,e31,e32 wgc
-  class e00 invc
-```
+#### Splitting the Sums
 
-The workgroup stages `b` in chunks of 8 rows of its 512 columns in workgroup memory, and each subgroup reads its 8 rows
-of `a` for the chunk's 8 columns with scalar loads before it uses the chunk. `HALS` uses `GEMMNN` for its ring term.
+When `out` has few submatrices, `gemm_nt` has few workgroups, and most of the GPU has nothing to do. For example, a
+256-by-256 `out` has 4 submatrices. In this case, `GEMM` splits the $K$ columns of `a` and `b` into parts called splits,
+and creates one workgroup for each submatrix and split. The workgroups whose `wid.z` is s compute the partial products
+of their submatrices over the columns of split s, and write them to the partial product of split s in the kernel's
+`out`. Then the second entry point of the kernel, `gemm_nt_reduce`, adds the partial products into `result`. Figure 16
+shows this for $K$ = 1000.
 
-**`Gram`** computes `out = x @ x.T` for `x` of shape [n_rows, n_cols] with `gram.wgsl`. `Gram(label)` creates it, and
-`set_arguments(x, out, n_rows, n_cols)` sets the shapes as override constants, `n_rows` a multiple of 8 and `n_cols` a
-multiple of 4. The columns are split as `GEMM` splits `k`, one workgroup per part, and `gemm_nt_reduce` adds the parts.
-`out` is symmetric, so an invocation computes one submatrix of 8 × 8 values of the upper triangle and writes it also
-transposed, about half the FMAs of `GEMM`. For 40 rows, 15 invocations of a workgroup compute these submatrices, orange
-the one of invocation 7 and its transposed copy:
+![Splitting the sums](figures/gemm_nt_splits.svg)
 
-```mermaid
-block-beta
-  columns 6
-  space c0["cols 0 to 7"] c1["cols 8 to 15"] c2["cols 16 to 23"] c3["cols 24 to 31"] c4["cols 32 to 39"]
-  r0["rows 0 to 7"] t00["invocation 0"] t01["invocation 1"] t02["invocation 2"] t03["invocation 3"] t04["invocation 4"]
-  r1["rows 8 to 15"] m10["copy of 1"] t11["invocation 5"] t12["invocation 6"] t13["invocation 7"] t14["invocation 8"]
-  r2["rows 16 to 23"] m20["copy of 2"] m21["copy of 6"] t22["invocation 9"] t23["invocation 10"] t24["invocation 11"]
-  r3["rows 24 to 31"] m30["copy of 3"] m31["copy of 7"] m32["copy of 10"] t33["invocation 12"] t34["invocation 13"]
-  r4["rows 32 to 39"] m40["copy of 4"] m41["copy of 8"] m42["copy of 11"] m43["copy of 13"] t44["invocation 14"]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class t00,t01,t02,t03,t04,m10,t11,t12,t14,m20,t22,t23,t24,m30,m32,t33,t34,m40,m41,m42,m43,t44 wgc
-  class t13,m31 invc
-```
+**Figure 16** Splitting the sums of a 256-by-256 `out` with $K$ = 1000.
 
-Each value is the same sequence of FMAs as in `gemm_nt`, and its transposed copy the same sequence with the two factors
-of each product swapped, so `out` is bitwise equal to the result of `GEMM` with `a = b = x`. The workgroup stores
-chunks of 32 columns of all rows in workgroup memory, in slots of 4 rows. With `n_tiles = n_rows / 8`, for each s from
-0 to `n_tiles` - 1, rows 8s to 8s + 3 are in slot s and rows 8s + 4 to 8s + 7 in slot `n_tiles` + s, so that the
-invocations of adjacent submatrices of a row read adjacent slots. A slot holds the chunk's 32 columns and one vec4 of
-padding. For 40 rows, invocation 7 reads the orange slots, rows 8 to 15 and 24 to 31, one column at a time:
+The function `compute_split_k` chooses the splits. By default, it chooses as many splits as give about
+`target_workgroups` workgroups, 512 by default. With `GEMM(label, n_splits=s)`, it chooses s splits instead, so that
+each dot product is a sum of shorter partial sums, which is more accurate. Either way, there are at most $K$ / 256
+splits, rounded down, and the number of columns of a split, `k_per_split`, is a multiple of 32, so that a split is a
+whole number of chunks. The last split can have fewer columns. In Figure 16, 512 workgroups would need 128 splits of
+the 4 submatrices, but $K$ = 1000 allows only 3, of 352, 352 and 296 columns.
 
-```mermaid
-block-beta
-  columns 5
-  s0a["slot 0: rows 0 to 3, column 0"] s0b["column 1"] s0c["..."] s0d["column 31"] s0e["padding"]
-  s1a["slot 1: rows 8 to 11, column 0"] s1b["column 1"] s1c["..."] s1d["column 31"] s1e["padding"]
-  s2a["slot 2: rows 16 to 19, column 0"] s2b["column 1"] s2c["..."] s2d["column 31"] s2e["padding"]
-  s3a["slot 3: rows 24 to 27, column 0"] s3b["column 1"] s3c["..."] s3d["column 31"] s3e["padding"]
-  s4a["slot 4: rows 32 to 35, column 0"] s4b["column 1"] s4c["..."] s4d["column 31"] s4e["padding"]
-  s5a["slot 5: rows 4 to 7, column 0"] s5b["column 1"] s5c["..."] s5d["column 31"] s5e["padding"]
-  s6a["slot 6: rows 12 to 15, column 0"] s6b["column 1"] s6c["..."] s6d["column 31"] s6e["padding"]
-  s7a["slot 7: rows 20 to 23, column 0"] s7b["column 1"] s7c["..."] s7d["column 31"] s7e["padding"]
-  s8a["slot 8: rows 28 to 31, column 0"] s8b["column 1"] s8c["..."] s8d["column 31"] s8e["padding"]
-  s9a["slot 9: rows 36 to 39, column 0"] s9b["column 1"] s9c["..."] s9d["column 31"] s9e["padding"]
-  classDef wmc fill:#54a24b,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class s0a,s0b,s0c,s0d,s0e,s2a,s2b,s2c,s2d,s2e,s4a,s4b,s4c,s4d,s4e,s5a,s5b,s5c,s5d,s5e,s7a,s7b,s7c,s7d,s7e,s9a,s9b,s9c,s9d,s9e wmc
-  class s1a,s1b,s1c,s1d,s1e,s3a,s3b,s3c,s3d,s3e,s6a,s6b,s6c,s6d,s6e,s8a,s8b,s8c,s8d,s8e invc
-```
+`gemm_nt_reduce` adds the partial products in the order of the splits, so the result is the same in every run. Each of
+its invocations computes one vec4 of `result`.
 
-The column of a read is a constant in each step of the unrolled loop, so the reads are at fixed offsets from 4
-addresses. A workgroup has one invocation per submatrix, at least `n_rows`, and holds the chunk of all rows, so
-`Gram.supports(n_rows)` tells whether `n_rows` fits the device: up to 352 rows on the Radeon 780M, where a workgroup has
-at most 1024 invocations. `FluctuatingBaseline._gram_eig` uses `GEMM` above that.
+With `GEMM(label, accumulate_splits=True)`, `GEMM` records one dispatch for each split, one after another, and each
+split adds its partial product to `out` instead of writing it to a buffer of partial products. These are the same
+additions in the same order, without the buffer of partial products, which is `n_splits` times the size of `out`. For
+this, `set_arguments` writes one row of `params` for each split, and the dispatch of split s reads the row whose
+`first_split` is s (Section 1.2). The overridden variable `accumulate` is true, so every split after the first adds its
+partial product to `out`.
 
-### 1.6 WGSL includes
+#### `GEMMNN` and `gemm_nn.wgsl`
 
-`reductions.wgsl` contains `workgroup_sum` and `workgroup_max`. Each invocation gives one value, and a tree through
-workgroup memory combines the values in a fixed order, so a sum is the same in every run. In the first step, invocation
-`lid` adds the value of invocation `lid + wg_size / 2` to its own, for each `lid` below `wg_size / 2`, and each step
-halves the number of invocations that add. For 8 invocations, with v0 to v7 the values of invocations 0 to 7:
+`GEMMNN` multiplies an $M$-by-$K$ matrix `a` by a $K$-by-$N$ matrix `b`: it computes the $M$-by-$N$ matrix
+$\texttt{out} = \texttt{a}\,\texttt{b}$ with the kernel `gemm_nn.wgsl`. `GEMMNN(label)` creates it, and
+`set_arguments(a, b, out, m, n, k)` writes $M$, $N$ and $K$ into a uniform buffer, where $N$ and $K$ are multiples of 4.
+`HALS` uses `GEMMNN` for the ring term of the temporal update (Section 6.4), but only when the subgroups of the device
+have 64 invocations. Otherwise, it uses `GEMM` with the transpose of `b`.
 
-```mermaid
-flowchart LR
-    x0["invocation 0"] --> a0["v0 + v4"]
-    x4["invocation 4"] --> a0
-    x1["invocation 1"] --> a1["v1 + v5"]
-    x5["invocation 5"] --> a1
-    x2["invocation 2"] --> a2["v2 + v6"]
-    x6["invocation 6"] --> a2
-    x3["invocation 3"] --> a3["v3 + v7"]
-    x7["invocation 7"] --> a3
-    a0 --> b0["(v0 + v4) + (v2 + v6)"]
-    a2 --> b0
-    a1 --> b1["(v1 + v5) + (v3 + v7)"]
-    a3 --> b1
-    b0 --> c0["the sum, read by all invocations"]
-    b1 --> c0
-```
+`gemm_nn` assigns the rows of `out` to subgroups. A workgroup has 256 invocations, 4 subgroups of 64, and computes 32
+rows and 512 columns of `out`. Each subgroup computes 8 of the rows, and each invocation computes 8 columns of the rows
+of its subgroup, 64 elements. The built-in variables `subgroup_id` and `subgroup_invocation_id`, which the kernel calls
+`sid` and `lane`, give the subgroup of an invocation in its workgroup and its index in that subgroup, from 0 to 63. The
+invocation with `lane` computes the columns $4\,\texttt{lane}$ to $4\,\texttt{lane} + 3$ and $256 + 4\,\texttt{lane}$
+to $256 + 4\,\texttt{lane} + 3$ of the workgroup's columns: the vec4s `lane` and `lane` + 64 of its 128 vec4s. Figure 17
+shows this.
 
-The kernel that includes it declares `wg_size`, a power of two, and calls the functions from uniform control flow.
+![The elements of out that the invocations of a workgroup of gemm_nn compute](figures/gemm_nn_invocations.svg)
 
-`random.wgsl` contains `standard_normal(seed, index)`. The PCG hash of the seed and of half the index gives two uniform
-values, and the Box–Muller transform turns them into the normal values of two consecutive indices. A value depends only
-on the seed and its index, not on the dispatch, so a kernel can generate the random values it needs where it uses them.
+**Figure 17** The elements of `out` that the invocations of a workgroup of `gemm_nn` compute.
+
+Table 9 lists the constants of the kernel.
+
+**Table 9** Constants of `gemm_nn.wgsl`
+
+| Constant | Value | Description |
+|---|---|---|
+| `S` | 64 | The number of invocations in a subgroup that the kernel is written for |
+| `wg_size` | 256 | The number of invocations in a workgroup, 4 subgroups |
+| `TM` | 8 | The number of rows of `out` that a subgroup computes |
+| `BM` | 32 | The number of rows of `out` that a workgroup computes |
+| `BN4` | 128 | The number of vec4s in a row of the workgroup's part of `out`, 512 columns |
+| `BK` | 8 | The number of columns of `a`, and of rows of `b`, in a chunk |
+
+Like `gemm_nt`, the workgroup processes the $K$ columns of `a` in chunks, here chunks of 8. The 256 invocations load
+the 8 rows of `b` of a chunk at the workgroup's 512 columns, 4 vec4s each, and store them in the workgroup variable
+`b_tile`. Each subgroup loads the 8 rows and 8 columns of `a` that it multiplies by the chunk. Figure 18 shows a chunk.
+
+![A chunk of b in workgroup memory, and the values of a that a subgroup multiplies by it](figures/gemm_nn_chunk.svg)
+
+**Figure 18** A chunk of `b` in workgroup memory, and the values of `a` that subgroup 2 multiplies by it.
+
+As shown, the 64 values of `a` that a subgroup uses for a chunk are the same for all its invocations. The GPU loads
+them with scalar loads, which load one value for the whole subgroup, and keeps them in scalar registers, which hold one
+value for the whole subgroup. In each of the 8 steps of a chunk, an invocation reads its two vec4s of one row of
+`b_tile`, and multiplies them by the 8 values of `a` in that column: 64 FMAs, each with a scalar register as one
+operand. On the Radeon 780M, I measured that an FMA runs at about half of its peak rate when its three operands are in
+vector registers, which hold one value for each invocation, and at 80 to 90% of its peak when one of them is a scalar
+register. This is why `gemm_nn` assigns the rows of `out` to subgroups, and why it needs subgroups of 64 invocations.
+While the invocations multiply a chunk, they load the next chunk of `b` into registers, as in `gemm_nt`.
+
+#### `Gram` and `gram.wgsl`
+
+`Gram` computes the Gram matrix of the rows of a matrix `x`, the `n_rows`-by-`n_rows` matrix
+$\texttt{out} = \texttt{x}\,\texttt{x}^\mathsf{T}$, with the kernel `gram.wgsl`. Element (i, j) of `out` is the dot
+product of rows i and j of `x`. `Gram(label)` creates it, and `set_arguments(x, out, n_rows, n_cols)` sets the sizes
+as overridden variables, where `n_rows` is a multiple of 8 and `n_cols` a multiple of 4. `GEMM` could compute the same
+product with `a` = `b` = `x`, but `out` is symmetric: element (i, j) equals element (j, i). For this reason, `gram.wgsl`
+computes only the elements on and above the diagonal, and writes each of them also at its transposed position, with
+about half the FMAs of `GEMM`.
+
+The columns of `x` are split as `GEMM` splits $K$ ([Splitting the Sums](#splitting-the-sums)), with one workgroup for
+each split, and `gemm_nt_reduce` adds the partial products. A workgroup computes the whole matrix over the columns of
+its split. Its invocations compute submatrices of 8 rows and 8 columns: each invocation computes one submatrix on or
+above the diagonal, and the submatrices are numbered row by row. Figure 19 shows the submatrices of a 40-by-40 Gram
+matrix.
+
+![The submatrices of a 40-by-40 Gram matrix and the invocations that compute them](figures/gram_submatrices.svg)
+
+**Figure 19** The submatrices of a 40-by-40 Gram matrix and the invocations that compute them.
+
+As shown, the 40 rows have 5 submatrices on each side, and invocations 0 to 14 compute the 15 submatrices on or above
+the diagonal. Invocation 7 computes rows 8 to 15 and columns 24 to 31, and writes the transpose of its submatrix at rows
+24 to 31 and columns 8 to 15. Each element is the same sequence of FMAs as in `gemm_nt`, and its transposed copy the
+same sequence with the two factors of each product swapped, so `out` is bitwise equal to the result of `GEMM`. Table 10
+lists the overridden variables of the kernel, which calls the 8-by-8 submatrices tiles.
+
+**Table 10** Overridden variables of `gram.wgsl`
+
+| Variable | Value | Description |
+|---|---|---|
+| `n_rows` | from `set_arguments` | The number of rows of `x`, a multiple of 8 |
+| `n_cols` | from `set_arguments` | The number of columns of `x`, a multiple of 4 |
+| `cols_per_split` | from `set_arguments` | The number of columns in a split, `GEMM`'s `k_per_split` |
+| `n_tiles` | `n_rows` / 8 | The number of 8-by-8 submatrices on each side of `out` |
+| `wg_size` | at least `n_rows`, a multiple of 64 | The number of invocations in a workgroup: the number of 8-by-8 submatrices on or above the diagonal, or `n_rows` if it's larger, rounded up to a multiple of 64 |
+| `n_blocks` | `n_rows` / 4 × 8 | The number of 4-by-4 submatrices in a chunk of 32 columns |
+| `n_staged` | 1 or 2 | The number of 4-by-4 submatrices that an invocation loads for each chunk |
+
+The invocations beyond the 8-by-8 submatrices compute the submatrix at row 0 and column 0, and don't write it. The
+workgroup has at least `n_rows` invocations, so that each invocation loads at most 2 of the 4-by-4 submatrices of a
+chunk.
+
+The workgroup stores chunks of 32 columns of all rows in the workgroup variable `x_tile`, in slots of 4 rows. A slot
+holds the 32 columns of the chunk for its 4 rows, one vec4 per column, and one vec4 of padding. Rows 8t to 8t + 3 are in
+slot t, and rows 8t + 4 to 8t + 7 are in slot `n_tiles` + t, so that invocations with adjacent submatrices of a row read
+adjacent slots. Figure 20 shows the slots for 40 rows.
+
+![The slots of x_tile for 40 rows](figures/gram_x_tile.svg)
+
+**Figure 20** The slots of `x_tile` for 40 rows.
+
+As shown, invocation 7 reads slots 1 and 6, rows 8 to 15, and slots 3 and 8, rows 24 to 31, one column at a time. As
+in `gemm_nt`, the 32 steps of a chunk are written out instead of a loop, so that the column of each read is a constant.
+
+`Gram.supports(n_rows)` tells whether `gram.wgsl` takes `n_rows` rows on the device. A workgroup needs `wg_size`
+invocations and 2 `n_tiles` slots of 33 vec4s of workgroup memory. On the Radeon 780M, with at most 1,024 invocations
+and 65,536 bytes of workgroup memory, it takes up to 352 rows. `FluctuatingBaseline._gram_eig` uses `GEMM` above that.
+
+### 1.6 WGSL Includes
+
+Several kernels need the same functions, and WGSL can't include a file in another. For this reason, `load_shader`
+prepends the code of `reductions.wgsl` or `random.wgsl` to a kernel when it's asked to (Section 1.3).
+
+`reductions.wgsl` contains the functions `workgroup_sum` and `workgroup_max`. Each invocation of a workgroup gives one
+value, and the function returns the sum or the largest of the values of the workgroup to every invocation. The values
+are combined in a tree through the workgroup variable `reduction_scratch`, in a fixed order, so a sum is the same in
+every run. First, each invocation stores its value at position `lid` of `reduction_scratch`. In the first step,
+invocation `lid` adds the value at position `lid + wg_size / 2` to its own, for each `lid` below `wg_size / 2`, and each
+further step halves the number of invocations that add. Figure 21 shows this for a workgroup of 8 invocations.
+
+![workgroup_sum for a workgroup of 8 invocations](figures/reduction_tree.svg)
+
+**Figure 21** `workgroup_sum` for a workgroup of 8 invocations.
+
+As shown, after the last step, position 0 of `reduction_scratch` holds the sum, and every invocation reads it. A
+`workgroupBarrier` separates the steps, so a kernel must call the functions from uniform control flow, where every
+invocation of the workgroup reaches the same calls. The kernel that includes `reductions.wgsl` declares `wg_size`, which
+must be a power of two.
+
+`random.wgsl` contains the function `standard_normal(seed, index)`, which returns a value of a standard normal
+distribution for each index. The PCG hash of the seed and of index / 2, rounded down, gives two uniform values, and the
+Box–Muller transform turns them into the values of two consecutive indices, the even index and the odd index after it.
+A value depends only on the seed and its index, not on the dispatch, so a kernel can generate the random values that it
+needs where it uses them.
 
 ### 1.7 Timing
 
-`time_compute_passes(record)` in `_roofline.py` calls `record` with a wrapper of a command encoder, `_TimestampEncoder`,
-which writes a timestamp at the beginning and the end of each compute pass. It returns the milliseconds of the passes,
-summed by label. `measure_bandwidth` measures the memory bandwidth with a copy kernel, and `measure_fma_throughput` the
-FMA rate with chains of FMAs. `benchmark_hals.py`, `tune_hals.py` and `benchmark_segments.py` use them, and
-`benchmark_background.py` uses `_TimestampEncoder` to time each compute pass of the ring model.
+`time_compute_passes(record)` in `_roofline.py` measures the time of compute passes on the GPU with timestamp queries,
+which need the `timestamp-query` feature. It calls `record` with a command encoder wrapped in `_TimestampEncoder`, which
+adds a timestamp at the beginning and at the end of each compute pass that `record` begins. It returns the milliseconds
+of the compute passes summed by label, and the time from the beginning of the first compute pass to the end of the last
+one. `measure_bandwidth` measures the bandwidth of the memory with a kernel that copies vec4s, and
+`measure_fma_throughput` measures the rate of FMAs with independent chains of FMAs. `benchmark_hals.py`, `tune_hals.py`
+and `benchmark_segments.py` use them, and `benchmark_background.py` uses `_TimestampEncoder` to time each compute pass
+of the ring model.
 
 ---
 
 ## 2. Data on the GPU
 
-### 2.1 The motion corrected movie: tiles of 16 pixels
+This section explains how the data of the pipeline is stored in buffers: the motion corrected movie, the compression
+$\mathbf{U}\mathbf{V}$ and the signals. It ends with the kernels that multiply by $\mathbf{U}$ in the way that it's
+stored.
 
-The compression reads the motion corrected movie as the values of a few adjacent pixels over all frames (Section 4), so
-I store those next to each other instead of storing the movie frame after frame. A tile is 16 horizontally adjacent
-pixels of one row of a frame (`TILE_WIDTH = 16`). A row of 512 pixels has 32 tiles, and `get_tiled_width(width)` rounds
-the width up to whole tiles. These are the tiles of a frame, three of them in color. In the diagrams of this section, a
-color only marks the boxes that belong to one tile or one cell:
+### 2.1 The Motion Corrected Movie: Tiles of 16 Pixels
 
-```mermaid
-block-beta
-  columns 4
-  r0t0["row 0, pixels 0 to 15"] r0t1["row 0, pixels 16 to 31"] r0t2["row 0, pixels 32 to 47"] r0tn["row 0, ..."]
-  r1t0["row 1, pixels 0 to 15"] r1t1["row 1, pixels 16 to 31"] r1t2["row 1, pixels 32 to 47"] r1tn["row 1, ..."]
-  rnt0["..."] rnt1["..."] rnt2["..."] rntn["..."]
-  style r0t0 fill:#b279a2,color:#fff
-  style r0t1 fill:#72b7b2,color:#fff
-  style r1t0 fill:#9d755d,color:#fff
-```
+The compression reads the motion corrected movie as the values of a few adjacent pixels in all frames (Section 4). For
+this reason, the movie isn't stored frame after frame. Instead, it's stored in tiles. A tile is 16 horizontally
+adjacent pixels of one row of a frame (`TILE_WIDTH = 16`). Figure 22 shows the tiles of a frame.
 
-The buffer holds one tile after the other, row by row, and each tile holds its 16 pixels in frame 0, then its 16 pixels
-in frame 1, and so on to the last frame. In the diagram below, a line is one tile in all $T$ frames, a box is the 16
-values of the tile in one frame, and the buffer continues from the end of a line to the start of the next one:
+![The tiles of a frame](figures/movie_frame_tiles.svg)
 
-```mermaid
-block-beta
-  columns 4
-  a0["row 0, pixels 0 to 15, frame 0"] a1["frame 1"] a2["..."] a3["frame T - 1"]
-  b0["row 0, pixels 16 to 31, frame 0"] b1["frame 1"] b2["..."] b3["frame T - 1"]
-  c0["..."] c1["..."] c2["..."] c3["..."]
-  d0["row 1, pixels 0 to 15, frame 0"] d1["frame 1"] d2["..."] d3["frame T - 1"]
-  style a0 fill:#b279a2,color:#fff
-  style a1 fill:#b279a2,color:#fff
-  style a2 fill:#b279a2,color:#fff
-  style a3 fill:#b279a2,color:#fff
-  style b0 fill:#72b7b2,color:#fff
-  style b1 fill:#72b7b2,color:#fff
-  style b2 fill:#72b7b2,color:#fff
-  style b3 fill:#72b7b2,color:#fff
-  style d0 fill:#9d755d,color:#fff
-  style d1 fill:#9d755d,color:#fff
-  style d2 fill:#9d755d,color:#fff
-  style d3 fill:#9d755d,color:#fff
-```
+**Figure 22** The tiles of a frame.
 
-With width the number of pixels in a row of the frame and $n = \lceil \mathrm{width}/16 \rceil$ the number of tiles in a
-row, the value of the pixel in row $x_1$ and column $x_2$ in frame $t$ is therefore at index
+A row of 512 pixels has 32 tiles, and `get_tiled_width(width)` rounds the width of a row up to whole tiles. The buffer
+of the movie holds one tile after the other, row by row, and each tile holds its 16 pixels in frame 0, then its 16
+pixels in frame 1, and so on to the last frame. Figure 23 shows this.
+
+![The movie in tiles in a buffer](figures/movie_tiles_buffer.svg)
+
+**Figure 23** The movie in tiles in a buffer.
+
+As shown, a line of the figure is one tile in all $T$ frames, and a box is the 16 values of the tile in one frame. With
+$w$ the number of pixels in a row of a frame and $n = \lceil w/16 \rceil$ the number of tiles in a row, the value of the
+pixel in row $x_1$ and column $x_2$ of frame $t$ is at index
 
 ```math
 \big((x_1 n + \lfloor x_2/16 \rfloor)\, T + t\big)\, 16 + (x_2 \bmod 16)
 ```
 
-The values are int16, and WGSL has no 16-bit integer type, so two values share a 32-bit word: the first 16 bits of a
-word are a pixel of even column and the second 16 bits are the pixel to its right. A tile in one frame, one box above,
-is 8 words or 32 bytes, so four consecutive frames of a tile fill a cache line of 128 bytes:
+The values are int16, and WGSL has no 16-bit integer type, so two values share a 32-bit word. The first 16 bits of a
+word are a pixel of an even column, and the second 16 bits are the pixel to its right. A tile in one frame is 8 words,
+or 32 bytes, so four consecutive frames of a tile fill a cache line of 128 bytes. Figure 24 shows the words of a tile.
 
-```mermaid
-block-beta
-  columns 8
-  w0["pixels 0, 1"] w1["pixels 2, 3"] w2["pixels 4, 5"] w3["pixels 6, 7"] w4["pixels 8, 9"] w5["pixels 10, 11"] w6["pixels 12, 13"] w7["pixels 14, 15"]
-```
+![The 16 int16 values of a tile in one frame](figures/movie_tile_words.svg)
 
-A kernel takes the 16 bits of a pixel, shifts them to the top of the word and shifts them back with an arithmetic shift,
-which restores the sign. A uint16 movie is stored minus 32768, and the kernels add this `offset` back.
+**Figure 24** The 16 int16 values of a tile in one frame.
+
+A kernel takes the 16 bits of a pixel, shifts them to the top of a word, and shifts them back with an arithmetic shift,
+which restores the sign. A uint16 movie is stored minus 32,768, and the kernels add this `offset` back. The following
+code shows how a kernel reads the value at `index`:
 
 ```wgsl
 let half = select(word & 0xffffu, word >> 16u, (index & 1u) == 1u);
 let value = f32(i32(half << 16u) >> 16u) + offset;
 ```
 
-The compression kernels read the movie in two ways, and both read memory in order. `pixel_statistics` and
-`block_sketch` have one invocation per pixel that loops over the frames: the 16 invocations of a tile read the 32
-bytes of one box at a time, box after box along a line. `block_projection` has one invocation per frame: adjacent
-invocations read adjacent boxes of a line.
+As shown, `word & 0xffffu` keeps the first 16 bits of the word and `word >> 16u` the second 16 bits, and `select` picks
+the first for an even index and the second for an odd index.
 
-`shift_rows` and `apply_pwrigid_shifts` write the movie in this layout (Section 3), and `tile_frames.wgsl` writes it in
-float32, one value per 32-bit word, for a movie that is not motion corrected on the GPU. `untile_movie(values, n_frames,
+The compression kernels read the movie in two ways, and both read the memory in order. `pixel_statistics` and
+`block_sketch` have one invocation for each pixel, which loops over the frames, so the 16 invocations of a tile read the
+32 bytes of the tile in one frame at a time. `block_projection` has one invocation for each frame, so adjacent
+invocations read adjacent 32 bytes. Figure 25 shows both.
+
+![The two ways in which the compression kernels read a tile](figures/movie_tile_reads.svg)
+
+**Figure 25** The two ways in which the compression kernels read a tile.
+
+`shift_rows` and `apply_pwrigid_shifts` write the movie in tiles (Section 3), and `tile_frames.wgsl` writes it in
+float32, one value per 32-bit word, for a movie that isn't motion corrected on the GPU. `untile_movie(values, n_frames,
 width)` turns it back into frames on the CPU.
 
-### 2.2 `CompressionBuffers`: $\mathbf{U}$ stored per cell, and $\mathbf{V}$
+### 2.2 `CompressionBuffers`: $\mathbf{U}$ Stored per Cell, and $\mathbf{V}$
 
-`CompressionBuffers(compression)` in `_compression.py` uploads a compression: the dict that
-`get_compression(compression_array)` makes from a masknmf `CompressionArray`, or the path of a masknmf `DemixingResults`
-file, which `load_compression` reads.
+`CompressionBuffers(compression)` in `_compression.py` uploads a compression to the GPU. The compression is the dict
+that `get_compression(compression_array)` makes from a masknmf `CompressionArray`, or the path of a masknmf
+`DemixingResults` file, which `load_compression` reads.
 
-masknmf compresses the movie in blocks of $32 \times 32$ pixels that start every 16 pixels, so neighbouring blocks
-overlap by half (Section 4). Each column of $\mathbf{U}$ belongs to one block and is zero outside it, and a block has up
-to 20 columns. `compute_blocks` lists the columns of each block (`block_col_ptr`), the block of each column
-(`col_block`) and the rectangle of each block (`block_rects`).
+masknmf compresses the movie in blocks of 32-by-32 pixels that start every 16 pixels, so neighboring blocks overlap by
+half (Section 4). Each column of $\mathbf{U}$ belongs to one block and is zero outside it, and a block has up to 20
+columns. `compute_blocks` lists the columns of each block (`block_col_ptr`), the block of each column (`col_block`) and
+the rectangle of each block (`block_rects`).
 
-I store $\mathbf{U}$ per cell. A cell is a square of $16 \times 16$ pixels, the greatest common divisor of the block
-starts, the block sizes and the frame size, and cell $(m_1, m_2)$ is the cell in row $m_1$ and column $m_2$ of cells. A
-block is $2 \times 2$ cells, and a cell lies either entirely inside a block or entirely outside it, so all 256 pixels of
-a cell are nonzero on the same columns of $\mathbf{U}$: the columns of the blocks that contain the cell. A cell away
-from the edges of the frame lies in four blocks, cell (1, 1) for example in the blocks that start at cells (0, 0),
-(0, 1), (1, 0) and (1, 1):
+$\mathbf{U}$ is stored per cell. A cell is a square of pixels whose side is the greatest common divisor of the starts
+and the sizes of the blocks and of the sides of the frame, and it must be a multiple of 4. It's 16 pixels when the sides
+of the frame are multiples of 16, and this document assumes cells of 16-by-16 pixels. Cell (r, c) is the cell in row r
+and column c of the grid of cells. A block is 2-by-2 cells, and a cell lies either entirely inside a block or entirely
+outside it, so all 256 pixels of a cell are nonzero on the same columns of $\mathbf{U}$: the columns of the blocks that
+contain the cell. A cell away from the edges of the frame lies in four blocks. Figure 26 shows them for cell (1, 1).
 
-```mermaid
-block-beta
-  columns 4
-  block:b00
-    columns 2
-    h00["block at cell (0, 0)"]:2
-    b00c00["cell (0, 0)"] b00c01["cell (0, 1)"]
-    b00c10["cell (1, 0)"] b00c11["cell (1, 1)"]
-  end
-  block:b01
-    columns 2
-    h01["block at cell (0, 1)"]:2
-    b01c01["cell (0, 1)"] b01c02["cell (0, 2)"]
-    b01c11["cell (1, 1)"] b01c12["cell (1, 2)"]
-  end
-  block:b10
-    columns 2
-    h10["block at cell (1, 0)"]:2
-    b10c10["cell (1, 0)"] b10c11["cell (1, 1)"]
-    b10c20["cell (2, 0)"] b10c21["cell (2, 1)"]
-  end
-  block:b11
-    columns 2
-    h11["block at cell (1, 1)"]:2
-    b11c11["cell (1, 1)"] b11c12["cell (1, 2)"]
-    b11c21["cell (2, 1)"] b11c22["cell (2, 2)"]
-  end
-  style b00c11 fill:#e45756,color:#fff
-  style b01c11 fill:#e45756,color:#fff
-  style b10c11 fill:#e45756,color:#fff
-  style b11c11 fill:#e45756,color:#fff
-```
+![The four blocks that contain cell (1, 1)](figures/cells_and_blocks.svg)
 
-So the 256 pixels of cell (1, 1) are nonzero on the columns of these four blocks, 80 columns when each block has 20.
-`compute_cell_tiles` stores, for each cell, the dense matrix of these values, 256 rows by 80 columns here, column by
-column. This matrix is the cell's tile, and one of its columns, the 256 values of one column of $\mathbf{U}$ at the
-pixels of the cell, is a tile column. The cells are numbered row by row, and cell c is the cell with number c.
+**Figure 26** The four blocks that contain cell (1, 1).
+
+As shown, the 256 pixels of cell (1, 1) are nonzero on the columns of these four blocks, 80 columns when each block has
+20. For each cell, `compute_cell_tiles` stores the dense matrix of these values: 256 rows, one for each pixel of the
+cell, and 80 columns, one for each column of $\mathbf{U}$ of the cell. This matrix is the tile of the cell, and each of
+its columns, the 256 values of one column of $\mathbf{U}$ at the pixels of the cell, is a tile column. Figure 27 shows
+the tile of cell (1, 1) and how it's stored.
+
+![The tile of cell (1, 1), stored column by column](figures/cell_tile.svg)
+
+**Figure 27** The tile of cell (1, 1), stored column by column.
+
+The cells are numbered row by row, and cell c is the cell with number c.
 `cell_cols[cell_col_ptr[c] : cell_col_ptr[c + 1]]` lists the columns of $\mathbf{U}$ of cell c in increasing order, so
-the columns of one block are next to each other, and `tiles` holds the tile columns of all cells in the order of
-`cell_cols`. This is the tile of cell (1, 1) in `tiles`, where a line is the
-20 tile columns of one block and the buffer continues from the end of a line to the start of the next one:
+the columns of one block are next to each other, and the buffer `tiles` holds the tile columns of all cells in the order
+of `cell_cols`. A tile column holds the 256 pixels of its cell row by row, as 64 vec4s, and each vec4 holds 4
+horizontally adjacent pixels. Figure 28 shows the vec4s of a tile column.
 
-```mermaid
-block-beta
-  columns 4
-  a0["block at cell (0, 0), its column 1"] a1["column 2"] a2["..."] a3["column 20"]
-  b0["block at cell (0, 1), its column 1"] b1["column 2"] b2["..."] b3["column 20"]
-  c0["block at cell (1, 0), its column 1"] c1["column 2"] c2["..."] c3["column 20"]
-  d0["block at cell (1, 1), its column 1"] d1["column 2"] d2["..."] d3["column 20"]
-```
+![The vec4s of a tile column](figures/tile_column_vec4s.svg)
 
-and one tile column, one box above, the cell's pixels row by row:
+**Figure 28** The vec4s of a tile column.
 
-```mermaid
-block-beta
-  columns 4
-  p0["pixel row 0 of the cell, 16 values"] p1["pixel row 1, 16 values"] p2["..."] p3["pixel row 15, 16 values"]
-```
-
-A vec4 of a tile column holds 4 horizontally adjacent pixels. The kernels that multiply by $\mathbf{U}$ use one
-workgroup per cell. A workgroup loads the values that the cell needs from the other operand into workgroup memory once,
-for example $\mathbf{V}_{l,t}$ for the cell's columns $l$, and each invocation computes 4 adjacent pixels with one vec4
-load per tile column (Section 2.4).
+The kernels that multiply by $\mathbf{U}$ use one workgroup for each cell. A workgroup loads the values of the other
+operand that the cell needs into workgroup memory once, such as the values $\mathbf{V}_{l,t}$ for the columns $l$ of the
+cell, and each invocation computes 4 adjacent pixels, one vec4 of each tile column (Section 2.4).
 
 `CompressionBuffers` checks that every column of a block is a column of each cell of the block, so that the columns of
-a block are consecutive in the columns of each of its cells. `spatial_hals` walks the columns of a cell one block at a
-time, and `temporal_hals_w` reads the columns of a block from the position of its first one (Section 6).
+a block are consecutive among the columns of each of its cells. `spatial_hals` walks the columns of a cell one block at
+a time, and `temporal_hals_w` reads the columns of a block from the position of its first one (Section 6). Table 11
+lists the buffers of a `CompressionBuffers`.
 
-| Buffer | Content |
+**Table 11** Buffers of `CompressionBuffers`
+
+| Buffer | Description |
 |---|---|
 | `spatial_compressed` | $\mathbf{U}$ per cell: a `CellTiles` of `cell_col_ptr`, `cell_cols` and `tiles` |
-| `spatial_compressed_local_projector` | masknmf's `spatial_compressed_local_projector` in the same cells, $\mathbf{U}_{\mathrm{proj}}$ below |
-| `temporal_compressed` | $\mathbf{V}$, [rank, n_frames_padded] |
+| `spatial_compressed_local_projector` | masknmf's `spatial_compressed_local_projector`, which this document denotes $\mathbf{U}_{\mathrm{proj}}$ (Section 4), in the same cells |
+| `temporal_compressed` | $\mathbf{V}$, `rank` rows of `n_frames_padded` values |
 | `mean_image`, `noise_variance_image` | masknmf's `mean_image` and `noise_variance_image` |
-| `block_col_ptr`, `col_block`, `block_rects` | the columns of $\mathbf{U}$ of each block, the block of each column and the rectangle of each block, from `compute_blocks` and `get_column_blocks` |
+| `block_col_ptr`, `col_block`, `block_rects` | The columns of $\mathbf{U}$ of each block, the block of each column and the rectangle of each block, from `compute_blocks` and `get_column_blocks` |
 
-`get_cell_structure()` and `get_block_structure()` return copies of the cell and block structures on the CPU.
-`max_cell_cols`, `max_block_cols` and `max_block_cells` are the largest number of columns of a cell, of columns of a
-block and of cells of a block.
+`get_cell_structure()` and `get_block_structure()` return copies of the structures of the cells and of the blocks on
+the CPU. `max_cell_cols`, `max_block_cols` and `max_block_cells` are the largest number of columns of a cell, of columns
+of a block and of cells of a block.
 
-### 2.3 `SignalBuffers`: $\mathbf{A}$, $\mathbf{C}$, $b$ and the ring term
+### 2.3 `SignalBuffers`: $\mathbf{A}$, $\mathbf{C}$, $b$ and the Ring Term
 
 `SignalBuffers(compression, a, c, b, factorized_ring_term=None, frame_batch_size=None)` in `_hals.py` uploads the
 signals of a masknmf demixing state, and `SignalBuffers.from_buffers(...)` creates them from buffers that are already on
-the GPU.
+the GPU. Table 12 lists its buffers.
 
-| Buffer | Content |
+**Table 12** Buffers of `SignalBuffers`
+
+| Buffer | Description |
 |---|---|
-| `a_values` | the values of $\mathbf{A}$ at its entries, sorted by signal and then by pixel |
-| `temporal_demixed` | $\mathbf{C}$, [n_signals, n_frames_padded] |
+| `a_values` | The values of $\mathbf{A}$ at its entries, sorted by signal and then by pixel |
+| `temporal_demixed` | $\mathbf{C}$, `n_signals` rows of `n_frames_padded` values |
 | `b` | $b$, one value per pixel |
-| `ring_left`, `ring_right`, `ring_right_t` | $q_0$, $q_1$ and $q_1^T$, with $r_q$ rounded up to a multiple of 4 (`ring_rank_padded`) |
+| `ring_left`, `ring_right`, `ring_right_t` | $q_0$, $q_1$ and $q_1^\mathsf{T}$, with $r_q$ rounded up to a multiple of 4 (`ring_rank_padded`) |
 
-`compute_signal_structures` builds index structures of $\mathbf{A}$ on the CPU, and they are uploaded as well:
+$\mathbf{A}$ is sparse. An entry of $\mathbf{A}$ is a pixel of the support of a signal, with the value of the signal's
+footprint at that pixel. `compute_signal_structures` builds index structures of $\mathbf{A}$ on the CPU, and
+`SignalBuffers` uploads them too. Table 13 lists them.
 
-| Structures | Content |
+**Table 13** Index structures of `SignalBuffers`
+
+| Structures | Description |
 |---|---|
-| `a_ptr`, `a_pixels` | the entries of each signal |
-| `pixel_ptr`, `pixel_entries`, `pixel_signals` | the entries at each pixel |
-| `neighbor_ptr`, `neighbors`, `neighbor_reverse`, `upper_ptr`, `upper_edges` | the overlap graph, which connects the signals whose supports share a pixel (`compute_overlap_graph`) |
-| `pair_ptr`, `pair_blocks`, `pair_signals`, `pair_value_offsets` | the blocks of $\mathbf{U}$ that overlap the support of each signal |
+| `a_ptr`, `a_pixels` | The entries of each signal |
+| `pixel_ptr`, `pixel_entries`, `pixel_signals` | The entries at each pixel |
+| `neighbor_ptr`, `neighbors`, `neighbor_reverse`, `upper_ptr`, `upper_edges` | The overlap graph, which connects the signals whose supports share a pixel (`compute_overlap_graph`) |
+| `pair_ptr`, `pair_blocks`, `pair_signals`, `pair_value_offsets` | The blocks of $\mathbf{U}$ that overlap the support of each signal |
 | `group_ptr`, `group_signals` | masknmf's groups of signals that are updated together, from `compute_hals_schedule` |
 
-For example, take three signals in a frame of 512 pixels per row: signal 0 at pixels 5, 6 and 9, signal 1 at pixels 6
-and 7, and signal 2 at pixels 20 to 23. `a_values` and `a_pixels` hold the entries signal after signal, the pixels of
-a signal in increasing order, and `a_ptr` gives the first entry of each signal. The lower row shows the signal of the
-entries above it:
+An example will make these structures clear. Take three signals in a frame of 512 pixels per row: signal 0 at pixels
+5, 6 and 9, signal 1 at pixels 6 and 7, and signal 2 at pixels 20 to 23. Figure 29 shows their supports.
 
-```mermaid
-block-beta
-  columns 9
-  e0["entry 0: pixel 5"] e1["entry 1: pixel 6"] e2["entry 2: pixel 9"] e3["entry 3: pixel 6"] e4["entry 4: pixel 7"] e5["entry 5: pixel 20"] e6["entry 6: pixel 21"] e7["entry 7: pixel 22"] e8["entry 8: pixel 23"]
-  g0["signal 0, from a_ptr[0] = 0"]:3 g1["signal 1, from a_ptr[1] = 3"]:2 g2["signal 2, from a_ptr[2] = 5"]:4
-  classDef s0 fill:#b279a2,color:#fff
-  classDef s1 fill:#72b7b2,color:#fff
-  classDef s2 fill:#9d755d,color:#fff
-  class e0,e1,e2,g0 s0
-  class e3,e4,g1 s1
-  class e5,e6,e7,e8,g2 s2
-```
+![The supports of three signals](figures/signal_supports.svg)
 
-`pixel_entries` holds the same entries pixel after pixel, `pixel_ptr` gives the first of each pixel, and
-`pixel_signals` their signals, so that a kernel that computes a pixel finds the entries of all signals at the pixel:
+**Figure 29** The supports of three signals.
 
-```mermaid
-block-beta
-  columns 9
-  q0["pixel 5: entry 0"] q1["pixel 6: entry 1"] q2["pixel 6: entry 3"] q3["pixel 7: entry 4"] q4["pixel 9: entry 2"] q5["pixel 20: entry 5"] q6["pixel 21: entry 6"] q7["pixel 22: entry 7"] q8["pixel 23: entry 8"]
-  classDef s0 fill:#b279a2,color:#fff
-  classDef s1 fill:#72b7b2,color:#fff
-  classDef s2 fill:#9d755d,color:#fff
-  class q0,q1,q4 s0
-  class q2,q3 s1
-  class q5,q6,q7,q8 s2
-```
+`a_values` and `a_pixels` hold the entries signal after signal, the pixels of a signal in increasing order, and `a_ptr`
+gives the first entry of each signal. `pixel_entries` holds the same entries pixel after pixel, `pixel_ptr` gives the
+first entry of each pixel, and `pixel_signals` gives their signals, so that a kernel that computes a pixel finds the
+entries of all signals at the pixel. Figure 30 shows both orders.
 
-Signals 0 and 1 share pixel 6, so they are neighbours in the overlap graph, and signal 2 has no neighbours. Signals 0
-and 1 cannot be updated at the same time, so the groups are signals 0 and 2, then signal 1: `group_signals` is 0, 2, 1
-and `group_ptr` is 0, 2, 3.
+![The entries of the three signals, signal by signal and pixel by pixel](figures/signal_entries.svg)
 
-The pixels 5 to 9 lie in cell (0, 0), which only the block at cell (0, 0) contains, and the pixels 20 to 23 in cell
+**Figure 30** The entries of the three signals, signal by signal and pixel by pixel.
+
+Signals 0 and 1 share pixel 6, so they're neighbors in the overlap graph, and signal 2 has no neighbors. Signals 0 and 1
+can't be updated at the same time, so the groups are signals 0 and 2, then signal 1: `group_signals` is 0, 2, 1 and
+`group_ptr` is 0, 2, 3.
+
+The pixels 5 to 9 lie in cell (0, 0), which only the block at cell (0, 0) contains, and the pixels 20 to 23 lie in cell
 (0, 1), which the blocks at cells (0, 0) and (0, 1) contain (Section 2.2). The pairs list these blocks signal after
-signal. Buffers that hold one value for each pair and each column of $\mathbf{U}$ of its block, such as the entries of
-$\Delta_i = (\mathbf{V} c_i - q_0 (q_1 c_i)) / \lVert c_i \rVert^2$ of the spatial update (Section 6.3), have the values
-of a pair from its `pair_value_offsets`. The lower row
-shows where the values of the pair above it are, for blocks of 20 columns:
+signal. Some buffers hold one value for each pair and each column of $\mathbf{U}$ of its block, such as the entries of
+$\Delta_i = (\mathbf{V} c_i - q_0 (q_1 c_i)) / \lVert c_i \rVert^2$ of the spatial update of signal $i$ (Section 6.3),
+and `pair_value_offsets` gives the first value of each pair. Figure 31 shows the pairs of the example.
 
-```mermaid
-block-beta
-  columns 4
-  p0["pair 0: signal 0, block at cell (0, 0)"] p1["pair 1: signal 1, block at cell (0, 0)"] p2["pair 2: signal 2, block at cell (0, 0)"] p3["pair 3: signal 2, block at cell (0, 1)"]
-  v0["values 0 to 19"] v1["values 20 to 39"] v2["values 40 to 59"] v3["values 60 to 79"]
-  classDef s0 fill:#b279a2,color:#fff
-  classDef s1 fill:#72b7b2,color:#fff
-  classDef s2 fill:#9d755d,color:#fff
-  class p0,v0 s0
-  class p1,v1 s1
-  class p2,p3,v2,v3 s2
-```
+![The pairs of the three signals and where their values start](figures/signal_pairs.svg)
+
+**Figure 31** The pairs of the three signals and where their values start.
 
 `compute_hals_schedule` computes the groups as masknmf does. It colors the overlap graph of the entries of $\mathbf{A}$,
 explicit zeros included, greedily, signals of the largest degree first, as networkx's `greedy_color` does for masknmf,
 and splits each color into groups of at most `frame_batch_size` signals. No two signals of a group overlap.
 
 The index structures of a `SignalBuffers` never change. When the supports change, after a merge, a deletion or a mask
-expansion, a new `SignalBuffers` is created, which shares the buffers that did not change. `index_select(indices)` keeps
-the given signals. It copies their entries and traces with `encode_copy` and builds new structures.
+expansion, a new `SignalBuffers` is created, which shares the buffers that didn't change. `index_select(indices)` keeps
+the given signals: it copies their entries and traces with `encode_copy` and builds new structures.
 `set_factorized_ring_term` and `set_ring_term_buffers` set the ring term, and `get_a`, `get_c`, `get_trace`, `get_b` and
 `get_factorized_ring_term` read the signals back.
 
-### 2.4 Kernels on the cells of $\mathbf{U}$
+### 2.4 Kernels on the Cells of $\mathbf{U}$
 
-Four kernels work cell by cell on the storage of Section 2.2, and the compression, the initialization and the
-demixing use them. The products with $\mathbf{U}$ and with $\mathbf{U}_{\mathrm{proj}}$ are the same kernels on the
-tiles of the other matrix. All four have one workgroup per cell, or per cell and set of columns of the other operand.
-In `cell_spmm` and `cell_quadratic_form`, a workgroup has 64 invocations for the 256 pixels of a cell, and invocation
-`lid` computes the 4 horizontally adjacent pixels of vec4 `lid` of a tile column, the pixels of the cell numbered row
-by row:
+Four kernels work cell by cell on the tiles of Section 2.2, and the compression, the initialization and the demixing use
+them. Table 14 lists them. The products with $\mathbf{U}_{\mathrm{proj}}$ are the same kernels on the tiles of
+$\mathbf{U}_{\mathrm{proj}}$. In this section, j denotes a column of the other operand of a product, not a signal.
 
-```mermaid
-block-beta
-  columns 4
-  i0["invocation 0: row 0, cols 0 to 3"] i1["invocation 1: row 0, cols 4 to 7"] i2["invocation 2: row 0, cols 8 to 11"] i3["invocation 3: row 0, cols 12 to 15"]
-  i4["invocation 4: row 1, cols 0 to 3"] i5["invocation 5: row 1, cols 4 to 7"] i6["invocation 6: row 1, cols 8 to 11"] i7["invocation 7: row 1, cols 12 to 15"]
-  in0["..."] in1["..."] in2["..."] in3["..."]
-  i60["invocation 60: row 15, cols 0 to 3"] i61["invocation 61: row 15, cols 4 to 7"] i62["invocation 62: row 15, cols 8 to 11"] i63["invocation 63: row 15, cols 12 to 15"]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class i0,i1,i2,i3,i4,i6,i7,in0,in1,in2,in3,i60,i61,i62,i63 wgc
-  class i5 invc
-```
+**Table 14** Kernels on the cells of $\mathbf{U}$
 
-**`cell_spmm`** computes $\mathbf{U}\Phi - \mathbf{A}\Psi$ for dense matrices $\Phi$, [rank, n_j], and $\Psi$,
-[n_signals, n_j], whose n_j columns are numbered j: in this section j is a column of these matrices, not a signal. It
-writes the result transposed, one row of `out` per column j, [n_j, p]. The term of $\mathbf{A}$ is optional
-(`with_signals`). Workgroup (x, c) computes the columns 8x to 8x + 7 for the pixels of cell c, and consecutive
-workgroups compute the other columns of the same cell, so they read the same tiles. The workgroup first copies the 8
-values of $\Phi$ of each column of $\mathbf{U}$ of the cell into workgroup memory, two vec4s per column, `phi_tile`:
+| Kernel | Computes | Workgroups |
+|---|---|---|
+| `cell_spmm` | $\mathbf{U}\Phi - \mathbf{A}\Psi$ | One for each cell and 8 columns j |
+| `cell_spmm_t`, `col_reduce` | $\mathbf{U}^\mathsf{T} X$ | One for each cell and 64 columns j |
+| `cell_gram` | $P_c Q_c^\mathsf{T}$ for each cell c | One or more for each cell |
+| `cell_quadratic_form` | $u_x^\mathsf{T} M_c u_x$ and $u_x^\mathsf{T} s$ for each pixel $x$ | One for each cell |
 
-```mermaid
-block-beta
-  columns 3
-  k0["column 0 of the cell: row cell_cols[0] of phi"] k0a["cols 8x to 8x + 3"] k0b["cols 8x + 4 to 8x + 7"]
-  k1["column 1 of the cell: row cell_cols[1] of phi"] k1a["cols 8x to 8x + 3"] k1b["cols 8x + 4 to 8x + 7"]
-  kn["..."] kna["..."] knb["..."]
-  classDef wmc fill:#54a24b,color:#fff
-  class k0,k1,kn,k0a,k0b,k1a,k1b,kna,knb wmc
-```
+#### `cell_spmm`
 
-Each invocation then walks the tile columns of the cell, reads its vec4 of 4 pixels of each, and adds the outer
-product of the 4 pixels and the 8 values of the column in `phi_tile`, 32 FMAs per tile column. In this diagram of the
-cell's tile (Section 2.2), a row is one tile column, the workgroup reads the whole tile, and invocation 5 reads the
-orange vec4s:
+`cell_spmm` computes $\mathbf{U}\Phi - \mathbf{A}\Psi$ for two dense matrices: $\Phi$, with `rank` rows and $n_j$
+columns, and $\Psi$, with `n_signals` rows and $n_j$ columns. It writes the result transposed, one row of `out` for each
+column j, so `out` has $n_j$ rows of $p$ values. The term of $\mathbf{A}$ is optional (`with_signals`). Workgroup (x, c)
+computes the columns 8x to 8x + 7 for the pixels of cell c, and workgroups with consecutive x compute the other columns
+of the same cell, so that they read the same tiles.
 
-```mermaid
-block-beta
-  columns 6
-  t0a["tile column 0: vec4 0"] t0b["..."] t0c["vec4 5"] t0d["..."] t0e["vec4 63"] t0f["column cell_cols[0] of U"]
-  t1a["tile column 1: vec4 0"] t1b["..."] t1c["vec4 5"] t1d["..."] t1e["vec4 63"] t1f["column cell_cols[1] of U"]
-  tna["..."] tnb["..."] tnc["..."] tnd["..."] tne["..."] tnf["..."]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class t0a,t0b,t0d,t0e,t1a,t1b,t1d,t1e,tna,tnb,tnd,tne wgc
-  class t0c,t1c,tnc invc
-```
+A workgroup has 64 invocations, and invocation `lid` computes the 4 pixels of vec4 `lid` of the tile columns, the box
+with the number `lid` in Figure 28. The workgroup first copies the 8 values of $\Phi$ of each column of $\mathbf{U}$ of
+the cell into the workgroup variable `phi_tile`, two vec4s per column. Then each invocation walks the tile columns of
+the cell, reads its vec4 of each, and adds the outer product of its 4 pixels and the 8 values of the column in
+`phi_tile` to its 32 sums: 32 FMAs for each tile column. Figure 32 shows what invocation 5 reads.
+
+![phi_tile in workgroup memory and the tile columns that invocation 5 reads](figures/cell_spmm_tiles.svg)
+
+**Figure 32** `phi_tile` in workgroup memory, and the tile columns that invocation 5 of `cell_spmm` reads.
 
 With the term of $\mathbf{A}$, each invocation then subtracts, for each of its 4 pixels, the entries of $\mathbf{A}$ at
 the pixel (`pixel_ptr`, Section 2.3) times the rows of $\Psi$ of their signals. It writes its 4 pixels in the 8 rows of
 `out`, one vec4 per row.
 
-**`cell_spmm_t` and `col_reduce`** compute $\mathbf{U}^T X$ for a matrix $X$ with one value per pixel and column j,
-stored transposed as [n_j, p] like the output of `cell_spmm`, each pixel scaled by `scale`. A column of $\mathbf{U}$
-lies in several cells, so `cell_spmm_t` computes one partial sum per tile column, the dot product of the tile column
-with the cell's pixels of $X$, and `col_reduce` adds the partial sums of the tile columns of each column of
-$\mathbf{U}$. `cell_spmm_t` is a small GEMM per cell, the transpose of the cell's tile, n_cols × 256, times the cell's
-256 rows of $X$. Workgroup (x, c) has 256 invocations and computes the columns j from 64x to 64x + 63 for the tile
-columns of cell c. It takes the tile columns 80 at a time: a pass is one set of 80 tile columns, which the workgroup
-stages and multiplies before it goes on to the next 80. Invocation `lid` computes 5 tile columns of a pass and 4 columns
-j, 20 sums:
+#### `cell_spmm_t` and `col_reduce`
 
-```mermaid
-block-beta
-  columns 5
-  space j0["j = jg"] j1["j = jg + 16"] j2["j = jg + 32"] j3["j = jg + 48"]
-  c0["tile column cg"] s00["sum"] s01["sum"] s02["sum"] s03["sum"]
-  c1["tile column cg + 16"] s10["sum"] s11["sum"] s12["sum"] s13["sum"]
-  c2["tile column cg + 32"] s20["sum"] s21["sum"] s22["sum"] s23["sum"]
-  c3["tile column cg + 48"] s30["sum"] s31["sum"] s32["sum"] s33["sum"]
-  c4["tile column cg + 64"] s40["sum"] s41["sum"] s42["sum"] s43["sum"]
-  classDef invc fill:#f58518,color:#fff
-  class s00,s01,s02,s03,s10,s11,s12,s13,s20,s21,s22,s23,s30,s31,s32,s33,s40,s41,s42,s43 invc
-```
+These two kernels compute $\mathbf{U}^\mathsf{T} X$ for a matrix $X$ with one value for each pixel and column j, stored
+transposed like the output of `cell_spmm`, with each pixel multiplied by `scale`. A column of $\mathbf{U}$ lies in
+several cells, so `cell_spmm_t` computes one partial sum for each tile column: the dot product of the tile column with
+the cell's pixels of $X$. `col_reduce` then adds the partial sums of the tile columns of each column of $\mathbf{U}$.
+For each cell, `cell_spmm_t` is a small matrix multiplication: the transpose of the cell's tile times the cell's 256
+rows of $X$.
 
-with `jg = lid % 16`, `cg = lid / 16`, both counted in the workgroup's 64 columns j and its pass of 80 tile columns.
-The workgroup stages the cell's pixels 16 at a time, a chunk of 4 vec4s, in workgroup memory: `staged_x` holds the 16
-pixels of the workgroup's 64 columns j, each with one vec4 of padding, so that the 16 invocations of one `cg` read
-different banks, and `staged_tiles` holds the 16 pixels of the 80 tile columns of the pass times `scale`:
+Workgroup (x, c) has 256 invocations and computes the columns j from 64x to 64x + 63 for the tile columns of cell c. It
+takes the tile columns 80 at a time, in passes: a pass is one set of 80 tile columns, which the workgroup multiplies
+before it goes on to the next 80. With cg = `lid` / 16 and jg = `lid` % 16, invocation `lid` computes the 20 sums of the
+tile columns cg, cg + 16, ..., cg + 64 of a pass and the columns jg, jg + 16, jg + 32 and jg + 48 of the workgroup's 64
+columns j. Figure 33 shows the sums of invocation 33.
 
-```mermaid
-block-beta
-  columns 6
-  x0["staged_x, column 64x: chunk pixels 0 to 3"] x0b["pixels 4 to 7"] x0c["pixels 8 to 11"] x0d["pixels 12 to 15"] x0e["padding"] space
-  x1["column 64x + 1: chunk pixels 0 to 3"] x1b["pixels 4 to 7"] x1c["pixels 8 to 11"] x1d["pixels 12 to 15"] x1e["padding"] space
-  xn["... to column 64x + 63"] xnb["..."] xnc["..."] xnd["..."] xne["..."] space
-  u0["staged_tiles, tile column 0 of the pass: chunk pixels 0 to 3"] u0b["pixels 4 to 7"] u0c["pixels 8 to 11"] u0d["pixels 12 to 15"] space space
-  un["... to tile column 79 of the pass"] unb["..."] unc["..."] und["..."] space space
-  classDef wmc fill:#54a24b,color:#fff
-  class x0,x0b,x0c,x0d,x0e,x1,x1b,x1c,x1d,x1e,xn,xnb,xnc,xnd,xne,u0,u0b,u0c,u0d,un,unb,unc,und wmc
-```
+![The sums of a pass of a workgroup of cell_spmm_t](figures/cell_spmm_t_sums.svg)
 
-For each vec4 of the 16 pixels, an invocation reads its 5 vec4s of `staged_tiles` and its 4 vec4s of `staged_x` and adds
-20 dot products, so each sum adds the products of the pixels in their order. `cell_spmm_t` writes the partial sums of
-the cell's tile columns, [tile columns, n_j], and `col_reduce` has one invocation per value of the result, which adds
-the partial sums of the column's tile columns.
+**Figure 33** The sums of a pass of a workgroup of `cell_spmm_t`, and the 20 sums of invocation 33.
 
-**`cell_gram`** computes a small matrix for each cell from two matrices $P$ and $Q$ with one row per column of
-$\mathbf{U}$: $P_c Q_c^T$, with $P_c$ and $Q_c$ the rows of $P$ and $Q$ for the columns of $\mathbf{U}$ of cell c. With
-`symmetric`, $Q = P$, and it computes the Gram matrix $P_c P_c^T$. Each invocation computes one submatrix of 4 × 4
-values of a cell's matrix, only the submatrices on and above the diagonal with `symmetric`, and writes them also
-transposed. The submatrices of a cell are numbered row by row, and the workgroups of cell c take them 256 at a time:
-invocation `lid` of workgroup (c, n), number n along the y axis, computes submatrix `256 n + lid` of cell c. For a cell
-of 12 columns, three vec4s of rows, invocation 1 computes the orange submatrix:
+The workgroup stages the cell's pixels 16 at a time, a chunk of 4 vec4s, in workgroup memory. `staged_x` holds the 16
+pixels of the workgroup's 64 columns j, each with one vec4 of padding, so that the 16 invocations with the same cg read
+different banks. `staged_tiles` holds the 16 pixels of the 80 tile columns of the pass, multiplied by `scale`. Figure 34
+shows them.
 
-```mermaid
-block-beta
-  columns 4
-  space c0["cols 0 to 3"] c1["cols 4 to 7"] c2["cols 8 to 11"]
-  r0["rows 0 to 3"] b00["submatrix 0"] b01["submatrix 1"] b02["submatrix 2"]
-  r1["rows 4 to 7"] m10["copy of 1"] b11["submatrix 3"] b12["submatrix 4"]
-  r2["rows 8 to 11"] m20["copy of 2"] m21["copy of 4"] b22["submatrix 5"]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class b00,b02,m20,b11,b12,m21,b22 wgc
-  class b01,m10 invc
-```
+![staged_x and staged_tiles in workgroup memory](figures/cell_spmm_t_staging.svg)
+
+**Figure 34** `staged_x` and `staged_tiles` in workgroup memory.
+
+For each vec4 of the 16 pixels, an invocation reads its 5 vec4s of `staged_tiles` and its 4 vec4s of `staged_x`, and
+adds 20 dot products, so each sum adds the products of the pixels in their order. `cell_spmm_t` writes the partial sums
+of the cell's tile columns, one row of $n_j$ values for each tile column, and `col_reduce` has one invocation for each
+value of the result, which adds the partial sums of the tile columns of its column of $\mathbf{U}$.
+
+#### `cell_gram`
+
+`cell_gram` computes a small matrix for each cell from two matrices $P$ and $Q$ with one row for each column of
+$\mathbf{U}$: $P_c Q_c^\mathsf{T}$, where $P_c$ and $Q_c$ are the rows of $P$ and $Q$ for the columns of $\mathbf{U}$ of
+cell c. With `symmetric`, $Q$ is $P$, and the kernel computes the Gram matrix $P_c P_c^\mathsf{T}$. Each invocation
+computes one submatrix of 4 rows and 4 columns of a cell's matrix. With `symmetric`, it computes only the submatrices on
+and above the diagonal, and writes them also transposed. The submatrices of a cell are numbered row by row, and the
+workgroups of cell c take them 256 at a time: invocation `lid` of workgroup (c, n) computes submatrix 256n + `lid` of
+cell c. Figure 35 shows the submatrices for a cell of 12 columns.
+
+![The submatrices of the matrix of a cell of 12 columns](figures/cell_gram_submatrices.svg)
+
+**Figure 35** The submatrices of the matrix of a cell of 12 columns.
 
 The workgroup stages the rows of $P_c$ and $Q_c$ in chunks of 32 of their columns, in workgroup memory column by column,
-so that one vec4 read gives 4 rows at one column. For each column of the chunk, an invocation reads the vec4 of $P_c$
-for the 4 rows of its submatrix and the vec4 of $Q_c$ for its 4 columns, and adds their outer product, 16 FMAs. When a
-cell has fewer submatrices than invocations, as the 6 submatrices above, the invocations split the 32 columns of each
-chunk in groups of as many invocations as submatrices, at most 32 groups: here 32 groups of 6, and invocation `lid`
-computes submatrix `lid % 6` over column `lid / 6` of each chunk. At the end the groups add their partial submatrices
-through workgroup memory. The compression gives the rows of $P_1$, the projection of a block of the movie in Section 4,
-to `cell_gram` as if they were the columns of a cell, one cell per block.
+so that one vec4 read gives 4 rows at one column. For each column of a chunk, an invocation reads the vec4 of $P_c$ for
+the 4 rows of its submatrix and the vec4 of $Q_c$ for its 4 columns, and adds their outer product: 16 FMAs. When a cell
+has fewer submatrices than invocations, such as the 6 submatrices of Figure 35, the invocations split the 32 columns of
+each chunk into groups of as many invocations as submatrices, at most 32 groups. Here, there are 32 groups of 6, and
+invocation `lid` computes submatrix `lid` % 6 over column `lid` / 6 of each chunk. At the end, the groups add their
+partial submatrices through workgroup memory. The compression gives the rows of $P_1$, the projection of a block of the
+movie in Section 4, to `cell_gram` as if they were the columns of a cell, one cell for each block.
 
-**`cell_quadratic_form`** computes $u_x^T M_c u_x$ and $u_x^T s$ for each pixel $x$ of cell c, with $M_c$ the cell's
-matrix from `cell_gram` and $s$ a vector with one value per column of $\mathbf{U}$. From them it computes, depending on
-the constant `epilogue`, the mean and the normalizer of the standard correlation images, the standard deviation of each
-pixel of $\mathbf{U}\mathbf{V}$, or a norm (Section 6.5). One workgroup per cell computes the 256 pixels of the cell, 4
-per invocation. It copies the entries of $s$ of the cell's columns into workgroup memory, and the columns of $M_c$ in
-panels of 16 columns of all its rows. For a panel, each invocation walks the tile columns and adds its 4 pixels' values
-of each tile column times the panel's row of that column, which gives $M_c u_x$ at the panel's 16 columns, and then adds
-the products of these values with the pixels' values of the 16 tile columns to $u_x^T M_c u_x$. Workgroup memory thus
-grows with the number of columns of the largest cell, not with its square.
+#### `cell_quadratic_form`
+
+`cell_quadratic_form` computes $u_x^\mathsf{T} M_c u_x$ and $u_x^\mathsf{T} s$ for each pixel $x$ of cell c, where
+$M_c$ is the cell's matrix from `cell_gram` and $s$ is a vector with one value for each column of $\mathbf{U}$. From
+them it computes, depending on the overridden variable `epilogue`, the mean and the normalizer of the standard
+correlation images, the standard deviation of each pixel of $\mathbf{U}\mathbf{V}$, or a norm (Section 6.5). One
+workgroup computes the 256 pixels of a cell, 4 per invocation, as in `cell_spmm`. It copies the entries of $s$ for the
+cell's columns into workgroup memory, and the columns of $M_c$ in panels of 16 columns of all its rows. For each panel,
+each invocation walks the tile columns and adds its 4 pixels' values of each tile column times the panel's row of that
+column, which gives $M_c u_x$ at the panel's 16 columns. Then it adds the products of these values with the pixels'
+values of the 16 tile columns to $u_x^\mathsf{T} M_c u_x$. As a result, the workgroup memory grows with the number of
+columns of the largest cell, not with its square.
 
 ---
 
-## 3. Motion correction
+## 3. Motion Correction
 
 masknmf stores a shift for each frame, or for each patch of each frame with piecewise rigid registration, and applies
 the shifts when the movie is read (`RigidRegistrationArray`, `PiecewiseRigidRegistrationArray`). `MotionCorrection` in
-`_motion_correction.py` applies them to whole frames on the GPU, as masknmf's `__getitem__` does.
+`_motion_correction.py` applies them to whole frames on the GPU, as masknmf's `__getitem__` does. This section presents
+the math of the two kinds of shifts, the kernels that apply them, and the Python code that runs these kernels.
 
 ### Math
 
 **Rigid shifts.** masknmf shifts a frame by a fraction of a pixel by multiplying its 2D FFT with a phase ramp. It places
-the frame in a window that is larger by `padding` pixels on each side, with the rows and columns beyond the frame copied
-from its edge, and it rounds the sides of the window up to lengths whose only prime factors are 2, 3, 5 and 7, 560 for
-512 pixels. With $f$ the frame in its window and $(s_1, s_2)$ its shift in rows and columns, the corrected frame $g$ is
+the frame in a window that is larger by `padding` pixels on each side, with the rows and the columns beyond the frame
+copied from its edge, and it rounds the sides of the window up to lengths whose only prime factors are 2, 3, 5 and 7,
+such as 560 for 512 pixels. With $f$ the frame in its window and $(s_1, s_2)$ its shift in rows and columns, the
+corrected frame $g$ is
 
 ```math
 \hat{f} = \mathcal{F}(f), \qquad
@@ -882,73 +1245,54 @@ f\big(\lfloor x - s(x) \rfloor + (\alpha, \beta)\big)
 ```
 
 where $(\delta_1, \delta_2)$ is the fractional part of $x - s(x)$ and $\kappa$ is the cubic convolution kernel of
-`grid_sample`, whose parameter is $-0.75$. Pixels outside the frame are replaced by the nearest pixel of its edge.
+`grid_sample`, whose parameter is $-0.75$. Figure 36 shows the 16 pixels that the interpolation weights. Pixels outside
+the frame are replaced by the nearest pixel of its edge.
 
-The corrected values are rounded to int16 and written in the layout of 16-pixel tiles of Section 2.1. For the viewer
-they stay float32 and are written one frame at a time, and the layout of a single frame is the frame itself, its rows
-padded to whole tiles.
+![The 16 pixels of the raw frame that the bicubic interpolation weights](figures/bicubic_taps.svg)
+
+**Figure 36** The 16 pixels of the raw frame that the bicubic interpolation of pixel $x$ weights.
+
+The corrected values are rounded to int16 and written in tiles (Section 2.1). For the viewer, they stay float32 and are
+written one frame at a time, so the tiles of a single frame are the rows of the frame, padded to whole tiles.
 
 ### Kernels
 
-`apply_rigid_shifts.wgsl` has two entry points, one for each 1D shift. Their FFTs are Stockham FFTs in workgroup memory,
-with stages of radix 4, 2, 3, 5 and 7. A workgroup holds two lines of complex values in its workgroup memory, `line`.
-Each line has twice `max_length` values, the longer side of the window. A stage of an FFT reads the values of a line
-from one half and writes them into the other half, so the FFT of a line alternates between its two halves:
+`apply_rigid_shifts.wgsl` has two entry points, `shift_columns` and `shift_rows`, one for each 1D shift. Their FFTs are
+Stockham FFTs in workgroup memory, with stages of radix 4, 2, 3, 5 and 7: each stage of radix r combines r transforms
+into one transform r times as long. A workgroup holds two lines of complex values in the workgroup variable `line`. Each
+line has twice `max_length` values, where `max_length` is the longer side of the window. A stage of an FFT reads the
+values of a line from one half of the line and writes its results into the other half, so the FFT of a line alternates
+between the two halves. Figure 37 shows this.
 
-```mermaid
-block-beta
-  columns 2
-  l0a["line 0, values 0 to max_length - 1"] l0b["line 0, values max_length to 2 max_length - 1"]
-  l1a["line 1, values 0 to max_length - 1"] l1b["line 1, values max_length to 2 max_length - 1"]
-  classDef wmc fill:#54a24b,color:#fff
-  class l0a,l0b,l1a,l1b wmc
-```
+![The two lines of workgroup memory of apply_rigid_shifts](figures/fft_line_halves.svg)
 
-- `shift_columns` shifts the columns. The chunk is the 64 frames that `correct` uploads at a time (Python, below).
-  Workgroup (x, t) has 128 invocations and shifts columns 2x and 2x + 1 of frame t of the chunk. In this diagram the
-  boxes are the pixels of a frame, by row and column:
+**Figure 37** The two lines of workgroup memory of `apply_rigid_shifts`.
 
-  ```mermaid
-  block-beta
-    columns 6
-    r0c0["row 0, col 0"] r0c1["col 1"] r0c2["col 2x"] r0c3["col 2x + 1"] r0c4["..."] r0c5["col width - 1"]
-    r1c0["row 1, col 0"] r1c1["col 1"] r1c2["col 2x"] r1c3["col 2x + 1"] r1c4["..."] r1c5["col width - 1"]
-    rnc0["..."] rnc1["..."] rnc2["..."] rnc3["..."] rnc4["..."] rnc5["..."]
-    classDef wgc fill:#4c78a8,color:#fff
-    class r0c2,r0c3,r1c2,r1c3,rnc2,rnc3 wgc
-  ```
+Workgroup (x, t) of `shift_columns` shifts columns 2x and 2x + 1 of frame t of the chunk, where the chunk is the 64
+frames that `correct` uploads at a time ([Python](#python)). Workgroup (y, t) of `shift_rows` shifts rows 2y and 2y + 1
+of frame t of `window_rows`, the buffer that `shift_columns` writes. Figure 38 shows the pixels of each workgroup.
 
-  The workgroup loads the two columns of the window, with the rows beyond the frame copied from its edge, as the real
-  and imaginary parts of one complex column, and computes the FFT of that column. It then separates the FFTs of the two
-  columns, multiplies them by the ramp of $s_1$, and computes two inverse FFTs. It writes the rows of the result that
-  belong to the frame into `window_rows`, a buffer of complex values with one frame of the chunk per
-  height × width values:
+![The pixels that a workgroup of shift_columns and a workgroup of shift_rows shift](figures/shift_workgroups.svg)
 
-  ```mermaid
-  flowchart LR
-      raw[("raw frame t")] --> a["columns 2x and 2x + 1 as one complex column, in line 0"]
-      a --> b["FFT of line 0, 128 invocations"]
-      b --> c["the FFTs of the two columns times the ramp of s1, in lines 0 and 1"]
-      c --> d["inverse FFTs, 64 invocations per line"]
-      d --> w[("window_rows: columns 2x and 2x + 1 of frame t")]
-  ```
+**Figure 38** The pixels that a workgroup of `shift_columns` and a workgroup of `shift_rows` shift.
 
-- `shift_rows` shifts the rows. Workgroup (y, t) has 256 invocations and shifts rows 2y and 2y + 1 of frame t of
-  `window_rows`. It computes their FFTs and multiplies them by the ramp of $s_2$. Only the real part of the inverse FFT
-  is kept, and it is the inverse FFT of the Hermitian part of the spectrum. `shift_rows` therefore packs the Hermitian
-  parts of the two rows into one spectrum, and one inverse FFT gives the first row in its real parts and the second row
-  in its imaginary parts. It rounds the values to int16 and writes them in the tile layout of Section 2.1. The columns
-  of the window beyond the frame are copies of its edge columns, so `shift_rows` reads the results of the edge columns
-  in their place:
+A workgroup of `shift_columns` has 128 invocations. It loads its two columns of the window, with the rows beyond the
+frame copied from its edge, as the real and imaginary parts of one complex column, and computes the FFT of that column.
+Then it separates the FFTs of the two columns, multiplies them by the ramp of $s_1$, and computes two inverse FFTs, one
+in each line, with 64 invocations for each line. It writes the rows of the result that belong to the frame into
+`window_rows`, a buffer of complex values with one frame of the chunk in each height × width values.
 
-  ```mermaid
-  flowchart LR
-      w[("window_rows: rows 2y and 2y + 1 of frame t")] --> a["the two rows of the window, in lines 0 and 1"]
-      a --> b["FFTs, 128 invocations per line"]
-      b --> c["times the ramp of s2, the Hermitian parts of row 2y plus the imaginary unit times those of row 2y + 1, in line 0"]
-      c --> d["inverse FFT of line 0, 256 invocations"]
-      d --> o[("out: row 2y from the real parts, row 2y + 1 from the imaginary parts, int16 in tiles")]
-  ```
+A workgroup of `shift_rows` has 256 invocations. It computes the FFTs of its two rows of the window, one in each line,
+and multiplies them by the ramp of $s_2$. Only the real part of an inverse FFT is kept, and that real part is the
+inverse FFT of the Hermitian part of the spectrum. For this reason, `shift_rows` packs the Hermitian parts of the two
+rows into one spectrum, and one inverse FFT gives the first row in its real parts and the second row in its imaginary
+parts. It rounds the values to int16 and writes them in tiles (Section 2.1). The columns of the window beyond the frame
+are copies of its edge columns, so `shift_rows` reads the results of the edge columns in their place. Figure 39 shows
+the steps of both entry points.
+
+![The steps of a workgroup of shift_columns and of a workgroup of shift_rows](figures/shift_steps.svg)
+
+**Figure 39** The steps of a workgroup of `shift_columns` and of a workgroup of `shift_rows`.
 
 `apply_pwrigid_shifts.wgsl` computes two horizontally adjacent pixels per invocation, one 32-bit word of the output
 (Section 2.1), and uses no workgroup memory. It interpolates the shifts of the two pixels from the shifts of the
@@ -957,33 +1301,39 @@ values as one word.
 
 ### Python
 
+The following code shows how `MotionCorrection` is used:
+
 ```python
 registration = masknmf.RigidRegistrationArray.from_hdf5(motion_correction_path, raw_movie)
 correction = MotionCorrection(registration)          # supports_registration(registration) must be True
-correction.correct([(movie, first_row, n_rows)])     # all frames, int16 in the tile layout of Section 2.1
+correction.correct([(movie, first_row, n_rows)])     # all frames, int16 in tiles (Section 2.1)
 ```
 
-`MotionCorrection(registration)` accepts a rigid or piecewise rigid registration array of an int16 or uint16 movie of
-even width, which `supports_registration` checks. For rigid shifts it computes masknmf's window of a whole frame, the
-phase ramps of all frames and the twiddle factors of the FFTs (`get_twiddles`). It computes the ramps in complex128, as
-masknmf does, includes the normalization of each pair of transforms in them, and stores them in complex64. For
-piecewise rigid shifts it uploads the shifts of the patches and masknmf's normalized pixel centers.
+As shown, `MotionCorrection(registration)` accepts a rigid or piecewise rigid registration array of an int16 or uint16
+movie of even width, which `supports_registration` checks. For rigid shifts, it computes masknmf's window of a whole
+frame, the phase ramps of all frames and the twiddle factors of the FFTs (`get_twiddles`). It computes the ramps in
+complex128, as masknmf does, includes the normalization of each pair of transforms in them, and stores them in
+complex64. For piecewise rigid shifts, it uploads the shifts of the patches and masknmf's normalized pixel centers.
+Table 15 lists the arguments of `correct`.
 
-`correct(outputs, frames=None, chunk_frames=64, float_output=False)` reads 64 raw frames at a time from
-`registration.input_movie` and uploads them with `queue.write_buffer`. For each chunk it records `shift_columns` once
-and `shift_rows` once per output, or `apply_pwrigid_shifts` once per output, and submits without waiting for the GPU.
-The next chunk is therefore read and uploaded while the GPU corrects this one. Each output is a buffer and a range of
-rows. The `Compressor` gives one buffer per group of consecutive rows of blocks of the movie (Section 4), and
-`MotionCorrectedFrames` gives one frame in float32 (Section 8).
+**Table 15** Arguments of `MotionCorrection.correct`
 
-```mermaid
-flowchart LR
-    raw["64 raw frames<br/>registration.input_movie"] -- "queue.write_buffer" --> rb["raw<br/>two int16 per u32"]
-    rb --> sc["shift_columns<br/>FFT, ramp of s1, inverse FFT"]
-    sc --> wr["window_rows<br/>complex values"]
-    wr --> sr["shift_rows<br/>FFT, ramp of s2, inverse FFT,<br/>real part, int16"]
-    sr --> out["outputs<br/>int16 in 16-pixel tiles, one buffer per group of rows of blocks"]
-```
+| Argument | Description |
+|---|---|
+| `outputs` | A list of outputs. Each output is a buffer and a range of rows: `(buffer, first_row, n_rows)`. |
+| `frames=None` | A slice of the frames to correct, all frames by default |
+| `chunk_frames=64` | The number of raw frames that are read, uploaded and corrected at a time |
+| `float_output=False` | Writes float32 values instead of int16 values |
+
+`correct` reads 64 raw frames at a time from `registration.input_movie` and uploads them with `queue.write_buffer`. For
+each chunk, it records `shift_columns` once and `shift_rows` once for each output, or `apply_pwrigid_shifts` once for
+each output, and submits without waiting for the GPU. As a result, the next chunk is read and uploaded while the GPU
+corrects this one. The `Compressor` gives one output for each group of consecutive rows of blocks of the movie
+(Section 4), and `MotionCorrectedFrames` gives one frame in float32 (Section 8). Figure 40 shows the path of a chunk.
+
+![The path of a chunk of 64 frames from the raw movie to the outputs](figures/motion_correction_flow.svg)
+
+**Figure 40** The path of a chunk of 64 frames from the raw movie to the outputs.
 
 ---
 
@@ -992,7 +1342,8 @@ flowchart LR
 `Compressor` in `_compressor.py` computes masknmf's compression (`CompressStrategy`, `pmd_decomposition`) with its
 default parameters, without spatial or temporal averaging, pixel or frame weighting or denoisers. With a
 `SplineDetrender` (`Compressor(detrender=...)`), the trace of each pixel is detrended before the blocks are decomposed,
-as masknmf does; this needs a float32 movie, not the int16 values of the GPU motion correction.
+as masknmf does. This needs a float32 movie, not the int16 values of the GPU motion correction. This section presents
+the math of the compression, its kernels, the Python code that runs them, and the two filters of a compression.
 
 ### Math
 
@@ -1012,29 +1363,33 @@ deviation of the noise from the correlation of consecutive frames:
 
 with guards for values close to 0. The normalized movie is $(y_x(t) - \mu_x)/\sigma_x$.
 
-**Blocks.** The frame is covered by blocks of $32 \times 32$ pixels that overlap by 16 pixels, 961 blocks for
-$512 \times 512$ pixels (`get_block_starts`). $X$ denotes one block of the normalized movie, $1024 \times T$. masknmf
-decomposes each block into at most 20 components, with a randomized SVD of 25 random columns:
+**Blocks.** The frame is covered by blocks of 32-by-32 pixels that overlap by 16 pixels, 961 blocks for 512-by-512
+pixels (`get_block_starts`). In this section, $X$ denotes one block of the normalized movie, a 1024-by-$T$ matrix with
+one row for each pixel of the block. masknmf decomposes each block into at most 20 components, with a randomized SVD of
+25 random columns:
 
-1. The sketch $S_1 = X\Omega$, where $\Omega$ is a $T \times 25$ matrix of standard normal values, 20 columns and 5 more
+1. The sketch $S_1 = X\Omega$, where $\Omega$ is a $T$-by-25 matrix of standard normal values, 20 columns and 5 more
    (`N_OVERSAMPLES`), and $Q$ from the QR decomposition of $S_1$.
-2. The projection $P_1 = Q^T X$, $25 \times T$, and its SVD, computed from the Gram matrix $P_1 P_1^T$.
+2. The projection $P_1 = Q^\mathsf{T} X$, a 25-by-$T$ matrix, and its SVD, computed from the Gram matrix
+   $P_1 P_1^\mathsf{T}$.
 3. The temporal basis $D$. masknmf projects $P_1$ onto its left singular vectors of the 20 largest singular values,
    drops the rows of the projection whose standard deviation is 0, subtracts the mean of each row, and keeps the right
    singular vectors of the result until the sum of their squared singular values, computed in float32, reaches the total
    (its PCA with `explained_var_cutoff` 1). The rows of $D$ are orthonormal.
-4. The sketch $S_2 = X D^T$, and $O$, its left singular vectors of nonzero singular values.
-5. The projection of the block onto $D$, $O O^T X D^T D = O M D$ with $M = O^T S_2$. With the SVD
-   $M = U_M \Sigma_M V_M^T$, whose factors $U_M$, $\Sigma_M$ and $V_M$ belong to this step and are not $\mathbf{U}$ or
-   $\mathbf{V}$, the spatial components of the block are $O U_M$ and its temporal components are $\Sigma_M V_M^T D$, for
-   the nonzero singular values. $M$ is small, $O^T S_2$ needs no other product with the block.
+4. The sketch $S_2 = X D^\mathsf{T}$, and $O$, its left singular vectors of nonzero singular values.
+5. The projection of the block onto $D$, $O O^\mathsf{T} X D^\mathsf{T} D = O M D$ with $M = O^\mathsf{T} S_2$. With
+   the SVD $M = U_M \Sigma_M V_M^\mathsf{T}$, whose factors $U_M$, $\Sigma_M$ and $V_M$ belong to this step and aren't
+   $\mathbf{U}$ or $\mathbf{V}$, the spatial components of the block are $O U_M$ and its temporal components are
+   $\Sigma_M V_M^\mathsf{T} D$, for the nonzero singular values. $M$ is small, and $O^\mathsf{T} S_2$ needs no other
+   product with the block.
 6. The selection. A component is kept if its spatial roughness and its temporal roughness are below two thresholds,
    until `max_consecutive_failures` components fail, and if its spatial and temporal standard deviations are above
-   $10^{-6}$. The spatial roughness is the mean absolute difference of neighbouring pixels, counted as masknmf counts
+   $10^{-6}$. The spatial roughness is the mean absolute difference of neighboring pixels, counted as masknmf counts
    them, over the mean absolute value. The temporal roughness of a temporal component $z$ is
 
    ```math
-   \mathrm{roughness}(z) = \frac{\frac{1}{T-2}\sum_t \lvert z(t-1) + z(t+1) - 2z(t) \rvert}{\frac{1}{T}\sum_t \lvert z(t) \rvert}
+   \mathrm{roughness}(z) = \frac{\frac{1}{T-2}\sum_t \lvert z(t-1) + z(t+1) - 2z(t) \rvert}
+   {\frac{1}{T}\sum_t \lvert z(t) \rvert}
    ```
 
 **Thresholds.** masknmf decomposes 250 blocks of standard normal noise into one component each, in the same way. The
@@ -1049,125 +1404,120 @@ image.
 
 ### Kernels
 
-**Detrending.** `SplineDetrender.encode` in `_detrend.py` detrends traces in place: `maximin.wgsl` computes the
-envelopes, a GEMM of the envelopes with the solve matrix $(B^T B)^{-1} B^T$, computed in float64, gives the coefficients
-of the trends, and `subtract_trend.wgsl` subtracts the trends, one invocation per value. `maximin` cuts each trace into
-segments of equal length, at most 1536 frames, and workgroup (s, n) computes segment s of the envelope of trace n. The
-Gaussian has 2 `radius` + 1 taps, with `radius` three times its standard deviation, rounded down and at least 1, and
-the rolling windows have 2 `half_window` + 1 frames, with `half_window` half of `window`, rounded down. The rolling
-minimum and maximum of a segment need the trace from 2 `half_window` + `radius` frames before the segment to as many
-frames after it, the halos of the segment, so the workgroup reads its segment and these halos, blue here for segment 1.
-The lower row is the envelope that it writes:
+This part presents the kernels of the compression in the order in which they run: the detrending, the pixel
+statistics, the random matrices, the products with the blocks, and the kernels that finish the decomposition of the
+blocks.
 
-```mermaid
-block-beta
-  columns 6
-  t0["trace: segment 0"] t1["end of segment 0, halo"] t2["segment 1"] t3["start of segment 2, halo"] t4["rest of segment 2"] t5["..."]
-  e0["envelope: segment 0"] e1["end of segment 0"] e2["segment 1"] e3["start of segment 2"] e4["rest of segment 2"] e5["..."]
-  classDef wgc fill:#4c78a8,color:#fff
-  class t1,t2,t3,e2 wgc
-```
+**Detrending.** `SplineDetrender.encode` in `_detrend.py` detrends traces in place with three kernels. `maximin.wgsl`
+computes the envelopes. A GEMM of the envelopes with the solve matrix $(B^\mathsf{T} B)^{-1} B^\mathsf{T}$, computed in
+float64, gives the coefficients of the trends. `subtract_trend.wgsl` subtracts the trends, one invocation per value.
 
-The workgroup computes each stage in workgroup memory, in two arrays `a` and `b` of at most 8,000 floats, between which
-it moves the values:
+`maximin` cuts each trace into segments of equal length, at most 1,536 frames, and workgroup (s, n) computes segment s
+of the envelope of trace n. The Gaussian has 2 `radius` + 1 taps, where `radius` is three times its standard deviation,
+rounded down and at least 1. The rolling windows have 2 `half_window` + 1 frames, where `half_window` is half of
+`window`, rounded down. The rolling minimum and maximum of a segment need the trace from 2 `half_window` + `radius`
+frames before the segment to as many frames after it: the halos of the segment. Figure 41 shows what workgroup (1, n)
+reads and writes.
 
-```mermaid
-flowchart LR
-    t[("trace: segment and halos")] --> a1["a: the values"]
-    a1 --> b1["b: smoothed by the Gaussian"]
-    b1 --> a2["a: padded with reflection at the ends of the trace"]
-    a2 --> mn["rolling minimum, doublings between a and b"]
-    mn --> mx["rolling maximum, doublings between a and b"]
-    mx --> e[("envelope: the segment")]
-```
+![A trace in segments, the halos of segment 1, and the envelope that its workgroup writes](figures/maximin_segments.svg)
 
-After doubling d, counted from 0, position q of the array holds the minimum of the $2^{d+1}$ values from q, and the
-minimum over a window is the minimum of two such runs of values that cover it. The doublings run in passes: a pass reads
-the values from one of the two arrays and writes its results into the other, and a barrier separates it from the next
-pass. With at least three doublings, the first pass runs doublings 0 to 2 in registers: each invocation reads 15
-consecutive values and writes the minimums of the 8 runs of 8 values that start at the first 8 of them. Each later pass
-runs two doublings: it takes the minimum of 4 runs that follow each other, which gives a run 4 times as long. When one
-doubling is left, the last pass runs it. The rolling maximum runs in the same way.
+**Figure 41** A trace in segments, the halos of segment 1, and the envelope that its workgroup writes.
+
+The workgroup computes each stage in workgroup memory, in two arrays `a` and `b` of at most 8,000 floats, and moves the
+values between them. Figure 42 shows the stages.
+
+![The stages of a workgroup of maximin](figures/maximin_stages.svg)
+
+**Figure 42** The stages of a workgroup of `maximin`.
+
+The rolling minimum is computed by doublings. After doubling d, counted from 0, position q of the array holds the
+minimum of the $2^{d+1}$ values from q, and the minimum over a window is the minimum of two such runs of values that
+cover it. Figure 43 shows this for a window of 11 values, which needs three doublings.
+
+![The doublings of the rolling minimum](figures/rolling_min_doublings.svg)
+
+**Figure 43** The doublings of the rolling minimum.
+
+The doublings run in passes: a pass reads the values from one of the two arrays and writes its results into the other,
+and a `workgroupBarrier` separates it from the next pass. With at least three doublings, the first pass runs doublings
+0 to 2 in registers: each invocation reads 15 consecutive values and writes the minimums of the 8 runs of 8 values that
+start at the first 8 of them. Each later pass runs two doublings: it takes the minimum of 4 runs that follow each other,
+which gives a run 4 times as long. When one doubling is left, the last pass runs it. The rolling maximum runs in the
+same way.
 
 **Pixel statistics.** `pixel_statistics.wgsl` computes $\mu_x$ and $\sigma_x$. Each invocation computes one pixel, so
-the 16 invocations of a tile (Section 2.1) read its 16 pixels in one frame, then in the next frame. It sums over the
-frames in three levels, over 64 frames, over 16 of those sums and over all of them, which keeps the rounding error of
-float32 sums small.
+the 16 invocations of a tile (Section 2.1) read its 16 pixels in one frame, then in the next frame (Figure 25). It sums
+over the frames in three levels, over 64 frames, over 16 of these sums and over all of them, which keeps the rounding
+error of float32 sums small.
 
 **Random matrices.** A batch is the set of blocks that one call of `_decompose_blocks` decomposes: the blocks of one
-group of consecutive rows of blocks, or the 250 noise blocks (Python, below). `normal.wgsl` writes $\Omega^T$ for all
-blocks of a batch with `random.wgsl`, one invocation per value. The rows of a block are rows of one larger matrix, so
-the values of a block do not depend on the batch.
+group of consecutive rows of blocks, or the 250 noise blocks ([Python](#python-1)). `normal.wgsl` writes
+$\Omega^\mathsf{T}$ for all blocks of a batch with `random.wgsl`, one invocation per value. The rows of a block are rows
+of one larger matrix, so the values of a block don't depend on the batch.
 
 **Products with the blocks.** `block_products.wgsl` multiplies all blocks of a batch with small matrices, in one
-dispatch per product. It reads the movie in its tile layout (Section 2.1) and normalizes each value as it reads it.
+dispatch per product. It reads the movie in tiles (Section 2.1) and normalizes each value as it reads it. Table 16 lists
+its entry points.
 
-`block_sketch` computes the sketches $S_1 = X\Omega$ and $S_2 = XD^T$, one row per pixel of a block. Each workgroup
-computes 256 pixels of a block, one per invocation, so a block of 32 × 32 pixels takes 4 workgroups. In this diagram the
-boxes are the pixels of a block:
+**Table 16** Entry points of `block_products.wgsl`
 
-```mermaid
-block-beta
-  columns 1
-  c0["block rows 0 to 7, pixels 0 to 255: workgroup 0 of the block"]
-  c1["block rows 8 to 15, pixels 256 to 511: workgroup 1 of the block"]
-  c2["block rows 16 to 23, pixels 512 to 767: workgroup 2 of the block"]
-  c3["block rows 24 to 31, pixels 768 to 1023: workgroup 3 of the block"]
-  classDef wgc fill:#4c78a8,color:#fff
-  class c1 wgc
-```
+| Entry point | Computes | Invocations |
+|---|---|---|
+| `block_sketch` | The sketches $S_1 = X\Omega$ and $S_2 = X D^\mathsf{T}$, one row for each pixel of a block | One for each pixel |
+| `block_projection` | The projection $P_1 = Q^\mathsf{T} X$, one row for each column of $Q$ and one column for each frame | One for each frame |
+| `noise_projection` | The projections of the noise blocks | One for each two frames |
 
-An invocation loops over the frames in steps of 16. It loads its pixel in the next 16 frames, 16 boxes of Section 2.1,
-while it multiplies the current 16 by the values of $\Omega$ or $D$. These values depend only on the block and the step,
-so they are the same for the whole workgroup and are read with scalar loads. `get_sketch_chunks` orders the workgroups
-by the rows of the frame that their pixels lie in, so that workgroups that read the same rows of the movie run at the
-same time. For the noise blocks, the values of $X$ are generated with `random.wgsl`.
+`block_sketch` computes 256 pixels of a block in each workgroup, one per invocation, so a block of 32-by-32 pixels takes
+4 workgroups. Figure 44 shows them.
 
-`block_projection` computes the projection $P_1 = Q^T X$, one row per column of $Q$ and one column per frame.
-Workgroup (b, f) computes frames 256f to 256f + 255 of block b of the batch, one per invocation, and an invocation loops
-over the 32 rows of the block. A row of a block is two tiles, and the invocation reads the words of both tiles in its
-frame, so adjacent invocations read adjacent boxes of the same tiles. In this diagram, a row is one tile in its frames
-(Section 2.1), and the rows are far apart in memory. The workgroup of frames 0 to 255 reads the blue boxes, and its
-invocation 1 the orange ones:
+![The 4 workgroups of block_sketch that compute a block](figures/block_sketch_workgroups.svg)
 
-```mermaid
-block-beta
-  columns 5
-  a0["block row 0, left tile: frame 0"] a1["frame 1"] a2["..."] a3["frame 255"] a4["frames 256 to T - 1"]
-  b0["block row 0, right tile: frame 0"] b1["frame 1"] b2["..."] b3["frame 255"] b4["frames 256 to T - 1"]
-  c0["..."] c1["..."] c2["..."] c3["..."] c4["..."]
-  d0["block row 31, right tile: frame 0"] d1["frame 1"] d2["..."] d3["frame 255"] d4["frames 256 to T - 1"]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class a0,a2,a3,b0,b2,b3,c0,c2,c3,d0,d2,d3 wgc
-  class a1,b1,c1,d1 invc
-```
+**Figure 44** The 4 workgroups of `block_sketch` that compute a block.
+
+An invocation loops over the frames in steps of 16. It loads its pixel in the next 16 frames while it multiplies the
+current 16 by the values of $\Omega$ or $D$. These values depend only on the block and the step, so they're the same for
+the whole workgroup, and the GPU reads them with scalar loads. `get_sketch_chunks` orders the workgroups by the rows of
+the frame that their pixels lie in, so that the workgroups that read the same rows of the movie run at about the same
+time. For the noise blocks, the values of $X$ are generated with `random.wgsl`.
+
+`block_projection` computes the projection $P_1$. Workgroup (b, f) computes the frames 256f to 256f + 255 of block b of
+the batch, one per invocation, and an invocation loops over the 32 rows of the block. A row of a block is two tiles, and
+the invocation reads the words of both tiles in its frame, so adjacent invocations read adjacent 32 bytes of the same
+tiles. Figure 45 shows what a workgroup and one of its invocations read.
+
+![The tiles of a block that a workgroup of block_projection reads](figures/block_projection_reads.svg)
+
+**Figure 45** The tiles of a block that a workgroup of `block_projection` reads.
 
 The values of $Q$ that a pixel multiplies are the same for the whole workgroup. While an invocation multiplies a row of
 the block, it loads the next one. `noise_projection` computes the projections of the noise blocks. Each invocation
 computes two frames, and generates the values of $X$ in registers.
 
-**Gram matrices and rows.**
+**Gram matrices and rows.** These kernels finish the decomposition of the blocks:
 
-- `cell_gram.wgsl` computes the Gram matrices $P_1 P_1^T$ of all blocks of a batch (Section 2.4). `_encode_block_gram`
-  gives the rows of $P_1$ of each block to it as if they were the columns of a cell. The 25 rows, padded to 28, have
-  28 submatrices of 4 × 4 values on and above the diagonal, so one workgroup computes the Gram matrix of one block of
-  the movie in 9 groups of 28 invocations, which split the columns of each chunk as in Section 2.4.
+- `cell_gram.wgsl` computes the Gram matrices $P_1 P_1^\mathsf{T}$ of all blocks of a batch (Section 2.4).
+  `_encode_block_gram` gives the rows of $P_1$ of each block to it as if they were the columns of a cell. The 25 rows,
+  padded to 28, have 28 submatrices of 4-by-4 values on and above the diagonal, so one workgroup computes the Gram
+  matrix of one block of the movie in 9 groups of 28 invocations, which split the columns of each chunk as in
+  Section 2.4.
 - `row_sums.wgsl` computes the sums of the rows of $P_1$, from which the means of step 3 follow. Each workgroup sums one
   row, 4 values per invocation and then with `workgroup_sum` (Section 1.6).
-- `rows_combination.wgsl` multiplies a sparse matrix in CSR format with dense rows. It computes $D$ from the rows of
-  $P_1$ and a row of ones, which subtracts the means, and the temporal components $\Sigma_M V_M^T D$ from the rows of
-  $D$. Each invocation computes 4 consecutive values of a row, and the entries of the sparse matrix that it reads are
-  the same for the whole workgroup.
+- `rows_combination.wgsl` multiplies a sparse matrix in CSR format, which stores the columns and the values of the
+  nonzero entries of each row, with dense rows. It computes $D$ from the rows of $P_1$ and a row of ones, which
+  subtracts the means, and the temporal components $\Sigma_M V_M^\mathsf{T} D$ from the rows of $D$. Each invocation
+  computes 4 consecutive values of a row, and the entries of the sparse matrix that it reads are the same for the whole
+  workgroup.
 - `row_roughness.wgsl` computes the sums of the temporal roughness and of the standard deviation of each temporal
   component, one workgroup per component.
-- `tile_frames.wgsl` writes float32 frames in the tile layout of Section 2.1, for a movie that is not motion corrected
-  on the GPU. Each invocation writes one value.
+- `tile_frames.wgsl` writes float32 frames in tiles (Section 2.1), for a movie that isn't motion corrected on the GPU.
+  Each invocation writes one value.
 
 The QR decomposition of $S_1$, the eigendecompositions of the Gram matrices, the SVDs of $S_2$ and $M$, the roughness
 statistics and the selection run on the CPU in float64. They run in one numpy call for all blocks of the same shape.
 
 ### Python
+
+The following code shows how the `Compressor` is used:
 
 ```python
 compressor = Compressor()                                      # CompressStrategy's defaults: 32 x 32 blocks, 20 components
@@ -1175,132 +1525,112 @@ compression_array = compressor.compress(registration, seed=0)  # a masknmf Compr
 compression = CompressionBuffers(get_compression(compression_array))
 ```
 
-`Compressor.compress(dataset, seed)` runs these steps:
+As shown, `Compressor()` uses the defaults of masknmf's `CompressStrategy`: blocks of 32-by-32 pixels and at most 20
+components per block. `Compressor.compress(dataset, seed)` runs four steps:
 
 1. `_decompose_movie` splits the blocks into groups of consecutive rows of blocks. A group holds as many rows of blocks
-   as fit in one storage buffer binding, up to 310 blocks for a movie of 11,796 frames of $512 \times 512$ pixels. If
+   as fit in one storage buffer binding, up to 310 blocks for a movie of 11,796 frames of 512-by-512 pixels. If
    `dataset` is a registration array that `MotionCorrection` supports, `MotionCorrection.correct` writes the movie of
-   all groups in int16. Otherwise `_write_tiled_movie` reads float32 frames and writes them with `tile_frames`. Both
-   write the tile layout of Section 2.1. For each group, the detrender, if there is one, detrends the rows of the group
-   in place (`SplineDetrender.encode`) and keeps the trend coefficients of their pixels, then `pixel_statistics` runs,
-   then `_decompose_blocks`.
+   all groups in int16. Otherwise, `_write_tiled_movie` reads float32 frames and writes them with `tile_frames`. Both
+   write the movie in tiles (Section 2.1). For each group, the detrender, if there is one, detrends the rows of the
+   group in place (`SplineDetrender.encode`) and keeps the trend coefficients of their pixels. Then `pixel_statistics`
+   runs, and then `_decompose_blocks`.
 2. `_get_roughness_statistics` runs `_decompose_blocks` with one component on the 250 noise blocks. Their `BlockData`
    has `noise=True` and the seeds of `get_seeds`.
-3. `_run_stages` runs the two as generators of GPU stages. In each round it records and submits the next stage of each
-   generator, and then reads the results of both, so that the CPU work of one overlaps the GPU work of the other.
+3. `_run_stages` runs the two as generators of GPU stages. In each round, it records and submits the next stage of each
+   generator, and then reads the results of both, so that the work of one on the CPU overlaps the work of the other on
+   the GPU.
 4. `_select_components` selects the components, and `compress` assembles $\mathbf{U}$, $\mathbf{V}$ and
    $\mathbf{U}_{\mathrm{proj}}$ as masknmf does and returns a masknmf `CompressionArray`, with the trend when there is
    a detrender.
 
 `_decompose_blocks(key, data, rank, seed, first_block=0)` is a generator. Each `yield` returns the command encoder of a
-GPU stage and the buffers to read after it, and receives their contents. `BlockData` holds the inputs of the block
-kernels for a batch: the movie, the pixel statistics, the offsets of the blocks and the chunks of 256 pixels of
-`block_sketch`.
-`get_sketch_chunks` orders these chunks by image row, so that workgroups that read the same rows run at the same time.
-`BlockDecomposition` holds the result of a batch. `get_csr` builds the sparse matrices of `rows_combination`, and
-`get_spatial_roughness` and `get_temporal_roughness` compute masknmf's roughness statistics.
+GPU stage and the buffers to read after it, and receives their contents. Figure 46 shows the four stages and the work on
+the CPU between them.
 
-```mermaid
-flowchart TD
-    s1["stage 1, GPU<br/>normal: Omega, block_sketch: S1 = X Omega"] --> c1("CPU: QR decomposition of S1")
-    c1 --> s2["stage 2, GPU<br/>block_projection: P1 = Q^T X, cell_gram: P1 P1^T, row_sums"]
-    s2 --> c2("CPU: SVD of P1 from its Gram matrix, PCA of the projection")
-    c2 --> s3["stage 3, GPU<br/>rows_combination: D, block_sketch: S2 = X D^T"]
-    s3 --> c3("CPU: SVD of S2 gives O, SVD of M = O^T S2,<br/>spatial components O U_M")
-    c3 --> s4["stage 4, GPU<br/>rows_combination: temporal components, row_roughness"]
-    s4 --> c4("CPU: roughness statistics, selection")
-```
+![The four GPU stages of the decomposition of a batch of blocks](figures/compression_stages.svg)
 
-### Filtered compression
+**Figure 46** The four GPU stages of the decomposition of a batch of blocks.
+
+`BlockData` holds the inputs of the kernels of a batch: the movie, the pixel statistics, the offsets of the blocks and
+the chunks of 256 pixels of `block_sketch`, in the order of `get_sketch_chunks`. `BlockDecomposition` holds the result
+of a batch. `get_csr` builds the sparse matrices of `rows_combination`, and `get_spatial_roughness` and
+`get_temporal_roughness` compute masknmf's roughness statistics.
+
+### Filtered Compression
 
 masknmf's 1p pipeline first demixes a filtered copy of the compression (Section 7). `CompressionFilters` in
 `_filters.py` computes masknmf's two filters of a compression (`masknmf.demixing.filters`). Both change $\mathbf{V}$,
 the mean image and the noise image, and keep $\mathbf{U}$ and $\mathbf{U}_{\mathrm{proj}}$.
 
 **Global signal filter.** masknmf's `filter_global_signal_compression_array` removes the $r_g$ largest components of the
-movie, $r_g$ = `rank`. A randomized SVD of $\mathbf{U}\mathbf{V}$ with $r_g + 5$ random columns $\Omega$ finds them: $Q$
-from the QR decomposition of $\mathbf{U}\mathbf{V}\Omega$, the SVD $L\,\operatorname{diag}(s)\,R$ of
-$B = Q^T\mathbf{U}\mathbf{V}$, and $G = QL$, of which the first $r_g$ columns of $G$ and rows of $R$ are kept. The
-filter subtracts their projection onto the spatial basis from $\mathbf{V}$ and centers the result over the frames:
+movie, where $r_g$ = `rank`. A randomized SVD of $\mathbf{U}\mathbf{V}$ with $r_g + 5$ random columns $\Omega$ finds
+them: $Q$ from the QR decomposition of $\mathbf{U}\mathbf{V}\Omega$, the SVD $L\,\operatorname{diag}(s)\,R$ of
+$B = Q^\mathsf{T}\mathbf{U}\mathbf{V}$, and $G = QL$, of which the first $r_g$ columns of $G$ and rows of $R$ are kept.
+The filter subtracts their projection onto the spatial basis from $\mathbf{V}$ and centers the result over the frames:
 
 ```math
-\mathbf{V}' = \mathbf{V} - \mathbf{U}_{\mathrm{proj}}^T \big(G\,\operatorname{diag}(s)\big) R, \qquad
-\mathbf{V}'' = \mathbf{V}' - \bar{v}'\,\mathbf{1}^T
+\mathbf{V}' = \mathbf{V} - \mathbf{U}_{\mathrm{proj}}^\mathsf{T} \big(G\,\operatorname{diag}(s)\big) R, \qquad
+\mathbf{V}'' = \mathbf{V}' - \bar{v}'\,\mathbf{1}^\mathsf{T}
 ```
 
 where $\bar{v}'$ holds the means of the rows of $\mathbf{V}'$. The new mean image is $\mathbf{U}\bar{v}'$, and the noise
-image does not change.
+image doesn't change.
 
-**Spatial highpass filter.** masknmf's `spatial_filter_compressed_array` filters each frame. Frame $t$ is first rescaled
-with the noise image $\sigma$ and the mean image $\mu$ of the compression, as masknmf's `CompressionArray` rescales its
-frames: the rescaled frame is $x_t = \sigma \odot \mathbf{U}\mathbf{V}_{:,t} + \mu$, with $\odot$ the product pixel by
-pixel. It is filtered with the kernel $I - K$, where $I$ keeps each pixel and $K$ is a normalized Gaussian of standard
-deviation `filter_sigma` that reaches `int(3 * filter_sigma)` pixels from its center, with the frame's edges reflected,
-and clipped at 0. The new $\mathbf{V}$ is the projection of the filtered frames $f_t$ onto the spatial basis, centered
-over the frames, with $K * x_t$ the convolution of $x_t$ with $K$:
+**Spatial highpass filter.** masknmf's `spatial_filter_compressed_array` filters each frame. Frame $t$ is first
+rescaled with the noise image $\sigma$ and the mean image $\mu$ of the compression, as masknmf's `CompressionArray`
+rescales its frames: the rescaled frame is $x_t = \sigma \odot \mathbf{U}\mathbf{V}_{:,t} + \mu$, where $\odot$ is the
+product pixel by pixel. It's filtered with the kernel $I - K$, where $I$ keeps each pixel and $K$ is a normalized
+Gaussian of standard deviation `filter_sigma` that reaches `int(3 * filter_sigma)` pixels from its center, with the
+frame's edges reflected, and clipped at 0. The new $\mathbf{V}$ is the projection of the filtered frames $f_t$ onto the
+spatial basis, centered over the frames, where $K * x_t$ is the convolution of $x_t$ with $K$:
 
 ```math
 f_t = \max\big(0,\ x_t - K * x_t\big), \qquad
-\mathbf{V}'_{:,t} = \mathbf{U}_{\mathrm{proj}}^T f_t, \qquad
-\mathbf{V}'' = \mathbf{V}' - \bar{v}'\,\mathbf{1}^T
+\mathbf{V}'_{:,t} = \mathbf{U}_{\mathrm{proj}}^\mathsf{T} f_t, \qquad
+\mathbf{V}'' = \mathbf{V}' - \bar{v}'\,\mathbf{1}^\mathsf{T}
 ```
 
 where $\bar{v}'$ holds the means of the rows of $\mathbf{V}'$. The new mean image is $\mathbf{U}\bar{v}'$, and the noise
 image is 1 at every pixel.
 
-**Kernels.** The global signal filter runs these kernels, with the factorizations on the CPU between them:
+**Kernels.** The global signal filter runs the kernels of Figure 47, with the factorizations on the CPU between them.
 
-```mermaid
-flowchart TD
-    v[("V")] --> g1["gemm_nt: V Omega"]
-    g1 --> s1["cell_spmm: the transpose of U V Omega"]
-    s1 --> qr("QR decomposition: Q")
-    qr --> t1["cell_spmm_t and col_reduce: U^T Q"]
-    t1 --> tr["transpose: the transposes of U^T Q and of V"]
-    tr --> g2["gemm_nt: B, in splits of 256 columns of U"]
-    g2 --> svd("SVD of B: G, s and R")
-    svd --> t2["cell_spmm_t and col_reduce: U_proj^T G diag(s)"]
-    t2 --> rc["row_sums and rows_combination: V''"]
-    v --> rc
-    rc --> nv[("filtered V")]
-```
+![The kernels of the global signal filter](figures/global_filter_flow.svg)
 
-- `normal.wgsl` writes $\Omega^T$, `gemm_nt.wgsl` computes $\mathbf{V}\Omega$, and `cell_spmm.wgsl` (Section 2.4)
-  multiplies it by $\mathbf{U}$, which gives $(\mathbf{U}\mathbf{V}\Omega)^T$ for the QR decomposition on the CPU.
-- `cell_spmm_t.wgsl` and `col_reduce.wgsl` (Section 2.4) compute $\mathbf{U}^T Q$. `transpose.wgsl` writes the
-  transposes of $\mathbf{U}^T Q$ and of $\mathbf{V}$, so that `gemm_nt.wgsl` computes
-  $B = (\mathbf{U}^T Q)^T \mathbf{V}$ with the sum over the columns of $\mathbf{U}$ along rows, in splits of 256 columns
-  of $\mathbf{U}$, each added into $B$ (`accumulate_splits`), for accuracy over the large rank of $\mathbf{U}$.
-  `transpose` moves the values through a square of 16 × 16 values in workgroup memory, one value per invocation, so that
-  both its reads and its writes are consecutive in memory. The SVD of $B$ runs on the CPU in float64.
-- `cell_spmm_t` and `col_reduce` then compute $\mathbf{U}_{\mathrm{proj}}^T (G\,\operatorname{diag}(s))$,
-  `row_sums.wgsl` the sums of the rows of $\mathbf{V}$, from which $\bar{v}'$ follows, and `rows_combination.wgsl`
-  computes $\mathbf{V}''$ from $\mathbf{V}$, the rows of $R$ and a row of ones.
+**Figure 47** The kernels of the global signal filter.
 
-The spatial highpass filter runs in batches of frames, a multiple of 8 frames that fits in 256 MiB:
+- `normal.wgsl` writes $\Omega^\mathsf{T}$, `gemm_nt.wgsl` computes $\mathbf{V}\Omega$, and `cell_spmm.wgsl`
+  (Section 2.4) multiplies it by $\mathbf{U}$, which gives $(\mathbf{U}\mathbf{V}\Omega)^\mathsf{T}$ for the QR
+  decomposition on the CPU.
+- `cell_spmm_t.wgsl` and `col_reduce.wgsl` (Section 2.4) compute $\mathbf{U}^\mathsf{T} Q$. `transpose.wgsl` writes the
+  transposes of $\mathbf{U}^\mathsf{T} Q$ and of $\mathbf{V}$, so that `gemm_nt.wgsl` computes
+  $B = (\mathbf{U}^\mathsf{T} Q)^\mathsf{T} \mathbf{V}$ with the sum over the columns of $\mathbf{U}$ along rows. The
+  sum runs in splits of 256 columns of $\mathbf{U}$, each added into $B$ (`accumulate_splits`, Section 1.5), for
+  accuracy over the large rank of $\mathbf{U}$. `transpose` moves the values through a square of 16-by-16 values in
+  workgroup memory, one value per invocation, so that both its reads and its writes are consecutive in memory. The SVD
+  of $B$ runs on the CPU in float64.
+- `cell_spmm_t` and `col_reduce` then compute $\mathbf{U}_{\mathrm{proj}}^\mathsf{T} (G\,\operatorname{diag}(s))$,
+  `row_sums.wgsl` computes the sums of the rows of $\mathbf{V}$, from which $\bar{v}'$ follows, and
+  `rows_combination.wgsl` computes $\mathbf{V}''$ from $\mathbf{V}$, the rows of $R$ and a row of ones.
 
-```mermaid
-flowchart TD
-    v[("V")] --> ga["gather_columns: the batch's columns of V"]
-    ga --> cs["cell_spmm: the frames U V"]
-    cs --> br["blur_rows: rescale the frames and blur their rows"]
-    br --> hp["highpass: blur the columns, f"]
-    hp --> ct["cell_spmm_t and col_reduce: U_proj^T f"]
-    ct --> tr["transpose: rows of the transpose of V'"]
-    tr -- "next batch" --> ga
-    tr -- "after the last batch" --> fin["transpose, row_sums and rows_combination: V''"]
-    fin --> nv[("filtered V")]
-```
+The spatial highpass filter runs in batches of frames: a multiple of 8 frames that fits in 256 MiB. Figure 48 shows its
+kernels.
+
+![The kernels of the spatial highpass filter](figures/highpass_flow.svg)
+
+**Figure 48** The kernels of the spatial highpass filter.
 
 - For a batch, `gather_columns.wgsl` takes the batch's columns of $\mathbf{V}$, `cell_spmm.wgsl` computes the frames
   $\mathbf{U}\mathbf{V}_{:,t}$, and `highpass.wgsl` filters them, one invocation per pixel. $K$ is the outer product of
-  a 1D Gaussian with itself: the entry point `blur_rows` rescales the frames and blurs their rows with the 1D Gaussian,
-  and `highpass` blurs the columns of the result and writes $f_t$ over the frames. `cell_spmm_t` and `col_reduce`
-  project the filtered frames, and `transpose.wgsl` writes the projections into the rows of $\mathbf{V}'^T$. After the
-  last batch, `transpose` gives $\mathbf{V}'$, and `row_sums` and `rows_combination` center it.
+  a 1D Gaussian with itself, so the entry point `blur_rows` rescales the frames and blurs their rows with the 1D
+  Gaussian, and the entry point `highpass` blurs the columns of the result and writes $f_t$ over the frames.
+  `cell_spmm_t` and `col_reduce` project the filtered frames, and `transpose.wgsl` writes the projections into the rows
+  of $\mathbf{V}'^\mathsf{T}$. After the last batch, `transpose` gives $\mathbf{V}'$, and `row_sums` and
+  `rows_combination` center it.
 - For both filters, `cell_spmm` computes the new mean image $\mathbf{U}\bar{v}'$.
 
-**Python.**
+**Python.** The following code shows how the filters are used:
 
 ```python
 filters = CompressionFilters()
@@ -1308,43 +1638,52 @@ compression, results = filters.filter_global_signal(compression, results, rank=2
 compression, results = filters.filter_spatial_highpass(compression, results, filter_sigma=5)
 ```
 
-`filter_global_signal(compression, compression_results, rank=3, num_oversamples=5, seed=0, omega=None)` and
+As shown, `filter_global_signal(compression, compression_results, rank=3, num_oversamples=5, seed=0, omega=None)` and
 `filter_spatial_highpass(compression, compression_results, filter_sigma=3)` take a compression as its
 `CompressionBuffers` and its results, and return the filtered compression in the same two forms. The new
 `CompressionBuffers` shares $\mathbf{U}$, $\mathbf{U}_{\mathrm{proj}}$ and their structures with the old one
-(`CompressionBuffers.with_temporal`), and the new results have no trend, as masknmf's filtered `CompressionArray`s. The
-global signal filter draws $\Omega$ on the GPU from `seed`, or takes it as `omega`.
+(`CompressionBuffers.with_temporal`), and the new results have no trend, as masknmf's filtered `CompressionArray`s
+don't. The global signal filter draws $\Omega$ on the GPU from `seed`, or takes it as `omega`.
 
 ---
 
 ## 5. Initialization
 
-`Demixer.initialize_signals` in `_demixer.py` is masknmf's superpixel initialization. It finds new signals in the
-residual of the current signals, or in $\mathbf{U}\mathbf{V}$ before the first pass of the demixing. masknmf demixes in
-passes, and a pass is an initialization of signals, such as this one, followed by one run of `Demixer.demix`
-(Section 6.1).
+`Demixer.initialize_signals` in `_demixer.py` computes masknmf's superpixel initialization. It finds new signals in the
+residual of the signals of the last pass, or in $\mathbf{U}\mathbf{V}$ before the first pass of the demixing. masknmf
+demixes in passes, and a pass is an initialization of signals, such as this one, followed by one run of `Demixer.demix`
+(Section 6.1). This section presents the math of the initialization, its kernels, the Python code that runs them, and
+the custom initialization, which starts from given signals instead of superpixels.
 
 ### Math
 
 **Robust noise term.** $\eta$ is the 0.1 quantile, over the pixels, of the standard deviation of $\mathbf{U}\mathbf{V}$
-over all frames. The correlation images use it too.
+over the frames. The correlation images of Section 6.5 use it too.
 
-**Local correlation image.** The residual trace of pixel $x$ is
-
-```math
-e_x(t) = u_x^T \big(\mathbf{V} - q_0 q_1\big)_{:,t} - \sum_i a_{xi}\, c_i(t)
-```
-
-where the ring term is only subtracted with `carry_background`. With a `SplineDetrender`, each residual trace is
-detrended first. masknmf keeps the frames in which the trace deviates from its median by at least $\theta$ times its
-median absolute deviation, with $\theta$ = `mad_threshold`:
+**Residual traces.** The residual trace of pixel $x$ is
 
 ```math
-\mathcal{K}_x = \big\lbrace t : \lvert e_x(t) - \operatorname{med}(e_x) \rvert \ge \theta \operatorname{MAD}(e_x) \big\rbrace
+e_x(t) = u_x^\mathsf{T} \big(\mathbf{V} - q_0 q_1\big)_{:,t} - \sum_i a_{xi}\, c_i(t)
 ```
 
-With the signs `positive` and `negative`, only the frames above or below the median are kept. Both medians are lower
-medians. On the kept frames, the trace is normalized with the robust noise term, and on the other frames it is 0:
+where the sum runs over the signals of the last pass, and the ring term $q_0 q_1$ is only subtracted with
+`carry_background`. Before the first pass, there are no signals, and $e_x(t) = u_x^\mathsf{T} \mathbf{V}_{:,t}$. With a
+`SplineDetrender`, each residual trace is detrended first (Section 4).
+
+**Kept frames.** masknmf keeps the frames in which the residual trace deviates from its median by at least $\theta$
+times its median absolute deviation, where $\theta$ is `mad_threshold`:
+
+```math
+\mathcal{K}_x = \big\lbrace t : \lvert e_x(t) - \operatorname{med}(e_x) \rvert
+\ge \theta \operatorname{MAD}(e_x) \big\rbrace
+```
+
+Both medians are lower medians: of an even number of values, the median is the smaller of the two middle values. With
+the sign `positive`, only the kept frames above the median remain, and with `negative`, only those below it. With
+$\theta = 0$, every frame is kept, whatever the sign.
+
+**Normalized traces.** On the kept frames, the trace is centered and normalized with the robust noise term, and on the
+other frames it's 0:
 
 ```math
 \tilde{e}_x(t) = \frac{e_x(t) - \operatorname{mean}_{\mathcal{K}_x}(e_x)}
@@ -1352,215 +1691,267 @@ medians. On the kept frames, the trace is normalized with the robust noise term,
 \quad \text{for } t \in \mathcal{K}_x
 ```
 
-The local correlation image at pixel $x$ is the mean of $\sum_t \tilde{e}_x(t)\, \tilde{e}_{x'}(t)$ over the pixels
-$x'$ next to $x$, 8 of them inside the frame.
+where $\operatorname{mean}_{\mathcal{K}_x}(e_x)$ is the mean of the trace over the kept frames.
 
-**Superpixels.** The peaks of the image are the pixels whose value is the largest of the $7 \times 7$ window around them
-(`min_peak_distance` 3) and above `mad_correlation_threshold` (0.9). Each peak becomes a signal of one pixel, with a
+**Local correlation image.** The value of the image at pixel $x$ is the mean of
+$\sum_t \tilde{e}_x(t)\, \tilde{e}_{x'}(t)$ over the pixels $x'$ adjacent to $x$: the 8 pixels around it, or fewer at
+the edges of the frame.
+
+**Superpixels.** The peaks of the image are the pixels whose value is the largest of the 7-by-7 window around them
+(`min_peak_distance` 3) and above `mad_correlation_threshold` (0.9). The window is cut at the edges of the frame, and
+the pixels on the border of the frame count as 0. Each peak becomes a superpixel: a signal of one pixel, with a
 footprint of 1 at the peak and a trace of zeros. One temporal and one spatial HALS update without a ring term then fit
-these signals (Sections 6.3 and 6.4).
+the signals of the last pass and the superpixels together (Sections 6.3 and 6.4).
 
-**Pure superpixels.** In each patch of $100 \times 100$ pixels, masknmf selects superpixels by successive projection of
-their traces, each normalized to an L1 norm of 1. It selects the trace with the largest norm after the projection out of
-the traces already selected, relative to its norm before, as long as that ratio is above `residual_threshold` (0.3).
-This only needs the Gram matrix of the traces of the patch.
+**Baseline of the fit.** Before each of the two updates, masknmf sets the static baseline to
+$b = z - \mathbf{A}\bar{c}$, where $\bar{c}$ holds the means $\bar{c}_i$ of the current traces.
+$z = \mathbf{U}\bar{v} - \mathbf{A}\bar{c}$ is computed once, from the traces before the updates, and $\bar{v}$ holds
+the means of the rows of $\mathbf{V}$.
+
+**Pure superpixels.** masknmf then selects the pure superpixels in each patch of 100-by-100 pixels (`patch_size`), where
+a superpixel belongs to the patch that contains its peak. It divides the trace of each superpixel by its L1 norm, and
+selects traces by successive projection: it selects the trace whose norm after the projection out of the traces already
+selected, relative to its norm before, is the largest, as long as that ratio is above `residual_threshold` (0.3). The
+selection needs only the Gram matrix of the traces of the patch and their L1 norms.
 
 ### Kernels
 
-The local correlation image is computed one band at a time. A band is one row of cells, 16 rows of pixels, and only
-the residual traces of its pixels are in memory at a time, one row of frames per pixel, the pixels row by row.
+This part presents the kernels of the initialization in the order in which they run: the kernels of the local
+correlation image, then `local_peaks`, `a_spmv` and `trace_products`. $\eta$ is computed once, when the `Demixer` is
+created, by `CorrelationImages` (Section 6.5): `cell_gram` and `cell_quadratic_form` (Section 2.4) and `row_sums`
+(Section 4) compute the standard deviation of $\mathbf{U}\mathbf{V}$ at each pixel, and the CPU takes the quantile.
 
-- `subtract_ring.wgsl` computes $\mathbf{V} - q_0 q_1$ into a temporary buffer. Each invocation computes 4 frames of 8
-  rows, so that each value of $q_1$ that it reads is used for 8 rows.
-- `residual_traces.wgsl` computes $e_x$ for the pixels of a band. Workgroup (f, c) has 128 invocations and computes the
-  frames 32f to 32f + 31 for the pixels of cell c of the band. Each invocation computes two pixels of the cell, half a
-  cell apart, orange here for invocation 1:
+**The local correlation image.** `LocalCorrelationImage` in `_local_correlation.py` computes the image one band at a
+time. A band is one row of cells: 16 rows of pixels of the frame. The buffer `traces` holds the residual traces of the
+pixels of one band, one row of `n_frames_padded` values for each pixel, the pixels row by row, so its size grows with
+the width of the frame and not with its height. Figure 49 shows the bands of a frame.
 
-  ```mermaid
-  block-beta
-    columns 4
-    p0["row 0, col 0: invocation 0"] p1["row 0, col 1: invocation 1"] p2["..."] p3["row 0, col 15: invocation 15"]
-    pn0["..."] pn1["..."] pn2["..."] pn3["..."]
-    q0["row 7, col 0: invocation 112"] q1["row 7, col 1: invocation 113"] q2["..."] q3["row 7, col 15: invocation 127"]
-    r0["row 8, col 0: invocation 0"] r1["row 8, col 1: invocation 1"] r2["..."] r3["row 8, col 15: invocation 15"]
-    rn0["..."] rn1["..."] rn2["..."] rn3["..."]
-    s0["row 15, col 0: invocation 112"] s1["row 15, col 1: invocation 113"] s2["..."] s3["row 15, col 15: invocation 127"]
-    classDef wgc fill:#4c78a8,color:#fff
-    classDef invc fill:#f58518,color:#fff
-    class p0,p2,p3,pn0,pn1,pn2,pn3,q0,q1,q2,q3,r0,r2,r3,rn0,rn1,rn2,rn3,s0,s1,s2,s3 wgc
-    class p1,r1 invc
-  ```
+![The bands of a frame](figures/local_correlation_bands.svg)
 
-  The workgroup copies the 32 frames of $\mathbf{V} - q_0 q_1$ of the cell's columns of $\mathbf{U}$ into workgroup
-  memory, 8 vec4s per column:
+**Figure 49** The bands of a frame.
 
-  ```mermaid
-  block-beta
-    columns 4
-    k0["row cell_cols[0] of V - q0 q1: frames 32f to 32f + 3"] k0b["frames 32f + 4 to 32f + 7"] k0c["..."] k0d["frames 32f + 28 to 32f + 31"]
-    k1["row cell_cols[1]: frames 32f to 32f + 3"] k1b["frames 32f + 4 to 32f + 7"] k1c["..."] k1d["frames 32f + 28 to 32f + 31"]
-    kn["..."] knb["..."] knc["..."] knd["..."]
-    classDef wmc fill:#54a24b,color:#fff
-    class k0,k0b,k0c,k0d,k1,k1b,k1c,k1d,kn,knb,knc,knd wmc
-  ```
+For each band, four kernels compute the sums of $\tilde{e}_x(t)\, \tilde{e}_{x'}(t)$ for the pixels of the band, and
+after the last band, `neighbor_average` computes the image. Table 17 lists these kernels in the order in which they run.
+`LocalCorrelationImage` requires subgroups of at least 32 invocations, and at most 32,768 frames.
 
-  Each invocation walks the tile columns of the cell, and multiplies the values of its two pixels by the 8 vec4s of the
-  column, so that each value in workgroup memory is read once for both pixels. It then subtracts $a_{xi}\, c_i$ for the
-  entries of $\mathbf{A}$ at each of its pixels (`pixel_ptr`, Section 2.3).
-- With a detrender, `SplineDetrender.encode` detrends the residual traces of the band in place (Section 4).
-- `trace_statistics.wgsl` computes the median and the median absolute deviation of each trace, its mean over the kept
-  frames and its normalizer. One workgroup handles one trace and holds it in registers, as 32-bit keys whose order is
-  the order of the floats, at most 32 frames per invocation. The workgroup has `wg_size` invocations, the smallest power
-  of two of at least 64 that holds the trace: 256 invocations for 4,187 frames, 1024 for 32,768 frames. Invocation
-  `lid` holds the vec4s `lid`, `lid + wg_size` and so on of the frames, orange for invocation 0:
+**Table 17** Kernels of the local correlation image
 
-  ```mermaid
-  block-beta
-    columns 4
-    a0["frames 0 to 3: invocation 0"] a1["frames 4 to 7: invocation 1"] a2["..."] a3["invocation wg_size - 1"]
-    b0["frames 4 wg_size to 4 wg_size + 3: invocation 0"] b1["invocation 1"] b2["..."] b3["invocation wg_size - 1"]
-    c0["..."] c1["..."] c2["..."] c3["..."]
-    classDef wgc fill:#4c78a8,color:#fff
-    classDef invc fill:#f58518,color:#fff
-    class a1,a2,a3,b1,b2,b3,c1,c2,c3 wgc
-    class a0,b0,c0 invc
-  ```
+| Kernel | Computes | Workgroups |
+|---|---|---|
+| `subtract_ring` | $\mathbf{V} - q_0 q_1$, once for the image, when the signals have a ring term | One for each 256 vec4s of frames and 8 rows |
+| `residual_traces` | The residual traces $e_x$ of the pixels of the band | One for each 32 frames and cell of the band |
+| `SplineDetrender.encode` | The detrended residual traces, with a detrender (Section 4) | As in Section 4 |
+| `trace_statistics` | The median, the threshold $\theta \operatorname{MAD}$, the mean over the kept frames and the normalizer of each residual trace | One for each trace |
+| `neighbor_correlations` | The sums of $\tilde{e}_x(t)\, \tilde{e}_{x'}(t)$ of each pixel of the band with four of its neighbors | One for each range of frames and cell of the band |
+| `neighbor_average` | The mean over the neighbors of each pixel: the local correlation image | One for each 256 pixels |
 
-  It finds a median bit by bit from the highest bit, as in radix select: for each bit, every invocation counts its keys
-  below the prefix with the bit set, and subgroup sums add the counts of the workgroup. After 12 bits, when at most as
-  many keys as invocations still share the prefix, it moves them into workgroup memory, one per invocation, so that each
-  later count is one comparison per invocation:
+**`subtract_ring`.** `subtract_ring.wgsl` writes $\mathbf{V} - q_0 q_1$ into a buffer of the size of $\mathbf{V}$, which
+`residual_traces` reads in place of $\mathbf{V}$. Each invocation computes one vec4 of frames of 8 rows, so that each
+vec4 of $q_1$ that it reads serves 8 rows. The values of $q_0$ that it reads are the same for the whole workgroup.
 
-  ```mermaid
-  flowchart LR
-      k[("the trace, as keys in registers")] --> h["bits 31 to 20: count all keys"]
-      h --> c["the keys that share the prefix into workgroup memory"]
-      c --> l["bits 19 to 0: one key per invocation"]
-      l --> m["the median, then the MAD from the keys of the absolute deviations"]
-      m --> s[("median, threshold, mean and normalizer")]
-  ```
+**`residual_traces`.** `residual_traces.wgsl` computes the residual traces of the pixels of a band. Workgroup (f, c) has
+128 invocations and computes frames 32f to 32f + 31 of the 256 pixels of cell c of the band. Invocation `lid` computes
+two pixels of the cell, half a cell apart: pixels `lid` and `lid` + 128 of the cell, numbered row by row. Figure 50
+shows the pixels of each invocation.
 
-- `neighbor_correlations.wgsl` computes $\sum_t \tilde{e}_x(t)\, \tilde{e}_{x'}(t)$ for each pixel $x$ of a band and its
-  neighbours $x'$ to the left, above, above left and above right, so that each pair of neighbours is computed once.
-  The frames are split into 8 ranges of consecutive frames (`n_frame_groups`), and `neighbor_average` adds the sums of
-  the 8 ranges. Workgroup (g, c) has one invocation per pixel of cell c of the band and sums over range g. It normalizes
-  the traces of the cell, of the row above the cell and of the columns to its left and right, 17 × 18 pixels, as it
-  copies them into workgroup memory, 32 frames at a time. In this diagram the boxes are these pixels, and the
-  invocation of the pixel in row 1 and column 0 of the cell reads the orange ones:
+![The pixels of a cell and the invocations of residual_traces that compute them](figures/residual_traces_pixels.svg)
 
-  ```mermaid
-  block-beta
-    columns 5
-    a0["row above, col -1"] a1["row above, col 0"] a2["row above, col 1"] a3["..."] a4["row above, col 16"]
-    b0["row 0, col -1"] b1["row 0, col 0"] b2["row 0, col 1"] b3["..."] b4["row 0, col 16"]
-    c0["row 1, col -1"] c1["row 1, col 0"] c2["row 1, col 1"] c3["..."] c4["row 1, col 16"]
-    d0["..."] d1["..."] d2["..."] d3["..."] d4["..."]
-    e0["row 15, col -1"] e1["row 15, col 0"] e2["row 15, col 1"] e3["..."] e4["row 15, col 16"]
-    classDef wmc fill:#54a24b,color:#fff
-    classDef invc fill:#f58518,color:#fff
-    class a0,a1,a2,a3,a4,b3,b4,c2,c3,c4,d0,d1,d2,d3,d4,e0,e1,e2,e3,e4 wmc
-    class b0,b1,b2,c0,c1 invc
-  ```
+**Figure 50** The pixels of a cell and the invocations of `residual_traces` that compute them.
 
-  The row above a band is the last row of the previous band, which is copied after each band.
-- `neighbor_average.wgsl` computes the mean over the neighbours of each pixel, one invocation per pixel.
-- `local_peaks.wgsl` marks the peaks, one invocation per pixel.
-- `a_spmv.wgsl` computes masknmf's static baseline of the superpixels from the mean image and the means of the traces,
-  one invocation per pixel.
-- `trace_products.wgsl` computes the products of the traces of the superpixels of each patch, for their Gram matrix.
-  Each workgroup handles one superpixel, and reads its trace once for up to 4 other traces: each invocation adds the
-  products of every 256th vec4 of frames, and `workgroup_sum` adds those of the workgroup (Section 1.6).
+The workgroup first copies the values of $\mathbf{V} - q_0 q_1$ that the cell needs into the workgroup variable
+`v_chunk`: for each column of $\mathbf{U}$ of the cell (Section 2.2), frames 32f to 32f + 31 of its row of
+$\mathbf{V} - q_0 q_1$, as 8 vec4s. Figure 51 shows `v_chunk`.
 
-The robust noise term uses the kernels of the correlation images (Section 6.5).
+![v_chunk in workgroup memory and the tile columns that invocation 1 reads](figures/residual_traces_v_chunk.svg)
+
+**Figure 51** `v_chunk` in workgroup memory, and the tile columns that invocation 1 of `residual_traces` reads.
+
+After a `workgroupBarrier`, each invocation walks the tile columns of the cell. For each tile column, it reads the
+values of its two pixels and adds their products with the column's 8 vec4s of `v_chunk` to its sums, 8 vec4s for each
+pixel: 16 FMAs on vec4s for each tile column. In this way, each value of `v_chunk` that an invocation reads serves both
+of its pixels. Then the invocation subtracts $a_{xi}\, c_i(t)$ for the entries of $\mathbf{A}$ at each of its pixels
+(`pixel_ptr`, Section 2.3), and writes the 32 frames of both pixels into `traces`.
+
+**`trace_statistics`.** `trace_statistics.wgsl` computes the statistics of the residual traces of a band. One workgroup
+computes one trace and holds it in registers: each invocation holds at most 8 vec4s of frames, its slots. The workgroup
+has `wg_size` invocations, the smallest power of two of at least 64 for which 8 slots per invocation hold the trace, and
+invocation `lid` holds the vec4s `lid`, `lid` + `wg_size`, `lid` + 2 `wg_size`, and so on. An example will make this
+clear. A trace of 4,096 frames is 1,024 vec4s, so the workgroup has 128 invocations, and each holds 8 vec4s. Figure 52
+shows the slots of the invocations.
+
+![The slots of the invocations of trace_statistics for a trace of 4,096 frames](figures/trace_statistics_slots.svg)
+
+**Figure 52** The slots of the invocations of `trace_statistics` for a trace of 4,096 frames.
+
+The workgroup holds the values as 32-bit keys whose order is the order of the floats, so that it can compare them as
+integers, and the frames beyond the trace get the largest key. A workgroup performs five steps:
+
+1. Each invocation loads its slots of the trace and converts them to keys.
+2. The workgroup finds the median $\operatorname{med}(e_x)$ of the trace.
+3. Each invocation replaces its keys by those of $\lvert e_x(t) - \operatorname{med}(e_x) \rvert$, and records the
+   frames below the median in a bit mask. The workgroup finds the median of the new keys, $\operatorname{MAD}(e_x)$, and
+   multiplies it by $\theta$, which gives the threshold.
+4. The workgroup sums the trace over the kept frames, which gives the mean, and then the squares of the differences from
+   the mean, which give the normalizer: the inverse of the denominator of $\tilde{e}_x$. Its function `workgroup_sum`
+   adds the values of each subgroup with `subgroupAdd`, and then the sums of the subgroups through workgroup memory.
+5. Invocation 0 writes the median, the threshold, the mean and the normalizer of the trace to `stats`.
+
+With $\theta = 0$, steps 2 and 3 are skipped. A median is the key at position ⌊(T − 1)/2⌋ of the keys in increasing
+order, counted from 0, and the workgroup finds it without sorting the keys. The function `kth_smallest(k, lid)`
+determines the bits of the key at position `k` one at a time, from the highest bit down. For each bit, the candidate is
+the bits found so far, with this bit set and the lower bits cleared. Every invocation counts its keys below the
+candidate, and the counts are added over the workgroup. If at most `k` keys are below the candidate, the bit is 1, and
+otherwise it's 0. Table 18 shows the four steps for 8 keys of 4 bits, 3, 9, 4, 12, 7, 1, 10 and 6, and position 3.
+
+**Table 18** The steps of `kth_smallest` for position 3 among 8 keys of 4 bits
+
+| Bit | Candidate | Keys below the candidate | Bit of the result |
+|---|---|---|---|
+| 3 | 1000 = 8 | 3, 4, 7, 1 and 6: 5 keys | 0 |
+| 2 | 0100 = 4 | 3 and 1: 2 keys | 1 |
+| 1 | 0110 = 6 | 3, 4 and 1: 3 keys | 1 |
+| 0 | 0111 = 7 | 3, 4, 1 and 6: 4 keys | 0 |
+
+As shown, the result is 0110 = 6. The keys in increasing order are 1, 3, 4, 6, 7, 9, 10 and 12, and 6 is at position 3.
+A count compares every key of the trace. For this reason, after 12 bits, if at most `wg_size` keys share the 12 bits
+found so far, the workgroup moves these keys into the workgroup variable `active_keys`, one for each invocation, and
+each later count compares one key per invocation.
+
+**`neighbor_correlations` and `neighbor_average`.** `neighbor_correlations.wgsl` computes the sums
+$\sum_t \tilde{e}_x(t)\, \tilde{e}_{x'}(t)$ of each pixel $x$ of a band with four of its neighbors $x'$: the pixels to
+its left, above, above left and above right. Every pair of adjacent pixels is one of these four for one of its two
+pixels, so the sum of each pair is computed once. Figure 53 shows the 8 neighbors of a pixel, and where the sum of each
+of them with the pixel is stored.
+
+![The 8 neighbors of pixel x and where their sums with x are stored](figures/neighbor_pairs.svg)
+
+**Figure 53** The 8 neighbors of pixel $x$ and where their sums with $x$ are stored.
+
+The frames are split into 8 ranges of consecutive frames (`n_frame_groups`). Workgroup (g, c) has 256 invocations, one
+for each pixel of cell c of the band, and sums over range g of the frames. It copies the values of the pixels of the
+cell, of the row above the cell and of the columns to its left and right, a region of 17 by 18 pixels, into the
+workgroup variable `values`, 8 vec4s of frames at a time. As it copies the values, it computes $\tilde{e}$ from the
+statistics of `trace_statistics`. Figure 54 shows the region.
+
+![The region of a workgroup of neighbor_correlations in workgroup memory](figures/neighbor_correlations_region.svg)
+
+**Figure 54** The region of a workgroup of `neighbor_correlations` in workgroup memory.
+
+After a `workgroupBarrier`, each invocation reads the values of its pixel and of its four neighbors, and adds their
+products to its four sums: 4 FMAs on vec4s for each vec4 of frames. At the end, it writes the four sums to `partial`,
+one vec4 for each pixel and range of frames. The row above a band is the last row of the previous band. After each band,
+`copy_buffer_to_buffer` copies the last row of `traces` and of `stats` into `carry_traces` and `carry_stats` for the
+next band (Figure 49).
+
+`neighbor_average.wgsl` has one invocation for each pixel. It adds the sums of the 8 ranges of frames in `partial`, and
+divides the total of the 4 sums stored at the pixel and of the 4 sums stored at its neighbors to its right, below, below
+left and below right (Figure 53) by the number of its neighbors inside the frame.
+
+**Peaks, baseline and pure superpixels.** These kernels finish the initialization:
+
+- `local_peaks.wgsl` marks the peaks of the image, one invocation per pixel, which compares the value of its pixel with
+  the values of the 7-by-7 window around it.
+- `row_sums.wgsl` sums the traces over the frames (Section 4), and `a_spmv.wgsl` subtracts $\mathbf{A}\bar{c}$ from an
+  image, where $\bar{c}$ holds the means of the traces, one invocation per pixel, from the entries of $\mathbf{A}$ at
+  the pixel (`pixel_ptr`, Section 2.3). It computes $z$ from the mean image $\mathbf{U}\bar{v}$, and then the baseline
+  $b$ from $z$.
+- `trace_products.wgsl` computes the dot products of the traces of the superpixels of each patch with each other, and of
+  each trace with itself, for the Gram matrices of the patches. One workgroup computes the products of one trace with
+  the traces of the superpixels that follow it in its patch, 4 at a time. Each invocation adds the products of every
+  256th vec4 of frames, and `workgroup_sum` adds them over the workgroup (Section 1.6).
 
 ### Python
 
+The following code shows how the initialization is used:
+
 ```python
-demixer = Demixer(compression, compression_results)   # compression_results from load_compression
-signals = demixer.initialize_signals()                # the old signals followed by the pure superpixels
+demixer = Demixer(compression, compression_results)  # compression_results from load_compression
+signals = demixer.initialize_signals()               # the signals of the last pass, then the pure superpixels
 image, superpixels, pure = demixer.get_superpixels()
 ```
 
-`initialize_signals(mad_threshold=1, mad_correlation_threshold=0.9, min_peak_distance=3, residual_threshold=0.3,
-patch_size=(100, 100), detrender=None, sign="unconstrained", carry_background=False)` runs these steps:
+As shown, `get_superpixels()` returns the local correlation image, the peaks of the superpixels and the peaks of the
+pure superpixels of the last call.
 
-1. Without `carry_background`, it takes the signals of the last pass without their ring term. The robust noise term is
-   `CorrelationImages.robust_noise`, computed once when the `Demixer` is created.
-2. `LocalCorrelationImage.compute(noise, mad_threshold, sign, signals, detrender)` in `_local_correlation.py`, after a
-   pass and when `mad_threshold` or `carry_background` changed since the last call; masknmf ignores a change of `sign`
-   or `detrender`. It runs `residual_traces`, the detrender, `trace_statistics` and `neighbor_correlations` band by
-   band, one row of cells at a time, and then `neighbor_average`.
+`initialize_signals(mad_threshold=1, mad_correlation_threshold=0.9, min_peak_distance=3, residual_threshold=0.3,
+patch_size=(100, 100), detrender=None, sign="unconstrained", carry_background=False)` runs six steps:
+
+1. Without `carry_background`, it takes the signals of the last pass without their ring term.
+2. `LocalCorrelationImage.compute(noise, mad_threshold, sign, signals, detrender)` computes the local correlation image
+   on the first call, after a pass, and when `mad_threshold` or `carry_background` changed since the last call. masknmf
+   ignores a change of `sign` or `detrender`. `noise` is $\eta$, `CorrelationImages.robust_noise`.
 3. `_get_superpixels` runs `local_peaks` and reads the peaks back.
-4. `_update_superpixels` appends the one-pixel signals with `_extend_signals`, calls `HALS.set_signals`, computes
-   masknmf's baseline with `row_sums` and `a_spmv`, and records `HALS.temporal_update` and `HALS.spatial_update`, all in
-   one command encoder.
+4. `_update_superpixels` appends the superpixels to the signals with `_extend_signals`, calls `HALS.set_signals`, and
+   records `row_sums`, `a_spmv`, `HALS.temporal_update` and `HALS.spatial_update` in one command encoder.
 5. `_select_pure_superpixels` builds the patches and the pairs of superpixels of each patch on the CPU (`get_patches`,
    `get_patch_pairs`), computes the products of their traces with `trace_products`, and selects the pure superpixels
    with `select_pure_superpixels`, which runs `successive_projection` in float64 for each patch.
-6. It appends the pure superpixels to the old signals with `_extend_signals`, and copies their footprints and traces
-   with `encode_copy`. With `carry_background`, the new signals keep the ring term of the old ones.
+6. It appends the pure superpixels to the signals of the last pass with `_extend_signals`, and copies their footprints
+   and traces from the fit with `encode_copy`. With `carry_background`, the new signals keep the ring term of the old
+   ones.
 
-```mermaid
-flowchart TD
-    subgraph band ["LocalCorrelationImage.compute, for each band of 16 rows"]
-        rt["residual_traces"] --> dt["SplineDetrender.encode<br/>with a detrender"] --> ts["trace_statistics"] --> nc["neighbor_correlations"]
-    end
-    noise["robust noise term<br/>CorrelationImages.robust_noise"] --> ts
-    nc --> na["neighbor_average"] --> lp["local_peaks"]
-    lp --> hu["one-pixel signals, a_spmv,<br/>HALS temporal_update, spatial_update"]
-    hu --> tp["trace_products for each patch"] --> spa["successive_projection on the CPU"]
-    spa --> out["old signals and pure superpixels"]
-```
+Figure 55 shows the kernels of these steps.
 
-### Custom initialization
+![The kernels of initialize_signals](figures/initialization_flow.svg)
 
-`Demixer.initialize_signals_custom(spatial_footprints, temporal_footprints, c_nonneg=True)` is masknmf's custom
-initialization (`_initialize_signals_custom`, `process_custom_signals`): the new signals are given footprints and traces
-instead of superpixels. The 1p pipeline uses it to start the demixing of the compression from the signals that it found
-on the filtered compression (Section 7).
+**Figure 55** The kernels of `initialize_signals`.
 
-**Math.** The entries of the footprints, explicit zeros included, are the supports of the new signals. The traces come
-from another movie, so masknmf first scales them to this one. It fits a scale $m_i$ for each trace and a baseline $b$
-that minimize
+### Custom Initialization
+
+`Demixer.initialize_signals_custom(spatial_footprints, temporal_footprints, c_nonneg=True)` computes masknmf's custom
+initialization (`_initialize_signals_custom`, `process_custom_signals`): the new signals are given as footprints and
+traces instead of superpixels. The 1p pipeline uses it to start the demixing of the compression from the signals that it
+found on the filtered compression (Section 7).
+
+**Math.** In this part, $\mathbf{A}$ and $\mathbf{C}$ are the footprints and the traces of the new signals. The entries
+of the footprints, explicit zeros included, are their supports. masknmf first scales the traces to the movie. It fits a
+scale $m_i$ for each trace and a baseline $b$ that minimize
 
 ```math
-\big\lVert \mathbf{U}\mathbf{V} - \mathbf{A}\,\operatorname{diag}(m)\,\mathbf{C} - b\,\mathbf{1}^T \big\rVert^2
+\big\lVert \mathbf{U}\mathbf{V} - \mathbf{A}\,\operatorname{diag}(m)\,\mathbf{C} - b\,\mathbf{1}^\mathsf{T} \big\rVert^2
 ```
 
-(`alternating_least_squares_affine_fit`). It starts from $m = \mathbf{1}$ and $b = \mathbf{1}$ and repeats 25 times: a
-step of coordinate descent on the scales, group by group, each clipped at 0 with `c_nonneg`,
+(`alternating_least_squares_affine_fit`). It starts from $m = \mathbf{1}$ and $b = \mathbf{1}$ and repeats two steps 25
+times. The first step is a coordinate descent on the scales, group by group, with each scale clipped at 0 with
+`c_nonneg`:
 
 ```math
-m_i \leftarrow m_i + \frac{(a_i^T \mathbf{U}\mathbf{V}) \cdot c_i - (a_i \cdot b)(c_i \cdot \mathbf{1})
+m_i \leftarrow m_i + \frac{(a_i^\mathsf{T} \mathbf{U}\mathbf{V}) \cdot c_i - (a_i \cdot b)(c_i \cdot \mathbf{1})
 - \sum_j (a_i \cdot a_j)(c_i \cdot c_j)\, m_j}{\lVert a_i \rVert^2\, \lVert c_i \rVert^2}
 ```
 
-and then the baseline of these scales, the mean over the frames of the rest of the movie:
+The second step sets the baseline of these scales, the mean over the frames of the rest of the movie:
 
 ```math
 b = \frac{1}{T}\big(\mathbf{U}\mathbf{V} - \mathbf{A}\,\operatorname{diag}(m)\,\mathbf{C}\big)\mathbf{1}
 ```
 
-The groups are masknmf's colors of the overlap graph of $\mathbf{A}$ in groups of at most 1500 signals (Section 2.3),
-and the signals of a group take their steps together. The traces become $m_i c_i$, and the signals whose scaled trace
-is 0 are dropped.
+The groups are masknmf's colors of the overlap graph of $\mathbf{A}$, in groups of at most 1,500 signals (Section 2.3),
+and the signals of a group take their steps together. The traces become $m_i c_i$, and the signals whose scaled trace is
+0 are dropped.
 
-**Python.** One GEMM on the GPU computes $W = \mathbf{V}\mathbf{C}^T$ over the frames, in 8 splits added into $W$
-(`accumulate_splits`), so that $(a_i^T \mathbf{U}\mathbf{V}) \cdot c_i = (a_i^T \mathbf{U})\, W_{:,i}$, with
-$a_i^T \mathbf{U}$ from the rows of $\mathbf{U}$ at the pixels of the supports. Everything else runs on the CPU in
-float64 (`_fit_affine_scales`), with $a_i \cdot b$ from the mean of $\mathbf{U}\mathbf{V}$ over the frames, which
-`CorrelationImages` has. The new signals follow the signals of the last pass, without their ring term, as masknmf's
+**Python.** One GEMM on the GPU computes $W = \mathbf{V}\mathbf{C}^\mathsf{T}$ over the frames, in 8 splits added into
+$W$ (`accumulate_splits`, Section 1.5), so that
+$(a_i^\mathsf{T} \mathbf{U}\mathbf{V}) \cdot c_i = (a_i^\mathsf{T} \mathbf{U})\, W_{:,i}$, with
+$a_i^\mathsf{T} \mathbf{U}$ from the rows of $\mathbf{U}$ at the pixels of the supports. Everything else runs on the CPU
+in float64 (`_fit_affine_scales`), with $a_i \cdot b$ from the mean of $\mathbf{U}\mathbf{V}$ over the frames, which
+`CorrelationImages` holds. The new signals follow the signals of the last pass, without their ring term, as masknmf's
 `append_signals` places them, and $b$ is 0. masknmf's initialization without traces is not ported.
 
 ---
 
 ## 6. Demixing
 
-### 6.1 A pass
+This section presents the demixing. Section 6.1 presents a pass and its iterations, Section 6.2 the ring model of the
+background, Sections 6.3 and 6.4 the HALS updates of the footprints and the traces, Section 6.5 the updates of the
+supports, and Section 6.6 the outputs at the end of a pass.
+
+### 6.1 A Pass
 
 masknmf demixes in passes. A pass is an initialization of signals (Section 5) followed by one run of `Demixer.demix`,
 which runs `maxiter` iterations and then computes the outputs of the pass. `Demixer.demix(signals, maxiter=25, ...)` is
-a generator: each `next()` runs one iteration, and after the last iteration it computes the outputs of the pass.
+a generator: each call of `next` runs one iteration, and the call after the last iteration computes the outputs of the
+pass. The following code shows how a pass is run:
 
 ```python
 iterations = demixer.demix(signals)
@@ -1569,507 +1960,380 @@ for iteration in iterations:          # run_demixer.py calls next() once per ren
 results = demixer.get_results()       # a masknmf DemixingResults
 ```
 
-At the start of a pass, `demix` drops the ring term of the signals unless `carry_background`, as masknmf's
-`SignalDemixer.demix` does, sets $b$ to 0, creates a new `FluctuatingBaseline` if the downsampling factor or the ring
-radius changed, and calls `_set_signals`. masknmf multiplies its static baseline by 0 in its loop, which is why
-$b$ is 0. In each iteration it calls `_update_ring_term` (from `ring_model_start_pt` on) and `_update_signals`, and
-every `update_frequency` (4) iterations `_update_supports`. With `reassign_background`, the last iteration first moves
-the part of the background that a Laplacian of the footprints attributes to the signals into their traces
-(`FluctuatingBaseline.reassign_background_to_signal`), when the ring model runs and the signals have a ring term, and
-its support update does not merge. Each change of the supports gives new `SignalBuffers`, which `_set_signals` gives to
-`HALS` and `FluctuatingBaseline`.
+As shown, `demixer.signals` holds the signals of the current iteration, and `get_results()` returns masknmf's
+`DemixingResults` of the last pass. `frames` is a `DemixingFrames` (Section 8), which shows the signals. At the start of
+a pass, `demix` performs four steps:
 
-```mermaid
-flowchart TD
-    start["start of a pass<br/>ring term dropped, b = 0, set_signals"] --> ring
-    ring["ring model: FluctuatingBaseline.update<br/>q0, q1"] --> spatial["HALS spatial update, sums of A"]
-    spatial --> temporal["HALS temporal update, sums of C"]
-    temporal --> zeros["delete signals whose footprint or trace is 0"]
-    zeros --> every{"every 4th iteration"}
-    every -- "yes" --> supports["merge test, merge, residual images,<br/>deletion, mask expansion"]
-    every -- "no" --> nxt["next iteration"]
-    supports --> nxt
-    nxt --> ring
-    nxt --> last["after the last iteration<br/>residual images, background images,<br/>global residual correlation image"]
-```
+1. Unless `carry_background`, it drops the ring term of the signals, as masknmf's `SignalDemixer.demix` does.
+2. It sets $b$ to 0, since masknmf multiplies its static baseline by 0 in its loop.
+3. It creates a new `FluctuatingBaseline` (Section 6.2) if the downsampling factor or the ring radius changed.
+4. It calls `_set_signals`, which gives the signals to `HALS` and to `FluctuatingBaseline`.
 
-### 6.2 The ring model of the background
+Then each iteration runs the steps of Figure 56.
 
-masknmf estimates the background in every iteration with `fluctuating_baseline_update`. `FluctuatingBaseline` in
-`_background.py` computes it.
+![The steps of an iteration of Demixer.demix](figures/demix_iteration.svg)
+
+**Figure 56** The steps of an iteration of `Demixer.demix`.
+
+As shown, an iteration calls `_update_ring_term`, from iteration `ring_model_start_pt` on, and then `_update_signals`,
+which runs the two HALS updates and deletes the signals whose footprint or trace sums to 0. The temporal update is
+recorded while the spatial update runs, and recorded again if signals were deleted. Every `update_frequency` iterations,
+the iteration ends with `_update_supports`. With `reassign_background`, the last iteration first moves the part of the
+background that a Laplacian of the footprints attributes to the signals into their traces
+(`FluctuatingBaseline.reassign_background_to_signal`, Section 6.2), when the ring model runs and the signals have a ring
+term, and its update of the supports doesn't merge signals. Each change of the supports gives new `SignalBuffers`, which
+`_set_signals` gives to `HALS` and `FluctuatingBaseline`.
+
+### 6.2 The Ring Model of the Background
+
+masknmf estimates the background in every iteration with `fluctuating_baseline_update`, and `FluctuatingBaseline` in
+`_background.py` computes it on the GPU. This section presents the math of the ring model, its kernels and its Python
+code.
 
 **Math.** $\mathrm{ds}$ denotes the mean over square bins of pixels, whose side is `background_downsampling_factor` of
-`demix`: 20 pixels by default, and 50 in the 1p pipeline. The downsampled residual is
-$M = \mathrm{ds}(\mathbf{U}\mathbf{V}) - \mathrm{ds}(\mathbf{A})\,\mathbf{C}$, since $b = 0$: $625 \times T$ for
-$512 \times 512$ pixels and bins of $20 \times 20$ pixels.
+`demix`, 20 pixels by default. The bins that don't fit entirely in the frame are dropped. The downsampled residual is
+$M = \mathrm{ds}(\mathbf{U}\mathbf{V}) - \mathrm{ds}(\mathbf{A})\,\mathbf{C}$, since $b = 0$. For 512-by-512 pixels and
+bins of 20-by-20 pixels, $M$ is a 625-by-$T$ matrix. An update of the ring model performs four steps:
 
 1. A randomized SVD of $M$ with $r_q + 5$ random columns $\Omega$: $Q$ from the QR decomposition of $M\Omega$, and $N$,
-   the right singular vectors of $Q^T M$, computed from its Gram matrix.
-2. The residual projected onto $N$,
-   $(\mathbf{U}\mathbf{V} - \mathbf{A}\mathbf{C}) N^T = \mathbf{U}(\mathbf{V} N^T) - \mathbf{A}(\mathbf{C} N^T)$, and
-   $W$, its right singular vectors, computed from its Gram matrix. With $W_1$ the first $r_q$ columns of $W$,
-   $q_1 = W_1^T N$.
-3. The spatial part of the background, projected onto the spatial basis of the compression:
-   $H = \mathbf{U}\mathbf{U}_{\mathrm{proj}}^T (\mathbf{U}\mathbf{V} - \mathbf{A}\mathbf{C}) N^T W_1$, $p \times r_q$.
+   the right singular vectors of $Q^\mathsf{T} M$, computed from its Gram matrix.
+2. The residual projected onto $N$, $(\mathbf{U}\mathbf{V} - \mathbf{A}\mathbf{C}) N^\mathsf{T}$, which equals
+   $\mathbf{U}(\mathbf{V} N^\mathsf{T}) - \mathbf{A}(\mathbf{C} N^\mathsf{T})$, and $W$, its right singular vectors,
+   computed from its Gram matrix. With $W_1$ the first $r_q$ columns of $W$, $q_1 = W_1^\mathsf{T} N$.
+3. The spatial part of the background, projected onto the spatial basis of the compression: the $p$-by-$r_q$ matrix
+   $H = \mathbf{U}\mathbf{U}_{\mathrm{proj}}^\mathsf{T} (\mathbf{U}\mathbf{V} - \mathbf{A}\mathbf{C}) N^\mathsf{T} W_1$.
 4. The ring model. With $H_x$ the row of $H$ of pixel $x$, $(\mathcal{R}H)_x$ is the sum of the rows of $H$ of the
-   pixels whose distance from $x$ is within 0.5 pixels of `ring_radius`, 10 pixels by default and 50 in the 1p pipeline.
-   Each pixel gets the weight $\gamma_x = \langle (\mathcal{R}H)_x, H_x \rangle / \lVert (\mathcal{R}H)_x \rVert^2$, and
-   $q_0 = \mathbf{U}_{\mathrm{proj}}^T \operatorname{diag}(\gamma)\, \mathcal{R}H$.
+   pixels whose distance from $x$ is within 0.5 pixels of `ring_radius`, 10 pixels by default, where the pixels outside
+   the frame count as 0. Each pixel gets the weight
+   $\gamma_x = \langle (\mathcal{R}H)_x, H_x \rangle / \lVert (\mathcal{R}H)_x \rVert^2$, or 0 where the denominator is
+   0, and $q_0 = \mathbf{U}_{\mathrm{proj}}^\mathsf{T} \operatorname{diag}(\gamma)\, \mathcal{R}H$.
 
-The background movie is $\mathbf{U} q_0 q_1$. When $r_q$ is not known, at the start of a pass whose signals have no ring
-term and after each support update with `min_brightness`, step 1 first runs with 305 columns, and $r_q$ is the number of
-singular values of step 2 that hold 99% of the sum of their squares. $\mathbf{U}$ and $\mathbf{V}$ do not change during
-the demixing, so `FluctuatingBaseline.__init__` computes $\mathrm{ds}(\mathbf{U})\mathbf{V}$ once, and step 1 only
-multiplies this $625 \times T$ matrix.
+Figure 57 shows the pixels of the ring of a pixel for the default radius.
 
-**Kernels.** One update runs these kernels, with the factorizations on the CPU between them. `_svd` runs steps 1 and 2,
-and with $Z = \mathbf{U}_{\mathrm{proj}}^T (\mathbf{U}\mathbf{V} - \mathbf{A}\mathbf{C}) N^T W_1$ step 3 is
-$H = \mathbf{U} Z$:
+![The ring of a pixel for ring_radius 10](figures/ring_pixels.svg)
 
-```mermaid
-flowchart TD
-    m["a_downsample, rows_combination and transpose: M and its transpose"] --> y["normal and gemm_nt: M Omega"]
-    y --> qr("QR decomposition: Q")
-    qr --> r["gemm_nt: Q^T M, gram: its Gram matrix"]
-    r --> e1("eigendecomposition: N")
-    e1 --> v["gemm_nt: N, V N^T and C N^T"]
-    v --> l["cell_spmm: the projected residual, gram: its Gram matrix"]
-    l --> e2("eigendecomposition: W")
-    e2 --> z["cell_spmm_t, col_reduce and gemm_nt: Z"]
-    z --> h["cell_spmm: H"]
-    h --> ring["ring and ring_weights: R H and the weights"]
-    ring --> q0["cell_spmm_t and col_reduce: q0"]
-    e2 --> q1["gemm_nt: q1 and its transpose"]
-```
+**Figure 57** The ring of a pixel for `ring_radius` 10.
 
-- `rows_combination.wgsl` computes $\mathrm{ds}(\mathbf{U})\mathbf{V}$ once and $M$ in each update. `a_downsample.wgsl`
-  computes $\mathrm{ds}(\mathbf{A})$, one value per bin and signal, and `transpose.wgsl` computes $M^T$.
-- `normal.wgsl` writes $\Omega^T$.
-- `gemm_nt.wgsl` computes the dense products: $M\Omega$, $Q^T M$, $N$, $\mathbf{V} N^T$, $\mathbf{C} N^T$, the product
-  of step 3 with $W_1$, $q_1$ and $q_1^T$.
-- `gram.wgsl` computes the Gram matrices (Section 1.5), or `gemm_nt.wgsl` when they have more rows than it takes.
-- `cell_spmm.wgsl` (Section 2.4) computes the transpose of the projected residual of step 2,
-  $\mathbf{U}(\mathbf{V} N^T) - \mathbf{A}(\mathbf{C} N^T)$, and $H$.
-- `cell_spmm_t.wgsl` and `col_reduce.wgsl` (Section 2.4) multiply $\mathbf{U}_{\mathrm{proj}}^T$ by the projected
-  residual for $Z$, and by $\mathcal{R}H$ with the weights $\gamma_x$ as `scale` for $q_0$.
-- The `ring` kernel computes $\mathcal{R}H$. `ring_wgsl(radius)` generates it with the taps of the ring at constant
-  offsets, since in a loop over the taps most of the instructions load the taps and run the loop. The kernel splits
-  each column j of $H$, one of its $r_q$ columns, as an image into rectangles of 16 rows and 64 columns of pixels.
-  Workgroup (x, y, j) is one subgroup of 64 invocations and computes the rectangle in column x and row y of the
-  rectangles of column j, one column of pixels of the rectangle per invocation. The rings of the rectangle's pixels
-  reach `radius` rows above and below the rectangle and `radius` columns to its left and right, so the workgroup reads
-  these pixels of the image, 0 outside the frame:
+The background movie is $\mathbf{U} q_0 q_1$. When $r_q$ isn't known, at the start of a pass whose signals have no ring
+term and after each update of the supports with `min_brightness`, steps 1 and 2 first run with 305 random columns
+(`background_sketch` + 5). Then $r_q$ is the smallest number of the largest squared singular values of step 2 whose sum
+reaches 99% of the sum of the 300 largest. $\mathbf{U}$ and $\mathbf{V}$ don't change during the demixing, so
+`FluctuatingBaseline` computes $\mathrm{ds}(\mathbf{U})\mathbf{V}$ once, when it's created, and each update subtracts
+$\mathrm{ds}(\mathbf{A})\,\mathbf{C}$ from it.
 
-  ```mermaid
-  block-beta
-    columns 3
-    a["radius rows above, radius columns left"] b["radius rows above the rectangle"] c["radius rows above, radius columns right"]
-    d["radius columns left of the rectangle"] e["the rectangle: 16 rows, 64 columns"] f["radius columns right of the rectangle"]
-    g["radius rows below, radius columns left"] h["radius rows below the rectangle"] i["radius rows below, radius columns right"]
-    classDef wgc fill:#4c78a8,color:#fff
-    class a,b,c,d,e,f,g,h,i wgc
-  ```
+**Kernels.** An update runs the kernels of Figure 58, with the factorizations on the CPU between them. `_svd` runs steps
+1 and 2, and with
+$Z = \mathbf{U}_{\mathrm{proj}}^\mathsf{T} (\mathbf{U}\mathbf{V} - \mathbf{A}\mathbf{C}) N^\mathsf{T} W_1$, step 3 is
+$H = \mathbf{U} Z$.
 
-  It copies these rows into workgroup memory one at a time, alternating between two arrays of one row, and each pixel
-  whose ring crosses the row adds its taps in that row. `ring_weights.wgsl` then computes the weights $\gamma_x$, one
-  invocation per pixel.
+![The kernels of an update of the ring model](figures/ring_model_flow.svg)
 
-The QR decomposition of $M\Omega$ and the eigendecompositions of the Gram matrices, of size
-$(r_q + 5) \times (r_q + 5)$, run on the CPU in float64.
+**Figure 58** The kernels of an update of the ring model.
+
+- `rows_combination.wgsl` (Section 4) computes $\mathrm{ds}(\mathbf{U})\mathbf{V}$ once, and $M$ in each update.
+  `a_downsample.wgsl` computes $\mathrm{ds}(\mathbf{A})$, one value for each pair of a bin and a signal, and
+  `transpose.wgsl` computes $M^\mathsf{T}$.
+- `normal.wgsl` (Section 4) writes $\Omega^\mathsf{T}$.
+- `gemm_nt.wgsl` computes the dense products: $M\Omega$, $Q^\mathsf{T} M$, $N$, $\mathbf{V} N^\mathsf{T}$,
+  $\mathbf{C} N^\mathsf{T}$, the product with $W_1$ of step 3, $q_1$ and $q_1^\mathsf{T}$.
+- `gram.wgsl` computes the Gram matrices (Section 1.5), or `gemm_nt.wgsl` when they have more rows than `gram.wgsl`
+  takes.
+- `cell_spmm.wgsl` (Section 2.4) computes the transposes of the projected residual of step 2,
+  $\mathbf{U}(\mathbf{V} N^\mathsf{T}) - \mathbf{A}(\mathbf{C} N^\mathsf{T})$, and of $H$.
+- `cell_spmm_t.wgsl` and `col_reduce.wgsl` (Section 2.4) multiply $\mathbf{U}_{\mathrm{proj}}^\mathsf{T}$ by the
+  projected residual, for $Z$, and by $\mathcal{R}H$ with the weights $\gamma_x$ as `scale`, for $q_0$.
+- The kernel `ring` computes $\mathcal{R}H$, and `ring_weights.wgsl` computes the weights $\gamma_x$, one invocation per
+  pixel.
+
+The QR decomposition of $M\Omega$ and the eigendecompositions of the Gram matrices, of size $(r_q + 5)$-by-$(r_q + 5)$,
+run on the CPU in float64.
+
+**The kernel `ring`.** `ring_wgsl(radius)` generates the WGSL of `ring` for the taps of the ring, the offsets of its
+pixels from the center. The generated code adds each tap from a constant offset, since in a loop over the taps, most of
+the instructions would load the taps and run the loop. The kernel treats each column j of $H$ as an image, and splits
+the image into rectangles of 16 rows and 64 columns of pixels. Workgroup (x, y, j) has 64 invocations, one subgroup on
+the Radeon 780M, and computes the rectangle in column x and row y of the rectangles of image j, one column of 16 pixels
+of the rectangle per invocation. The rings of the rectangle's pixels reach `radius` rows above and below the rectangle
+and `radius` columns to its left and right. Figure 59 shows the pixels that a workgroup reads.
+
+![The pixels that a workgroup of ring reads, and the two rows in workgroup memory](figures/ring_region.svg)
+
+**Figure 59** The pixels that a workgroup of `ring` reads, and the two rows in workgroup memory.
+
+The workgroup stages these rows in the workgroup variable `rows` one at a time, alternating between two arrays of one
+row, with the pixels outside the frame stored as 0. After a `workgroupBarrier`, each invocation adds, for each of its 16
+pixels whose ring crosses the staged row, the taps of the ring in that row. Because the rows alternate between two
+arrays, the invocations can write the next row while others still read the current one, so one `workgroupBarrier` per
+row is enough.
 
 **Python.** `FluctuatingBaseline(compression, u, downsampling_factor=20, ring_radius=10, background_sketch=300)` takes
 the compression and masknmf's $\mathbf{U}$ as a sparse tensor. `set_signals(signals)` builds the pairs of bins and
 signals of $\mathrm{ds}(\mathbf{A})$ with `downsample_bins`. `update(background_rank, seed)` runs steps 1 to 4, writes
-$q_0$, $q_1$ and $q_1^T$ into the ring term buffers of the signals with `set_ring_term_buffers`, and returns $r_q$.
-`_svd` runs steps 1 and 2, `ring_taps(radius)` returns the offsets of the pixels of the ring, and `ring_wgsl(radius)`
-the ring kernel for them. `Demixer._update_ring_term` calls `update`, and calls `HALS.set_signals` when the padded rank
-changed.
+$q_0$, $q_1$ and $q_1^\mathsf{T}$ into the ring term buffers of the signals with `set_ring_term_buffers`, and returns
+$r_q$. `_svd` runs steps 1 and 2, `ring_taps(radius)` returns the offsets of the pixels of the ring, and
+`ring_wgsl(radius)` returns the kernel `ring` for them. `Demixer._update_ring_term` calls `update`, and calls
+`HALS.set_signals` when the padded rank changed.
 
-`reassign_background_to_signal(laplacian_offset, c_nonneg)` is masknmf's `reassign_background_to_signal`. With $L$ the
-Laplacian of `apply_laplacian`, it adds $X q_1$ to $\mathbf{C}$, with
-$X = (\mathbf{A}^T L \mathbf{A})^{-1} \mathbf{A}^T L \mathbf{U} q_0$, clipped at 0 with `c_nonneg`. $\mathbf{A}^T L$,
-$\mathbf{A}^T L \mathbf{A}$ and $X$ are computed in float64 on the CPU, $(\mathbf{U} q_0)^T$ and
-$\mathbf{A}^T L \mathbf{U} q_0$ on the GPU with `gather_columns`, `cell_spmm` and `a_spmm_t`. A GEMM computes $X q_1$,
-and `x_add_y.wgsl` adds it to $\mathbf{C}$.
+`reassign_background_to_signal(laplacian_offset, c_nonneg)` computes masknmf's `reassign_background_to_signal`. With $L$
+the Laplacian of `apply_laplacian`, it adds $X q_1$ to $\mathbf{C}$, with
+$X = (\mathbf{A}^\mathsf{T} L \mathbf{A})^{-1} \mathbf{A}^\mathsf{T} L \mathbf{U} q_0$, and clips the sum at 0 with
+`c_nonneg`. $\mathbf{A}^\mathsf{T} L$, $\mathbf{A}^\mathsf{T} L \mathbf{A}$ and $X$ are computed in float64 on the CPU,
+and $(\mathbf{U} q_0)^\mathsf{T}$ and $\mathbf{A}^\mathsf{T} L \mathbf{U} q_0$ on the GPU with `gather_columns`,
+`cell_spmm` and `a_spmm_t`. A GEMM computes $X q_1$, and `x_add_y.wgsl` adds it to $\mathbf{C}$.
 
-### 6.3 HALS spatial update
+### 6.3 HALS Spatial Update
 
-masknmf's `spatial_update_hals` updates each signal $i$ at each pixel $x$ of its support:
+masknmf's `spatial_update_hals` updates the footprints of the signals, and `HALS.spatial_update` in `_hals.py` computes
+it on the GPU. This section presents the math of the update and its kernels.
+
+**Math.** The update sets each entry of $\mathbf{A}$, the value $a_{xi}$ of signal $i$ at a pixel $x$ of its support:
 
 ```math
-a_{xi} \leftarrow \max\Big(0,\ a_{xi} + \big(\mathbf{U}\Delta_i\big)_x - \sum_j a_{xj} \frac{c_j \cdot c_i}{\lVert c_i \rVert^2}
+a_{xi} \leftarrow \max\Big(0,\ a_{xi} + \big(\mathbf{U}\Delta_i\big)_x
+- \sum_j a_{xj} \frac{c_j \cdot c_i}{\lVert c_i \rVert^2}
 - b_x \frac{c_i \cdot \mathbf{1}}{\lVert c_i \rVert^2}\Big),
 \qquad
 \Delta_i = \frac{\mathbf{V} c_i - q_0 (q_1 c_i)}{\lVert c_i \rVert^2}
 ```
 
-The signals of a group are updated at the same time, each from the values of $\mathbf{A}$ before the group, and the
-groups are updated one after another. $(\mathbf{U}\Delta_i)_x$ only needs the entries of $\Delta_i$ for the columns of
-the blocks that overlap the support of $i$, so `spatial_hals_diff` computes only those entries, a sampled dense-dense
-product (SDDMM). `HALS.spatial_update` records these kernels, `gemm_nt` only when the signals have a ring term:
+The signals of a group (Section 2.3) are updated at the same time, each from the values of $\mathbf{A}$ before the
+group, and the groups are updated one after another. $(\mathbf{U}\Delta_i)_x$ needs only the entries of $\Delta_i$ for
+the columns of the blocks that overlap the support of $i$, so `spatial_hals_diff` computes only those entries: a sampled
+dense-dense matrix product (SDDMM). Table 19 lists the kernels that `HALS.spatial_update` records, in the order in which
+they run.
 
-```mermaid
-flowchart TD
-    c[("C, k x T")] --> tg["temporal_gram"]
-    tg --> sums[("c_sum, c_sq: c_i . 1 and c_i . c_i<br/>gram: c_i . c_j for each edge (i, j)")]
-    c --> rc["gemm_nt"]
-    q1[("q1, r_q x T")] --> rc
-    rc --> ringc[("ring_c: C q1^T, k x r_q")]
-    v[("V, r x T")] --> df["spatial_hals_diff"]
-    c --> df
-    q0[("q0, r x r_q")] --> df
-    ringc --> df
-    sums --> df
-    df --> diff[("diff: the entries of each Delta_i,<br/>one value per pair and column of its block")]
-    diff --> sh["spatial_hals<br/>one dispatch per group"]
-    u[("U, the tiles of the cells")] --> sh
-    sums --> sh
-    b[("b")] --> sh
-    a[("A, a_values")] <--> sh
-```
+**Table 19** Kernels of `HALS.spatial_update`
 
-**`temporal_gram.wgsl`** computes $c_i \cdot \mathbf{1}$, $c_i \cdot c_i$ and $c_i \cdot c_j$ for the edges
-$(i, j)$ of the overlap graph (Section 2.3). One workgroup of 256 invocations handles signal $i$. Invocation `lid` adds
-the products of the vec4s `lid`, `lid + 256` and so on of the frames, and `workgroup_sum` adds those of the workgroup
-(Section 1.6). The workgroup reads $c_i$ once for the sums, and once for every 4 neighbours $j > i$ (`upper_ptr`,
-`upper_edges`). It writes each product into both edges $(i, j)$ and $(j, i)$ (`neighbor_reverse`). For the neighbours
-$j_1$ to $j_4$, the rows are far apart in memory, and invocation 0 reads the orange vec4s:
+| Kernel | Computes | Workgroups |
+|---|---|---|
+| `temporal_gram` | $c_i \cdot \mathbf{1}$ and $c_i \cdot c_i$ for each signal $i$, and $c_i \cdot c_j$ for each edge $(i, j)$ of the overlap graph | One for each signal |
+| `gemm_nt` | $\mathbf{C} q_1^\mathsf{T}$, when the signals have a ring term (Section 1.5) | Section 1.5 |
+| `spatial_hals_diff` | The entries of each $\Delta_i$, in the buffer `diff` | One for each work item: a superblock and up to 32 signals |
+| `spatial_hals` | The footprints of the signals of a group, one dispatch for each group | One for each 64 entries of a signal |
 
-```mermaid
-block-beta
-  columns 5
-  a0["c_i: frames 0 to 3"] a1["frames 4 to 1023"] a2["frames 1024 to 1027"] a3["frames 1028 to 2047"] a4["..."]
-  b0["c_j1: frames 0 to 3"] b1["frames 4 to 1023"] b2["frames 1024 to 1027"] b3["frames 1028 to 2047"] b4["..."]
-  c0["..."] c1["..."] c2["..."] c3["..."] c4["..."]
-  d0["c_j4: frames 0 to 3"] d1["frames 4 to 1023"] d2["frames 1024 to 1027"] d3["frames 1028 to 2047"] d4["..."]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class a1,a3,a4,b1,b3,b4,c1,c3,c4,d1,d3,d4 wgc
-  class a0,a2,b0,b2,c0,c2,d0,d2 invc
-```
+**`temporal_gram`.** `temporal_gram.wgsl` computes the sums $c_i \cdot \mathbf{1}$ and $c_i \cdot c_i$ of each signal
+$i$, and the dot products $c_i \cdot c_j$ for the edges $(i, j)$ of the overlap graph (Section 2.3). Workgroup i has 256
+invocations, and invocation `lid` adds the products of the vec4s `lid`, `lid` + 256, and so on, of the frames. Then
+`workgroup_sum` adds them over the workgroup (Section 1.6). The workgroup reads $c_i$ once for the two sums, and once
+for every 4 neighbors $j > i$ (`upper_ptr`, `upper_edges`), and it writes each product into both edges $(i, j)$ and
+$(j, i)$ (`neighbor_reverse`). Figure 60 shows the vec4s that invocation 0 reads for four neighbors $j_1$ to $j_4$.
 
-**`gemm_nt.wgsl`** computes $\mathbf{C} q_1^T$ (Section 1.5).
+![The vec4s that invocation 0 of temporal_gram reads](figures/temporal_gram_reads.svg)
 
-**`spatial_hals_diff.wgsl`** computes the entries of $\Delta_i$. Entry $l$ is the dot product of row $l$ of
-$\mathbf{V}$ with $c_i$, minus the dot product of row $l$ of $q_0$ with row $i$ of $\mathbf{C} q_1^T$, divided by
-$c_i \cdot c_i$. `compute_diff_structures` builds its work items from superblocks. A superblock is a square of
-$2 \times 2$ blocks. The blocks start at every cell (Section 2.2), so the superblocks partition the grid of the cells
-where the blocks start. In this diagram the boxes are the blocks, by the cell where they start, and each color is one
-superblock:
+**Figure 60** The vec4s that invocation 0 of `temporal_gram` reads for $c_i$ and four neighbors.
 
-```mermaid
-block-beta
-  columns 4
-  b00["block at cell (0, 0), superblock (0, 0)"] b01["block at cell (0, 1), superblock (0, 0)"] b02["block at cell (0, 2), superblock (0, 1)"] b03["block at cell (0, 3), superblock (0, 1)"]
-  b10["block at cell (1, 0), superblock (0, 0)"] b11["block at cell (1, 1), superblock (0, 0)"] b12["block at cell (1, 2), superblock (0, 1)"] b13["block at cell (1, 3), superblock (0, 1)"]
-  b20["block at cell (2, 0), superblock (1, 0)"] b21["block at cell (2, 1), superblock (1, 0)"] b22["block at cell (2, 2), superblock (1, 1)"] b23["block at cell (2, 3), superblock (1, 1)"]
-  b30["block at cell (3, 0), superblock (1, 0)"] b31["block at cell (3, 1), superblock (1, 0)"] b32["block at cell (3, 2), superblock (1, 1)"] b33["block at cell (3, 3), superblock (1, 1)"]
-  classDef s0 fill:#b279a2,color:#fff
-  classDef s1 fill:#72b7b2,color:#fff
-  classDef s2 fill:#9d755d,color:#fff
-  classDef s3 fill:#e45756,color:#fff
-  class b00,b01,b10,b11 s0
-  class b02,b03,b12,b13 s1
-  class b20,b21,b30,b31 s2
-  class b22,b23,b32,b33 s3
-```
+**`spatial_hals_diff`.** `spatial_hals_diff.wgsl` computes the entries of the $\Delta_i$. Entry $l$ of $\Delta_i$ is the
+dot product of row $l$ of $\mathbf{V}$ with $c_i$, minus the dot product of row $l$ of $q_0$ with row $i$ of
+$\mathbf{C} q_1^\mathsf{T}$, divided by $c_i \cdot c_i$. `compute_diff_structures` builds the work items of the kernel
+from superblocks. A superblock is a square of 2-by-2 blocks. The blocks start at every cell (Section 2.2), so the
+superblocks partition the grid of the cells where the blocks start. Figure 61 shows the superblocks of 4-by-4 blocks.
+
+![The blocks by the cell where they start, and the superblocks](figures/superblocks.svg)
+
+**Figure 61** The blocks by the cell where they start, and the superblocks.
 
 A work item is a superblock and up to 32 of the signals that overlap its blocks, and a superblock with more signals has
 several work items. The rows of $\mathbf{V}$ of a work item are the columns of $\mathbf{U}$ of the blocks that overlap
-one of its signals, block after block, at most 80 rows for blocks of 20 columns. One workgroup of 256 invocations
-computes one work item, the dot products of each of its rows of $\mathbf{V}$ with each of its traces. It goes through
-the frames in chunks of 32 frames, 8 vec4s (`chunk4`, set by `diff_chunk4` of `HALS.default_tuning`), which it stages
-in workgroup memory, so it reads each of these rows and traces once.
+one of its signals, block after block: at most 80 rows for blocks of 20 columns. Workgroup w has 256 invocations and
+computes work item w, the dot products of each of its rows of $\mathbf{V}$ with each of its traces. It goes through the
+frames in chunks of 32 frames, 8 vec4s (`chunk4`, set by `diff_chunk4` of `HALS.default_tuning`), which it stages in
+workgroup memory, so that it reads each of these rows and traces once.
 
-The dot products of a work item form a matrix with one row per row of $\mathbf{V}$ of the work item and one column per
-signal. Each invocation computes a submatrix of 4 × 4 of them, 4 rows of $\mathbf{V}$ with 4 traces, as 16 sums of
-vec4s in registers (`RegisterTile` in the code). Each step of a submatrix reads 8 vec4s from workgroup memory and does
-64 FMAs. With `n_tiles` the number of submatrices of the work item, invocation `lid` computes submatrix
-`lid % n_tiles`. When the work item has few submatrices, several invocations share a submatrix and split the vec4s of
-each chunk: invocation `lid` is lane `lid / n_tiles` of its submatrix, and a submatrix has
-`n_lanes = min(256 / n_tiles, chunk4)` lanes. The invocations of higher lanes only stage data. For a work item of two
-blocks of 20 columns and 8 signals, 20 submatrices of 8 lanes, invocation 1 computes the orange submatrix, and the
-invocations 21, 41, ..., 141 are its other lanes:
+The dot products of a work item form a matrix with one row for each of its rows of $\mathbf{V}$ and one column for each
+of its signals. Each invocation computes a submatrix of 4 rows and 4 columns of this matrix, 4 rows of $\mathbf{V}$ with
+4 traces, as 16 sums of vec4s in registers (`RegisterTile`). Each step reads 8 vec4s from workgroup memory and performs
+16 FMAs on vec4s: 64 FMAs. With `n_tiles` the number of submatrices of the work item, invocation `lid` computes
+submatrix `lid` % `n_tiles`. When the work item has few submatrices, several invocations share a submatrix and split the
+vec4s of each chunk: invocation `lid` is lane `lid` / `n_tiles` of its submatrix, and a submatrix has `n_lanes` =
+min(256 / `n_tiles`, `chunk4`) lanes. The invocations beyond the last lane only stage data. An example will make this
+clear. A work item of two blocks of 20 columns and 8 signals has 40 rows and 20 submatrices, so each submatrix has 8
+lanes. Figure 62 shows its submatrices.
 
-```mermaid
-block-beta
-  columns 3
-  space s0["signals 0 to 3"] s1["signals 4 to 7"]
-  r0["rows 0 to 3, first block"] t0["submatrix 0"] t10["submatrix 10"]
-  r1["rows 4 to 7, first block"] t1["submatrix 1: invocation 1"] t11["submatrix 11"]
-  r2["..."] t2["..."] t12["..."]
-  r4["rows 16 to 19, first block"] t4["submatrix 4"] t14["submatrix 14"]
-  r5["rows 20 to 23, second block"] t5["submatrix 5"] t15["submatrix 15"]
-  r6["..."] t6["..."] t16["..."]
-  r9["rows 36 to 39, second block"] t9["submatrix 9"] t19["submatrix 19"]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class t0,t10,t11,t2,t12,t4,t14,t5,t15,t6,t16,t9,t19 wgc
-  class t1 invc
-```
+![The 20 submatrices of a work item of 40 rows and 8 signals](figures/diff_submatrices.svg)
 
-A work item of four blocks of 20 columns and 32 signals has 160 submatrices of one lane.
+**Figure 62** The 20 submatrices of a work item of 40 rows and 8 signals.
 
-The workgroup stages a chunk into `v_tile` and `c_tile`. Each invocation loads vec4 `lid % 8` of the chunk in up to 8
-rows: for blocks of 20 columns, in 3 rows of $\mathbf{V}$ and 1 trace, and `v_tile` has the 96 rows, `v_rows`, that
-these loads cover. A row in workgroup memory is the chunk's 8 vec4s and one vec4 of padding against bank conflicts. The
-rows are in the order of `quad_major`: first the rows 0, 4, 8 and so on, then the rows 1, 5, 9 and so on, then the rows
-2, 6, 10 and so on, and last the rows 3, 7, 11 and so on, `v_rows / 4` rows each. So the 4 rows of a submatrix are
-`v_rows / 4` positions apart, and the invocations of adjacent submatrices read adjacent positions. In the example, lane
-0 of submatrix 1 reads the orange vec4s of `v_tile`, vec4 0 of the rows 4 to 7:
+As shown, submatrix 1 holds the rows 4 to 7 and the signals 0 to 3, and the invocations 1, 21, 41, ..., 141 compute it.
+A work item of four blocks of 20 columns and 32 signals has 160 submatrices of one lane each.
 
-```mermaid
-block-beta
-  columns 5
-  a0["position 0, row 0: vec4 0"] a1["vec4 1"] a2["..."] a3["vec4 7"] a4["padding"]
-  b0["position 1, row 4: vec4 0"] b1["vec4 1"] b2["..."] b3["vec4 7"] b4["padding"]
-  c0["..."] c1["..."] c2["..."] c3["..."] c4["..."]
-  d0["position 24, row 1: vec4 0"] d1["vec4 1"] d2["..."] d3["vec4 7"] d4["padding"]
-  e0["position 25, row 5: vec4 0"] e1["vec4 1"] e2["..."] e3["vec4 7"] e4["padding"]
-  f0["..."] f1["..."] f2["..."] f3["..."] f4["..."]
-  g0["position 48, row 2: vec4 0"] g1["vec4 1"] g2["..."] g3["vec4 7"] g4["padding"]
-  h0["position 49, row 6: vec4 0"] h1["vec4 1"] h2["..."] h3["vec4 7"] h4["padding"]
-  i0["..."] i1["..."] i2["..."] i3["..."] i4["..."]
-  j0["position 72, row 3: vec4 0"] j1["vec4 1"] j2["..."] j3["vec4 7"] j4["padding"]
-  k0["position 73, row 7: vec4 0"] k1["vec4 1"] k2["..."] k3["vec4 7"] k4["padding"]
-  l0["..."] l1["..."] l2["..."] l3["..."] l4["..."]
-  classDef wmc fill:#54a24b,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class a0,a1,a2,a3,a4,b1,b2,b3,b4,c0,c1,c2,c3,c4,d0,d1,d2,d3,d4,e1,e2,e3,e4,f0,f1,f2,f3,f4 wmc
-  class g0,g1,g2,g3,g4,h1,h2,h3,h4,i0,i1,i2,i3,i4,j0,j1,j2,j3,j4,k1,k2,k3,k4,l0,l1,l2,l3,l4 wmc
-  class b0,e0,h0,k0 invc
-```
+The workgroup stages a chunk into the workgroup variables `v_tile` and `c_tile`. Each invocation stages vec4 `lid` % 8
+of the chunk in up to 8 rows: for blocks of 20 columns, in 3 rows of $\mathbf{V}$ and 1 trace, and `v_tile` has the 96
+rows, `v_rows`, that these loads cover. A row of `v_tile` is the chunk's 8 vec4s and one vec4 of padding against bank
+conflicts. The function `quad_major` sets the order of the rows: first the rows 0, 4, 8 and so on, then the rows 1, 5, 9
+and so on, then the rows 2, 6, 10 and so on, and last the rows 3, 7, 11 and so on, `v_rows` / 4 rows each. In this way,
+the 4 rows of a submatrix are `v_rows` / 4 positions apart, and the invocations of adjacent submatrices read adjacent
+positions. Figure 63 shows the positions of the rows in `v_tile`.
 
-`c_tile` holds the 32 traces in the same way, and submatrix 1, signals 0 to 3, reads its positions 0, 8, 16 and 24.
-While the workgroup computes one chunk, each invocation loads its vec4s of the next chunk into registers, so that the
-loads from memory are in flight during the FMAs:
+![The rows of v_tile in the order of quad_major](figures/v_tile_positions.svg)
 
-```mermaid
-flowchart TD
-    l0["load the vec4s of chunk 0 into registers"] --> s["store the chunk into v_tile and c_tile, 0 beyond the last frame"]
-    s --> b1["workgroupBarrier"]
-    b1 --> l1["load the vec4s of the next chunk into registers"]
-    l1 --> f["each lane adds the products of its vec4s of the chunk to its submatrix"]
-    f --> b2["workgroupBarrier"]
-    b2 -- "next chunk" --> s
-    b2 -- "after the last chunk" --> ring["subtract the products of the rows of q0 and of C q1^T, over r_q"]
-    ring --> lanes["add the lanes of each submatrix through v_tile"]
-    lanes --> w[("diff: lane 0 writes the 16 values divided by c_i . c_i")]
-```
+**Figure 63** The rows of `v_tile` in the order of `quad_major`.
 
-A lane sums the products of a chunk per component of the vec4s, adds the 4 components to `sums` after each chunk, and
-adds `sums` to `totals` after every 16 chunks. These three levels of sums keep the float32 rounding error of sums over
-thousands of frames small. The lanes compute the ring term in the same submatrices, over the $r_q$ columns of $q_0$ and
-of $\mathbf{C} q_1^T$, which they read from memory. Lane 0 writes a value only where its signal overlaps the block of
-its row, at the offset of the pair in `diff` (`item_pair_offsets`, Section 2.3).
+As shown, lane 0 of submatrix 1 reads vec4 0 of the rows 4 to 7, at the positions 1, 25, 49 and 73. `c_tile` holds the
+32 traces in the same way, and submatrix 1 reads the traces of the signals 0 to 3 at the positions 0, 8, 16 and 24. A
+workgroup performs five steps:
 
-**`spatial_hals.wgsl`** updates the footprints of a group, one dispatch per group. A workgroup of 64 invocations
-handles up to 64 entries of one signal (`compute_spatial_items`), one per invocation, so the entries of a large
-footprint are spread over many workgroups: a footprint of 5,000 pixels runs in 79 workgroups. For example, a group with
-a footprint of 151 pixels and one of 41 pixels runs in these 4 workgroups, one of them blue:
+1. Each invocation loads its vec4s of the first chunk into registers.
+2. Each invocation stores its vec4s into `v_tile` and `c_tile`, as 0 beyond the last frame, and the workgroup calls
+   `workgroupBarrier`.
+3. Each invocation loads its vec4s of the next chunk into registers, so that these loads from memory are in flight
+   during the FMAs. Each lane adds the products of its vec4s of the chunk to its submatrix, and the workgroup calls
+   `workgroupBarrier`. Steps 2 and 3 repeat for each chunk.
+4. The lanes add the products of the rows of $-q_0$ and of $\mathbf{C} q_1^\mathsf{T}$ for the rows and the signals of
+   their submatrices, which they read from memory.
+5. The lanes of each submatrix add their sums through `v_tile`, and lane 0 divides the 16 values by the $c_i \cdot c_i$
+   of their signals. It writes each value where its signal overlaps the block of its row, at the offset of the pair in
+   `diff` (`item_pair_offsets`, Section 2.3).
 
-```mermaid
-block-beta
-  columns 4
-  i0["signal 3, footprint pixels 0 to 63"] i1["signal 3, footprint pixels 64 to 127"] i2["signal 3, footprint pixels 128 to 150"] i3["signal 8, footprint pixels 0 to 40"]
-  classDef wgc fill:#4c78a8,color:#fff
-  class i1 wgc
-```
+A lane sums the products of a chunk for each component of the vec4s, adds the 4 components to `sums` after each chunk,
+and adds `sums` to `totals` after every 16 chunks. These three levels of sums keep the float32 rounding error of sums
+over thousands of frames small.
 
-The workgroup copies four arrays into workgroup memory, one row of this diagram each: the blocks of the pairs of its
-signal $i$ and the starts of their values in `diff`, and the neighbours $j$ of $i$ with their weights
-$c_j \cdot c_i / \lVert c_i \rVert^2$:
+**`spatial_hals`.** `spatial_hals.wgsl` updates the footprints of the signals of a group, one dispatch for each group. A
+workgroup has 64 invocations and computes up to 64 entries of one signal (`compute_spatial_items`), one per invocation,
+so the entries of a large footprint are spread over many workgroups: a footprint of 5,000 pixels takes 79 workgroups.
+Figure 64 shows the workgroups of a group of two signals, with footprints of 151 and 41 pixels.
 
-```mermaid
-block-beta
-  columns 4
-  b0["signal_blocks: block of pair 0 of i"] b1["block of pair 1"] b2["..."] b3["block of the last pair"]
-  o0["signal_block_offsets: start of the values of pair 0 in diff"] o1["of pair 1"] o2["..."] o3["of the last pair"]
-  n0["neighbor_ids: neighbour 0 of i"] n1["neighbour 1"] n2["..."] n3["the last neighbour"]
-  w0["neighbor_ctc: the weight of neighbour 0"] w1["of neighbour 1"] w2["..."] w3["of the last neighbour"]
-  classDef wmc fill:#54a24b,color:#fff
-  class b0,b1,b2,b3,o0,o1,o2,o3,n0,n1,n2,n3,w0,w1,w2,w3 wmc
-```
+![The workgroups of spatial_hals for footprints of 151 and 41 pixels](figures/spatial_hals_items.svg)
 
-Their size is a power of two, at least the largest number of pairs or of neighbours of a signal (`HALS.set_signals`).
-Invocation `lid` updates entry `lid` of the work item, at pixel $x$. It computes $(\mathbf{U}\Delta_i)_x$ from the tile
-of the pixel's cell (Section 2.2). The cell's columns are the columns of its blocks, block after block, and the values
-of a pair in `diff` follow the columns of its block. So for each block the invocation finds the pair with a binary
-search in `signal_blocks`, and multiplies the pixel's values in the block's tile columns by the pair's values, in order.
-For a pixel of cell (1, 1), the upper row is the pixel's values in the cell's tile columns, and the lower row the values
-of `diff` that they multiply, far apart in memory:
+**Figure 64** The workgroups of `spatial_hals` for footprints of 151 and 41 pixels.
 
-```mermaid
-block-beta
-  columns 4
-  t0["tile columns of the block at cell (0, 0), at x"] t1["of the block at cell (0, 1)"] t2["of the block at cell (1, 0)"] t3["of the block at cell (1, 1)"]
-  d0["values of the pair of i and the block at cell (0, 0)"] d1["of the block at cell (0, 1)"] d2["of the block at cell (1, 0)"] d3["of the block at cell (1, 1)"]
-  classDef invc fill:#f58518,color:#fff
-  class t0,t1,t2,t3,d0,d1,d2,d3 invc
-```
+Before it computes the entries, the workgroup copies four arrays of its signal $i$ into workgroup memory. Table 20 lists
+them.
 
-It then computes the sum over $j$ from the entries of $\mathbf{A}$ at $x$ (`pixel_ptr`, Section 2.3), with the weight
-1 for $i$ and the weight in `neighbor_ctc` for the other signals, and writes the new $a_{xi}$. The signals of a group do
-not overlap, so the entries of the other signals at $x$ do not change during the group.
+**Table 20** Workgroup variables of `spatial_hals.wgsl`
 
-### 6.4 HALS temporal update
+| Workgroup variable | Holds |
+|---|---|
+| `signal_blocks` | The blocks of the pairs of signal $i$ (Section 2.3), in increasing order |
+| `signal_block_offsets` | The start of the values of each of these pairs in `diff` |
+| `neighbor_ids` | The neighbors $j$ of signal $i$ in the overlap graph |
+| `neighbor_ctc` | The weight $c_j \cdot c_i / \lVert c_i \rVert^2$ of each neighbor $j$ |
 
-masknmf's `temporal_update_hals` updates each signal $i$ in each frame $t$:
+The size of these arrays is a power of two, at least the largest number of pairs or of neighbors of a signal
+(`HALS.set_signals`). Invocation `lid` updates entry `lid` of the work item, at pixel $x$. It computes
+$(\mathbf{U}\Delta_i)_x$ from the tile of the pixel's cell (Section 2.2). The columns of the cell are the columns of its
+blocks, block after block, and the values of a pair in `diff` follow the columns of its block. For this reason, for each
+block of the cell, the invocation finds the pair of $i$ and the block with a binary search in `signal_blocks`, and
+multiplies the pixel's values in the block's tile columns by the pair's values, in order. Figure 65 shows this for a
+pixel of cell (1, 1).
+
+![A pixel's values in its tile columns and the values of diff that they multiply](figures/spatial_hals_lookup.svg)
+
+**Figure 65** The values of a pixel of cell (1, 1) in its tile columns, and the values of `diff` that they multiply.
+
+Then the invocation computes the sum over $j$ from the entries of $\mathbf{A}$ at $x$ (`pixel_ptr`, Section 2.3), with
+the weight 1 for $i$ and the weight in `neighbor_ctc` for the other signals, and writes the new $a_{xi}$. The signals of
+a group don't overlap, so the entries of the other signals at $x$ don't change during the group.
+
+### 6.4 HALS Temporal Update
+
+masknmf's `temporal_update_hals` updates the traces of the signals, and `HALS.temporal_update` in `_hals.py` computes it
+on the GPU. This section presents the math of the update and its kernels.
+
+**Math.** The update sets each value $c_i(t)$ of the trace of signal $i$:
 
 ```math
-c_i(t) \leftarrow \max\Big(0,\ c_i(t) + \frac{\big(a_i^T \mathbf{U}\mathbf{V}\big)_t - \big(a_i^T \mathbf{U} q_0 q_1\big)_t
-- a_i \cdot b - \sum_j (a_i \cdot a_j)\, c_j(t)}{\lVert a_i \rVert^2}\Big)
+c_i(t) \leftarrow \max\Big(0,\ c_i(t) + \frac{\big(a_i^\mathsf{T} \mathbf{U}\mathbf{V}\big)_t
+- \big(a_i^\mathsf{T} \mathbf{U} q_0 q_1\big)_t - a_i \cdot b
+- \sum_j (a_i \cdot a_j)\, c_j(t)}{\lVert a_i \rVert^2}\Big)
 ```
 
-where $j$ runs over $i$ and the signals that overlap it. `temporal_hals` clips at 0 only with `c_nonneg`, the default
-of `Demixer.demix`. $a_i^T \mathbf{U}$ is nonzero only for the columns of the blocks that overlap the support of $i$.
-Its product with $\mathbf{V}$ is computed in parts, one row of partial sums per signal and superblock of $4 \times 4$
-blocks, and `temporal_hals` adds the parts. `HALS.temporal_update` records these kernels, `gemm_nn` only when the
-signals have a ring term:
+where $j$ runs over $i$ and the signals that overlap it. `temporal_hals` clips at 0 only with `c_nonneg`, the default of
+`Demixer.demix`. $a_i^\mathsf{T} \mathbf{U}$ is nonzero only at the columns of the blocks that overlap the support of
+$i$. Its product with $\mathbf{V}$ is computed in parts, one row of partial sums for each signal and superblock of
+4-by-4 blocks, and `temporal_hals` adds the parts. Table 21 lists the kernels that `HALS.temporal_update` records, in
+the order in which they run.
 
-```mermaid
-flowchart TD
-    a[("A: a_ptr, a_pixels, a_values")] --> tw["temporal_hals_w"]
-    u[("U, the tiles of the cells")] --> tw
-    tw --> w[("w: a_i^T U, one value per pair and column of its block")]
-    w --> pr["temporal_hals_projection"]
-    a --> pr
-    q0[("q0, r x r_q")] --> pr
-    b[("b")] --> pr
-    pr --> rw[("ring_w: a_i^T U q0, k x r_q")]
-    pr --> ab[("atb, a_sq: a_i . b and a_i . a_i<br/>ata: a_i . a_j for each edge (i, j)")]
-    rw --> gn["gemm_nn"]
-    q1[("q1, r_q x T")] --> gn
-    gn --> rt[("ring_term: a_i^T U q0 q1, k x T")]
-    w --> pa["temporal_hals_partials"]
-    v[("V, r x T")] --> pa
-    pa --> part[("partial: one row per signal and superblock")]
-    part --> th["temporal_hals<br/>one dispatch per group"]
-    rt --> th
-    ab --> th
-    c[("C, k x T")] <--> th
-```
+**Table 21** Kernels of `HALS.temporal_update`
 
-**`temporal_hals_w.wgsl`** computes $a_i^T \mathbf{U}$ at the columns of the blocks that overlap the support of $i$, and
-writes it into the weights `w` of `temporal_hals_partials`. Its value at a column of a block only involves the pixels of
-$a_i$ in that block, so one workgroup of 64 invocations handles one pair of a signal and a block (`pair_signals`,
-`pair_blocks`), and invocation `lid` computes column `lid` of the block. A footprint in cells (1, 1) and (1, 2), for
-example, overlaps the six blocks at cells (0, 0), (0, 1), (0, 2), (1, 0), (1, 1) and (1, 2), so six workgroups compute
-its values.
+| Kernel | Computes | Workgroups |
+|---|---|---|
+| `temporal_hals_w` | $a_i^\mathsf{T} \mathbf{U}$ at the columns of the blocks that overlap the support of $i$: the weights `w` of `temporal_hals_partials` | One for each pair of a signal and a block |
+| `temporal_hals_projection` | $a_i^\mathsf{T} \mathbf{U} q_0$, $a_i \cdot b$ and $\lVert a_i \rVert^2$ for each signal $i$, and $a_i \cdot a_j$ for each edge $(i, j)$ | One for each signal |
+| `gemm_nn` | The ring term $(a_i^\mathsf{T} \mathbf{U} q_0)\, q_1$ of all signals, when the signals have a ring term | Section 1.5 |
+| `temporal_hals_partials` | The partial rows of $a_i^\mathsf{T} \mathbf{U}\mathbf{V}$, one for each signal and superblock | One for each 512 frames and work item: up to 32 signals of a superblock |
+| `temporal_hals` | The traces of the signals of a group, one dispatch for each group | One for each 256 frames and signal of the group |
 
-The workgroup first finds where the block's columns start among the columns of each of its 4 cells, with a binary
-search in `cell_cols`, and keeps these positions in workgroup memory, `cell_starts`. The entries of $a_i$ are sorted by
-pixel, so its pixels in the block are among the entries from the first pixel of the block to its last one, which two
-binary searches find. In this diagram the boxes are the pixels of the frame in the rows of the block, and the workgroup
-walks the entries of $a_i$ at the blue pixels:
+**`temporal_hals_w`.** `temporal_hals_w.wgsl` computes $a_i^\mathsf{T} \mathbf{U}$ at the columns of the blocks that
+overlap the support of $i$, and writes it into the weights `w` of `temporal_hals_partials`. Its value at a column of a
+block involves only the pixels of $a_i$ in that block. For this reason, workgroup p has 64 invocations and computes pair
+p of a signal and a block (`pair_signals`, `pair_blocks`), and invocation `lid` computes column `lid` of the block. For
+example, a footprint in the cells (1, 1) and (1, 2) overlaps the six blocks at the cells (0, 0), (0, 1), (0, 2), (1, 0),
+(1, 1) and (1, 2), so six workgroups compute its values.
 
-```mermaid
-block-beta
-  columns 3
-  a0["first row of the block: left of the block"] a1["the block's columns"] a2["right of the block"]
-  b0["the rows between: left of the block"] b1["the block's columns"] b2["right of the block"]
-  c0["last row of the block: left of the block"] c1["the block's columns"] c2["right of the block"]
-  classDef wgc fill:#4c78a8,color:#fff
-  class a1,a2,b0,b1,b2,c0,c1 wgc
-```
+The workgroup first finds where the block's columns start among the columns of each of its 4 cells, with a binary search
+in `cell_cols`, and keeps these positions in the workgroup variable `cell_starts`. The entries of $a_i$ are sorted by
+pixel, so its pixels in the block are among its entries from the block's first pixel to its last one, which two binary
+searches find. Figure 66 shows these entries.
 
-Each invocation adds $a_{xi}$ times the value of its column at $x$ for the entries in the block's columns, in pixel
-order, and skips the others. It reads four entries per step, so that their loads are in flight together, and finds the
-value of its column in the tile of the pixel's cell, at `cell_starts` of the cell plus its column.
+![The entries of a_i that a workgroup of temporal_hals_w walks](figures/temporal_hals_w_entries.svg)
 
-The weights of a work item of `temporal_hals_partials` are one slab per 16 of its signals. A slab holds 16 values per
-column of the work item, one per signal, its columns block after block (`compute_superblock_structures`). Invocation
-`lid` writes its value at `w_offsets[pair] + 16 * lid`, and a weight stays 0 where its signal does not overlap the
-block of its column. For signal 5 of a work item, the workgroup of its pair with the second block writes one value of
-each blue vec4, and invocation 1 the one of the orange vec4:
+**Figure 66** The entries of $a_i$ that a workgroup of `temporal_hals_w` walks.
 
-```mermaid
-block-beta
-  columns 4
-  a0["slab of signals 0 to 15, column 0 of the work item: signals 0 to 3"] a1["signals 4 to 7"] a2["signals 8 to 11"] a3["signals 12 to 15"]
-  b0["..."] b1["..."] b2["..."] b3["..."]
-  c0["column 0 of the second block: signals 0 to 3"] c1["signals 4 to 7"] c2["signals 8 to 11"] c3["signals 12 to 15"]
-  d0["column 1 of the second block: signals 0 to 3"] d1["signals 4 to 7"] d2["signals 8 to 11"] d3["signals 12 to 15"]
-  e0["..."] e1["..."] e2["..."] e3["..."]
-  f0["the last column of the second block: signals 0 to 3"] f1["signals 4 to 7"] f2["signals 8 to 11"] f3["signals 12 to 15"]
-  g0["..."] g1["..."] g2["..."] g3["..."]
-  h0["slab of signals 16 to 31, column 0 of the work item: signals 16 to 19"] h1["signals 20 to 23"] h2["signals 24 to 27"] h3["signals 28 to 31"]
-  i0["..."] i1["..."] i2["..."] i3["..."]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class c1,e1,f1 wgc
-  class d1 invc
-```
+Each invocation walks these entries in pixel order, and adds $a_{xi}$ times the value of its column at $x$ for the
+entries in the block's columns. It reads four entries per step, so that their loads are in flight together, and finds
+the value of its column in the tile of the pixel's cell, at the position in `cell_starts` of the cell plus its column.
 
-**`temporal_hals_projection.wgsl`** computes the terms that depend only on $\mathbf{A}$, one workgroup of 64
-invocations per signal $i$:
+The weights of a work item of `temporal_hals_partials` are one slab for each 16 of its signals. A slab holds 16 weights
+for each column of the work item, one for each signal, and its columns are block after block
+(`compute_superblock_structures`). Invocation `lid` writes its value at `w_offsets[pair]` + 16 `lid`, and a weight stays
+0 where its signal doesn't overlap the block of its column. Figure 67 shows the weights that the workgroup of signal 5
+of a work item and its second block writes.
 
-- $a_i^T \mathbf{U} q_0$ from the weights. Invocation `lid` computes the columns `lid`, `lid + 64`, `lid + 128` and so
-  on of the row of $i$, two at a time. For each column $l$ of the blocks of the pairs of $i$, all invocations read the
-  same weight and their own values of row $l$ of $q_0$, four columns $l$ per step.
+![The slabs of weights of a work item and the weights of signal 5](figures/temporal_hals_w_slabs.svg)
+
+**Figure 67** The slabs of weights of a work item, and the weights of signal 5 and its second block.
+
+**`temporal_hals_projection`.** `temporal_hals_projection.wgsl` computes the terms that depend only on $\mathbf{A}$.
+Workgroup i has 64 invocations and computes three terms of signal $i$:
+
+- $a_i^\mathsf{T} \mathbf{U} q_0$, from the weights. Invocation `lid` computes the columns `lid`, `lid` + 64, `lid` +
+  128, and so on, of the row of $i$, two at a time. For each column $l$ of the blocks of the pairs of $i$, all
+  invocations read the same weight and their own values of row $l$ of $q_0$, four columns $l$ per step.
 - $a_i \cdot b$ and $\lVert a_i \rVert^2$. Each invocation adds the products of every 64th entry of $a_i$, and
-  `workgroup_sum` adds those of the workgroup.
-- $a_i \cdot a_j$ for each neighbour $j$. Invocation `lid` computes the edges `lid`, `lid + 64` and so on of $i$. It
+  `workgroup_sum` adds them over the workgroup (Section 1.6).
+- $a_i \cdot a_j$ for each neighbor $j$. Invocation `lid` computes the edges `lid`, `lid` + 64, and so on, of $i$. It
   walks the entries of $a_i$ from the first pixel of $a_j$ to its last one, and finds the entry of $j$ at each pixel
   among the entries of the pixel (`pixel_ptr`, Section 2.3).
 
-**`gemm_nn.wgsl`** computes the ring term $(a_i^T \mathbf{U} q_0)\, q_1$ of all signals with `GEMMNN` when the subgroup
-size is 64, and `gemm_nt.wgsl` with $q_1^T$ otherwise (Section 1.5).
+**`gemm_nn`.** `gemm_nn.wgsl` (Section 1.5) computes the ring term $(a_i^\mathsf{T} \mathbf{U} q_0)\, q_1$ of all
+signals with `GEMMNN` when the subgroups have 64 invocations, and otherwise `gemm_nt.wgsl` computes it with
+$q_1^\mathsf{T}$.
 
-**`temporal_hals_partials.wgsl`** computes the rows of partial sums, `partial`. Its superblocks are squares of
-$4 \times 4$ blocks, which partition the grid of blocks as in Section 6.3. There is one partial row for each signal and
-each superblock with a block that overlaps the support of the signal. A work item is up to 32 of the signals of a
-superblock, one partial row each, and its columns are those of the blocks that its signals overlap, block after block,
-so that it reads only the rows of $\mathbf{V}$ that it uses. Workgroup (x, n) has 256 invocations and computes the
-frames 512x to 512x + 511 of work item n. Invocation `lid` computes 2 frames, 512x + 2 `lid` and 512x + 2 `lid` + 1, of
-all partial rows of the work item, 32 vec2s in registers. For each column $l$ of the work item, an invocation loads its
-2 frames of row $l$ of $\mathbf{V}$ and the 16 weights of the column in each slab, which are the same for all
-invocations, and does 16 vec2 FMAs per slab. Each value of $\mathbf{V}$ is thus read once per work item, and with the
-zero weights all partial rows go through all columns of the work item. In this diagram the rows are far apart in
-memory, workgroup (1, n) reads and writes the blue boxes, and its invocation 0 the orange ones:
+**`temporal_hals_partials`.** `temporal_hals_partials.wgsl` computes the rows of partial sums, `partial`. Its
+superblocks are squares of 4-by-4 blocks, which partition the grid of blocks as in Section 6.3. There is one partial row
+for each signal and each superblock with a block that overlaps the support of the signal. A work item is up to 32 of the
+signals of a superblock, one partial row each, and its columns are those of the blocks that its signals overlap, block
+after block, so that it reads only the rows of $\mathbf{V}$ that it uses. Workgroup (x, n) has 256 invocations and
+computes frames 512x to 512x + 511 of work item n. Invocation `lid` computes two frames, 512x + 2 `lid` and 512x + 2
+`lid` + 1, of all partial rows of the work item, as 32 vec2s in registers. For each column $l$ of the work item, an
+invocation loads its two frames of row $l$ of $\mathbf{V}$ and the 16 weights of the column in each slab, which are the
+same for all invocations, and performs 16 FMAs on vec2s for each slab. In this way, each value of $\mathbf{V}$ is read
+once for each work item, and with the zero weights, all partial rows go through all columns of the work item. Figure 68
+shows what workgroup (1, n) and its invocation 0 read and write.
 
-```mermaid
-block-beta
-  columns 4
-  a0["V, row of column 0 of the work item: frames 0 to 511"] a1["frames 512 and 513"] a2["frames 514 to 1023"] a3["frames 1024 to T - 1"]
-  b0["V, row of column 1 of the work item: frames 0 to 511"] b1["frames 512 and 513"] b2["frames 514 to 1023"] b3["frames 1024 to T - 1"]
-  c0["..."] c1["..."] c2["..."] c3["..."]
-  d0["partial row 0 of the work item: frames 0 to 511"] d1["frames 512 and 513"] d2["frames 514 to 1023"] d3["frames 1024 to T - 1"]
-  e0["..."] e1["..."] e2["..."] e3["..."]
-  f0["partial row 31 of the work item: frames 0 to 511"] f1["frames 512 and 513"] f2["frames 514 to 1023"] f3["frames 1024 to T - 1"]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class a2,b2,c2,d2,e2,f2 wgc
-  class a1,b1,c1,d1,e1,f1 invc
-```
+![The rows of V and the partial rows of a work item of temporal_hals_partials](figures/temporal_hals_partials_reads.svg)
 
-The number x indexes the frames, so that the workgroups of a work item, which read the same rows of $\mathbf{V}$, run
-one after another.
+**Figure 68** The rows of $\mathbf{V}$ and the partial rows of a work item of `temporal_hals_partials`.
 
-**`temporal_hals.wgsl`** updates the traces of a group, one dispatch per group. Workgroup (x, y) has 64 invocations and
-updates the frames 256x to 256x + 255 of signal y of the group, 4 frames per invocation. An invocation reads its vec4 of
-$c_i$, of the traces of the neighbours of $i$, of the partial rows of $i$ (`signal_partial_ptr`, `signal_partials`) and
-of the ring term. It writes the new vec4 of $c_i$ in place, 0 at the padding frames. In this diagram the rows are far
-apart in memory, workgroup (1, y) reads the blue boxes and writes those of $c_i$, and its invocation 0 the orange ones:
+In workgroup (x, n), x indexes the frames, so that the workgroups of a work item, which read the same rows of
+$\mathbf{V}$, are next to each other in the grid and tend to run at the same time.
 
-```mermaid
-block-beta
-  columns 4
-  a0["C, row i: frames 0 to 255"] a1["frames 256 to 259"] a2["frames 260 to 511"] a3["frames 512 to T - 1"]
-  b0["C, row of a neighbour j: frames 0 to 255"] b1["frames 256 to 259"] b2["frames 260 to 511"] b3["frames 512 to T - 1"]
-  c0["..."] c1["..."] c2["..."] c3["..."]
-  d0["partial row of i and a superblock: frames 0 to 255"] d1["frames 256 to 259"] d2["frames 260 to 511"] d3["frames 512 to T - 1"]
-  e0["..."] e1["..."] e2["..."] e3["..."]
-  f0["ring_term, row i: frames 0 to 255"] f1["frames 256 to 259"] f2["frames 260 to 511"] f3["frames 512 to T - 1"]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class a2,b2,c2,d2,e2,f2 wgc
-  class a1,b1,c1,d1,e1,f1 invc
-```
+**`temporal_hals`.** `temporal_hals.wgsl` updates the traces of the signals of a group, one dispatch for each group.
+Workgroup (x, y) has 64 invocations and updates frames 256x to 256x + 255 of signal y of the group, 4 frames per
+invocation. An invocation reads its vec4 of $c_i$, of the traces of the neighbors of $i$, of the partial rows of $i$
+(`signal_partial_ptr`, `signal_partials`) and of the ring term. It writes the new vec4 of $c_i$ in place, and 0 at the
+padding frames. Figure 69 shows what workgroup (1, y) and its invocation 0 read.
 
-The signals of a group do not overlap in $\mathbf{A}$, so the traces of the neighbours do not change during the group.
+![The rows that a workgroup of temporal_hals reads](figures/temporal_hals_reads.svg)
+
+**Figure 69** The rows that a workgroup of `temporal_hals` reads.
+
+The signals of a group don't overlap in $\mathbf{A}$, so the traces of the neighbors don't change during the group.
 
 ### HALS in Python
+
+The following code shows how the HALS updates are used:
 
 ```python
 hals = HALS(compression, signals)                 # pipelines, buffers and index structures
@@ -2079,426 +2343,315 @@ hals.temporal_update(c_nonneg=True, command_encoder=encoder)
 device.queue.submit([encoder.finish()])
 ```
 
-`HALS(compression, signals)` in `_hals.py` loads the HALS kernels. `HALS.set_signals(signals)` builds the structures of
-the partial sums (`compute_superblock_structures`), the work of `spatial_hals_diff` (`compute_diff_structures`) and the
-work items of `spatial_hals` (`compute_spatial_items`), and binds all buffers. It writes the groups as uniforms with one
-row per group: for `temporal_hals` the group's first signal and its number of signals, for `spatial_hals` its first work
-item and its number of work items. A pipeline is created again only when a workgroup array has to grow past a power of
-two. `HALS.default_tuning` holds the constants that I tuned for the Radeon 780M.
+As shown, `HALS(compression, signals)` in `_hals.py` loads the HALS kernels, and both updates record their kernels into
+a command encoder. `HALS.set_signals(signals)` builds the structures of the partial sums
+(`compute_superblock_structures`), the work items of `spatial_hals_diff` (`compute_diff_structures`) and those of
+`spatial_hals` (`compute_spatial_items`), and binds all buffers. It writes the groups as uniforms with one row for each
+group: for `temporal_hals`, the first signal of the group and its number of signals, and for `spatial_hals`, the first
+work item of the group and its number of work items. A compute pipeline is created again only when a workgroup array has
+to grow past a power of two. `HALS.default_tuning` holds the constants that I tuned for the Radeon 780M.
 
-`Demixer._update_signals` records the spatial update with the sums of the footprints and submits it. `a_spmm_t.wgsl`
-computes the sums: it multiplies $\mathbf{A}^T$ by a matrix with one row per pixel, here a vector of ones, one workgroup
-per signal. While the GPU runs the spatial update, it records the temporal update with the sums of the traces
-(`row_sums`). It then deletes the signals whose footprint sums to 0 with `SignalBuffers.index_select`, and if it deleted
-any, records the temporal update again for the remaining signals. It submits the temporal update and deletes the
-signals whose trace sums to 0.
+`Demixer._update_signals` runs the HALS updates and the deletions of Figure 56. It records the spatial update with the
+sums of the footprints, and submits it. `a_spmm_t.wgsl` computes these sums: it multiplies $\mathbf{A}^\mathsf{T}$ by a
+matrix with one row for each pixel, here a vector of ones, one workgroup per signal. While the GPU runs the spatial
+update, it records the temporal update with the sums of the traces (`row_sums`). It then deletes the signals whose
+footprint sums to 0 with `SignalBuffers.index_select`, and if it deleted any, it records the temporal update again for
+the remaining signals. It submits the temporal update and deletes the signals whose trace sums to 0.
 
-```mermaid
-flowchart TD
-    subgraph spatial_update ["HALS.spatial_update"]
-        direction LR
-        tg["temporal_gram"] --> rc["gemm_nt: C q1^T"] --> df["spatial_hals_diff"] --> sh["spatial_hals<br/>one dispatch per group"]
-    end
-    spatial_update --> asum["a_spmm_t: the sums of A"] --> d1["index_select: without the signals whose footprint is 0"]
-    d1 --> temporal_update
-    subgraph temporal_update ["HALS.temporal_update"]
-        direction LR
-        tw["temporal_hals_w"] --> pr["temporal_hals_projection"] --> rt["gemm_nn: ring term"] --> pa["temporal_hals_partials"] --> th["temporal_hals<br/>one dispatch per group"]
-    end
-    temporal_update --> csum["row_sums: the sums of C"] --> d2["index_select: without the signals whose trace is 0"]
-```
+### 6.5 Support Updates
 
-### 6.5 Support updates
-
-Every 4 iterations, `Demixer._update_supports` runs masknmf's `merge_signals` and `support_update_routine` with
-`CorrelationImages` (`_correlation.py`) and `SignalMerger` (`_merge.py`):
+Every `update_frequency` iterations, `Demixer._update_supports` runs masknmf's `merge_signals` and
+`support_update_routine`, which change the supports of the signals. It uses `CorrelationImages` in `_correlation.py` and
+`SignalMerger` in `_merge.py`. This section presents the math of the updates, their kernels and their Python code. The
+code of `_update_supports` is given as follows:
 
 ```python
-correlation.set_uv_norms(signals)                     # with the ring term of this iteration
-pairs = correlation.get_merge_pairs(signals, merge_threshold, merge_overlap_threshold)
-signals, preserved = merger.merge(signals, pairs)     # skipped after reassign_background, preserved is then empty
+correlation = self._correlation
+correlation.set_uv_norms(self._signals)
+if merge:
+    pairs = correlation.get_merge_pairs(self._signals, merge_threshold, merge_overlap_threshold)
+    signals, preserved = self._merger.merge(self._signals, pairs)
+else:
+    # no W of get_merge_pairs to reuse, W of all signals
+    signals, preserved = self._signals, np.zeros(0, dtype=np.int64)
 correlation.update_residual(signals, preserved)
 keep = correlation.get_signals_to_keep(deletion_threshold, min_brightness)
+# masknmf estimates the background rank again after a deletion test with min_brightness
+if min_brightness is not None:
+    self._background_rank = None
 if keep.size < signals.n_signals:
-    signals = signals.index_select(keep, frame_batch_size)
+    signals = signals.index_select(keep, self._frame_batch_size)
     correlation.update_residual(signals, keep)
-signals = correlation.expand_masks(support_threshold, frame_batch_size)
+self._set_signals(correlation.expand_masks(support_threshold, self._frame_batch_size))
 ```
 
-With `min_brightness`, the next ring update estimates the background rank again, as masknmf does after this deletion
-test.
+As shown, an update of the supports merges signals, deletes signals and expands the supports of the remaining ones.
+`merge` is false after `reassign_background` (Section 6.1), and `preserved` holds the old indices of the signals that
+the merge didn't change.
+
+**Math.** The updates rely on two kinds of correlation images: the standard correlation images, of
+$\mathbf{U}\mathbf{V}$, and the residual correlation images, of the residual of the signals.
 
 **Standard correlation images.** The standard correlation image of signal $i$ is the correlation of the trace of each
 pixel in $\mathbf{U}\mathbf{V}$ with the trace of the signal. With
-$\tilde{c}_i = (c_i - \bar{c}_i)/\lVert c_i - \bar{c}_i \rVert$ the standardized trace:
+$\tilde{c}_i = (c_i - \bar{c}_i)/\lVert c_i - \bar{c}_i \rVert$ the standardized trace, its value at pixel $x$ is
 
 ```math
-\rho_i(x) = \frac{u_x^T \mathbf{V} \tilde{c}_i - m_x\, (\tilde{c}_i \cdot \mathbf{1})}{n_x}, \qquad
-m_x = \frac{u_x^T \mathbf{V} \mathbf{1}}{T}, \qquad
-n_x = \sqrt{u_x^T \mathbf{V} \mathbf{V}^T u_x - 2 m_x\, u_x^T \mathbf{V} \mathbf{1} + T m_x^2 + T \eta^2}
+\rho_i(x) = \frac{u_x^\mathsf{T} \mathbf{V} \tilde{c}_i - m_x\, (\tilde{c}_i \cdot \mathbf{1})}{n_x}, \qquad
+m_x = \frac{u_x^\mathsf{T} \mathbf{V} \mathbf{1}}{T}, \qquad
+n_x = \sqrt{u_x^\mathsf{T} \mathbf{V} \mathbf{V}^\mathsf{T} u_x - 2 m_x\, u_x^\mathsf{T} \mathbf{V} \mathbf{1}
++ T m_x^2 + T \eta^2}
 ```
 
-$u_x$ is nonzero only on the columns of its cell, so $u_x^T \mathbf{V}\mathbf{V}^T u_x$ needs only the Gram matrix of
-the rows of $\mathbf{V}$ for these columns. `CorrelationImages.__init__` computes these Gram matrices once per dataset,
-and from them $\eta$, $m_x$ and $n_x$. `set_uv_norms` computes the norms of the traces of the pixels in
-$\mathbf{U}(\mathbf{V} - q_0 q_1)$, which the residual images need, from the same Gram matrices and the ring term.
+$u_x$ is nonzero only at the columns of its cell, so $u_x^\mathsf{T} \mathbf{V}\mathbf{V}^\mathsf{T} u_x$ needs only the
+Gram matrix of the rows of $\mathbf{V}$ for these columns. `CorrelationImages` computes these Gram matrices once, when
+it's created, and from them $\eta$, $m_x$ and $n_x$. `set_uv_norms` computes the norms of the traces of the pixels in
+$\mathbf{U}(\mathbf{V} - q_0 q_1)$, which the residual correlation images need, from the same Gram matrices and the ring
+term.
 
 **Merge test.** The candidates are the pairs of signals whose supports overlap after a dilation: a pixel is in the
-dilated support of a signal if the square of $11 \times 11$ pixels centered on it contains a pixel of the support. With
+dilated support of a signal if the square of 11-by-11 pixels centered on it contains a pixel of the support. With
 $\mathcal{S}_i$ the pixels of the whole frame where $\rho_i(x)$ is above `merge_threshold`, signals $i$ and $j$ merge if
 $\lvert \mathcal{S}_i \cap \mathcal{S}_j \rvert / \lvert \mathcal{S}_i \rvert$ and
-$\lvert \mathcal{S}_i \cap \mathcal{S}_j \rvert / \lvert \mathcal{S}_j \rvert$ are both above `merge_overlap_threshold`.
-The defaults of `demix` are 0.8 and 0.4, and the 1p pipeline uses 0.6 and 0.6. `standard_image_bitmasks` stores
-$\mathcal{S}_i$ as one bit per pixel, cell by cell (Section 2.2). A cell of 256 pixels takes 8 words of 32 bits, and the
-bits of a signal are the words of all cells, one cell after the other:
+$\lvert \mathcal{S}_i \cap \mathcal{S}_j \rvert / \lvert \mathcal{S}_j \rvert$ are both above `merge_overlap_threshold`,
+where an area of 0 counts as 1. The defaults of `demix` are 0.8 and 0.4.
 
-```mermaid
-block-beta
-  columns 5
-  c0["cell 0, words 0 to 7"] c1["cell 1, words 0 to 7"] c2["cell 2, words 0 to 7"] c3["..."] c4["last cell, words 0 to 7"]
-```
-
-The pixels of a cell are numbered row by row. Word 0 of a cell holds the bits of its pixels 0 to 31, the lowest bit for
-pixel 0, word 1 those of its pixels 32 to 63, and so on, so a word holds two rows of the cell:
-
-```mermaid
-block-beta
-  columns 4
-  w0["word 0: rows 0 and 1 of the cell"] w1["word 1: rows 2 and 3"] w2["..."] w7["word 7: rows 14 and 15"]
-```
-
-`bitmask_overlaps` counts $\lvert \mathcal{S}_i \cap \mathcal{S}_j \rvert$ as the number of bits set in both masks, the
-sum over the words of `countOneBits` of the AND of the two words, and the area $\lvert \mathcal{S}_i \rvert$ as the
-number of bits set in the mask of $i$.
-
-**Merge.** The signals of each connected component of the pairs are replaced by one signal, masknmf's rank-1 nonnegative
-fit $a c^T$ of $\sum_j a_j c_j^T$ over the union of their pixels. The footprint $a$ starts as the mean of the $a_j$,
-and 5 alternating updates follow, on the pixels where the first $a$ is positive:
+**Merge.** The signals of each connected component of the pairs are replaced by one signal: masknmf's rank-1 nonnegative
+fit $a c^\mathsf{T}$ of $\sum_j a_j c_j^\mathsf{T}$ over the union of their pixels, where $j$ runs over the members of
+the component. The footprint $a$ starts as the mean of the $a_j$, and 5 alternating updates follow, on the pixels where
+the first $a$ is positive:
 
 ```math
 c = \max\Big(0,\ \frac{\sum_j (a_j \cdot a)\, c_j}{\lVert a \rVert^2}\Big), \qquad
 a = \max\Big(0,\ \frac{\sum_j a_j\, (c_j \cdot c)}{\lVert c \rVert^2}\Big)
 ```
 
+The pixels where the final $a$ is positive are the support of the merged signal.
+
 **Residual correlation images.** Let $e_x$ be the residual trace of pixel $x$ of Section 5, with the ring term
-subtracted. The residual correlation image of signal $i$ on its support is
+subtracted, and $\bar{e}_x$ its mean over the frames. The residual correlation image of signal $i$ is the correlation of
+$\tilde{c}_i$ with the residual, to which the signal is added back on its support:
 
 ```math
-\rho^{\mathrm{res}}_i(x) = \frac{\big\langle e_x - \bar{e}_x + \sum_{j \in \mathcal{G}_{ix}} a_{xj}\,(c_j - \bar{c}_j),\
-\tilde{c}_i \big\rangle}{\sqrt{\lVert e_x - \bar{e}_x + a_{xi}\,(c_i - \bar{c}_i) \rVert^2 + T \eta^2}}
+\rho^{\mathrm{res}}_i(x) = \frac{\big\langle e_x - \bar{e}_x + a_{xi}\,(c_i - \bar{c}_i),\ \tilde{c}_i \big\rangle}
+{\sqrt{\lVert e_x - \bar{e}_x + a_{xi}\,(c_i - \bar{c}_i) \rVert^2 + T \eta^2}}
 ```
 
-where $\mathcal{G}_{ix}$ are the signals of $i$'s group that have an entry at $x$. masknmf adds the part of the group to
-the numerator and only the part of $i$ to the denominator. Off the support of $i$, the sum and $a_{xi}$ are 0. The
-kernels expand the numerator and the denominator in $\mathbf{U}$, $\mathbf{V} - q_0 q_1$ and the traces, so they need
-$(\mathbf{V} - q_0 q_1)\tilde{\mathbf{C}}^T$, with $\tilde{\mathbf{C}}$ the matrix of the standardized traces, the norms
-of `set_uv_norms`, and the products $c_j \cdot \tilde{c}_i$ of the signals that overlap. They reuse the columns of
-$\mathbf{V}\tilde{\mathbf{C}}^T$ of the merge test for the signals that did not change.
+where $a_{xi}$ is 0 off the support of $i$. The kernels expand the numerator and the denominator in $\mathbf{U}$,
+$\mathbf{V} - q_0 q_1$ and the traces, so they need $(\mathbf{V} - q_0 q_1)\tilde{\mathbf{C}}^\mathsf{T}$, where
+$\tilde{\mathbf{C}}$ is the matrix of the standardized traces, the norms of `set_uv_norms`, and the products
+$c_j \cdot \tilde{c}_i$ of the signals that overlap. They reuse the columns of $\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}$
+of the merge test for the signals that didn't change.
 
 **Deletion.** Signal $i$ is kept if the largest value of its residual correlation image on its support is above
 `deletion_threshold` (0.2), and if its brightness, the largest absolute value of its footprint times the largest
 absolute value of its trace, is at least `min_brightness`. `min_brightness` rises linearly from 0 to its value (1) over
-the pass.
+the pass. With `min_brightness`, the next update of the ring model estimates the background rank again, as masknmf does
+after this deletion test.
 
 **Mask expansion.** With $\theta_i$ = `support_threshold` times the largest value of the residual correlation image of
-signal $i$ on its support, the new mask is the set of pixels of the dilated support of the merge test where the image is
-at or above $\theta_i$, and the pixels of the support where it is largest. The footprint keeps its values, and
-it is 0 at the new pixels. `support_threshold` is 0.9 by default. A pair of values gives a linear schedule over the
-iterations: the 1p pipeline uses 0.95 to 0.7, and 0.95 to 0.6 in its last pass.
+signal $i$ on its support, the new support is the set of the pixels of the dilated support of the merge test where the
+image is at or above $\theta_i$, and the pixels of the support where it's largest. The footprint keeps its values at the
+pixels of the old support that remain, and it's 0 at the new pixels. `support_threshold` is 0.9 by default, and a pair
+of values gives a linear schedule over the iterations.
 
 **Kernels.** `cell_gram` and `cell_quadratic_form` (Section 2.4) compute the parts of the images that depend on
-$\mathbf{U}\mathbf{V}$ and the ring term. `CorrelationImages.__init__` computes the Gram matrix of the rows of
-$\mathbf{V}$ for the columns of each cell with `cell_gram`, and the sums of the rows of $\mathbf{V}$ with `row_sums`.
-`cell_quadratic_form` computes from them the standard deviation of each pixel of $\mathbf{U}\mathbf{V}$, $\eta$ is their
-0.1 quantile over the pixels, computed on the CPU, and `cell_quadratic_form` then computes $m_x$ and $n_x$.
-`set_uv_norms` adds the ring term to a copy of the Gram matrices,
+$\mathbf{U}\mathbf{V}$ and the ring term. When `CorrelationImages` is created, `cell_gram` computes the Gram matrix of
+the rows of $\mathbf{V}$ for the columns of each cell, and `row_sums` the sums of the rows of $\mathbf{V}$.
+`cell_quadratic_form` computes from them the standard deviation of each pixel of $\mathbf{U}\mathbf{V}$, the CPU takes
+their 0.1 quantile, $\eta$, and `cell_quadratic_form` then computes $m_x$ and $n_x$. `set_uv_norms` adds the ring term
+to a copy of the Gram matrices:
 
 ```math
-(\mathbf{V} - q_0 q_1)(\mathbf{V} - q_0 q_1)^T = \mathbf{V}\mathbf{V}^T + q_0 (q_1 q_1^T) q_0^T
-- 2 q_0 (\mathbf{V} q_1^T)^T
+(\mathbf{V} - q_0 q_1)(\mathbf{V} - q_0 q_1)^\mathsf{T} = \mathbf{V}\mathbf{V}^\mathsf{T}
++ q_0 (q_1 q_1^\mathsf{T}) q_0^\mathsf{T} - 2 q_0 (\mathbf{V} q_1^\mathsf{T})^\mathsf{T}
 ```
 
-`gemm_nt` computes $\mathbf{V} q_1^T$, $q_1 q_1^T$ and $q_0 (q_1 q_1^T)$, two `cell_gram` dispatches add the last two
-terms on the rows of each cell, and `cell_quadratic_form` computes the norms. The expansion has
-$-(\mathbf{V} q_1^T) q_0^T - q_0 (\mathbf{V} q_1^T)^T$ where this formula has twice the second term, which gives the
-same quadratic forms.
+`gemm_nt` computes $\mathbf{V} q_1^\mathsf{T}$, $q_1 q_1^\mathsf{T}$ and $q_0 (q_1 q_1^\mathsf{T})$, two `cell_gram`
+dispatches add the last two terms on the rows of each cell, and `cell_quadratic_form` computes the norms. The expansion
+has $-(\mathbf{V} q_1^\mathsf{T}) q_0^\mathsf{T} - q_0 (\mathbf{V} q_1^\mathsf{T})^\mathsf{T}$ where this formula has
+twice the second term, which gives the same quadratic forms. The merge test and the merge run the kernels of Table 22.
 
-The merge test runs these kernels:
+**Table 22** Kernels of the merge test and the merge
 
-```mermaid
-flowchart TD
-    c[("C")] --> st["standardize"] --> ct[("C~, and the mean, norm and sums of each trace")]
-    v[("V")] --> g["gemm_nt, 8 splits"]
-    ct --> g
-    g --> w[("w: V C~^T, r x k")]
-    w --> bm["standard_image_bitmasks"]
-    ct --> bm
-    mn[("m_x and n_x")] --> bm
-    bm --> bits[("bits: one bit per pixel and signal")]
-    bits --> ov["bitmask_overlaps"]
-    cand("the candidate pairs") --> ov
-    ov --> counts[("the overlap of each pair and the area of each signal")]
-    counts --> mp("the pairs to merge")
-```
+| Kernel | Computes | Workgroups |
+|---|---|---|
+| `standardize` | $\tilde{c}_i$, the mean of $c_i$, the norm of $c_i - \bar{c}_i$, the sums of $c_i$ and of $\tilde{c}_i$, and the largest $\lvert c_i \rvert$ | One for each signal |
+| `gemm_nt` | $\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}$, in `w` | Section 1.5 |
+| `standard_image_bitmasks` | The bits of the $\mathcal{S}_i$ | One for each 64 signals and cell |
+| `bitmask_overlaps` | $\lvert \mathcal{S}_i \cap \mathcal{S}_j \rvert$ for each candidate pair, and $\lvert \mathcal{S}_i \rvert$ | One for each pair |
+| `rank_1_nmf_fit` | The merged signal of each connected component of the pairs | One for each component |
 
-**`standardize.wgsl`** computes $\tilde{c}_i$, the mean, the norm of $c_i - \bar{c}_i$, the sums of $c_i$ and of
-$\tilde{c}_i$, and the largest absolute value of $c_i$. One workgroup of 256 invocations handles signal $i$, in chunks
-of 1024 frames, one vec4 of each chunk per invocation. It goes through the trace three times: for the sum and the
-largest absolute value, for the norm, and for $\tilde{c}_i$ and its sum. For each chunk `workgroup_sum` adds the vec4s
-of the invocations, and invocation 0 keeps the chunk's sum in `chunk_sums` in workgroup memory, which a last
-`workgroup_sum` adds. Invocation 0 reads the orange vec4s:
+**`standardize`.** `standardize.wgsl` computes $\tilde{c}_i$, the mean of $c_i$, the norm of $c_i - \bar{c}_i$, the sums
+of $c_i$ and of $\tilde{c}_i$, and the largest absolute value of $c_i$. Workgroup i has 256 invocations and goes through
+$c_i$ in chunks of 1,024 frames, one vec4 of each chunk per invocation. It goes through the trace three times: for the
+sum and the largest absolute value, for the norm, and for $\tilde{c}_i$ and its sum. For each chunk, `workgroup_sum`
+adds the vec4s of the invocations, and invocation 0 stores the sum of the chunk in the workgroup variable `chunk_sums`,
+which a last `workgroup_sum` adds. Figure 70 shows the chunks.
 
-```mermaid
-block-beta
-  columns 4
-  a0["c_i, chunk 0: frames 0 to 3"] a1["frames 4 to 7"] a2["..."] a3["frames 1020 to 1023"]
-  b0["chunk 1: frames 1024 to 1027"] b1["frames 1028 to 1031"] b2["..."] b3["frames 2044 to 2047"]
-  c0["..."] c1["..."] c2["..."] c3["..."]
-  s0["chunk_sums: chunk 0"] s1["chunk 1"] s2["..."] s3["the last chunk"]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  classDef wmc fill:#54a24b,color:#fff
-  class a1,a2,a3,b1,b2,b3,c1,c2,c3 wgc
-  class a0,b0,c0 invc
-  class s0,s1,s2,s3 wmc
-```
+![The chunks of a trace in standardize and the vec4s that invocation 0 reads](figures/standardize_chunks.svg)
 
-**`gemm_nt.wgsl`** computes $\mathbf{V}\tilde{\mathbf{C}}^T$, $r \times k$, into `w`, with 8 splits of the frames, one
-dispatch per split that adds its part into `w` (`accumulate_splits`, Section 1.5).
+**Figure 70** The chunks of a trace in `standardize`, and the vec4s that invocation 0 reads.
 
-**`standard_image_bitmasks.wgsl`** computes the bits of $\mathcal{S}_i$. Workgroup (x, c) computes the signals 64x
-to 64x + 63 at the pixels of cell c, a small product of the cell's tile with the rows of
-$\mathbf{V}\tilde{\mathbf{C}}^T$ for the cell's columns. Invocation `lid` computes the 4 horizontally adjacent pixels of
-vec4 `lid % 64` of the tile columns, as in Section 2.4, for 16 of the workgroup's signals, 64 values in registers.
-Invocation 65 computes the orange values:
+**`gemm_nt`.** `gemm_nt.wgsl` computes the $r$-by-$k$ matrix $\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}$ into `w`, in 8
+splits of the frames, one dispatch per split, each of which adds its part into `w` (`accumulate_splits`, Section 1.5).
 
-```mermaid
-block-beta
-  columns 5
-  space q0["pixels 0 to 3 of the cell"] q1["pixels 4 to 7"] q2["..."] q3["pixels 252 to 255"]
-  g0["signals 64x to 64x + 15"] i0["invocation 0"] i1["invocation 1"] i2["..."] i3["invocation 63"]
-  g1["signals 64x + 16 to 64x + 31"] i64["invocation 64"] i65["invocation 65"] i66["..."] i127["invocation 127"]
-  g2["signals 64x + 32 to 64x + 47"] i128["invocation 128"] i129["invocation 129"] i130["..."] i191["invocation 191"]
-  g3["signals 64x + 48 to 64x + 63"] i192["invocation 192"] i193["invocation 193"] i194["..."] i255["invocation 255"]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class i0,i1,i2,i3,i64,i66,i127,i128,i129,i130,i191,i192,i193,i194,i255 wgc
-  class i65 invc
-```
+**`standard_image_bitmasks`.** `standard_image_bitmasks.wgsl` computes the bits of the $\mathcal{S}_i$. Workgroup (x, c)
+has 256 invocations and computes the signals 64x to 64x + 63 at the pixels of cell c: a small product of the cell's tile
+with the rows of $\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}$ for the cell's columns. The workgroup first copies these
+rows, for its 64 signals, into the workgroup variable `w_tile`, 16 vec4s for each column. With the 64 signals of the
+workgroup numbered from 0, invocation `lid` computes the signals 16 (`lid` / 64) to 16 (`lid` / 64) + 15 at the 4
+horizontally adjacent pixels of vec4 `lid` % 64 of the tile columns, as in Section 2.4: 64 values in registers.
+Figure 71 shows what invocation 65 reads.
 
-The workgroup first copies the rows of `w` for the cell's columns and its 64 signals into `w_tile` in workgroup memory,
-16 vec4s per column, and invocation 65 reads the orange vec4s, those of its 16 signals:
+![w_tile in workgroup memory and the tile columns that invocation 65 reads](figures/bitmask_reads.svg)
 
-```mermaid
-block-beta
-  columns 4
-  a0["w_tile, column cell_cols[0] of U: signals 64x to 64x + 15"] a1["signals 64x + 16 to 64x + 31"] a2["signals 64x + 32 to 64x + 47"] a3["signals 64x + 48 to 64x + 63"]
-  b0["column cell_cols[1]: signals 64x to 64x + 15"] b1["signals 64x + 16 to 64x + 31"] b2["signals 64x + 32 to 64x + 47"] b3["signals 64x + 48 to 64x + 63"]
-  c0["..."] c1["..."] c2["..."] c3["..."]
-  classDef wmc fill:#54a24b,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class a0,a2,a3,b0,b2,b3,c0,c2,c3 wmc
-  class a1,b1,c1 invc
-```
+**Figure 71** `w_tile` in workgroup memory, and the tile columns that invocation 65 of `standard_image_bitmasks` reads.
 
 From its 64 values, $m_x$, $n_x$ and the sums of the $\tilde{c}_i$, an invocation computes the values of the images and
-sets the bits of those above the threshold with `atomicOr` in `word_tile`, 8 words per signal in workgroup memory.
-After a barrier, the workgroup writes the words of its 64 signals into `bits`. The number x indexes the signals, so that
-consecutive workgroups read the tile of the same cell.
+sets the bits of those above the threshold with `atomicOr` in the workgroup variable `word_tile`. After a
+`workgroupBarrier`, the workgroup writes the words of its 64 signals into the buffer `bits`. In workgroup (x, c), x
+indexes the signals, so that the workgroups that read the tile of the same cell are next to each other in the grid. The
+bits of a signal are stored cell by cell (Section 2.2): a cell of 256 pixels takes 8 words of 32 bits, and bit b of word
+w is pixel 32w + b of the cell, with the pixels of the cell numbered row by row. Figure 72 shows the bits of a signal.
 
-**`bitmask_overlaps.wgsl`** counts the overlap of a pair $(i, j)$, or the area of $i$ for a pair $(i, i)$. One workgroup
-of 256 invocations handles one pair. Invocation `lid` adds the bits set in both masks in the vec4s of words `lid`,
-`lid + 256` and so on, with `countOneBits` of the AND of the words, and `workgroup_sum` adds the counts, which are
-exact as integers below $2^{24}$.
+![The words of bits of a signal](figures/bitmask_layout.svg)
 
-**`rank_1_nmf_fit.wgsl`** computes the merged signal of each connected component of the pairs, one workgroup of 256
-invocations per component. `SignalMerger.merge` lists on the CPU the union of the pixels of the component's members,
-and for each union pixel and member the index of the member's entry in `a_values`, or none. For a component of 3
-members:
+**Figure 72** The words of bits of a signal: 8 for each cell, each word two rows of the cell.
 
-```mermaid
-block-beta
-  columns 4
-  space m0["member 0"] m1["member 1"] m2["member 2"]
-  u0["union pixel 0"] e00["its entry of member 0"] e01["none"] e02["its entry of member 2"]
-  u1["union pixel 1"] e10["its entry of member 0"] e11["its entry of member 1"] e12["none"]
-  un["..."] en0["..."] en1["..."] en2["..."]
-```
+**`bitmask_overlaps`.** `bitmask_overlaps.wgsl` counts $\lvert \mathcal{S}_i \cap \mathcal{S}_j \rvert$ for a pair
+$(i, j)$, or $\lvert \mathcal{S}_i \rvert$ for a pair $(i, i)$, as the number of bits set in both masks. Workgroup e has
+256 invocations and counts pair e. Invocation `lid` adds the bits set in the vec4s of words `lid`, `lid` + 256, and so
+on, with `countOneBits` of the AND of the words, and `workgroup_sum` adds the counts, which are exact as integers below
+$2^{24}$.
 
-The workgroup keeps the dot products of the members, $a_j \cdot a$ and $c_j \cdot c$, in `spatial_dots` and
-`temporal_dots` in workgroup memory. $a$, its mask and $c$ are in memory, and invocation `lid` computes the union pixels
-`lid`, `lid + 256` and so on of $a$ and the vec4s `lid`, `lid + 256` and so on of the frames of $c$, so that it reads
-back only the values that it wrote. `workgroup_sum` adds the dot products:
+**`rank_1_nmf_fit`.** `rank_1_nmf_fit.wgsl` computes the merged signal of each connected component of the pairs.
+Workgroup g has 256 invocations and computes component g. `SignalMerger.merge` lists on the CPU the union of the pixels
+of the members of each component, and for each union pixel and member, the index of the member's entry in `a_values`, or
+none. Figure 73 shows this for a component of 3 members.
 
-```mermaid
-flowchart TD
-    a0["a: the mean of the members at each union pixel, and the mask a > 0"] --> d1
-    d1["a_j . a of each member into spatial_dots, and the norm of a"] --> t["c from the members' traces and spatial_dots"]
-    t --> d2["c_j . c of each member into temporal_dots, and the norm of c"]
-    d2 --> s["a from the members' entries and temporal_dots, times the mask"]
-    s -- "5 times" --> d1
-    s --> out[("a at the union pixels, c")]
-```
+![The entries of the members of a component at the union of their pixels](figures/merge_union_entries.svg)
 
-`SignalMerger.merge` reads $a$ back. Its nonzero values are the footprint of the merged signal, and $c$ is its trace.
+**Figure 73** The entries of the members of a component at the union of their pixels.
 
-The residual correlation images, the deletion and the mask expansion run these kernels, `gemm_nt` and `x_sub_y` only
-with a ring term:
+The workgroup keeps the dot products of the members, $a_j \cdot a$ and $c_j \cdot c$, in the workgroup variables
+`spatial_dots` and `temporal_dots`, and $a$, its mask and $c$ in memory. Invocation `lid` computes the union pixels
+`lid`, `lid` + 256, and so on, of $a$, and the vec4s `lid`, `lid` + 256, and so on, of the frames of $c$, so that it
+reads back only the values that it wrote. The workgroup performs three steps:
 
-```mermaid
-flowchart TD
-    c[("C")] --> st["standardize"] --> ct[("C~ and its statistics")]
-    wold[("w of the previous signals")] --> asm["assemble_columns"]
-    ct --> g["gemm_nt: the columns of the other signals"] --> asm
-    asm --> w[("w: V C~^T")]
-    w --> sub["gemm_nt, x_sub_y"]
-    q[("q0, q1")] --> sub
-    sub --> wp[("w_prime: (V - q0 q1) C~^T<br/>v_prime: (V - q0 q1) 1")]
-    ct --> tp["trace_products"]
-    tp --> prod[("c_s . c~_i of the neighbours")]
-    wp --> rp["residual_pixels"]
-    prod --> rp
-    uvn[("the norms of set_uv_norms")] --> rp
-    rp --> px[("the mean of U (V - q0 q1), the normalizer and norm2 of each pixel<br/>u_x^T (V - q0 q1) c~_i of each entry")]
-    px --> rs["residual_support_values"]
-    prod --> rs
-    rs --> sv[("the values on the supports, their largest value, the brightness")]
-    ct --> tp2["trace_products, dilated graph"]
-    sv --> ri["residual_image_values"]
-    wp --> ri
-    px --> ri
-    tp2 --> ri
-    ri --> dv[("the values on the dilated supports")]
-    dv --> ns("the new supports") --> sc["scatter"] --> a[("a_values of the new signals")]
-```
+1. Each invocation computes $a$, the mean of the members, at its union pixels, and the mask $a > 0$.
+2. The workgroup computes $a_j \cdot a$ for each member into `spatial_dots`, and $\lVert a \rVert^2$, with
+   `workgroup_sum`. Then each invocation computes $c$ at its vec4s from the traces of the members and `spatial_dots`.
+3. The workgroup computes $c_j \cdot c$ for each member into `temporal_dots`, and $\lVert c \rVert^2$. Then each
+   invocation computes $a$ at its union pixels from the entries of the members and `temporal_dots`, times the mask.
 
-**`assemble_columns.wgsl`** builds $\mathbf{V}\tilde{\mathbf{C}}^T$ of the new signals in `w`. Its columns for the
-preserved signals are columns of the previous one, and `gemm_nt` computes the columns of the other signals: the merged
-signals after a merge, all signals when none is preserved. After a deletion the preserved signals are the kept ones, and
-`gemm_nt` computes no column. One invocation computes one value. The two buffers of `w` alternate, so that the previous
-one is read while the next one is written. A row of `w`:
+Steps 2 and 3 run 5 times. `SignalMerger.merge` reads $a$ back: its nonzero values are the footprint of the merged
+signal, and $c$ is its trace.
 
-```mermaid
-block-beta
-  columns 3
-  a["row l of w: the preserved signals, from the previous w"] b["the other signals, from gemm_nt"] c["0 up to a multiple of 4 signals"]
-```
+The residual correlation images, the deletion and the mask expansion run the kernels of Table 23.
 
-**`gemm_nt.wgsl` and `x_sub_y.wgsl`** subtract the ring term. `gemm_nt` computes $\tilde{\mathbf{C}} q_1^T$ and
-$q_0 q_1 \tilde{\mathbf{C}}^T$, and `x_sub_y` subtracts the latter from `w`, which gives
-$(\mathbf{V} - q_0 q_1)\tilde{\mathbf{C}}^T$ in `w_prime`. Likewise `row_sums` computes $q_1 \mathbf{1}$, `gemm_nt`
-$q_0 q_1 \mathbf{1}$, and `x_sub_y` subtracts it from the sums of the rows of $\mathbf{V}$, which gives
-$(\mathbf{V} - q_0 q_1)\mathbf{1}$ in `v_prime`. `x_sub_y` computes one value per invocation.
+**Table 23** Kernels of the residual correlation images and the mask expansion
 
-**`trace_products.wgsl`** computes $c_s \cdot \tilde{c}_i$ for the neighbours $s$ of $i$ in a graph, and
-$c_i \cdot \tilde{c}_i$. For the residual images the graph is the overlap graph (Section 2.3). For the mask expansion
-it is the dilated overlap graph of `compute_dilated_overlap_graph`, in which the neighbours of $i$ are the signals with
-an entry at a pixel of the dilated support of $i$. One workgroup per signal reads $\tilde{c}_i$ once for every 4
-neighbours, as `temporal_gram` reads $c_i$ (Section 6.3).
+| Kernel | Computes | Workgroups |
+|---|---|---|
+| `standardize` | $\tilde{c}_i$ and the statistics of each trace, as for the merge test | One for each signal |
+| `gemm_nt`, `assemble_columns` | $\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}$ of the new signals, in `w` | Section 1.5, and one invocation for each value |
+| `gemm_nt`, `row_sums`, `x_sub_y` | $(\mathbf{V} - q_0 q_1)\tilde{\mathbf{C}}^\mathsf{T}$ in `w_prime` and $(\mathbf{V} - q_0 q_1)\mathbf{1}$ in `v_prime`, with a ring term | Sections 1.5 and 4, and one invocation for each value |
+| `trace_products` | $c_s \cdot \tilde{c}_i$ for the neighbors $s$ of $i$ in the overlap graph, and $c_i \cdot \tilde{c}_i$ | One for each signal |
+| `residual_pixels` | The parts of the images at each pixel, and $u_x^\mathsf{T} (\mathbf{V} - q_0 q_1)\tilde{c}_i$ for each entry $(x, i)$ | One for each cell |
+| `residual_support_values` | $\rho^{\mathrm{res}}_i$ on the support of $i$, its largest value and the brightness | One for each signal |
+| `trace_products` | $c_s \cdot \tilde{c}_i$ for the neighbors $s$ of $i$ in the dilated overlap graph | One for each signal |
+| `residual_image_values` | $\rho^{\mathrm{res}}_i$ on the dilated support of $i$ | One for each signal |
+| `scatter` | The values of the expanded footprints | One invocation for each old entry |
 
-**`residual_pixels.wgsl`** computes the parts of the residual correlation images at each pixel $x$: the mean of the
-pixel's trace in $\mathbf{U}(\mathbf{V} - q_0 q_1)$, which is masknmf's `residual_correlation_image_mean`, the squared
-norm of $e_x - \bar{e}_x$ (`norm2`), the normalizer $\sqrt{\lVert e_x - \bar{e}_x \rVert^2 + T \eta^2}$ of the images
-off the supports, and $u_x^T (\mathbf{V} - q_0 q_1)\tilde{c}_i$ for each entry $(x, i)$ of $\mathbf{A}$ at the pixel
-(`x_entries`). One workgroup per cell has one invocation per pixel, and invocation `lid` reads value `lid` of each tile
-column of the cell. Adjacent invocations read adjacent values, and invocation 1 reads the orange ones:
+**`assemble_columns`.** `assemble_columns.wgsl` builds $\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}$ of the new signals in
+`w`, one invocation per value. Row $l$ of `w` holds the columns of the preserved signals, copied from the previous `w`,
+then the columns of the other signals, from `gemm_nt`, then zeros up to a multiple of 4 signals. The other signals are
+the merged signals after a merge, and all signals when none is preserved. After a deletion, the preserved signals are
+the kept ones, and `gemm_nt` computes no column. The two buffers of `w` alternate, so that the previous one is read
+while the next one is written.
 
-```mermaid
-block-beta
-  columns 6
-  t0a["tile column 0: pixel 0"] t0b["pixel 1"] t0c["pixel 2"] t0d["..."] t0e["pixel 255"] t0f["column cell_cols[0] of U"]
-  t1a["tile column 1: pixel 0"] t1b["pixel 1"] t1c["pixel 2"] t1d["..."] t1e["pixel 255"] t1f["column cell_cols[1] of U"]
-  tna["..."] tnb["..."] tnc["..."] tnd["..."] tne["..."] tnf["..."]
-  classDef wgc fill:#4c78a8,color:#fff
-  classDef invc fill:#f58518,color:#fff
-  class t0a,t0c,t0d,t0e,t1a,t1c,t1d,t1e,tna,tnc,tnd,tne wgc
-  class t0b,t1b,tnb invc
-```
+**`gemm_nt` and `x_sub_y`.** These kernels subtract the ring term. `gemm_nt` computes
+$\tilde{\mathbf{C}} q_1^\mathsf{T}$ and $q_0 q_1 \tilde{\mathbf{C}}^\mathsf{T}$, and `x_sub_y` subtracts the latter from
+`w`, which gives $(\mathbf{V} - q_0 q_1)\tilde{\mathbf{C}}^\mathsf{T}$ in `w_prime`. Likewise, `row_sums` computes
+$q_1 \mathbf{1}$, `gemm_nt` computes $q_0 q_1 \mathbf{1}$, and `x_sub_y` subtracts it from the sums of the rows of
+$\mathbf{V}$, which gives $(\mathbf{V} - q_0 q_1)\mathbf{1}$ in `v_prime`.
 
-For each tile column, all invocations read the same value of `v_prime`. For each entry at its pixel, an invocation
-reads the column of `w_prime` of the entry's signal at the cell's columns, and the products of the signals of the other
-entries at the pixel.
+**`trace_products`.** `trace_products.wgsl` (Section 5) computes $c_s \cdot \tilde{c}_i$ for the neighbors $s$ of $i$ in
+a graph, and $c_i \cdot \tilde{c}_i$. For the residual correlation images, the graph is the overlap graph (Section 2.3).
+For the mask expansion, it's the dilated overlap graph of `compute_dilated_overlap_graph`, in which the neighbors of $i$
+are the signals with an entry at a pixel of the dilated support of $i$.
 
-**`residual_support_values.wgsl`** computes $\rho^{\mathrm{res}}_i$ at the entries of $a_i$ from `x_entries`, `norm2`
-and the products, one workgroup of 256 invocations per signal. Invocation `lid` computes the entries `lid`, `lid + 256`
-and so on. `workgroup_max` gives the largest value and the largest $\lvert a_{xi} \rvert$, and the brightness is the
-latter times the largest $\lvert c_i \rvert$ of `standardize`.
+**`residual_pixels`.** `residual_pixels.wgsl` computes the parts of the residual correlation images at each pixel $x$:
+the mean of the pixel's trace in $\mathbf{U}(\mathbf{V} - q_0 q_1)$, which is masknmf's
+`residual_correlation_image_mean`, the squared norm of $e_x - \bar{e}_x$ (`norm2`), the normalizer
+$\sqrt{\lVert e_x - \bar{e}_x \rVert^2 + T \eta^2}$ of the images off the supports, and
+$u_x^\mathsf{T} (\mathbf{V} - q_0 q_1)\tilde{c}_i$ for each entry $(x, i)$ of $\mathbf{A}$ at the pixel (`x_entries`).
+Workgroup c has 256 invocations, one for each pixel of cell c, and invocation `lid` reads value `lid` of each tile
+column of the cell, so that adjacent invocations read adjacent values (Figure 27). For each tile column, all invocations
+read the same value of `v_prime`. For each entry at its pixel, an invocation reads the column of `w_prime` of the
+entry's signal at the cell's columns, and the products of the signals of the other entries at the pixel.
 
-**`residual_image_values.wgsl`** computes $\rho^{\mathrm{res}}_i$ at the pixels of the dilated support of $i$, which
-`dilate_supports` lists on the CPU, one workgroup of 256 invocations per signal and the pixels `lid`, `lid + 256` and so
-on per invocation. At a pixel of the support it copies the value of `residual_support_values`. At another pixel $x$ it
-computes $u_x^T (\mathbf{V} - q_0 q_1)\tilde{c}_i$ from the tile of the pixel's cell and `w_prime`, subtracts
-$a_{xs}\, c_s \cdot \tilde{c}_i$ for the signals $s$ with an entry at $x$, and divides by the normalizer of $x$.
+**`residual_support_values`.** `residual_support_values.wgsl` computes $\rho^{\mathrm{res}}_i$ at the entries of $a_i$
+from `x_entries`, `norm2` and the products. Workgroup i has 256 invocations, and invocation `lid` computes the entries
+`lid`, `lid` + 256, and so on. `workgroup_max` gives the largest value and the largest $\lvert a_{xi} \rvert$, and the
+brightness is the latter times the largest $\lvert c_i \rvert$ of `standardize`.
 
-**`scatter.wgsl`** builds the values of the expanded footprints. The new supports are computed on the CPU from the
-values on the dilated supports, and `scatter` writes the value of each kept entry at its place among the new entries,
-one invocation per old entry. The new entries keep the 0 of the new buffer.
+**`residual_image_values`.** `residual_image_values.wgsl` computes $\rho^{\mathrm{res}}_i$ at the pixels of the dilated
+support of $i$, which `dilate_supports` lists on the CPU. Workgroup i has 256 invocations, and invocation `lid` computes
+the pixels `lid`, `lid` + 256, and so on. At a pixel of the support, it copies the value of `residual_support_values`.
+At another pixel $x$, it computes $u_x^\mathsf{T} (\mathbf{V} - q_0 q_1)\tilde{c}_i$ from the tile of the pixel's cell
+and `w_prime`, subtracts $a_{xs}\, c_s \cdot \tilde{c}_i$ for the signals $s$ with an entry at $x$, and divides by the
+normalizer of $x$.
 
-**Python.** `CorrelationImages(compression)` computes the Gram matrices of $\mathbf{V}$, $\eta$ (`robust_noise`) and the
-standard correlation images' $m_x$ and $n_x$ when it is created. It has `set_uv_norms(signals)`,
+**`scatter`.** `scatter.wgsl` builds the values of the expanded footprints. The new supports are computed on the CPU
+from the values on the dilated supports, and `scatter` writes the value of each kept entry at its place among the new
+entries, one invocation per old entry. The new entries keep the 0 of the new buffer.
+
+**Python.** `CorrelationImages(compression)` computes the Gram matrices of $\mathbf{V}$, $\eta$ (`robust_noise`), and
+$m_x$ and $n_x$ of the standard correlation images when it's created. It has the methods `set_uv_norms(signals)`,
 `get_merge_pairs(signals, merge_threshold, overlap_threshold)`, `get_merge_candidates()`,
 `update_residual(signals, preserved=None)`, `get_signals_to_keep(deletion_threshold, min_brightness)`,
-`expand_masks(support_threshold, frame_batch_size)` and `set_background_images(signals)`, and getters for the images
-and normalizers. `dilate_supports`, `get_candidate_pairs` and `compute_dilated_overlap_graph` run on the CPU.
-`SignalMerger(compression, frame_batch_size).merge(signals, pairs)` finds the components with networkx and returns the
-new signals and the old indices of the preserved signals.
+`expand_masks(support_threshold, frame_batch_size)` and `set_background_images(signals)`, and getters for the images and
+the normalizers. `dilate_supports`, `get_candidate_pairs` and `compute_dilated_overlap_graph` run on the CPU.
+`SignalMerger(compression, frame_batch_size).merge(signals, pairs)` finds the connected components with networkx, and
+returns the new signals and the old indices of the preserved signals. Figure 74 shows the methods of an update of the
+supports and their kernels.
 
-```mermaid
-flowchart TD
-    uv["set_uv_norms: gemm_nt, cell_gram, cell_quadratic_form"] --> mt
-    mt["get_merge_pairs: standardize, gemm_nt, standard_image_bitmasks"] --> cand("the candidate pairs from the dilated supports")
-    cand --> ov["get_merge_pairs: bitmask_overlaps"] --> mp("the pairs to merge")
-    mp --> mg["SignalMerger.merge: rank_1_nmf_fit"]
-    mg --> ur["update_residual: standardize, gemm_nt, assemble_columns, x_sub_y,<br/>trace_products, residual_pixels, residual_support_values"]
-    ur --> keep("get_signals_to_keep")
-    keep -- "signals are deleted" --> del["index_select, update_residual"]
-    keep -- "no signal is deleted" --> ex
-    del --> ex["expand_masks: trace_products, residual_image_values, scatter"]
-    ex --> new["Demixer._set_signals: HALS, FluctuatingBaseline"]
-```
+![The methods of an update of the supports and their kernels](figures/support_update_flow.svg)
 
-### 6.6 End of a pass
+**Figure 74** The methods of an update of the supports and their kernels.
 
-After the last iteration, `demix` computes masknmf's outputs of the pass:
+### 6.6 End of a Pass
 
-- The residual correlation images with the final traces and ring term. When the last iteration updated the supports,
-  `CorrelationImages.update_residual(signals)` reuses $\mathbf{V}\tilde{\mathbf{C}}^T$, with $\tilde{\mathbf{C}}$ the
-  standardized traces (Section 6.5), and the norms of that update: its merges, deletions and mask expansion leave them
-  those of the final signals. Otherwise `set_uv_norms(signals)` and `update_residual(signals, [])` compute them again.
-- `CorrelationImages.set_background_images(signals)` computes the mean and the normalizer of the background movie
-  $\mathbf{U} q_0 q_1$ at each pixel, 0 without a ring term. `gemm_nt` computes $q_1 q_1^T$ and $q_0 (q_1 q_1^T)$, and
-  `cell_gram` the matrices $q_0 (q_1 q_1^T) q_0^T$ of the cells. `row_sums` computes $q_1 \mathbf{1}$, `gemm_nt`
-  $q_0 q_1 \mathbf{1}$ in the first column of a matrix of 4 columns, and `gather_columns` copies this column, one
-  invocation per value. `cell_quadratic_form` then computes the mean and the normalizer as for the standard correlation
-  images, without the noise term.
-- `LocalCorrelationImage.compute(noise, 1, sign, signals, detrender)` computes the global residual correlation image
-  with the kernels of Section 5.
+After the last iteration, `demix` computes masknmf's outputs of the pass in three steps:
 
-```mermaid
-flowchart TD
-    sig[("the final signals and ring term")] --> ur["CorrelationImages.update_residual"]
-    ur --> res[("the residual correlation images:<br/>mean, normalizer, values on the supports")]
-    sig --> bg["CorrelationImages.set_background_images"]
-    bg --> bgi[("the mean and the normalizer of U q0 q1")]
-    sig --> lc["LocalCorrelationImage.compute"]
-    lc --> gl[("the global residual correlation image")]
-    res --> dr("get_demixing_results: masknmf's DemixingResults")
-    bgi --> dr
-    gl --> dr
-```
+1. `CorrelationImages.update_residual` computes the residual correlation images with the final traces and ring term.
+   When the last iteration updated the supports, `update_residual(signals)` reuses
+   $\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}$ and the norms of that update, since its merges, deletions and mask
+   expansion leave them those of the final signals. Otherwise, `set_uv_norms(signals)` and
+   `update_residual(signals, [])` compute them again.
+2. `CorrelationImages.set_background_images(signals)` computes the mean and the normalizer of the background movie
+   $\mathbf{U} q_0 q_1$ at each pixel, or 0 without a ring term. `gemm_nt` computes $q_1 q_1^\mathsf{T}$ and
+   $q_0 (q_1 q_1^\mathsf{T})$, and `cell_gram` computes the matrices $q_0 (q_1 q_1^\mathsf{T}) q_0^\mathsf{T}$ of the
+   cells. `row_sums` computes $q_1 \mathbf{1}$, `gemm_nt` computes $q_0 q_1 \mathbf{1}$ in the first column of a matrix
+   of 4 columns, and `gather_columns` copies this column, one invocation per value. Then `cell_quadratic_form` computes
+   the mean and the normalizer as for the standard correlation images, without the noise term.
+3. `LocalCorrelationImage.compute(noise, 1, sign, signals, detrender)` computes the global residual correlation image
+   with the kernels of Section 5.
 
-`Demixer.get_results()` calls `get_demixing_results` in `_results.py`, which reads everything back and builds masknmf's
+`Demixer.get_results()` calls `get_demixing_results` in `_results.py`, which reads the outputs back and builds masknmf's
 `DemixingResults`.
 
 ---
 
-## 7. The 1p pipeline
+## 7. The 1p Pipeline
 
 `OnePhotonPipeline(movie, frame_rate, frame_batch_size=300)` in `_pipeline.py` runs masknmf's one-photon pipeline
-(`OnePhotonCalciumPipeline`) with its `default_configs()` on a motion corrected movie. The frame rate converts the
-windows of the detrenders from seconds to frames, and `frame_batch_size` is masknmf's largest number of signals in a
-group (Section 2.3). The pipeline demixes in passes: a pass is an initialization of signals followed by one run of
-`Demixer.demix` (Section 6.1).
+(`OnePhotonCalciumPipeline`) with its `default_configs()` on a motion corrected movie. This section presents the steps
+of the pipeline and the methods that run them. The frame rate converts the windows of the detrenders from seconds to
+frames, and `frame_batch_size` is masknmf's largest number of signals in a group (Section 2.3). The following code shows
+how the pipeline is used:
 
 ```python
 pipeline = OnePhotonPipeline(movie, frame_rate=11.0)   # movie [n_frames, height, width], motion corrected
@@ -2510,81 +2663,63 @@ for p, iteration in pipeline.demix_unfiltered():
 pipeline.export(path)                                  # masknmf's DemixingResults of the last pass
 ```
 
-```mermaid
-flowchart TD
-    movie["motion corrected movie"] --> comp["compress: Compressor<br/>with the compression detrender"]
-    comp --> glob["filter_global_signal, rank 20"] --> hp["filter_spatial_highpass, filter_sigma 5"]
-    hp --> f0["demix_filtered, pass 0<br/>superpixels, demix without the ring model"]
-    f0 --> f1["demix_filtered, pass 1<br/>superpixels on the residual, demix"]
-    f1 --> u0["demix_unfiltered, pass 0<br/>custom initialization from the signals of pass 1,<br/>demix with the ring model"]
-    comp --> u0
-    u0 --> u1["demix_unfiltered, pass 1<br/>superpixels on the residual with the ring term, demix"]
-    u1 --> exp["export: DemixingResults"]
-```
+As shown, `demix_filtered` and `demix_unfiltered` are generators, like `Demixer.demix` (Section 6.1), and give the pass
+and the iteration after each iteration. Figure 75 shows the steps of the pipeline.
 
-1. `compress(seed=0)` runs the `Compressor` with masknmf's `compress_config` (blocks of $32 \times 32$ pixels, 20
-   components, `sim_conf` 5) and the compression detrender, then `filter_global_signal` with `rank` 20 and 5
-   oversamples and `filter_spatial_highpass` with `filter_sigma` 5 on its result (Section 4). It keeps both
-   compressions.
+![The steps of the 1p pipeline](figures/onephoton_flow.svg)
+
+**Figure 75** The steps of the 1p pipeline.
+
+The methods of `OnePhotonPipeline` perform these steps:
+
+1. `compress(seed=0)` runs the `Compressor` with masknmf's `compress_config` (blocks of 32-by-32 pixels, 20 components,
+   `sim_conf` 5) and the compression detrender, then `filter_global_signal` with `rank` 20 and 5 oversamples and
+   `filter_spatial_highpass` with `filter_sigma` 5 on its result (Section 4). It keeps both compressions.
 2. `demix_filtered()` creates a `Demixer` of the filtered compression and runs the two passes of
    `filtered_demixing_config`. Each pass is a superpixel initialization (Section 5) followed by `demix` (Section 6),
    without the ring model (`ring_model_start_pt` None).
 3. `demix_unfiltered()` creates a `Demixer` of the compression and runs the two passes of `unfiltered_demixing_config`,
-   with the ring model from the first iteration, a ring of radius 50 pixels and bins of $50 \times 50$ pixels. The
-   first pass starts from the signals of the filtered passes with the custom initialization (Section 5): their
-   footprints without explicit zeros, which masknmf's dense export drops, and their traces. The second pass starts from
-   a superpixel initialization on the residual of the first, ring term included (`carry_background`). At the end,
+   with the ring model from the first iteration, a ring of radius 50 pixels and bins of 50-by-50 pixels. The first pass
+   starts from the signals of the filtered passes with the custom initialization (Section 5): their footprints without
+   explicit zeros, which masknmf's dense export drops, and their traces. The second pass starts from a superpixel
+   initialization on the residual of the first, ring term included (`carry_background`). At the end,
    `Demixer.get_results` builds the `DemixingResults` of the last pass.
 4. `export(path)` writes them to an hdf5 file.
 
 `_run_passes` is masknmf's `run_multipass`: each pass initializes signals and then demixes, and a pass whose
-initialization finds no signals ends the passes, or raises an error if it is the first. All passes demix with `sign`
+initialization finds no signals ends the passes, or raises an error if it's the first. All passes demix with `sign`
 positive, 40 iterations, `update_frequency` 4 and `reassign_background`, which acts only with the ring model.
 `OnePhotonPipeline` gives every initialization and every pass the demixing detrender. The detrenders are those of
-masknmf's run, set in seconds by `get_spline_detrender`: for the compression a window of 40 s and a knot every 25 s,
-for the demixing a window of 20 s and a knot every 20 s, both with a smoothing of 0.3 s.
+masknmf's run, set in seconds by `get_spline_detrender`: for the compression, a window of 40 s and a knot every 25 s,
+and for the demixing, a window of 20 s and a knot every 20 s, both with a smoothing of 0.3 s.
 
 Not ported: the motion correction, the denoised compression (the `Compressor` compresses as `CompressStrategy` does),
 the raw traces (`estimate_temporal_demixed_raw`) and the infill of bad frames.
 
 ---
 
-## 8. Viewers and scripts
+## 8. Viewers and Scripts
 
-Each viewer writes its frame into the texture of a fastplotlib `TextureArray` created with `cpu_buffer=False`, and shows
-it with an `ImageGraphic`.
+This section presents the classes that compute frames for display on the GPU, and the scripts that use them. Each viewer
+writes its frame into the texture of a fastplotlib `TextureArray` created with `cpu_buffer=False`, and shows it with an
+`ImageGraphic`.
 
-- `DemixingFrames(compression)` in `_viewer.py` computes frame $t$ of $\mathbf{U}\mathbf{V}$, of $\mathbf{A}\mathbf{C}$
-  and of the residual $\mathbf{U}\mathbf{V} - \mathbf{U} q_0 q_1 - \mathbf{A}\mathbf{C} - b$ into three textures.
-  `set_signals` sets the signals, and setting `t` computes a frame:
+**`DemixingFrames`.** `DemixingFrames(compression)` in `_viewer.py` computes frame $t$ of $\mathbf{U}\mathbf{V}$, of
+$\mathbf{A}\mathbf{C}$ and of the residual $\mathbf{U}\mathbf{V} - \mathbf{U} q_0 q_1 - \mathbf{A}\mathbf{C} - b$ into
+three textures. `set_signals` sets the signals, and setting `t` computes a frame with the kernels of Figure 76.
 
-  ```mermaid
-  flowchart LR
-      q[("q0, q1^T")] --> rf["ring_frame"] --> x[("x: the ring term of frame t,<br/>one value per column of U")]
-      v[("V")] --> df["demixing_frames"]
-      x --> df
-      u[("U, the tiles of the cells")] --> df
-      sig[("A, C, b")] --> df
-      df --> t1[("texture of U V")]
-      df --> t2[("texture of A C")]
-      df --> t3[("texture of the residual")]
-  ```
+![The kernels of DemixingFrames](figures/demixing_frames_flow.svg)
 
-  `ring_frame.wgsl` computes $q_0 (q_1)_{:,t}$, one invocation per row of $q_0$. `demixing_frames.wgsl` has one
-  workgroup per cell, which copies the values of frame $t$ of $\mathbf{V}$ and of the ring term at the cell's columns
-  into workgroup memory:
+**Figure 76** The kernels of `DemixingFrames`.
 
-  ```mermaid
-  block-beta
-    columns 4
-    v0["v_t: V at column cell_cols[0] of U and frame t"] v1["at column cell_cols[1]"] v2["..."] v3["at the last column of the cell"]
-    x0["x_t: the ring term at column cell_cols[0]"] x1["at column cell_cols[1]"] x2["..."] x3["at the last column of the cell"]
-    classDef wmc fill:#54a24b,color:#fff
-    class v0,v1,v2,v3,x0,x1,x2,x3 wmc
-  ```
+`ring_frame.wgsl` computes $q_0 (q_1)_{:,t}$, one invocation per row of $q_0$. `demixing_frames.wgsl` has one workgroup
+per cell, which copies the values of frame $t$ of $\mathbf{V}$ and of the ring term at the cell's columns of
+$\mathbf{U}$ into the workgroup variables `v_t` and `x_t`. Invocation `lid` computes the 4 pixels of vec4 `lid` of the
+cell's tile columns, as `cell_spmm` does (Section 2.4), and sums $a_{xi}\, c_i(t)$ over the entries of $\mathbf{A}$ at
+each of its pixels (`pixel_ptr`, Section 2.3).
 
-  Invocation `lid` computes the 4 pixels of vec4 `lid` of the cell's tile columns, as `cell_spmm` does (Section 2.4),
-  and adds $a_{xi}\, c_i(t)$ over the entries of $\mathbf{A}$ at each of its pixels (`pixel_ptr`, Section 2.3).
+**Other viewers.** Three other classes compute frames in the same way:
+
 - `MotionCorrectedFrames(registration)` in `_viewer.py` corrects frame $t$ in float32 with `MotionCorrection.correct`,
   and `frame_texture.wgsl` copies it into a texture, one invocation per pixel.
 - `UVImage(compression)` in `_compression.py` computes frame $t$ of $\mathbf{U}\mathbf{V}$, rescaled with masknmf's
@@ -2592,21 +2727,26 @@ it with an `ImageGraphic`.
   with the values of $\mathbf{V}$ at the cell's columns in workgroup memory, and 4 pixels per invocation.
 - `SpMVImage` in `_spmv.py`, the starting point, computes $\mathbf{A}\mathbf{C}_{:,t}$ with $\mathbf{A}$ in CSR format.
 
-`run_compression.py` shows the motion corrected movie (`MotionCorrectedFrames`), and after "compress" the compressed
-movie (`Compressor`, `DemixingFrames`). `run_demixer.py` loads the compression of a masknmf `DemixingResults` file and
-has the buttons "initialize signals" (`Demixer.initialize_signals`) and "demix signals" (one iteration of
+**Scripts.** `run_compression.py` shows the motion corrected movie (`MotionCorrectedFrames`), and after "compress" the
+compressed movie (`Compressor`, `DemixingFrames`). `run_demixer.py` loads the compression of a masknmf `DemixingResults`
+file, has the buttons "initialize signals" (`Demixer.initialize_signals`) and "demix signals" (one iteration of
 `Demixer.demix` per rendered frame), and shows the frames of $\mathbf{U}\mathbf{V}$, $\mathbf{A}\mathbf{C}$ and the
 residual, and the trace of the selected signal. `run_pipeline.py` does both on a motion corrected movie: "compress",
 then "initialize signals" and "demix signals". `run_1p_pipeline.py` runs the 1p pipeline of Section 7 with one button
 per step, "compress", "demix filtered", "demix unfiltered" and "export", and shows each pass while it runs. The three
-scripts that demix set `OPENBLAS_NUM_THREADS=1` before they import numpy: with numpy's default OpenBLAS threads, the
-small factorizations of the ring model on the CPU run about 10 times slower inside the demixing (3.7 s against 0.6 s on
-msCam). The `sanity_check_*.py` scripts compare each step with masknmf's own functions on the same inputs, and the
-`benchmark_*.py` scripts and `tune_hals.py` measure the kernels.
+scripts that demix set `OPENBLAS_NUM_THREADS` to 1, if it isn't set, before they import numpy: with numpy's default
+OpenBLAS threads, the small factorizations of the ring model on the CPU run about 10 times slower inside the demixing
+(3.7 s against 0.6 s on msCam). The `sanity_check_*.py` scripts compare each step with masknmf's own functions on the
+same inputs, and the `benchmark_*.py` scripts and `tune_hals.py` measure the kernels.
 
 ---
 
-## 9. Kernel index
+## 9. Kernel Index
+
+Table 24 lists the kernels in `project/`, the entry points of the files whose entry points aren't named after the file,
+the methods that run the kernels, and the sections that describe them.
+
+**Table 24** The kernels, the methods that run them, and the sections that describe them
 
 | Kernel | Entry points | Called from | Section |
 |---|---|---|---|
@@ -2618,15 +2758,15 @@ msCam). The `sanity_check_*.py` scripts compare each step with masknmf's own fun
 | `assemble_columns` | | `CorrelationImages.update_residual` | 6.5 |
 | `bitmask_overlaps` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `block_products` | `block_sketch`, `block_projection`, `noise_projection` | `Compressor._encode_block_products` | 4 |
-| `cell_gram` | | `Compressor._encode_block_gram`, `CorrelationImages._encode_cell_gram` | 2.4, 4, 6.5, 6.6 |
-| `cell_quadratic_form` | | `CorrelationImages._encode_quadratic_form` | 2.4, 6.5, 6.6 |
+| `cell_gram` | | `Compressor._encode_block_gram`, `CorrelationImages._encode_cell_gram` | 2.4, 4, 5, 6.5, 6.6 |
+| `cell_quadratic_form` | | `CorrelationImages._encode_quadratic_form` | 2.4, 5, 6.5, 6.6 |
 | `cell_spmm` | | `FluctuatingBaseline._encode_cell_spmm`, `CompressionFilters._encode_cell_spmm` | 2.4, 4, 6.2 |
 | `cell_spmm_t`, `col_reduce` | | `FluctuatingBaseline._encode_projection`, `CompressionFilters._encode_projection` | 2.4, 4, 6.2 |
 | `demixing_frames`, `ring_frame` | | `DemixingFrames` | 8 |
 | `frame_texture` | | `MotionCorrectedFrames` | 8 |
 | `gather_columns` | | `CorrelationImages.set_background_images`, `FluctuatingBaseline.reassign_background_to_signal`, `CompressionFilters.filter_spatial_highpass` | 4, 6.2, 6.6 |
 | `gemm_nn` | | `GEMMNN`, for the ring term of `HALS` | 1.5, 6.4 |
-| `gemm_nt` | `gemm_nt`, `gemm_nt_reduce` | `GEMM`, and `Gram` for `gemm_nt_reduce` | 1.5 |
+| `gemm_nt` | `gemm_nt`, `gemm_nt_reduce` | `GEMM`, and `Gram` for `gemm_nt_reduce` | Compute Shaders, 1.5 |
 | `gram` | | `Gram`, for the Gram matrices of `FluctuatingBaseline` | 1.5, 6.2 |
 | `highpass` | `blur_rows`, `highpass` | `CompressionFilters.filter_spatial_highpass` | 4 |
 | `local_peaks` | | `Demixer._get_superpixels` | 5 |
@@ -2640,7 +2780,7 @@ msCam). The `sanity_check_*.py` scripts compare each step with masknmf's own fun
 | `ring` | generated by `ring_wgsl` | `FluctuatingBaseline.update` | 6.2 |
 | `ring_weights` | | `FluctuatingBaseline.update` | 6.2 |
 | `row_roughness` | | `Compressor._encode_row_roughness` | 4 |
-| `row_sums` | | `GPUComputation._encode_row_sums` | 4, 5, 6.4, 6.5, 6.6 |
+| `row_sums` | | `GPUComputation._encode_row_sums` | Compute Shaders, 4, 5, 6.4, 6.5, 6.6 |
 | `rows_combination` | | `Compressor._encode_rows_combination`, `FluctuatingBaseline`, `CompressionFilters._encode_rows_subtraction` | 4, 6.2 |
 | `scatter` | | `CorrelationImages.expand_masks` | 6.5 |
 | `spatial_hals`, `spatial_hals_diff`, `temporal_gram` | | `HALS.spatial_update` | 6.3 |
@@ -2653,7 +2793,7 @@ msCam). The `sanity_check_*.py` scripts compare each step with masknmf's own fun
 | `transpose` | | `GPUComputation._encode_transpose` | 4, 6.2 |
 | `uv_frame` | | `UVImage` | 8 |
 | `x_add_y` | | `FluctuatingBaseline.reassign_background_to_signal` | 6.2 |
-| `x_sub_y` | | `GPUComputation._encode_x_sub_y` | 6.5 |
+| `x_sub_y` | | `GPUComputation._encode_x_sub_y` | Compute Shaders, 6.5 |
 | `reductions`, `random` | included by other kernels | `load_shader(..., reductions=True)`, `random=True` | 1.6 |
 | `spmv_csr_scalar`, `spmv_csr_vector` | `spmv_csr` | `SpMVImage`, the starting point | 1.1 |
 | `matvec_coalesced` | `main` | `benchmark_matvec.py`, the starting point | 1.1 |
