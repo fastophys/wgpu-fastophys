@@ -1,7 +1,7 @@
 """
-Draws the figures of docs/pipeline.md into docs/figures/*.svg in the style of The WebGPU Sourcebook: workgroups as
-boxes with a bar of workgroup memory and circles for invocations, matrices as grids of elements between two vertical
-bars, all in black and shades of gray.
+Draws the figures of docs/pipeline.md, docs/optimizations_compression.md and docs/optimizations_demixing.md into
+docs/figures/*.svg in the style of The WebGPU Sourcebook: workgroups as boxes with a bar of workgroup memory and circles
+for invocations, matrices as grids of elements between two vertical bars, all in black and shades of gray.
 
 python docs/figures.py              # writes docs/figures/*.svg
 python docs/figures.py --png DIR    # also writes PNG previews into DIR
@@ -2239,6 +2239,626 @@ def demixing_frames_flow():
     ], height=1.6, gap=1.0)
     flow_legend(ax, 1.0, bottom + 1.4, {"kernel": "a kernel", "buffer": "textures on the GPU"})
     save(fig, "demixing_frames_flow")
+
+
+# docs/optimizations_compression.md: The Largest Gains
+
+
+@figure
+def block_memory_passes():
+    """the reads and writes of the memory of the GPU for one block: masknmf's 15 operations and the 3 products"""
+    fig, ax = new_figure(36, 19.4)
+    left, right = 1.0, 35.0
+    # masknmf: (reads, writes) of the whole block for each operation, in the order of the code
+    passes = [(1, 1), (1, 0), (1, 1), (1, 1), (1, 0), (2, 1), (1, 0), (1, 1), (1, 1), (1, 1), (1, 0), (1, 0), (1, 0),
+              (1, 0), (1, 0)]
+    text(ax, left, 0.6, "masknmf: 15 operations on one block", size=9, ha="left", weight="bold")
+    box(ax, left, 1.2, right - left, 1.2, "memory of the GPU", fill=GRAY, size=9)
+    x0, w, pitch, top, h = 1.7, 1.9, 2.22, 4.8, 1.4
+    for i, (reads, writes) in enumerate(passes):
+        x = x0 + i * pitch
+        box(ax, x, top, w, h, str(i + 1), size=9, lw=1.4)
+        for r in range(reads):
+            x_read = x + 0.4 + 0.45 * r
+            arrow(ax, (x_read, 2.4), (x_read, top))
+        if writes:
+            arrow(ax, (x + w - 0.4, top), (x + w - 0.4, 2.4))
+    bracket(ax, x0, x0 + 9 * pitch + w, top + h + 0.35, "1 to 10: the copy, normalization and weights", below=True)
+    bracket(ax, x0 + 10 * pitch, x0 + 14 * pitch + w, top + h + 0.35, "11 to 15: products", below=True)
+    text(ax, left, top + h + 2.1, "16 reads and 7 writes of the block in float32, 48 MB each: 1.1 GB", size=8.5,
+         ha="left")
+
+    y = 10.2
+    text(ax, left, y, "The kernels: 3 products with one block", size=9, ha="left", weight="bold")
+    box(ax, left, y + 0.6, right - left, 1.2, "memory of the GPU", fill=GRAY, size=9)
+    kernels = ["block_sketch: XΩ", "block_projection: QᵀX", "block_sketch: XDᵀ"]
+    top2, kw = y + 4.2, 8.6
+    for i, label in enumerate(kernels):
+        x = 2.6 + i * 11.0
+        box(ax, x, top2, kw, h, label, size=8.5, lw=1.4)
+        arrow(ax, (x + kw / 2, y + 1.8), (x + kw / 2, top2))
+    text(ax, left, top2 + h + 1.0, "3 reads of the block in int16, 24 MB each: 72 MB", size=8.5, ha="left")
+
+    ly = top2 + h + 2.6
+    arrow(ax, (left + 0.3, ly - 0.55), (left + 0.3, ly + 0.55))
+    text(ax, left + 0.9, ly, "reads the whole block", size=8.5, ha="left")
+    arrow(ax, (left + 9.3, ly + 0.55), (left + 9.3, ly - 0.55))
+    text(ax, left + 9.9, ly, "writes an array of the size of the block", size=8.5, ha="left")
+    save(fig, "block_memory_passes")
+
+
+@figure
+def noise_pair():
+    """the steps in which an invocation generates the noise of a pixel in two frames"""
+    fig, ax = new_figure(23, 14.2)
+    bottom = flow(ax, 1.5, 0.6, 19.0, [
+        ("i = (x n_frames_padded + t) / 2, for pixel x of the block and frame t", "kernel"),
+        ("h = pcg(seed ^ pcg(i)), with the seed of the block", "kernel"),
+        ("u₁ and u₂, uniform in (0, 1]: from h and from pcg(h)", "kernel"),
+        ("Box–Muller: radius √(−2 ln u₁), angle 2π u₂", "kernel"),
+        ("radius (cos angle, sin angle): pixel x in frames t and t + 1", "kernel"),
+        ("the FMAs with the values of Ω, Q or D", "kernel"),
+    ], height=1.3, gap=0.75)
+    flow_legend(ax, 1.5, bottom + 1.0, {"kernel": "a step in the registers of the invocation"})
+    save(fig, "noise_pair")
+
+
+# Registers and Local Memory
+
+
+@figure
+def memory_levels():
+    """the memory of the GPU, the L2 cache, and the workgroup memory and registers of two workgroups"""
+    fig, ax = new_figure(33, 18.4)
+    left, width = 1.0, 18.0
+    box(ax, left, 0.5, width, 2.3, lw=1.5)
+    box(ax, left + 0.4, 0.95, width - 0.8, 1.4, "Memory of the GPU: storage buffers, scratch memory", fill=GRAY,
+        size=9, weight="bold")
+    box(ax, left, 3.9, width, 1.4, "L2 cache, 2 MB", fill=LIGHT, size=9, weight="bold", lw=1.5)
+    arrow(ax, (left + width / 2, 3.9), (left + width / 2, 2.8), lw=1.5)
+    box(ax, left, 6.4, width, 11.2, fill=LIGHT, lw=1.5)
+    arrow(ax, (left + width / 2, 6.4), (left + width / 2, 5.3), lw=1.5)
+    wgs = (left + 0.7, left + 9.3)
+    for k, wx in enumerate(wgs):
+        box(ax, wx, 7.2, 8.0, 9.4, lw=1.5)
+        workgroup_memory(ax, wx + 0.5, 7.7, 7.0)
+        for i in range(3):
+            x = wx + 1.6 + 2.4 * i
+            invocation(ax, x, 10.4)
+            for r in range(4):
+                box(ax, x - 0.55, 11.9 + 0.75 * r, 1.1, 0.75, fill="white", lw=0.8)
+        text(ax, wx + 4.0, 17.15, f"workgroup {k}", size=8.5)
+    cx = left + width + 1.4
+    callout(ax, "About 80 GB/s for reads", (left + width, 1.65), (cx, 1.65), ha="left")
+    callout(ax, "854 GB/s for reads that hit it", (left + width, 4.6), (cx, 4.6), ha="left")
+    callout(ax, "Workgroup memory: at most 65,536\nbytes for each workgroup", (wgs[1] + 7.5, 8.0), (cx, 8.0),
+            ha="left")
+    callout(ax, "An invocation", (wgs[1] + 1.6 + 4.8 + 0.6, 10.4), (cx, 10.4), ha="left")
+    callout(ax, "The registers of the invocation", (wgs[1] + 1.6 + 4.8 + 0.55, 13.0), (cx, 13.0), ha="left")
+    save(fig, "memory_levels")
+
+
+@figure
+def block_sketch_registers():
+    """the variables of an invocation of block_sketch that stay in registers through its loop"""
+    fig, ax = new_figure(35, 11.4)
+    left, top, s, h, gap = 6.2, 1.6, 0.6, 0.8, 0.75
+    rows = [
+        ("total: Columns", 28, "c", "the sums over all frames", "white"),
+        ("sum16: Columns", 28, "c", "the sums over 1,024 frames", "white"),
+        ("sum: Columns", 28, "c", "the sums over 64 frames", "white"),
+        ("y: Frames", 16, "f", "the 16 normalized values of the step", LIGHT),
+        ("next: Words", 16, "w", "the words of the next 16 frames", GRAY),
+    ]
+    for r, (name, n, field, note, fill) in enumerate(rows):
+        y = top + r * (h + gap)
+        text(ax, left - 0.3, y + h / 2, name, size=8, ha="right", family="monospace")
+        for i in range(n):
+            ax.add_patch(Rectangle((left + i * s, y), s, h, facecolor=fill, edgecolor=BLACK, lw=0.4))
+        for v in range(n // 4):
+            ax.add_patch(Rectangle((left + 4 * v * s, y), 4 * s, h, facecolor="none", edgecolor=BLACK, lw=1.4))
+            text(ax, left + (4 * v + 2) * s, y - 0.3, f"{field}{v}", size=7, family="monospace")
+        text(ax, left + 28 * s + 0.8, y + h / 2, note, size=8.5, ha="left")
+    y = top + 5 * (h + gap) + 0.3
+    text(ax, left, y, "Each small box is one 32-bit register, and a thick box is one field of a struct: a vec4.",
+         size=8.5, ha="left")
+    text(ax, left, y + 0.8, "These variables take 116 registers. The driver reports 128 vector registers, no spilled "
+                            "registers and no scratch memory.", size=8.5, ha="left")
+    save(fig, "block_sketch_registers")
+
+
+@figure
+def block_sketch_prefetch():
+    """the loads and the FMAs of the steps of an invocation of block_sketch over time"""
+    fig, ax = new_figure(35, 9.4)
+    left, w, pitch, h = 5.6, 6.0, 6.5, 1.4
+    loads = ["frames 0 to 15", "frames 16 to 31", "frames 32 to 47", "frames 48 to 63"]
+    steps = [None, "step 0:\nframes 0 to 15", "step 1:\nframes 16 to 31", "step 2:\nframes 32 to 47"]
+    ly, fy = 1.4, 4.6
+    text(ax, left - 0.3, ly + h / 2, "loads", size=9, ha="right")
+    text(ax, left - 0.3, fy + h / 2, "FMAs", size=9, ha="right")
+    for c in range(4):
+        x = left + c * pitch
+        box(ax, x, ly, w, h, "the words of\n" + loads[c], fill=GRAY, size=8)
+        if steps[c]:
+            box(ax, x, fy, w, h, steps[c], size=8, lw=1.4)
+        if c < 3:
+            arrow(ax, (x + w / 2, ly + h), (x + pitch + w / 2 - 0.6, fy))
+    text(ax, left + 4 * pitch + 0.3, ly + h / 2, "...", size=10, ha="left")
+    text(ax, left + 4 * pitch + 0.3, fy + h / 2, "...", size=10, ha="left")
+    arrow(ax, (left, 7.0), (left + 4 * pitch, 7.0))
+    text(ax, left + 2 * pitch, 7.55, "time", size=8.5)
+    text(ax, left, 8.6, "In step s, the invocation issues the loads of frames 16s + 16 to 16s + 31, then multiplies "
+                        "frames 16s to 16s + 15, which it loaded in step s − 1.", size=8.5, ha="left")
+    save(fig, "block_sketch_prefetch")
+
+
+@figure
+def scalar_operands():
+    """the vector and scalar registers of one FMA instruction of a subgroup of block_sketch"""
+    fig, ax = new_figure(34, 14.4)
+    lanes = ["0", "1", "2", "3", "...", "62", "63"]
+    left, w, h = 2.4, 2.0, 1.0
+    text(ax, left, 0.7, "movie: one pixel of each invocation, in frame t", size=8.5, ha="left")
+    strip(ax, left, 1.3, [f"pixel {lane}" if lane != "..." else "..." for lane in lanes], w, h, size=7.5)
+    wl, ww = 22.0, 2.4
+    text(ax, wl, 0.7, "w: row j of Ωᵀ", size=8.5, ha="left")
+    strip(ax, wl, 1.3, ["t − 1", "", "t + 1", "..."], ww, h, ["white", DARK, "white", None], size=8)
+    text(ax, wl + 1.5 * ww, 1.3 + h / 2, "t", size=8, color="white")
+    box(ax, 1.0, 3.6, 32.0, 9.0, lw=1.5)
+    text(ax, 1.5, 4.2, "a subgroup of 64 invocations", size=8.5, ha="left")
+    ry, sy = 6.0, 10.6
+    for i, lane in enumerate(lanes):
+        x = left + i * w
+        if lane == "...":
+            text(ax, x + w / 2, ry + h / 2, "...", size=9)
+            text(ax, x + w / 2, sy + h / 2, "...", size=9)
+            continue
+        sub = lane.translate(SUBSCRIPTS)
+        arrow(ax, (x + w / 2, 1.3 + h), (x + w / 2, ry))
+        box(ax, x, ry, w, h, f"y{sub}", size=9)
+        box(ax, x, sy, w, h, f"sum{sub}", size=8.5, lw=1.4)
+        arrow(ax, (x + w / 2, ry + h), (x + w / 2, sy))
+    text(ax, left + 7 * w + 0.3, ry + h / 2, "vector register: one value\nfor each invocation", size=8, ha="left")
+    sx = wl + 0.5 * ww
+    box(ax, sx, ry, 6.0, h, "w[j, t]", fill=DARK, size=9, color="white")
+    arrow(ax, (wl + 1.5 * ww, 1.3 + h), (wl + 1.5 * ww, ry))
+    text(ax, sx + 3.0, ry + h + 0.5, "scalar register: one value\nfor the subgroup", size=8)
+    # the scalar operand goes to the FMAs of all invocations
+    bus = 9.2
+    ax.plot([sx + 3.0, sx + 3.0], [ry + h + 1.3, bus], color=BLACK, lw=1.2)
+    ax.plot([left + 0.5 * w + 0.5, sx + 3.0], [bus, bus], color=BLACK, lw=1.2)
+    for i, lane in enumerate(lanes):
+        if lane != "...":
+            x = left + i * w + w / 2 + 0.5
+            arrow(ax, (x, bus), (x, sy), lw=1.0)
+    text(ax, left + 7 * w + 0.3, sy + h / 2, "sum = fma(y, w[j, t], sum)", size=8.5, ha="left", family="monospace")
+    text(ax, 1.0, 13.6, "Each invocation loads its own pixel. One scalar load gives w[j, t] to all 64 invocations, and "
+                        "one FMA instruction computes their 64 products.", size=8.5, ha="left")
+    save(fig, "scalar_operands")
+
+
+# Workgroup Memory
+
+
+@figure
+def sketch_dispatch_order():
+    """the workgroups of block_sketch for 9 blocks of a 64-by-64 frame, numbered in the order of the dispatch"""
+    fig, ax = new_figure(35, 11.6)
+    starts = [(r, c) for r in (0, 16, 32) for c in (0, 16, 32)]
+    # get_sketch_chunks: the chunks of 256 pixels, 8 rows of a block, ordered by their first row, then by column
+    chunks = [(b, band) for b in range(9) for band in range(4)]
+    order = sorted(range(len(chunks)), key=lambda i: (starts[chunks[i][0]][0] + 8 * chunks[i][1],
+                                                      starts[chunks[i][0]][1]))
+    position = {chunks[i]: n for n, i in enumerate(order)}
+    left, top, w, h = 5.6, 2.4, 2.1, 1.05
+    for b, (r, c) in enumerate(starts):
+        text(ax, left + (b + 0.5) * w, top - 0.75, f"block {b}\n({r}, {c})", size=7.5)
+    for band in range(8):
+        y = top + band * h
+        text(ax, left - 0.3, y + h / 2, f"rows {8 * band} to {8 * band + 7}", size=7.5, ha="right")
+        for b, (r, c) in enumerate(starts):
+            first = band - r // 8
+            if 0 <= first < 4:
+                gray = band == 2
+                box(ax, left + b * w, y, w, h, str(position[(b, first)]), fill=GRAY if gray else "white", size=8.5)
+            else:
+                ax.add_patch(Rectangle((left + b * w, y), w, h, facecolor="none", edgecolor=BLACK, lw=0.3))
+    right = left + 9 * w + 1.0
+    for i, line in enumerate(["A box is a workgroup: 256 pixels, 8 rows", "of a block. Its number is its position",
+                              "in the dispatch. Block (r, c) starts at", "row r and column c of the frame.", "",
+                              "The gray workgroups read rows 16 to 23", "of the frame, and they run one after",
+                              "the other: 6 to 11."]):
+        text(ax, right, top + 0.4 + 0.75 * i, line, size=8.5, ha="left")
+    save(fig, "sketch_dispatch_order")
+
+
+@figure
+def cell_gram_workgroup():
+    """a chunk of P1 in the workgroup memory of cell_gram, and the submatrices of the Gram matrix of a block"""
+    fig, ax = new_figure(36, 14.2)
+    left, top, w, h = 5.0, 2.4, 0.56, 0.8
+    group_columns = (1, 10, 19, 28)
+    text(ax, left + 16 * w, top - 1.5, "workgroup memory: a chunk of P₁, 32 columns of its 28 rows", size=8.5)
+    for k in range(32):
+        if k in (0, 10, 31):
+            text(ax, left + (k + 0.5) * w, top - 0.45, str(k), size=7)
+    for b in range(7):
+        y = top + b * h
+        text(ax, left - 0.3, y + h / 2, f"rows {4 * b} to {4 * b + 3}", size=7.5, ha="right")
+        for k in range(32):
+            if k == 10 and b in (1, 3):
+                fill = DARK
+            elif k in group_columns:
+                fill = GRAY
+            else:
+                fill = "white"
+            ax.add_patch(Rectangle((left + k * w, y), w, h, facecolor=fill, edgecolor=BLACK, lw=0.4))
+    ax.add_patch(Rectangle((left, top), 32 * w, 7 * h, facecolor="none", edgecolor=BLACK, lw=1.2))
+    text(ax, left + 16 * w, top + 7 * h + 0.6, "A box is one vec4: 4 rows at one column.", size=8.5)
+
+    gl, cell = 25.2, 1.25
+    text(ax, gl + 3.5 * cell, top - 1.5, "P₁P₁ᵀ in submatrices of 4-by-4", size=8.5)
+    numbers = {}
+    for i in range(7):
+        for j in range(i, 7):
+            numbers[(i, j)] = len(numbers)
+    for i in range(7):
+        for j in range(7):
+            dark = (i, j) in ((1, 3), (3, 1))
+            if i <= j:
+                label, fill = str(numbers[(i, j)]), DARK if dark else "white"
+            else:
+                label, fill = "", DARK if dark else LIGHT
+            box(ax, gl + j * cell, top + i * cell - 0.6, cell, cell, label, fill=fill, size=7.5,
+                color="white" if dark else BLACK)
+    text(ax, gl + 3.5 * cell, top + 7 * cell - 0.1, "below the diagonal: transposed copies", size=8)
+    legend(ax, left - 4.0, top + 7 * h + 1.8, GRAY, "the columns of group 1: 1, 10, 19 and 28")
+    legend(ax, left - 4.0, top + 7 * h + 2.8, DARK, "read by invocation 37 for column 10, and its submatrix 9: "
+                                                    "rows 4 to 7 and columns 12 to 15")
+    text(ax, left - 4.0, top + 7 * h + 4.0, "The 252 invocations form 9 groups of 28. Group g takes the columns g, "
+                                            "g + 9, g + 18 and, when it is less than 32, g + 27 of each chunk.",
+         size=8.5, ha="left")
+    text(ax, left - 4.0, top + 7 * h + 4.8, "Invocation 28g + m computes submatrix m over the columns of group g.",
+         size=8.5, ha="left")
+    save(fig, "cell_gram_workgroup")
+
+
+# Kernel Fusion
+
+
+@figure
+def eager_and_fused():
+    """masknmf's operations from the movie to the sketch of a block, and the one kernel block_sketch"""
+    fig, ax = new_figure(36, 22.0)
+    text(ax, 1.0, 0.6, "masknmf: each operation writes its result to memory", size=9, ha="left", weight="bold")
+    ops = [
+        ("dataset[frames, rows, cols]", "the block: 48 MB"),
+        ("subset.mean(dim=0)", "the means: 1,024 values"),
+        ("subset − mean", "the centered block: 48 MB"),
+        ("subset ** 2", "the squares: 48 MB"),
+        ("torch.sum(…, dim=0)", "1,024 values"),
+        ("subset[1:] * subset[:-1]", "the lag products: 48 MB"),
+        ("torch.sum(…, dim=0)", "1,024 values"),
+        ("subset /= noise_std", "the normalized block: 48 MB"),
+        ("subset * pixel_weighting", "the weighted block: 48 MB"),
+        ("subset_weighted *= frame_weighting", "the weighted block: 48 MB"),
+        ("input_matrix @ random_data", "the sketch: 1,024 × 25"),
+    ]
+    ox, ow, bx, bw, h, pitch, top = 1.0, 8.6, 11.0, 7.2, 1.1, 1.62, 1.4
+    for i, (op, result) in enumerate(ops):
+        y = top + i * pitch
+        node(ax, ox, y, ow, h, op, "kernel", size=7.5)
+        node(ax, bx, y, bw, h, result, "buffer", size=7.5)
+        arrow(ax, (ox + ow, y + h / 2), (bx, y + h / 2))
+
+    fx, fw = 21.2, 13.6
+    text(ax, fx, 0.6, "block_sketch: one kernel, the values in registers", size=9, ha="left", weight="bold")
+    node(ax, fx, top, fw, h, "the movie, int16 in tiles", "buffer", size=8)
+    kt, kh = top + h + 1.0, 13.0
+    box(ax, fx, kt, fw, kh, lw=1.4)
+    text(ax, fx + 0.4, kt + 0.55, "an invocation: one pixel of the block", size=8, ha="left")
+    steps = ["load the words of the next 16 frames", "unpack the 16 int16 values of this step",
+             "(y − μ) / σ with the pixel's μ and σ,\n0 beyond the last frame",
+             "FMAs of the 16 values with the 28 rows of w,\ninto sum", "every 64 frames: sum16 += sum,\n"
+                                                                   "every 1,024 frames: total += sum16"]
+    sx, sw, sh, sp, st = fx + 0.8, fw - 1.6, 1.3, 2.05, kt + 1.3
+    arrow(ax, (fx + fw / 2, top + h), (fx + fw / 2, st))
+    for i, step in enumerate(steps):
+        y = st + i * sp
+        box(ax, sx, y, sw, sh, step, size=8)
+        if i:
+            arrow(ax, (sx + sw / 2, y - sp + sh), (sx + sw / 2, y))
+    loop_bottom = st + 4 * sp + sh
+    ax.plot([sx + sw, sx + sw + 0.35, sx + sw + 0.35], [loop_bottom - sh / 2, loop_bottom - sh / 2, st + sh / 2],
+            color=BLACK, lw=1.0)
+    arrow(ax, (sx + sw + 0.35, st + sh / 2), (sx + sw, st + sh / 2))
+    text(ax, sx + sw / 2, loop_bottom + 0.6, "repeated for every 16 frames", size=8)
+    sketch_y = top + 10 * pitch
+    node(ax, fx, sketch_y, fw, h, "the sketch: 1,024 × 28", "buffer", size=8)
+    arrow(ax, (fx + fw / 2, kt + kh), (fx + fw / 2, sketch_y))
+    flow_legend(ax, 1.0, top + 11 * pitch + 1.0, {"kernel": "an operation or a step of a kernel",
+                                                  "buffer": "an array in memory"})
+    save(fig, "eager_and_fused")
+
+
+# docs/optimizations_demixing.md: The Demixing of a Pass and The Largest Gains
+
+
+@figure
+def demixing_pass():
+    """the steps of a pass of the demixing: the iterations, the updates of the supports, and the end of the pass"""
+    fig, ax = new_figure(30, 14.6)
+    x, w = 2.0, 20.0
+    bottom = flow(ax, x, 0.6, w, [
+        ("the ring model: q₀ and q₁ of the background", "kernel"),
+        ("the spatial update: the footprints, A", "kernel"),
+        ("the temporal update: the traces, C", "kernel"),
+        ("every 4 iterations: the merge test and the merges, the residual\n"
+         "correlation images and the deletions, the mask expansion", "kernel"),
+        ("after the last iteration: the residual correlation images,\n"
+         "the background images, the local correlation image", "kernel"),
+    ], height=1.6, gap=1.0)
+    # the loop from the update of the supports back to the ring model
+    y_first, y_supports = 0.6 + 0.8, 0.6 + 3 * 2.6 + 0.8
+    ax.plot([x + w, x + w + 2.5, x + w + 2.5], [y_supports, y_supports, y_first], color=BLACK, lw=1.0)
+    arrow(ax, (x + w + 2.5, y_first), (x + w, y_first))
+    text(ax, x + w + 2.8, (y_first + y_supports) / 2, "the next\niteration,\n25 in a pass", size=8, ha="left")
+    text(ax, x, bottom + 1.0, "Each box is a step of masknmf's DemixingState.demix and of Demixer.demix.", size=8.5,
+         ha="left")
+    save(fig, "demixing_pass")
+
+
+@figure
+def spatial_sampled_products():
+    """the entries of V C^T that masknmf and spatial_hals_diff compute, for 4 blocks of 4 columns and 6 signals"""
+    fig, ax = new_figure(35, 17.0)
+    # the blocks that each signal overlaps
+    overlaps = {0: (0, 1), 1: (1,), 2: (1, 2), 3: (2,), 4: (2, 3), 5: (3,)}
+    w, h, top = 1.15, 0.6, 2.6
+    panels = [(6.2, "masknmf: every row of V with every trace"),
+              (22.0, "spatial_hals_diff: the rows of the blocks that each signal overlaps")]
+    for panel, (left, title) in enumerate(panels):
+        text(ax, left + 3 * w, top - 1.7, title, size=8.5)
+        for s in range(6):
+            text(ax, left + (s + 0.5) * w, top - 0.55, f"c{str(s).translate(SUBSCRIPTS)}", size=8)
+        for row in range(16):
+            b = row // 4
+            y = top + row * h + 0.25 * b
+            for s in range(6):
+                used = panel == 0 or b in overlaps[s]
+                ax.add_patch(Rectangle((left + s * w, y), w, h, facecolor=GRAY if used else "white", edgecolor=BLACK,
+                                       lw=0.5))
+        for b in range(4):
+            y0 = top + 4 * b * h + 0.25 * b
+            vertical_bracket(ax, y0 + 0.05, y0 + 4 * h - 0.05, left - 0.3, f"block {b}", size=7.5)
+    bottom = top + 16 * h + 0.75
+    text(ax, 1.0, bottom + 1.0, "A row is a row of V: a column of U of the block. A column is the trace of a "
+                                "signal. Signal 2 overlaps blocks 1 and 2.", size=8.5, ha="left")
+    text(ax, 1.0, bottom + 1.8, "With 1,500 signals: 16.4 million entries, 639 GFLOP, against 206,257 entries, "
+                                "8.0 GFLOP.", size=8.5, ha="left")
+    legend(ax, 1.0, bottom + 2.9, GRAY, "an entry that the update computes: the dot product of the row and "
+                                        "the trace over all frames")
+    save(fig, "spatial_sampled_products")
+
+
+# Registers and Local Memory
+
+
+@figure
+def spatial_hals_diff_registers():
+    """the variables of an invocation of spatial_hals_diff that stay in registers through its loop over the chunks"""
+    fig, ax = new_figure(35, 12.6)
+    s, h = 0.45, 0.62
+    # the register tile: 4 rows of V by 4 traces, a vec4 of sums each
+    left, top = 4.6, 2.4
+    text(ax, left + 8 * s + 0.6, top - 1.6, "acc: RegisterTile", size=8.5, family="monospace")
+    for c in range(4):
+        text(ax, left + (c * 4 + 2) * s + c * 0.3, top - 0.55, f"trace\n4sq + {c}", size=6.5)
+    for r in range(4):
+        y = top + r * (h + 0.35)
+        text(ax, left - 0.3, y + h / 2, f"row 4rq + {r}", size=7, ha="right")
+        for c in range(4):
+            x0 = left + c * (4 * s + 0.3)
+            for i in range(4):
+                ax.add_patch(Rectangle((x0 + i * s, y), s, h, facecolor="white", edgecolor=BLACK, lw=0.4))
+            ax.add_patch(Rectangle((x0, y), 4 * s, h, facecolor="none", edgecolor=BLACK, lw=1.4))
+            text(ax, x0 + 2 * s, y + h + 0.17, f"a{r}{c}", size=5.5, family="monospace")
+    text(ax, left + 8 * s + 0.45, top + 4 * (h + 0.35) + 0.8, "64 sums: 4 rows of V by 4 traces,\n"
+                                                              "a vec4 of frames each", size=8)
+    # the other variables, one strip each, the name and what it holds above the strip
+    rx, ry = 17.0, 1.6
+    rows = [
+        ("staged: Staged", 32, 4, "the vec4s of the next chunk that the invocation stages", LIGHT),
+        ("sums0 to sums3", 16, 4, "the sums over up to 16 chunks", "white"),
+        ("totals0 to totals3", 16, 4, "the sums over the blocks of 16 chunks", "white"),
+        ("rows: StagedRows", 8, 1, "the rows of V or c of the staged vec4s", GRAY),
+    ]
+    for k, (name, n, group, note, fill) in enumerate(rows):
+        y = ry + k * 2.0
+        text(ax, rx, y - 0.4, name, size=8, ha="left", family="monospace")
+        text(ax, rx + 0.25 * len(name) + 0.6, y - 0.4, note, size=8, ha="left")
+        for i in range(n):
+            ax.add_patch(Rectangle((rx + i * s, y), s, h, facecolor=fill, edgecolor=BLACK, lw=0.4))
+        if group > 1:
+            for v in range(n // group):
+                ax.add_patch(Rectangle((rx + group * v * s, y), group * s, h, facecolor="none", edgecolor=BLACK,
+                                       lw=1.4))
+    y = 9.8
+    text(ax, 1.0, y, "Each small box is one 32-bit register, and a thick box a vec4. These variables take 136 "
+                     "registers, and each step reads 8 vec4s", size=8.5, ha="left")
+    text(ax, 1.0, y + 0.8, "from workgroup memory into 32 more. The driver reports 168 vector registers, no spilled "
+                           "registers and no scratch memory.", size=8.5, ha="left")
+    save(fig, "spatial_hals_diff_registers")
+
+
+@figure
+def diff_chunk_steps():
+    """the loads, stores to workgroup memory and FMAs of the chunks of a workgroup of spatial_hals_diff over time"""
+    fig, ax = new_figure(35, 11.0)
+    left, h = 7.6, 1.2
+    lanes = [("loads into\nregisters", 1.2), ("stores into\nworkgroup memory", 3.6),
+             ("FMAs from\nworkgroup memory", 6.0)]
+    for label, y in lanes:
+        text(ax, left - 0.4, y + h / 2, label, size=8, ha="right")
+    # one period per chunk: a store, a barrier, the FMAs while the next chunk loads, a barrier
+    store_w, fma_w, gap = 2.6, 4.6, 0.5
+    x = left
+    box(ax, x, 1.2, store_w, h, "chunk 0", fill=GRAY, size=8)
+    x += store_w + 0.2
+    for k in range(3):
+        box(ax, x, 3.6, store_w, h, f"store\nchunk {k}", size=7.5)
+        if k == 0:
+            arrow(ax, (x - 0.2 - store_w / 2, 1.2 + h), (x + store_w / 2 - 0.4, 3.6))
+        bx = x + store_w + gap / 2
+        ax.plot([bx, bx], [0.6, 7.8], color=BLACK, lw=0.8, linestyle=":")
+        fx = x + store_w + gap
+        box(ax, fx, 6.0, fma_w, h, f"chunk {k}", size=8, lw=1.4)
+        arrow(ax, (x + store_w / 2, 3.6 + h), (fx + 0.6, 6.0))
+        box(ax, fx, 1.2, fma_w, h, f"chunk {k + 1}", fill=GRAY, size=8)
+        bx2 = fx + fma_w + gap / 2
+        ax.plot([bx2, bx2], [0.6, 7.8], color=BLACK, lw=0.8, linestyle=":")
+        if k < 2:
+            arrow(ax, (fx + fma_w - 0.6, 1.2 + h), (bx2 + gap / 2 + 0.6, 3.6))
+        x = fx + fma_w + gap
+    text(ax, x + 0.2, 3.6 + h / 2, "...", size=10, ha="left")
+    arrow(ax, (left, 8.4), (x, 8.4))
+    text(ax, (left + x) / 2, 8.95, "time", size=8.5)
+    text(ax, 1.0, 10.1, "A chunk is 32 frames of the work item's rows of V and traces. The dotted lines are the "
+                        "workgroupBarriers. The loads of chunk k + 1 are in flight during the FMAs of chunk k.",
+         size=8.5, ha="left")
+    save(fig, "diff_chunk_steps")
+
+
+@figure
+def partials_scalar_weights():
+    """the registers of one column of a work item of temporal_hals_partials: V per invocation, the weights shared"""
+    fig, ax = new_figure(35, 15.0)
+    lanes = ["0", "1", "2", "...", "255"]
+    left, w, h = 2.4, 3.0, 1.0
+    text(ax, left, 0.7, "V: row l of the work item, two frames per invocation", size=8.5, ha="left")
+    frames = ["frames 0, 1", "frames 2, 3", "frames 4, 5", "...", "frames 510, 511"]
+    strip(ax, left, 1.3, frames, w, h, size=7.5)
+    wl, ww = 21.4, 1.5
+    weights = ["w₀", "w₁", "...", "w₁₅", "w₁₆", "...", "w₃₁"]
+    text(ax, wl, 0.7, "w: the 32 weights of column l, two slabs", size=8.5, ha="left")
+    strip(ax, wl, 1.3, ["" if label != "..." else "..." for label in weights], ww, h,
+          [None if label == "..." else DARK for label in weights])
+    for i, label in enumerate(weights):
+        if label != "...":
+            text(ax, wl + (i + 0.5) * ww, 1.3 + h / 2, label, size=8, color="white")
+    box(ax, 1.0, 3.6, 32.4, 9.6, lw=1.5)
+    text(ax, 1.5, 4.2, "a workgroup of 256 invocations", size=8.5, ha="left")
+    vy, ay = 6.0, 9.8
+    for i, lane in enumerate(lanes):
+        x = left + i * w
+        if lane == "...":
+            text(ax, x + w / 2, vy + h / 2, "...", size=9)
+            text(ax, x + w / 2, ay + 0.8, "...", size=9)
+            continue
+        sub = lane.translate(SUBSCRIPTS)
+        arrow(ax, (x + w / 2, 1.3 + h), (x + w / 2, vy))
+        box(ax, x, vy, w, h, f"v{sub}: vec2", size=8)
+        box(ax, x, ay, w, 1.6, f"acc0 to acc31\nof invocation {lane}", size=7.5, lw=1.4)
+        arrow(ax, (x + w / 2, vy + h), (x + w / 2, ay))
+    text(ax, left + 5 * w + 0.3, vy + h / 2, "vector register:\none vec2 for each\ninvocation", size=8, ha="left")
+    sx, sw = wl, 7 * ww
+    box(ax, sx, vy, sw, h, "w₀ to w₃₁", fill=DARK, size=9, color="white")
+    arrow(ax, (wl + 0.5 * ww, 1.3 + h), (wl + 0.5 * ww, vy))
+    arrow(ax, (wl + 6.5 * ww, 1.3 + h), (wl + 6.5 * ww, vy))
+    text(ax, sx + sw / 2, vy + h + 0.55, "scalar registers: the same\nweights for all invocations", size=8)
+    bus = 8.6
+    ax.plot([sx + sw / 2, sx + sw / 2], [vy + h + 1.3, bus], color=BLACK, lw=1.2)
+    ax.plot([left + 0.5 * w + 0.6, sx + sw / 2], [bus, bus], color=BLACK, lw=1.2)
+    for i, lane in enumerate(lanes):
+        if lane != "...":
+            x = left + i * w + w / 2 + 0.6
+            arrow(ax, (x, bus), (x, ay), lw=1.0)
+    text(ax, left + 5 * w + 0.3, ay + 0.8, "for each signal s:\nacc_s = fma(vec2(w_s), v, acc_s)",
+         size=8.5, ha="left", family="monospace")
+    text(ax, 1.0, 14.1, "For each column l of the work item, each invocation loads its two frames of row l of V and "
+                        "performs 32 FMAs on vec2s, one for each signal.", size=8.5, ha="left")
+    save(fig, "partials_scalar_weights")
+
+
+# Kernel Fusion
+
+
+@figure
+def temporal_group_fusion():
+    """masknmf's operations for a group of the temporal update, and the kernel temporal_hals"""
+    fig, ax = new_figure(36, 18.8)
+    text(ax, 1.0, 0.6, "masknmf: a group of s signals, in a Python loop", size=9, ha="left", weight="bold")
+    ops = [
+        ("csr_index_select_rows(ata, group)", "rows of AᵀA; the CPU waits"),
+        ("torch.sparse.mm(a_ia, c.t())", "s × T"),
+        ("torch.index_select(c, 1, group)", "T × s"),
+        ("torch.index_select(cumulator, 0, group)", "s × T"),
+        ("… − a_iaC", "s × T"),
+        ("… / diagonals", "s × T"),
+        ("curr_trace += (…).t()", "T × s, in place"),
+        ("ReLU", "T × s"),
+        ("c[:, group] = curr_trace", "C"),
+    ]
+    ox, ow, bx, bw, h, pitch, top = 1.0, 10.0, 12.2, 6.4, 1.1, 1.62, 1.4
+    for i, (op, result) in enumerate(ops):
+        y = top + i * pitch
+        node(ax, ox, y, ow, h, op, "kernel", size=7.5)
+        node(ax, bx, y, bw, h, result, "buffer", size=7.5)
+        arrow(ax, (ox + ow, y + h / 2), (bx, y + h / 2))
+
+    fx, fw = 20.8, 14.2
+    text(ax, fx, 0.6, "temporal_hals: one dispatch for the group", size=9, ha="left", weight="bold")
+    node(ax, fx, top, fw, 1.6, "cᵢ, the traces of the neighbors of i,\nthe partial rows of i, the ring term",
+         "buffer", size=8)
+    kt, kh = top + 2.6, 8.6
+    box(ax, fx, kt, fw, kh, lw=1.4)
+    text(ax, fx + 0.4, kt + 0.55, "an invocation: one vec4 of frames of signal i", size=8, ha="left")
+    steps = ["ac = ‖aᵢ‖² cᵢ + Σⱼ (aᵢ · aⱼ) cⱼ", "the sum of the partial rows of i",
+             "minus the ring term and aᵢ · b", "cᵢ + (sum − ac) / ‖aᵢ‖², max(0, ·),\n0 beyond the last frame"]
+    sx, sw, sh, sp, st = fx + 0.8, fw - 1.6, 1.25, 1.85, kt + 1.3
+    arrow(ax, (fx + fw / 2, top + 1.6), (fx + fw / 2, st))
+    for i, step in enumerate(steps):
+        y = st + i * sp
+        box(ax, sx, y, sw, sh, step, size=8)
+        if i:
+            arrow(ax, (sx + sw / 2, y - sp + sh), (sx + sw / 2, y))
+    out_y = top + 8 * pitch
+    node(ax, fx, out_y, fw, h, "cᵢ, in place", "buffer", size=8)
+    arrow(ax, (fx + fw / 2, kt + kh), (fx + fw / 2, out_y))
+    flow_legend(ax, 1.0, top + 9 * pitch + 1.0, {"kernel": "an operation or a step of a kernel",
+                                                 "buffer": "an array in memory"})
+    save(fig, "temporal_group_fusion")
+
+
+@figure
+def local_correlation_fusion():
+    """masknmf's arrays of a tile of the local correlation image, and the kernels of a band"""
+    fig, ax = new_figure(36, 21.0)
+    text(ax, 1.0, 0.6, "masknmf: a tile of 259 × 259 pixels, 4 tiles", size=9, ha="left", weight="bold")
+    arrays = ["Yd = U_t V", "A_t Cᵀ", "(U_t F₁) F₂", "Yd − median", "|Yd − median|", "the condition, bool",
+              "where(condition, 1, nan)", "Yd × weights", "Yd × Yd", "vertical products", "horizontal products",
+              "diagonal products", "antidiagonal products"]
+    left, width, h, pitch, top = 1.0, 12.0, 0.95, 1.25, 1.4
+    for i, label in enumerate(arrays):
+        node(ax, left, top + i * pitch, width, h, label, "buffer", size=7.5)
+    vertical_bracket(ax, top + 0.05, top + 12 * pitch + h - 0.05, left + width + 0.9, "")
+    text(ax, left + width + 1.5, top + 6 * pitch + h / 2,
+         "about 13 arrays\nof 67,081 pixels\nby T frames,\n5.2 GB each", size=8, ha="left")
+
+    fx, fw = 20.4, 14.6
+    text(ax, fx, 0.6, "The kernels: a band of 16 rows, 32 bands", size=9, ha="left", weight="bold")
+    bottom = flow(ax, fx, top, fw, [
+        ("V − q₀q₁: subtract_ring, once, 852 MB", "buffer"),
+        ("residual_traces: the traces of the band", "kernel"),
+        ("traces: 8,192 pixels by T frames, 639 MB", "buffer"),
+        ("trace_statistics: median, MAD, mean and normalizer,\nthe trace in registers", "kernel"),
+        ("4 values per pixel", "buffer"),
+        ("neighbor_correlations: the products with 4\nneighbors, from workgroup memory", "kernel"),
+        ("4 sums per pixel and group of frames", "buffer"),
+    ], height=1.4, gap=0.8)
+    flow_legend(ax, 1.0, max(bottom, top + 13 * pitch) + 1.3, {"kernel": "a kernel", "buffer": "an array in memory"})
+    save(fig, "local_correlation_fusion")
 
 
 if __name__ == "__main__":

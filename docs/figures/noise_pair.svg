@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="496.8pt" height="306.72pt" viewBox="0 0 496.8 306.72" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 306.72 
+L 496.8 306.72 
+L 496.8 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 32.4 12.96 
+L 442.8 12.96 
+L 442.8 41.04 
+L 32.4 41.04 
+z
+" clip-path="url(#pf37242f3e2)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 32.4 57.24 
+L 442.8 57.24 
+L 442.8 85.32 
+L 32.4 85.32 
+z
+" clip-path="url(#pf37242f3e2)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 32.4 101.52 
+L 442.8 101.52 
+L 442.8 129.6 
+L 32.4 129.6 
+z
+" clip-path="url(#pf37242f3e2)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 32.4 145.8 
+L 442.8 145.8 
+L 442.8 173.88 
+L 32.4 173.88 
+z
+" clip-path="url(#pf37242f3e2)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 32.4 190.08 
+L 442.8 190.08 
+L 442.8 218.16 
+L 32.4 218.16 
+z
+" clip-path="url(#pf37242f3e2)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 32.4 234.36 
+L 442.8 234.36 
+L 442.8 262.44 
+L 32.4 262.44 
+z
+" clip-path="url(#pf37242f3e2)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_8">
+    <path d="M 32.4 275.4 
+L 60.48 275.4 
+L 60.48 292.68 
+L 32.4 292.68 
+z
+" clip-path="url(#pf37242f3e2)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="text_1">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="237.6" y="29.20834" transform="rotate(-0 237.6 29.20834)">i = (x n_frames_padded + t) / 2, for pixel x of the block and frame t</text>
+   </g>
+   <g id="patch_9">
+    <path d="M 237.6 41.04 
+Q 237.6 49.14 237.6 55.9985 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 239.8 50.9985 
+L 237.6 55.9985 
+L 235.4 50.9985 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_2">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="237.6" y="73.48834" transform="rotate(-0 237.6 73.48834)">h = pcg(seed ^ pcg(i)), with the seed of the block</text>
+   </g>
+   <g id="patch_10">
+    <path d="M 237.6 85.32 
+Q 237.6 93.42 237.6 100.2785 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 239.8 95.2785 
+L 237.6 100.2785 
+L 235.4 95.2785 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_3">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="237.6" y="117.76834" transform="rotate(-0 237.6 117.76834)">u₁ and u₂, uniform in (0, 1]: from h and from pcg(h)</text>
+   </g>
+   <g id="patch_11">
+    <path d="M 237.6 129.6 
+Q 237.6 137.7 237.6 144.5585 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 239.8 139.5585 
+L 237.6 144.5585 
+L 235.4 139.5585 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_4">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="237.6" y="162.266152" transform="rotate(-0 237.6 162.266152)">Box–Muller: radius √(−2 ln u₁), angle 2π u₂</text>
+   </g>
+   <g id="patch_12">
+    <path d="M 237.6 173.88 
+Q 237.6 181.98 237.6 188.8385 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 239.8 183.8385 
+L 237.6 188.8385 
+L 235.4 183.8385 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_5">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="237.6" y="206.32834" transform="rotate(-0 237.6 206.32834)">radius (cos angle, sin angle): pixel x in frames t and t + 1</text>
+   </g>
+   <g id="patch_13">
+    <path d="M 237.6 218.16 
+Q 237.6 226.26 237.6 233.1185 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 239.8 228.1185 
+L 237.6 233.1185 
+L 235.4 228.1185 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_6">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="237.6" y="250.60834" transform="rotate(-0 237.6 250.60834)">the FMAs with the values of Ω, Q or D</text>
+   </g>
+   <g id="text_7">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="69.12" y="286.24834" transform="rotate(-0 69.12 286.24834)">a step in the registers of the invocation</text>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="pf37242f3e2">
+   <rect x="0" y="0" width="496.8" height="306.72"/>
+  </clipPath>
+ </defs>
+</svg>

@@ -1,0 +1,159 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="648pt" height="315.36pt" viewBox="0 0 648 315.36" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 315.36 
+L 648 315.36 
+L 648 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 43.2 12.96 
+L 475.2 12.96 
+L 475.2 47.52 
+L 43.2 47.52 
+z
+" clip-path="url(#pec3f8a7357)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 43.2 69.12 
+L 475.2 69.12 
+L 475.2 103.68 
+L 43.2 103.68 
+z
+" clip-path="url(#pec3f8a7357)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 43.2 125.28 
+L 475.2 125.28 
+L 475.2 159.84 
+L 43.2 159.84 
+z
+" clip-path="url(#pec3f8a7357)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 43.2 181.44 
+L 475.2 181.44 
+L 475.2 216 
+L 43.2 216 
+z
+" clip-path="url(#pec3f8a7357)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 43.2 237.6 
+L 475.2 237.6 
+L 475.2 272.16 
+L 43.2 272.16 
+z
+" clip-path="url(#pec3f8a7357)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="line2d_1">
+    <path d="M 475.2 198.72 
+L 529.2 198.72 
+L 529.2 30.24 
+" clip-path="url(#pec3f8a7357)" style="fill: none; stroke: #000000; stroke-linecap: square"/>
+   </g>
+   <g id="text_1">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="259.2" y="32.44834" transform="rotate(-0 259.2 32.44834)">the ring model: q₀ and q₁ of the background</text>
+   </g>
+   <g id="patch_7">
+    <path d="M 259.2 47.52 
+Q 259.2 58.32 259.2 67.8785 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 261.4 62.8785 
+L 259.2 67.8785 
+L 257 62.8785 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_2">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="259.2" y="88.60834" transform="rotate(-0 259.2 88.60834)">the spatial update: the footprints, A</text>
+   </g>
+   <g id="patch_8">
+    <path d="M 259.2 103.68 
+Q 259.2 114.48 259.2 124.0385 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 261.4 119.0385 
+L 259.2 124.0385 
+L 257 119.0385 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_3">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="259.2" y="144.76834" transform="rotate(-0 259.2 144.76834)">the temporal update: the traces, C</text>
+   </g>
+   <g id="patch_9">
+    <path d="M 259.2 159.84 
+Q 259.2 170.64 259.2 180.1985 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 261.4 175.1985 
+L 259.2 180.1985 
+L 257 175.1985 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_4">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(124.413242 195.827178)">every 4 iterations: the merge test and the merges, the residual</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(135.568828 206.029502)">correlation images and the deletions, the mask expansion</text>
+   </g>
+   <g id="patch_10">
+    <path d="M 259.2 216 
+Q 259.2 226.8 259.2 236.3585 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 261.4 231.3585 
+L 259.2 236.3585 
+L 257 231.3585 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_5">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(142.242656 251.987178)">after the last iteration: the residual correlation images,</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(149.260469 262.189502)">the background images, the local correlation image</text>
+   </g>
+   <g id="patch_11">
+    <path d="M 529.2 30.24 
+Q 502.2 30.24 476.4415 30.24 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 481.4415 32.44 
+L 476.4415 30.24 
+L 481.4415 28.04 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_6">
+    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(535.68 106.95625)">the next</text>
+    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(535.68 116.558438)">iteration,</text>
+    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(535.68 126.160625)">25 in a pass</text>
+   </g>
+   <g id="text_7">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="43.2" y="295.96834" transform="rotate(-0 43.2 295.96834)">Each box is a step of masknmf's DemixingState.demix and of Demixer.demix.</text>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="pec3f8a7357">
+   <rect x="0" y="0" width="648" height="315.36"/>
+  </clipPath>
+ </defs>
+</svg>
