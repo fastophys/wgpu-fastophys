@@ -1,8 +1,10 @@
 """
-masknmf's one-photon calcium imaging pipeline (OnePhotonCalciumPipeline) on the GPU, see OnePhotonPipeline
+masknmf's calcium imaging pipelines on the GPU: the one-photon pipeline (OnePhotonCalciumPipeline), see
+OnePhotonPipeline, and the two-photon pipeline (TwoPhotonCalciumPipeline), see TwoPhotonPipeline
 """
 
 import dataclasses
+from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import torch
 from masknmf.demixing import NoSignalsDetectedError
 from masknmf.pipelines.configs.demixing_configs import CustomInitConfig, NMFConfig, SuperpixelInitConfig
 from masknmf.pipelines.onephoton_calcium.onephoton_calcium_population_imaging import OnePhotonCalciumPipeline
+from masknmf.pipelines.twophoton_calcium.twophoton_population_imaging import TwoPhotonCalciumPipeline
 
 from ._compression import CompressionBuffers, get_compression
 from ._compressor import Compressor
@@ -30,16 +33,16 @@ def get_spline_detrender(
     )
 
 
-class OnePhotonPipeline:
+class CalciumPipeline(ABC):
     """
-    masknmf's OnePhotonCalciumPipeline with its default_configs, after the motion correction: ``compress`` compresses
-    the movie with a spline detrender and filters the compression (the global signal filter, then the spatial
-    highpass), ``demix_filtered`` runs the demixing passes on the filtered compression, ``demix_unfiltered`` those on
-    the compression, the first from the signals of the filtered passes, and ``export`` writes the results of the last
-    pass. The detrenders are those of masknmf's run: windows of 40 s and knots every 25 s for the compression, 20 s
-    and 20 s for the demixing, smoothing of 0.3 s. Not ported: the motion correction, the denoised compression (the
-    Compressor compresses as CompressStrategy does), the raw traces (estimate_temporal_demixed_raw) and the infill of
-    bad frames.
+    masknmf's calcium imaging pipelines with their default_configs, after the motion correction: ``compress``
+    compresses the movie with a spline detrender and filters the compression, ``demix_filtered`` runs the demixing
+    passes on the filtered compression, ``demix_unfiltered`` those on the compression, the first from the signals of
+    the filtered passes, and ``export`` writes the results of the last pass. The detrenders are those of masknmf's
+    runs: windows of 40 s and knots every 25 s for the compression, 20 s and 20 s for the demixing, smoothing of 0.3 s.
+    Not ported: the motion correction, the denoised compression (the Compressor compresses as CompressStrategy does,
+    without the pixel weighting by the shifts of the motion correction), the raw traces (estimate_temporal_demixed_raw)
+    and the infill of bad frames. A subclass gives the configs of its pipeline and its filters.
 
     Parameters
     ----------
@@ -55,11 +58,11 @@ class OnePhotonPipeline:
 
     def __init__(self, movie, frame_rate: float, frame_batch_size: int = 300):
         self._movie = movie
+        self._frame_rate = frame_rate
         self._frame_batch_size = frame_batch_size
-        self._configs = OnePhotonCalciumPipeline.default_configs()
-        n_frames = movie.shape[0]
-        self._compression_detrender = get_spline_detrender(n_frames, frame_rate, 40, 25, 0.3)
-        self._demixing_detrender = get_spline_detrender(n_frames, frame_rate, 20, 20, 0.3)
+        self._configs = self._get_configs()
+        # the detrender of the current demixing (_run_passes)
+        self._demixing_detrender = None
 
         # (CompressionBuffers, compression results) of compress, the demixer of the current demixing and the results
         # of demix_unfiltered
@@ -67,6 +70,14 @@ class OnePhotonPipeline:
         self.filtered_compression = None
         self.demixer = None
         self.results = None
+
+    @abstractmethod
+    def _get_configs(self) -> dict:
+        """the configs of the pipeline, masknmf's default_configs"""
+
+    @abstractmethod
+    def _filter(self, compression: CompressionBuffers, results: dict, seed: int) -> tuple[CompressionBuffers, dict]:
+        """the filtered compression of a compression and its results, in the same two forms"""
 
     def compress(self, seed: int = 0):
         """masknmf's compression of the movie with the compression detrender, and its filtered compression"""
@@ -77,18 +88,13 @@ class OnePhotonPipeline:
             sim_conf=config.sim_conf,
             max_consecutive_failures=config.max_consecutive_failures,
             compute_normalizer=config.compute_normalizer,
-            detrender=self._compression_detrender,
+            # a detrender of this compression only: its shaders keep the last movie they detrended bound, the
+            # Compressor's buffer of a group of rows of all frames
+            detrender=get_spline_detrender(self._movie.shape[0], self._frame_rate, 40, 25, 0.3),
         )
         results = get_compression(compressor.compress(self._movie, seed))
         self.compression = (CompressionBuffers(results), results)
-        filters = CompressionFilters()
-        global_config = self._configs["global_filter_config"]
-        filtered = filters.filter_global_signal(
-            *self.compression, global_config.rank, global_config.num_oversamples, seed=seed
-        )
-        self.filtered_compression = filters.filter_spatial_highpass(
-            *filtered, self._configs["spatial_highpass_config"].filter_sigma
-        )
+        self.filtered_compression = self._filter(*self.compression, seed)
 
     def demix_filtered(self) -> Iterator[tuple[int, int]]:
         """the passes of masknmf's filtered_demixing_config on the filtered compression, a generator of (pass,
@@ -119,6 +125,9 @@ class OnePhotonPipeline:
     def _run_passes(self, passes: list) -> Iterator[tuple[int, int]]:
         """masknmf's run_multipass: the initialization and demix of each pass, with the demixing detrender, until an
         initialization without signals, which raises for the first pass"""
+        # a detrender of this demixing only: its shaders keep the last traces they detrended bound, those of the
+        # local correlation image of the demixer
+        self._demixing_detrender = get_spline_detrender(self._movie.shape[0], self._frame_rate, 20, 20, 0.3)
         for i, singlepass in enumerate(passes):
             init_config, nmf_config = singlepass.InitConfig, singlepass.NMFConfig
             try:
@@ -150,3 +159,40 @@ class OnePhotonPipeline:
         }
         parameters["detrender"] = self._demixing_detrender
         return parameters
+
+
+class OnePhotonPipeline(CalciumPipeline):
+    """
+    masknmf's OnePhotonCalciumPipeline, see CalciumPipeline: the filtered compression is the global signal filter, then
+    the spatial highpass
+    """
+
+    def _get_configs(self) -> dict:
+        return OnePhotonCalciumPipeline.default_configs()
+
+    def _filter(self, compression: CompressionBuffers, results: dict, seed: int) -> tuple[CompressionBuffers, dict]:
+        filters = CompressionFilters()
+        global_config = self._configs["global_filter_config"]
+        filtered = filters.filter_global_signal(
+            compression, results, global_config.rank, global_config.num_oversamples, seed=seed
+        )
+        return filters.filter_spatial_highpass(*filtered, self._configs["spatial_highpass_config"].filter_sigma)
+
+
+class TwoPhotonPipeline(CalciumPipeline):
+    """
+    masknmf's TwoPhotonCalciumPipeline, see CalciumPipeline, with blocks of 32 x 32 pixels instead of its 20 x 20: the
+    filtered compression is the spatial highpass
+    """
+
+    def _get_configs(self) -> dict:
+        configs = TwoPhotonCalciumPipeline.default_configs()
+        # masknmf's blocks of 20 x 20 pixels start every 10 pixels, so that the side of the cells of U divides 10, and
+        # the kernels need a multiple of 4 (see CompressionBuffers)
+        configs["compress_config"] = dataclasses.replace(configs["compress_config"], block_sizes=(32, 32))
+        return configs
+
+    def _filter(self, compression: CompressionBuffers, results: dict, seed: int) -> tuple[CompressionBuffers, dict]:
+        return CompressionFilters().filter_spatial_highpass(
+            compression, results, self._configs["spatial_highpass_config"].filter_sigma
+        )
