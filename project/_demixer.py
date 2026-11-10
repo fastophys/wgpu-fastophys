@@ -12,6 +12,7 @@ import torch
 import wgpu
 from masknmf.demixing import NoSignalsDetectedError
 from masknmf.demixing.demixing_results import DemixingResults
+from masknmf.demixing.despeckle import despeckle
 
 from ._compression import CompressionBuffers
 from ._hals import (
@@ -454,6 +455,9 @@ class Demixer(GPUComputation):
         sign: str = "unconstrained",
         seed: int = 0,
         carry_background: bool = False,
+        max_speckle_size: int | None = 3,
+        speckle_connectivity: int = 8,
+        speckle_rel_threshold: float = 0.1,
     ) -> Iterator[int]:
         """
         A pass of masknmf's demix from signals, with its parameters: a generator that yields each iteration after it
@@ -464,7 +468,11 @@ class Demixer(GPUComputation):
         (``FluctuatingBaseline.reassign_background_to_signal``), if the ring model runs and the signals have a ring
         term, and the support updates after it do not merge. The random matrices of the ring model are drawn on the GPU
         from seed. The pass starts from the ring term of signals and its rank with carry_background, as masknmf's
-        SignalDemixer.demix, otherwise without a ring term. Not ported: denoise, which is a no-op in masknmf.
+        SignalDemixer.demix, otherwise without a ring term. With max_speckle_size, the footprints are despeckled after
+        the last iteration (``_despeckle``), then the ring term, if the ring model runs, and c are updated once more, c
+        unconstrained, and the signals whose trace is identically zero are deleted. Not ported: denoise, which is a
+        no-op in masknmf, and the refit of dilated supports after the last iteration (final_refit_radius,
+        final_refit_iters).
         """
         comp = self._compression
         if not carry_background and signals.ring_rank > 0:
@@ -524,6 +532,18 @@ class Demixer(GPUComputation):
                 )
                 supports_current = True
             yield iteration
+
+        if max_speckle_size:
+            # masknmf's despeckle_spatial and the refit after it: the ring term if the ring model runs, and c,
+            # unconstrained. Its static baseline updates set b to 0
+            self._despeckle(max_speckle_size, speckle_connectivity, speckle_rel_threshold)
+            if background_enabled:
+                self._update_ring_term(next(seeds))
+            encoder = self._new_encoder()
+            self._hals.temporal_update(False, encoder)
+            self._submit(encoder)
+            self._delete_zero_traces()
+            supports_current = False
 
         # the outputs of the pass, with W for the last c and the uv norms for the last ring term: those of the support
         # update of the last iteration if it had one, its merges, deletions and expansion keep c and the ring term
@@ -605,8 +625,24 @@ class Demixer(GPUComputation):
         masknmf's delete_comp of the signals whose sums are 0 and its update_hals_scheduler. Returns whether signals
         were deleted.
         """
+        return self._keep_signals(np.flatnonzero(read_buffer(sums, np.float32, (self._signals.n_signals,)) != 0))
+
+    def _delete_zero_traces(self):
+        """
+        masknmf's deletion after an unconstrained temporal update: of the signals whose trace is identically zero, as a
+        trace fit to the compression centered over the frames can sum to 0
+        """
+        comp = self._compression
         signals = self._signals
-        keep = np.flatnonzero(read_buffer(sums, np.float32, (signals.n_signals,)) != 0)
+        c = read_buffer(signals.buffers["temporal_demixed"], np.float32, (signals.n_signals, comp.n_frames_padded))
+        self._keep_signals(np.flatnonzero(np.any(c[:, : comp.n_frames] != 0, axis=1)))
+
+    def _keep_signals(self, keep: np.ndarray) -> bool:
+        """
+        masknmf's delete_comp of the signals not in keep, sorted indices, and its update_hals_scheduler. Returns whether
+        signals were deleted.
+        """
+        signals = self._signals
         if keep.size == signals.n_signals:
             return False
         if keep.size == 0:
@@ -644,6 +680,44 @@ class Demixer(GPUComputation):
             signals = signals.index_select(keep, self._frame_batch_size)
             correlation.update_residual(signals, keep)
         self._set_signals(correlation.expand_masks(support_threshold, self._frame_batch_size))
+
+    def _despeckle(self, max_speckle_size: int, connectivity: int, rel_threshold: float):
+        """
+        masknmf's despeckle_spatial: the signals without the entries of a that masknmf's despeckle drops, its zeros and
+        its small detached islands, with the same c, b and ring term
+        """
+        device = pygfx.renderers.wgpu.get_shared().device
+        comp = self._compression
+        signals = self._signals
+        s = signals.structures
+        b = signals.buffers
+        n_pixels = comp.fov_shape[0] * comp.fov_shape[1]
+        # the entries of a, by (signal, pixel)
+        pixels = s["a_pixels"].astype(np.int64)
+        entry_signals = np.repeat(np.arange(signals.n_signals), np.diff(s["a_ptr"]))
+        values = read_buffer(b["a_values"], np.float32, (pixels.size,)).copy()
+        a = torch.sparse_coo_tensor(np.stack([pixels, entry_signals]), values, (n_pixels, signals.n_signals))
+        a_clean, _ = despeckle(
+            a,
+            comp.fov_shape,
+            max_speckle_size=max_speckle_size,
+            connectivity=connectivity,
+            rel_threshold=rel_threshold,
+        )
+        kept_pixels, kept_signals = a_clean.indices().numpy()
+        keep = np.isin(entry_signals * n_pixels + pixels, kept_signals * n_pixels + kept_pixels)
+        despeckled = SignalBuffers.from_buffers(
+            comp,
+            pixels[keep],
+            entry_signals[keep],
+            signals.n_signals,
+            create_buffer(device, values[keep]),
+            b["temporal_demixed"],
+            b["b"],
+            self._frame_batch_size,
+        )
+        despeckled.set_ring_term_buffers(b["ring_left"], b["ring_right"], b["ring_right_t"], signals.ring_rank)
+        self._set_signals(despeckled)
 
     @property
     def signals(self) -> SignalBuffers | None:

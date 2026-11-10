@@ -33,6 +33,24 @@ def get_spline_detrender(
     )
 
 
+def get_parameters(config: SuperpixelInitConfig | NMFConfig, detrender: SplineDetrender) -> dict:
+    """
+    The parameters of Demixer.initialize_signals or Demixer.demix of a masknmf config with a detrender (masknmf's
+    with_detrender), without NMFConfig's denoise and plot_en. Not ported: the configs' own detrenders, and the refit of
+    dilated supports after the last iteration (final_refit_radius, final_refit_iters)
+    """
+    if config.detrender is not None:
+        raise ValueError("the configs' own detrenders are not ported, get_parameters sets the demixing detrender")
+    if isinstance(config, NMFConfig) and config.final_refit_radius and config.final_refit_iters:
+        raise ValueError("the refit of dilated supports after the last iteration is not ported")
+    skipped = ("denoise", "plot_en", "final_refit_radius", "final_refit_iters")
+    parameters = {
+        field.name: getattr(config, field.name) for field in dataclasses.fields(config) if field.name not in skipped
+    }
+    parameters["detrender"] = detrender
+    return parameters
+
+
 class CalciumPipeline(ABC):
     """
     masknmf's calcium imaging pipelines with their default_configs, after the motion correction: ``compress``
@@ -136,7 +154,7 @@ class CalciumPipeline(ABC):
                         init_config.spatial_footprints, init_config.temporal_footprints, init_config.c_nonneg
                     )
                 else:
-                    signals = self.demixer.initialize_signals(**self._get_parameters(init_config))
+                    signals = self.demixer.initialize_signals(**get_parameters(init_config, self._demixing_detrender))
             except NoSignalsDetectedError:
                 if i == 0:
                     raise ValueError(
@@ -144,21 +162,8 @@ class CalciumPipeline(ABC):
                         "this issue."
                     )
                 break
-            for iteration in self.demixer.demix(signals, **self._get_parameters(nmf_config)):
+            for iteration in self.demixer.demix(signals, **get_parameters(nmf_config, self._demixing_detrender)):
                 yield i, iteration
-
-    def _get_parameters(self, config: SuperpixelInitConfig | NMFConfig) -> dict:
-        """the parameters of initialize_signals or demix of a config, with the demixing detrender (masknmf's
-        with_detrender), without NMFConfig's denoise and plot_en"""
-        if config.detrender is not None:
-            raise ValueError("the configs' own detrenders are not ported, the pipeline sets the demixing detrender")
-        parameters = {
-            field.name: getattr(config, field.name)
-            for field in dataclasses.fields(config)
-            if field.name not in ("denoise", "plot_en")
-        }
-        parameters["detrender"] = self._demixing_detrender
-        return parameters
 
 
 class OnePhotonPipeline(CalciumPipeline):

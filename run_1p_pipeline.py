@@ -184,15 +184,18 @@ def show_compression(gpu_compression):
 
 
 def step():
-    """one iteration of the demixing, new signals shown when they changed, the superpixels of each new pass, the
-    contours again after the last iteration"""
+    """one iteration of the demixing, new signals shown when they changed, the superpixels of each new pass, after
+    the last iteration the despeckled signals or the contours again"""
     global iterations, stage, current_pass, status
     try:
         p, iteration = next(iterations)
     except StopIteration:
         iterations = None
-        update_rois()
-        select(selected)
+        if pipeline.demixer.signals is signals:
+            update_rois()
+            select(selected)
+        else:
+            show_signals(pipeline.demixer.signals)
         stage = f"{stage} done"
         status = f"{stage}, {signals.n_signals} signals"
         return

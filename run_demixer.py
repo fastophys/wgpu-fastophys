@@ -145,14 +145,20 @@ def show_superpixels():
 
 
 def step():
-    """one iteration of the pass, new signals shown when they changed, the contours again after the last iteration"""
+    """
+    one iteration of the pass, new signals shown when they changed, after the last iteration the despeckled signals
+    or the contours again
+    """
     global iterations, status
     try:
         iteration = next(iterations)
     except StopIteration:
         iterations = None
-        update_rois()
-        select(selected)
+        if demixer.signals is signals:
+            update_rois()
+            select(selected)
+        else:
+            show_signals(demixer.signals)
         status = f"pass done, {signals.n_signals} signals"
         return
     except ValueError as e:

@@ -35,7 +35,7 @@ from masknmf.visualization.imgui import component_at_pixel
 from project import select_adapter, get_compression, CompressionBuffers
 from project._compressor import Compressor
 from project._demixer import Demixer
-from project._pipeline import get_spline_detrender
+from project._pipeline import get_parameters, get_spline_detrender
 from project._viewer import DemixingFrames
 
 # the NVIDIA RTX A1000, through Vulkan
@@ -114,18 +114,6 @@ status = "compress to start"
 t = 0
 
 
-def get_parameters(config, detrender) -> dict:
-    """the parameters of initialize_signals or demix of a masknmf config with a detrender, without NMFConfig's denoise
-    and plot_en"""
-    parameters = {
-        field.name: getattr(config, field.name)
-        for field in dataclasses.fields(config)
-        if field.name not in ("denoise", "plot_en")
-    }
-    parameters["detrender"] = detrender
-    return parameters
-
-
 def select(signal: int | None):
     """highlight the contour of a signal and show its trace, None for no signal"""
     global selected, trace
@@ -194,18 +182,24 @@ def show_compression(compression: dict):
 
 
 def step():
-    """one iteration of the pass, new signals shown when they changed, the contours again after the last iteration"""
+    """
+    one iteration of the pass, new signals shown when they changed, after the last iteration the despeckled signals
+    or the contours again
+    """
     global iterations, demixed, status, demixing_seconds
     start = time.perf_counter()
     try:
         iteration = next(iterations)
     except StopIteration:
-        # the outputs of the pass, after its last iteration
+        # the despeckling and the outputs of the pass, after its last iteration
         demixing_seconds += time.perf_counter() - start
         iterations = None
         demixed = True
-        update_rois()
-        select(selected)
+        if demixer.signals is signals:
+            update_rois()
+            select(selected)
+        else:
+            show_signals(demixer.signals)
         status = f"demixed, {signals.n_signals} signals"
         return
     except ValueError as e:
