@@ -70,7 +70,7 @@ figure["movie"].add_imgui_window(
 # the frame shown in the movie image
 movie_t = 0
 
-# the contours of the signals, the selected one highlighted, in the PMD, AC and residual images after compress
+# the contours of the signals, the selected one highlighted, in the AC and residual images after compress
 highlight = fpl.ImageHighlightSelector()
 
 # the trace of the selected signal, in the color of its contour. The line is created at the first selection: pygfx does
@@ -162,20 +162,25 @@ def show_compression(gpu_compression):
     previous = frames
     frames = DemixingFrames(gpu_compression)
     frames.t = t
+    if previous is not None:
+        # the contours of the signals on the frames of the demixing of the previous compression, AC and residual
+        for image in previous.image_graphics[1:]:
+            highlight.remove_graphic(image)
     # the PMD, AC and residual frames, each with its colorbar, which replaces the previous one
     vmin, vmax = frames.image_graphics[0].vmin, frames.image_graphics[0].vmax
     for i, (name, image) in enumerate(zip(["pmd", "ac", "residual"], frames.image_graphics)):
         subplot = figure[name]
         if previous is not None:
-            highlight.remove_graphic(previous.image_graphics[i])
             subplot.delete_graphic(previous.image_graphics[i])
         subplot.add_graphic(image)
         subplot.add_imgui_window(ImguiColorbar(image, data_range=(vmin, vmax)), location="right", size=80)
         if previous is None:
             # the subplot was empty when the figure was shown, its camera starts at the view of the movie
             subplot.camera.set_state(figure["movie"].camera.get_state())
-        highlight.add_graphic(image)
         image.add_event_handler(pick_signal, "double_click")
+    # the contours of the signals on the frames of the demixing, AC and residual
+    for image in frames.image_graphics[1:]:
+        highlight.add_graphic(image)
 
 
 def step():

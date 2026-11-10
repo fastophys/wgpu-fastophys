@@ -56,9 +56,12 @@ n_frames, height, width = movie.shape
 results_path = movie_path.with_name(f"{movie_path.stem}_2p_results.hdf5")
 # the configs of masknmf's TwoPhotonCalciumPipeline. The pass is the first of its passes on the compression, which the
 # pipeline initializes with the signals of its passes on the spatially highpassed compression, here with the superpixel
-# initialization of its config
+# initialization of its config, its mad_correlation_threshold 0.7 instead of 0.8
 configs = TwoPhotonCalciumPipeline.default_configs()
-demixing_pass = configs["unfiltered_demixing_config"].DemixingConfigs[0]
+first_pass = configs["unfiltered_demixing_config"].DemixingConfigs[0]
+demixing_pass = dataclasses.replace(
+    first_pass, InitConfig=dataclasses.replace(first_pass.InitConfig, mad_correlation_threshold=0.65)
+)
 
 image_names = ["movie", "pmd", "initialized", "ac", "residual"]
 figure = fpl.Figure(
@@ -82,7 +85,7 @@ figure["movie"].add_imgui_window(
 # the frame shown in the movie image
 movie_t = 0
 
-# the contours of the signals, the selected one highlighted, in the PMD, AC and residual images after compress
+# the contours of the signals, the selected one highlighted, in the AC and residual images after compress
 highlight = fpl.ImageHighlightSelector()
 
 # the trace of the selected signal, in the color of its contour. The line is created at the first selection: pygfx does
@@ -100,6 +103,9 @@ signals = None
 # masknmf's SignalsArray of the signals for the contours and the centers
 rois = None
 selected = None
+# the seconds of the compression, and of the demixing: its initialization and the iterations of its pass so far
+compression_seconds = None
+demixing_seconds = None
 # the pass while it runs, whether it is done, and the action requested from the controls
 iterations = None
 demixed = False
@@ -181,16 +187,21 @@ def show_compression(compression: dict):
         subplot.add_imgui_window(ImguiColorbar(image, data_range=(vmin, vmax)), location="right", size=80)
         # the subplot was empty when the figure was shown, its camera starts at the view of the movie
         subplot.camera.set_state(figure["movie"].camera.get_state())
-        highlight.add_graphic(image)
         image.add_event_handler(pick_signal, "double_click")
+    # the contours of the signals on the frames of the demixing, AC and residual
+    for image in frames.image_graphics[1:]:
+        highlight.add_graphic(image)
 
 
 def step():
     """one iteration of the pass, new signals shown when they changed, the contours again after the last iteration"""
-    global iterations, demixed, status
+    global iterations, demixed, status, demixing_seconds
+    start = time.perf_counter()
     try:
         iteration = next(iterations)
     except StopIteration:
+        # the outputs of the pass, after its last iteration
+        demixing_seconds += time.perf_counter() - start
         iterations = None
         demixed = True
         update_rois()
@@ -201,6 +212,7 @@ def step():
         iterations = None
         status = f"demix stopped: {e}"
         return
+    demixing_seconds += time.perf_counter() - start
 
     if demixer.signals is signals:
         frames.set_signals(signals)
@@ -239,7 +251,12 @@ def controls(figure):
         request = "export"
     imgui.end_disabled()
     imgui.end_disabled()
-    imgui.same_line()
+    # the times of the compression and of the demixing, then the status
+    for name, seconds in (("compression", compression_seconds), ("demixing", demixing_seconds)):
+        if seconds is not None:
+            imgui.same_line(spacing=20)
+            imgui.text(f"{name}: {seconds:.1f} s")
+    imgui.same_line(spacing=20)
     imgui.text(status)
     imgui.set_next_item_width(-1)
     _, t = imgui.slider_int("##frame", t, 0, n_frames - 1, "frame %d")
@@ -250,7 +267,7 @@ def update():
     the requested action, compress, the initialization of demix and export run a frame after their status is shown,
     one iteration of a running pass, frame t
     """
-    global request, iterations, status, movie_t
+    global request, iterations, status, movie_t, compression_seconds, demixing_seconds
     if request == "compress":
         status = "compressing..."
         request = "compressing"
@@ -268,18 +285,21 @@ def update():
             compute_normalizer=config.compute_normalizer,
             detrender=get_spline_detrender(n_frames, frame_rate, 40, 25, 0.3),
         ).compress(movie)
-        seconds = time.perf_counter() - start
+        compression_seconds = time.perf_counter() - start
         show_compression(get_compression(pmd))
-        status = f"compressed in {seconds:.1f} s, rank {pmd.compression_rank}"
+        status = f"compressed, rank {pmd.compression_rank}"
         request = None
     elif request == "demix":
         status = "initializing..."
         request = "initializing"
     elif request == "initializing":
+        start = time.perf_counter()
         # masknmf's demixing detrender
         detrender = get_spline_detrender(n_frames, frame_rate, 20, 20, 0.3)
         try:
-            show_signals(demixer.initialize_signals(**get_parameters(demixing_pass.InitConfig, detrender)))
+            initial_signals = demixer.initialize_signals(**get_parameters(demixing_pass.InitConfig, detrender))
+            demixing_seconds = time.perf_counter() - start
+            show_signals(initial_signals)
             show_superpixels()
             iterations = demixer.demix(signals, **get_parameters(demixing_pass.NMFConfig, detrender))
         except NoSignalsDetectedError as e:

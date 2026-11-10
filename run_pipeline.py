@@ -66,7 +66,7 @@ figure["movie"].add_imgui_window(
 # the frame shown in the movie image
 movie_t = 0
 
-# the contours of the signals, the selected one highlighted, in the PMD, AC and residual images after compress
+# the contours of the signals, the selected one highlighted, in the AC and residual images after compress
 highlight = fpl.ImageHighlightSelector()
 
 # the trace of the selected signal, in the color of its contour. The line is created at the first selection: pygfx does
@@ -164,8 +164,10 @@ def show_compression(pmd):
         subplot.add_imgui_window(ImguiColorbar(image, data_range=(vmin, vmax)), location="right", size=80)
         # the subplot was empty when the figure was shown, its camera starts at the view of the movie
         subplot.camera.set_state(figure["movie"].camera.get_state())
-        highlight.add_graphic(image)
         image.add_event_handler(pick_signal, "double_click")
+    # the contours of the signals on the frames of the demixing, AC and residual
+    for image in frames.image_graphics[1:]:
+        highlight.add_graphic(image)
 
 
 def step():
