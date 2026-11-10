@@ -40,7 +40,7 @@ from project._viewer import DemixingFrames
 
 # the NVIDIA RTX A1000, through Vulkan
 adapter = next(
-    a for a in fpl.enumerate_adapters() if "A1000" in a.info["device"] and a.info["backend_type"] == "Vulkan"
+    a for a in fpl.enumerate_adapters() if "nvidia" in a.info["device"].lower() and a.info["backend_type"] == "Vulkan"
 )
 print(adapter.info)
 select_adapter(adapter)
@@ -177,8 +177,8 @@ def show_compression(compression: dict):
         subplot.camera.set_state(figure["movie"].camera.get_state())
         image.add_event_handler(pick_signal, "double_click")
     # the contours of the signals on the frames of the demixing, AC and residual
-    for image in frames.image_graphics[1:]:
-        highlight.add_graphic(image)
+    # for image in frames.image_graphics[1:]:
+    #     highlight.add_graphic(image)
 
 
 def step():

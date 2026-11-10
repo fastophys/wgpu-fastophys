@@ -1,0 +1,27 @@
+# The parameters of the kernels for the NVIDIA GeForce RTX 3080, see 780m.yaml
+gram:
+  # gram.wgsl takes 166 registers per invocation. The 3080 gives each invocation of a workgroup of up to 384
+  # invocations 168 registers, 216 rows, and of 448 or more at most 128: gram.wgsl then keeps part of its register tile
+  # in memory and gemm_nt.wgsl is faster, 9-11x at 312 rows
+  max_invocations_per_workgroup: 384
+maximin:
+  # the fastest for the demixing window of run_pipeline_2p.py, 393 frames: 23% faster than 1536 for 2000 frames, 12% for
+  # 11796. For its compression window, 787 frames, 4096 is 11% faster than 3072 for 11796 frames
+  max_segment_frames: 3072
+hals:
+  # tuned with tune_hals.py on the demixing result of the full movie, ms per iteration: temporal_hals_partials and
+  # temporal_hals 1.54 against 1.83 with the 780M's 256 and 4, spatial_hals_diff 0.78 against 1.09 with 8, temporal_hals
+  # the same with 64, 128 and 256 invocations. The partials and the chunks change the order of the sums, so the results
+  # differ from those of 780m.yaml by rounding: relative 1e-6 to 2e-5 after a pass of the crop
+  partials_wg_size: 64
+  partials_superblock_size: 3
+  # 16 stages blocks of up to 24 columns of U, HALS raises for more (masknmf's 2p compress_config: at most 20)
+  diff_chunk4: 16
+  temporal_hals_wg_size: 64
+shaders:
+  # the sums of an invocation in registers instead of an array, which the 3080 keeps in memory: 5-7.5x faster, the same
+  # results
+  cell_spmm_t.wgsl: cell_spmm_t_unrolled.wgsl
+  # the keys of an invocation in registers instead of an array, which the 3080 keeps in memory: 1.3-1.7x faster, the
+  # same results for a mad_threshold other than 0 (see trace_statistics_unrolled.wgsl)
+  trace_statistics.wgsl: trace_statistics_unrolled.wgsl

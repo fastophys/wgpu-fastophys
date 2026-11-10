@@ -1,4 +1,5 @@
 import functools
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +9,7 @@ import pygfx
 
 from ._spmv import ComputeShader
 from ._compression import CompressionBuffers
+from ._kernel_config import get_kernel_config
 
 
 SHADER_DIR = Path(__file__).parent
@@ -52,6 +54,11 @@ def read_buffer(buffer: wgpu.GPUBuffer, dtype, shape) -> np.ndarray:
     return np.frombuffer(device.queue.read_buffer(buffer), dtype=dtype)[:n].reshape(shape)
 
 
+def read_shader(filename: str) -> str:
+    """the wgsl of a file in this directory, or of the file that the kernel config maps it to"""
+    return SHADER_DIR.joinpath(get_kernel_config().shaders.get(filename, filename)).read_text()
+
+
 def load_shader(
     filename: str,
     entry_point: str | None = None,
@@ -60,14 +67,15 @@ def load_shader(
     random: bool = False,
 ) -> ComputeShader:
     """
-    ComputeShader from a wgsl file in this directory, optionally with the workgroup_sum and workgroup_max helpers and
-    with the standard_normal generator of random.wgsl
+    ComputeShader from a wgsl file in this directory, or the file that the kernel config maps it to (with the entry
+    point and label of filename), optionally with the workgroup_sum and workgroup_max helpers and with the
+    standard_normal generator of random.wgsl
     """
-    wgsl = SHADER_DIR.joinpath(filename).read_text()
+    wgsl = read_shader(filename)
     if reductions:
-        wgsl = SHADER_DIR.joinpath("reductions.wgsl").read_text() + wgsl
+        wgsl = read_shader("reductions.wgsl") + wgsl
     if random:
-        wgsl = SHADER_DIR.joinpath("random.wgsl").read_text() + wgsl
+        wgsl = read_shader("random.wgsl") + wgsl
 
     return ComputeShader(wgsl, entry_point=entry_point or Path(filename).stem, label=label)
 
@@ -985,15 +993,16 @@ class Gram:
     def supports(n_rows: int) -> bool:
         """
         whether gram.wgsl takes n_rows on the shared device: one invocation per tile of the upper triangle, at least
-        n_rows, and 2 * n_tiles slots of 33 vec4s in workgroup memory. Up to 352 rows on the 780M
+        n_rows, at most the device limit and gram.max_invocations_per_workgroup of the kernel config, and 2 * n_tiles
+        slots of 33 vec4s in workgroup memory. Up to 352 rows on the 780M, 216 on the RTX 3080
         """
         limits = pygfx.renderers.wgpu.get_shared().device.limits
         n_tiles = n_rows // 8
         wg_size = -(-max(n_tiles * (n_tiles + 1) // 2, n_rows) // 64) * 64
-        return (
-            wg_size <= limits["max-compute-invocations-per-workgroup"]
-            and 2 * n_tiles * 33 * 16 <= limits["max-compute-workgroup-storage-size"]
+        max_invocations = min(
+            limits["max-compute-invocations-per-workgroup"], get_kernel_config().gram.max_invocations_per_workgroup
         )
+        return wg_size <= max_invocations and 2 * n_tiles * 33 * 16 <= limits["max-compute-workgroup-storage-size"]
 
     def set_arguments(self, x: wgpu.GPUBuffer, out: wgpu.GPUBuffer, n_rows: int, n_cols: int):
         n_splits, k_per_split = compute_split_k(n_rows, n_rows, n_cols, self._target_workgroups)
@@ -1167,19 +1176,10 @@ class HALS:
     signals: SignalBuffers
 
     tuning: dict, optional
-        pipeline constants of the kernels, see ``HALS.default_tuning``
+        pipeline constants of the kernels that replace those of the hals section of the kernel config, see
+        configs/780m.yaml
 
     """
-
-    default_tuning = {
-        # tuned for the Radeon 780M with tune_hals.py; pairs of frames per workgroup of temporal_hals_partials
-        "partials_wg_size": 256,
-        # side of the superblocks in blocks of U
-        "partials_superblock_size": 4,
-        # frames per chunk staged through workgroup memory, in vec4s, a power of two
-        "diff_chunk4": 8,
-        "temporal_hals_wg_size": 64,
-    }
 
     def __init__(
         self,
@@ -1188,7 +1188,7 @@ class HALS:
         tuning: dict | None = None,
     ):
         self._compression = compression
-        self._tuning = {**self.default_tuning, **(tuning or {})}
+        self._tuning = {**asdict(get_kernel_config().hals), **(tuning or {})}
 
         if compression.max_block_cols > 32:
             raise ValueError(

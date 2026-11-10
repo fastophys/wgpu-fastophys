@@ -1,0 +1,20 @@
+# The parameters of the kernels for the AMD Radeon 780M, the values that the kernels had before the configs.
+# select_adapter loads a config, this one by default (see _kernel_config.py)
+gram:
+  # invocations in a workgroup of gram.wgsl at most, Gram matrices that need more use gemm_nt.wgsl. The device limit,
+  # 1024, keeps gram.wgsl up to 352 rows
+  max_invocations_per_workgroup: 1024
+maximin:
+  # frames of a segment of maximin.wgsl at most: shorter segments need less workgroup memory, so that more workgroups
+  # run at once, but recompute more of their halos. 1536 was the fastest on the 780M for windows of 221 and 441 frames
+  max_segment_frames: 1536
+hals:
+  # tuned with tune_hals.py. Pairs of frames per workgroup of temporal_hals_partials
+  partials_wg_size: 256
+  # side of the superblocks in blocks of U
+  partials_superblock_size: 4
+  # frames per chunk staged through workgroup memory, in vec4s, a power of two
+  diff_chunk4: 8
+  temporal_hals_wg_size: 64
+# shader files that replace those of the repo on this GPU, by file name
+shaders: {}

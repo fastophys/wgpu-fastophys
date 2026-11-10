@@ -426,16 +426,43 @@ raises an error if the size exceeds `max-compute-workgroup-storage-size`
 | `create_empty_buffer(device, nbytes)` | Creates a zeroed storage buffer with `STORAGE`, `COPY_DST` and `COPY_SRC` usage. It's at least 16 bytes long, so that an empty array can still be bound. `create_buffer(device, data)` also writes `data` into it. |
 | `check_buffer_size(buffer, nbytes)` | Returns the buffer if it holds `nbytes`. Otherwise it returns a new buffer: of `nbytes` if `buffer` is None, and of 1.5 times `nbytes` if it's too small, so that a buffer whose size changes often isn't created again every time. |
 | `read_buffer(buffer, dtype, shape)` | Reads a buffer back into a numpy array. It waits for the GPU. |
-| `load_shader(filename, entry_point=None, reductions=False, label=None, random=False)` | Creates a `ComputeShader` from a file in `project/`. With `reductions` or `random`, it prepends `reductions.wgsl` or `random.wgsl` (Section 1.6). |
+| `load_shader(filename, entry_point=None, reductions=False, label=None, random=False)` | Creates a `ComputeShader` from a file in `project/`, or from the file that the kernel config replaces it with, with the entry point and label of `filename`. With `reductions` or `random`, it prepends `reductions.wgsl` or `random.wgsl` (Section 1.6). |
 | `set_constants_and_resources(shader, constants, resources)` | Sets overridden variables and resources together. Only the values that changed create the compute pipeline or the bind group again. |
 | `dispatch_grid(n)` | Returns a grid of n workgroups with at most 65,535 workgroups in the x dimension ([Dispatching Workgroups](#dispatching-workgroups)) |
 | `round_up(n, m)`, `next_power_of_two(n)`, `concatenated_ranges(starts, lengths)` | Index arithmetic for the structures that are built on the CPU |
 | `get_subgroup_size()` | Runs a small kernel once and returns the size of the subgroups of compute shaders: 64 on the Radeon 780M, 32 on the RTX A1000, and None without the subgroups feature |
 
-`select_adapter(adapter)` in `_compression.py` must be called before a fastplotlib `Figure` is created. It selects the
-adapter for fastplotlib, and requests the limits of the adapter for the size of buffers, the number of storage buffers
-per shader stage and the size of workgroups, because `trace_statistics.wgsl` uses up to 1,024 invocations in a
-workgroup. It also enables the subgroups feature when the adapter has it, which wgpu-native calls `subgroup`.
+`select_adapter(adapter, config_path)` in `_compression.py` must be called before a fastplotlib `Figure` is created. It
+selects the adapter for fastplotlib, and requests the limits of the adapter for the size of buffers, the number of
+storage buffers per shader stage and the size of workgroups, because `trace_statistics.wgsl` uses up to 1,024
+invocations in a workgroup. It also enables the subgroups feature when the adapter has it, which wgpu-native calls
+`subgroup`.
+
+`config_path` is a kernel config, a yaml file with the parameters of the kernels that depend on the GPU.
+`project/configs/780m.yaml` holds those of the Radeon 780M, and `select_adapter` loads it when `config_path` isn't
+given. `project/configs/rtx3080.yaml` holds those of the RTX 3080:
+
+```python
+select_adapter(adapter, "project/configs/rtx3080.yaml")
+```
+
+A kernel config has four sections, and a missing or unknown key raises an error when the config is loaded. These are
+the values of the RTX 3080, and the code that reads each of them with `get_kernel_config()` of `_kernel_config.py`:
+
+```yaml
+gram:
+  max_invocations_per_workgroup: 384  # Gram.supports (Section 1.5)
+maximin:
+  max_segment_frames: 3072  # SplineDetrender (Section 4)
+hals:  # HALS (Sections 6.3 and 6.4)
+  partials_wg_size: 64
+  partials_superblock_size: 3
+  diff_chunk4: 16
+  temporal_hals_wg_size: 64
+shaders:  # load_shader: the shader files that replace those of project/
+  cell_spmm_t.wgsl: cell_spmm_t_unrolled.wgsl  # Section 2.4
+  trace_statistics.wgsl: trace_statistics_unrolled.wgsl  # Section 5
+```
 
 ### 1.4 `GPUComputation`
 
@@ -859,8 +886,12 @@ As shown, invocation 7 reads slots 1 and 6, rows 8 to 15, and slots 3 and 8, row
 in `gemm_nt`, the 32 steps of a chunk are written out instead of a loop, so that the column of each read is a constant.
 
 `Gram.supports(n_rows)` tells whether `gram.wgsl` takes `n_rows` rows on the device. A workgroup needs `wg_size`
-invocations and 2 `n_tiles` slots of 33 vec4s of workgroup memory. On the Radeon 780M, with at most 1,024 invocations
-and 65,536 bytes of workgroup memory, it takes up to 352 rows. `FluctuatingBaseline._gram_eig` uses `GEMM` above that.
+invocations, at most `max_invocations_per_workgroup` of the kernel config (Section 1.3), and 2 `n_tiles` slots of 33
+vec4s of workgroup memory. On the Radeon 780M, with at most 1,024 invocations and 65,536 bytes of workgroup memory, it
+takes up to 352 rows. On the RTX 3080, `gram.wgsl` takes 166 registers per invocation, and a workgroup of more than 384
+invocations gets at most 128 per invocation, so `gram.wgsl` keeps part of its register tile in memory and `GEMM` is 9 to
+11 times faster at 312 rows. Its config allows 384 invocations, up to 216 rows. `FluctuatingBaseline._gram_eig` uses
+`GEMM` above that, which gives the same result.
 
 ### 1.6 WGSL Includes
 
@@ -1171,6 +1202,12 @@ adds 20 dot products, so each sum adds the products of the pixels in their order
 of the cell's tile columns, one row of $n_j$ values for each tile column, and `col_reduce` has one invocation for each
 value of the result, which adds the partial sums of the tile columns of its column of $\mathbf{U}$.
 
+`cell_spmm_t.wgsl` holds the 20 sums of an invocation in an array, and the 5 vec4s of `staged_tiles` that it reads in
+another, both indexed in loops. The RTX 3080 keeps these arrays in memory instead of registers, 160 bytes per
+invocation. `cell_spmm_t_unrolled.wgsl` writes the loops out: the 20 sums are in 5 vec4s, and every index is a
+constant. It adds the same products in the same order, and the config of the RTX 3080 (Section 1.3) replaces
+`cell_spmm_t.wgsl` with it, which makes `cell_spmm_t` 5 to 7.5 times faster there.
+
 #### `cell_gram`
 
 `cell_gram` computes a small matrix for each cell from two matrices $P$ and $Q$ with one row for each column of
@@ -1412,19 +1449,20 @@ blocks.
 computes the envelopes. A GEMM of the envelopes with the solve matrix $(B^\mathsf{T} B)^{-1} B^\mathsf{T}$, computed in
 float64, gives the coefficients of the trends. `subtract_trend.wgsl` subtracts the trends, one invocation per value.
 
-`maximin` cuts each trace into segments of equal length, at most 1,536 frames, and workgroup (s, n) computes segment s
-of the envelope of trace n. The Gaussian has 2 `radius` + 1 taps, where `radius` is three times its standard deviation,
-rounded down and at least 1. The rolling windows have 2 `half_window` + 1 frames, where `half_window` is half of
-`window`, rounded down. The rolling minimum and maximum of a segment need the trace from 2 `half_window` + `radius`
-frames before the segment to as many frames after it: the halos of the segment. Figure 41 shows what workgroup (1, n)
-reads and writes.
+`maximin` cuts each trace into segments of equal length, at most `max_segment_frames` of the kernel config (Section
+1.3): 1,536 frames on the Radeon 780M and 3,072 on the RTX 3080. Workgroup (s, n) computes segment s of the envelope of
+trace n. The Gaussian has 2 `radius` + 1 taps, where `radius` is three times its standard deviation, rounded down and
+at least 1. The rolling windows have 2 `half_window` + 1 frames, where `half_window` is half of `window`, rounded down.
+The rolling minimum and maximum of a segment need the trace from 2 `half_window` + `radius` frames before the segment to
+as many frames after it: the halos of the segment. Figure 41 shows what workgroup (1, n) reads and writes.
 
 ![A trace in segments, the halos of segment 1, and the envelope that its workgroup writes](figures/maximin_segments.svg)
 
 **Figure 41** A trace in segments, the halos of segment 1, and the envelope that its workgroup writes.
 
-The workgroup computes each stage in workgroup memory, in two arrays `a` and `b` of at most 8,000 floats, and moves the
-values between them. Figure 42 shows the stages.
+The workgroup computes each stage in workgroup memory, in two arrays `a` and `b` of at most 8,000 floats, and at most
+what the device's workgroup memory holds: 6,144 floats on the RTX 3080. It moves the values between them. Figure 42
+shows the stages.
 
 ![The stages of a workgroup of maximin](figures/maximin_stages.svg)
 
@@ -1817,6 +1855,14 @@ A count compares every key of the trace. For this reason, after 12 bits, if at m
 found so far, the workgroup moves these keys into the workgroup variable `active_keys`, one for each invocation, and
 each later count compares one key per invocation.
 
+`trace_statistics.wgsl` holds the slots in the array `keys`, indexed in loops. The RTX 3080 keeps this array in memory
+instead of registers, 128 bytes per invocation. `trace_statistics_unrolled.wgsl` holds the slots in the 8 vec4s `k0` to
+`k7` and writes the loops over the slots out, so that every index is a constant. The config of the RTX 3080 (Section
+1.3) replaces `trace_statistics.wgsl` with it, which makes `trace_statistics` 1.3 to 1.7 times faster there. It
+performs the same operations in the same order, and its statistics are the same for $\theta \neq 0$. For $\theta = 0$,
+every frame of the slots inside the trace is kept, the compiler sees this and fuses the multiplication and the addition
+of their squares, so the normalizer of some traces differs in its last bit.
+
 **`neighbor_correlations` and `neighbor_average`.** `neighbor_correlations.wgsl` computes the sums
 $\sum_t \tilde{e}_x(t)\, \tilde{e}_{x'}(t)$ of each pixel $x$ of a band with four of its neighbors $x'$: the pixels to
 its left, above, above left and above right. Every pair of adjacent pixels is one of these four for one of its two
@@ -2136,7 +2182,7 @@ A work item is a superblock and up to 32 of the signals that overlap its blocks,
 several work items. The rows of $\mathbf{V}$ of a work item are the columns of $\mathbf{U}$ of the blocks that overlap
 one of its signals, block after block: at most 80 rows for blocks of 20 columns. Workgroup w has 256 invocations and
 computes work item w, the dot products of each of its rows of $\mathbf{V}$ with each of its traces. It goes through the
-frames in chunks of 32 frames, 8 vec4s (`chunk4`, set by `diff_chunk4` of `HALS.default_tuning`), which it stages in
+frames in chunks of 32 frames, 8 vec4s (`chunk4`, set by `diff_chunk4` of the kernel config), which it stages in
 workgroup memory, so that it reads each of these rows and traces once.
 
 The dot products of a work item form a matrix with one row for each of its rows of $\mathbf{V}$ and one column for each
@@ -2349,7 +2395,9 @@ a command encoder. `HALS.set_signals(signals)` builds the structures of the part
 `spatial_hals` (`compute_spatial_items`), and binds all buffers. It writes the groups as uniforms with one row for each
 group: for `temporal_hals`, the first signal of the group and its number of signals, and for `spatial_hals`, the first
 work item of the group and its number of work items. A compute pipeline is created again only when a workgroup array has
-to grow past a power of two. `HALS.default_tuning` holds the constants that I tuned for the Radeon 780M.
+to grow past a power of two. The `hals` section of the kernel config (Section 1.3) holds the constants of these kernels,
+which `tune_hals.py` tunes for each GPU. The partials and the chunks of `spatial_hals_diff` change the order of the
+sums, so the results of two configs with different values differ by rounding.
 
 `Demixer._update_signals` runs the HALS updates and the deletions of Figure 56. It records the spatial update with the
 sums of the footprints, and submits it. `a_spmm_t.wgsl` computes these sums: it multiplies $\mathbf{A}^\mathsf{T}$ by a

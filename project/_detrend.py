@@ -11,14 +11,12 @@ import wgpu
 from masknmf.compression.preprocessing import MaximinSplineDetrend
 
 from ._hals import GPUComputation, create_buffer, dispatch_grid, round_up, set_constants_and_resources
+from ._kernel_config import get_kernel_config
 from ._motion_correction import TILE_WIDTH, get_tiled_width
 
-# the floats of each of the two arrays of workgroup memory of maximin.wgsl at most
+# the floats of each of the two arrays of workgroup memory of maximin.wgsl at most, and at most what the device's
+# workgroup memory holds. The frames of a segment at most are maximin.max_segment_frames of the kernel config
 SEGMENT_CAPACITY = 8000
-# the frames of a segment of maximin.wgsl at most: shorter segments need less workgroup memory, so that more
-# workgroups run at once, but recompute more of their halos. 1536 was the fastest on the 780M for windows of 221 and
-# 441 frames
-MAX_SEGMENT_FRAMES = 1536
 # the max size of the envelope of a batch of traces
 MAX_ENVELOPE_BYTES = 1 << 28
 
@@ -61,10 +59,13 @@ class SplineDetrender(GPUComputation):
         self.window = window
         self._half_window = window // 2
         self._radius = max(1, int(3 * sigma))
-        max_segment_frames = min(MAX_SEGMENT_FRAMES, SEGMENT_CAPACITY - 4 * self._half_window - 2 * self._radius)
+        capacity = min(SEGMENT_CAPACITY, device.limits["max-compute-workgroup-storage-size"] // 8)
+        max_segment_frames = min(
+            get_kernel_config().maximin.max_segment_frames, capacity - 4 * self._half_window - 2 * self._radius
+        )
         if max_segment_frames < 1:
             raise ValueError(
-                f"maximin.wgsl holds 4 half windows and 2 Gaussian radii of at most {SEGMENT_CAPACITY} frames, got "
+                f"maximin.wgsl holds 4 half windows and 2 Gaussian radii of at most {capacity} frames, got "
                 f"{window} and {2 * self._radius + 1} frames"
             )
         # segments of equal lengths, and the largest extent of their stages: the trace, the smoothed trace and the

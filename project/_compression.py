@@ -11,16 +11,19 @@ from fastplotlib.graphics.features import TextureArray
 
 from masknmf.utils._serialization import load_dict
 
+from ._kernel_config import CONFIG_DIR, set_kernel_config
 from ._spmv import ComputeShader, create_storage_buffer
 
 
-def select_adapter(adapter: wgpu.GPUAdapter):
+def select_adapter(adapter: wgpu.GPUAdapter, config_path: str | Path = CONFIG_DIR / "780m.yaml"):
     """
     Select the adapter used by fastplotlib, request the buffer size limits needed to store the
     compression results, the workgroup size limits of trace_statistics.wgsl (1024 invocations) and the
-    subgroups feature if the adapter has it (see ``get_subgroup_size``).
+    subgroups feature if the adapter has it (see ``get_subgroup_size``), and use the kernel config of the
+    yaml file config_path (see _kernel_config.py), e.g. "project/configs/rtx3080.yaml".
     Must be called before any fastplotlib Figure is created.
     """
+    set_kernel_config(config_path)
     fpl.select_adapter(adapter)
     pygfx.renderers.wgpu.set_wgpu_limits(
         **{
