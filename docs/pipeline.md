@@ -446,7 +446,7 @@ given. `project/configs/rtx3080.yaml` holds those of the RTX 3080:
 select_adapter(adapter, "project/configs/rtx3080.yaml")
 ```
 
-A kernel config has four sections, and a missing or unknown key raises an error when the config is loaded. These are
+A kernel config has six sections, and a missing or unknown key raises an error when the config is loaded. These are
 the values of the RTX 3080, and the code that reads each of them with `get_kernel_config()` of `_kernel_config.py`:
 
 ```yaml
@@ -454,14 +454,19 @@ gram:
   max_invocations_per_workgroup: 384  # Gram.supports (Section 1.5)
 maximin:
   max_segment_frames: 3072  # SplineDetrender (Section 4)
+subtract_trend:
+  traces_per_invocation: 4  # SplineDetrender.encode (Section 4)
+spline_coefficients:
+  two_passes: true  # SplineDetrender (Section 4)
 hals:  # HALS (Sections 6.3 and 6.4)
-  partials_wg_size: 64
-  partials_superblock_size: 3
-  diff_chunk4: 16
+  partials_wg_size: 256
+  partials_superblock_size: 4
+  diff_chunk4: 8
   temporal_hals_wg_size: 64
 shaders:  # load_shader: the shader files that replace those of project/
   cell_spmm_t.wgsl: cell_spmm_t_unrolled.wgsl  # Section 2.4
   trace_statistics.wgsl: trace_statistics_unrolled.wgsl  # Section 5
+  maximin.wgsl: maximin_pairs.wgsl  # Section 4
 ```
 
 ### 1.4 `GPUComputation`
@@ -1449,6 +1454,20 @@ blocks.
 computes the envelopes. A GEMM of the envelopes with the solve matrix $(B^\mathsf{T} B)^{-1} B^\mathsf{T}$, computed in
 float64, gives the coefficients of the trends. `subtract_trend.wgsl` subtracts the trends, one invocation per value.
 
+Each invocation of `subtract_trend.wgsl` reads the row of the basis $B$ of its frame, so every trace reads the whole
+basis again. With `traces_per_invocation` 4 of the kernel config (Section 1.3), as on the RTX 3080, traces in rows use
+`subtract_trend_rows.wgsl` instead: a workgroup computes 64 frames of 16 traces, and an invocation computes one frame of
+4 traces and reads each vec4 of its basis row once for the 4. It adds the same products in the same order. For 5,689
+traces of 11,796 frames, it takes 1.51 ms on the RTX 3080 against 7.75 ms. Traces in tiles always use
+`subtract_trend.wgsl`.
+
+The GEMM of the coefficients splits the frames, and adds the products of each split into the coefficients one split
+after another, each split a dispatch of its own: 41 dispatches for 11,796 frames, in workgroups of 128 × 128 values
+of which only the `rank4` columns of the coefficients are used. With `two_passes` of the kernel config, as on the RTX
+3080, `spline_coefficients.wgsl` computes the products of all splits in one pass, one invocation for each split, trace
+and vec4 of coefficients, and adds them in split order in a second pass. The coefficients are the same, and for 5,689
+traces of 11,796 frames they take 1.48 ms on the RTX 3080 against 2.13 ms.
+
 `maximin` cuts each trace into segments of equal length, at most `max_segment_frames` of the kernel config (Section
 1.3): 1,536 frames on the Radeon 780M and 3,072 on the RTX 3080. Workgroup (s, n) computes segment s of the envelope of
 trace n. The Gaussian has 2 `radius` + 1 taps, where `radius` is three times its standard deviation, rounded down and
@@ -1482,6 +1501,13 @@ and a `workgroupBarrier` separates it from the next pass. With at least three do
 start at the first 8 of them. Each later pass runs two doublings: it takes the minimum of 4 runs that follow each other,
 which gives a run 4 times as long. When one doubling is left, the last pass runs it. The rolling maximum runs in the
 same way.
+
+On the RTX 3080, the first pass is slow: the 32 invocations of a subgroup read values 8 apart, which lie in 4 of the 32
+banks of workgroup memory, so each read waits for 8 accesses. `maximin_pairs.wgsl`, which the config of the RTX 3080
+(Section 1.3) uses instead of `maximin.wgsl`, runs all the doublings in passes of two, in which consecutive invocations
+read consecutive values. It also smooths 4 frames per invocation: an invocation reads the 2 `radius` + 4 values of its 4
+frames once, instead of 2 `radius` + 1 values for each frame. It computes the same values in the same order, 3.6 times
+faster for 2,048 traces of 11,796 frames, 1.37 ms against 4.97 ms.
 
 **Pixel statistics.** `pixel_statistics.wgsl` computes $\mu_x$ and $\sigma_x$. Each invocation computes one pixel, so
 the 16 invocations of a tile (Section 2.1) read its 16 pixels in one frame, then in the next frame (Figure 25). It sums
@@ -2396,8 +2422,8 @@ a command encoder. `HALS.set_signals(signals)` builds the structures of the part
 group: for `temporal_hals`, the first signal of the group and its number of signals, and for `spatial_hals`, the first
 work item of the group and its number of work items. A compute pipeline is created again only when a workgroup array has
 to grow past a power of two. The `hals` section of the kernel config (Section 1.3) holds the constants of these kernels,
-which `tune_hals.py` tunes for each GPU. The partials and the chunks of `spatial_hals_diff` change the order of the
-sums, so the results of two configs with different values differ by rounding.
+which I tuned for the Radeon 780M with `tune_hals.py`. The partials and the chunks of `spatial_hals_diff` change the
+order of the sums, so the config of the RTX 3080 keeps these values, and the results of the two configs are equal.
 
 `Demixer._update_signals` runs the HALS updates and the deletions of Figure 56. It records the spatial update with the
 sums of the footprints, and submits it. `a_spmm_t.wgsl` computes these sums: it multiplies $\mathbf{A}^\mathsf{T}$ by a

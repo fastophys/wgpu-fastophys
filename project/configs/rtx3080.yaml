@@ -5,18 +5,25 @@ gram:
   # in memory and gemm_nt.wgsl is faster, 9-11x at 312 rows
   max_invocations_per_workgroup: 384
 maximin:
-  # the fastest for the demixing window of run_pipeline_2p.py, 393 frames: 23% faster than 1536 for 2000 frames, 12% for
-  # 11796. For its compression window, 787 frames, 4096 is 11% faster than 3072 for 11796 frames
+  # the fastest for the demixing window of run_pipeline_2p.py, 393 frames, with maximin_pairs.wgsl: 22% faster than 1536
+  # for 2000 frames, 12% for 11796. For its compression window, 787 frames, 4096 is 9% faster than 3072 for 11796 frames
   max_segment_frames: 3072
+subtract_trend:
+  # subtract_trend_rows.wgsl: an invocation reads the basis row of its frame once for 4 traces, 7.75 ms against 1.51 for
+  # a batch of 5689 traces of 11796 frames, the same results
+  traces_per_invocation: 4
+spline_coefficients:
+  # spline_coefficients.wgsl, 2 passes instead of 41 dispatches of the GEMM for 11796 frames: 2.13 ms against 1.48 for a
+  # batch of 5689 traces, 0.29 against 0.067 for 2048 traces of 2000 frames, the same results
+  two_passes: true
 hals:
-  # tuned with tune_hals.py on the demixing result of the full movie, ms per iteration: temporal_hals_partials and
-  # temporal_hals 1.54 against 1.83 with the 780M's 256 and 4, spatial_hals_diff 0.78 against 1.09 with 8, temporal_hals
-  # the same with 64, 128 and 256 invocations. The partials and the chunks change the order of the sums, so the results
-  # differ from those of 780m.yaml by rounding: relative 1e-6 to 2e-5 after a pass of the crop
-  partials_wg_size: 64
-  partials_superblock_size: 3
-  # 16 stages blocks of up to 24 columns of U, HALS raises for more (masknmf's 2p compress_config: at most 20)
-  diff_chunk4: 16
+  # the 780M's values, so that the results are bitwise equal to those of 780m.yaml. tune_hals.py on the demixing result
+  # of the full movie measured temporal_hals_partials and temporal_hals at 1.54 ms per iteration with 64 and 3 against
+  # 1.83, and spatial_hals_diff at 0.78 with diff_chunk4 16 against 1.09, but these change the order of the sums, so the
+  # results differ by rounding, and they save about 10 ms of the 3.6 s of a pass of the full movie
+  partials_wg_size: 256
+  partials_superblock_size: 4
+  diff_chunk4: 8
   temporal_hals_wg_size: 64
 shaders:
   # the sums of an invocation in registers instead of an array, which the 3080 keeps in memory: 5-7.5x faster, the same
@@ -25,3 +32,6 @@ shaders:
   # the keys of an invocation in registers instead of an array, which the 3080 keeps in memory: 1.3-1.7x faster, the
   # same results for a mad_threshold other than 0 (see trace_statistics_unrolled.wgsl)
   trace_statistics.wgsl: trace_statistics_unrolled.wgsl
+  # the doublings without the bank conflicts of the first pass in registers, and the smoothing of 4 frames per
+  # invocation: 3.6x faster, the same results
+  maximin.wgsl: maximin_pairs.wgsl

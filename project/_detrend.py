@@ -10,7 +10,15 @@ import torch
 import wgpu
 from masknmf.compression.preprocessing import MaximinSplineDetrend
 
-from ._hals import GPUComputation, create_buffer, dispatch_grid, round_up, set_constants_and_resources
+from ._hals import (
+    GPUComputation,
+    compute_split_k,
+    create_buffer,
+    dispatch_grid,
+    load_shader,
+    round_up,
+    set_constants_and_resources,
+)
 from ._kernel_config import get_kernel_config
 from ._motion_correction import TILE_WIDTH, get_tiled_width
 
@@ -77,6 +85,16 @@ class SplineDetrender(GPUComputation):
         )
         self._n_frames = n_frames
         self._n_frames_padded = round_up(n_frames, 4)
+        traces_per_invocation = get_kernel_config().subtract_trend.traces_per_invocation
+        if traces_per_invocation not in (1, 4):
+            raise ValueError(f"subtract_trend.traces_per_invocation must be 1 or 4, got {traces_per_invocation}")
+        # traces in rows with 4 traces per invocation use subtract_trend_rows.wgsl, see encode
+        self._subtract_rows = traces_per_invocation == 4
+        two_passes = get_kernel_config().spline_coefficients.two_passes
+        if not isinstance(two_passes, bool):
+            raise ValueError(f"spline_coefficients.two_passes must be true or false, got {two_passes}")
+        # the coefficients with spline_coefficients.wgsl instead of the GEMM, see encode
+        self._coefficients_two_passes = two_passes
 
         # masknmf's Gaussian, computed by torch in float32
         t = torch.arange(2 * self._radius + 1, dtype=torch.float32) - self._radius
@@ -96,6 +114,11 @@ class SplineDetrender(GPUComputation):
         solve = np.zeros((self._rank4, self._n_frames_padded), dtype=np.float32)
         solve[:rank, :n_frames] = np.linalg.solve(basis.T @ basis, basis.T)
         self._solve = create_buffer(device, solve)
+        if self._coefficients_two_passes:
+            # the solve matrix transposed, [n_frames_padded, rank4]
+            self._solve_t = create_buffer(device, np.ascontiguousarray(solve.T))
+            self._spline_partials = load_shader("spline_coefficients.wgsl", entry_point="spline_partials")
+            self._spline_sum = load_shader("spline_coefficients.wgsl", entry_point="spline_sum")
 
     @property
     def spline_rank(self) -> int:
@@ -153,12 +176,32 @@ class SplineDetrender(GPUComputation):
         maximin.set_uniform(3, batches)
         # the shortest splits of the frames that the GEMM takes, sums of 256 frames or more: the solve matrix's rows
         # change sign, the sums cancel
-        g = self._gemm("coefficients", n_splits=n_frames_padded // 256, accumulate_splits=True)
-        g.set_arguments(envelope, self._solve, batch_coefficients, batch, rank4, n_frames_padded)
-        subtract = self._shader("subtract_trend", tiled_width)
+        if self._coefficients_two_passes:
+            # spline_coefficients.wgsl with the splits of the GEMM: the partial values of all splits, then their sums
+            n_splits, k_per_split = compute_split_k(batch, rank4, n_frames_padded, n_splits=n_frames_padded // 256)
+            partial = self._buffer("coefficient_partials", 4 * n_splits * batch * rank4)
+            coefficient_constants = {
+                "K": n_frames_padded,
+                "lda": n_frames_padded,
+                "n4": rank4 // 4,
+                "k_per_split": k_per_split,
+                "n_splits": n_splits,
+            }
+            set_constants_and_resources(
+                self._spline_partials, coefficient_constants, {0: envelope, 1: self._solve_t, 2: partial}
+            )
+            set_constants_and_resources(self._spline_sum, coefficient_constants, {2: partial, 3: batch_coefficients})
+            self._spline_partials.set_uniform(4, batches)
+            self._spline_sum.set_uniform(4, batches)
+        else:
+            g = self._gemm("coefficients", n_splits=n_frames_padded // 256, accumulate_splits=True)
+            g.set_arguments(envelope, self._solve, batch_coefficients, batch, rank4, n_frames_padded)
+        constants = {"n_frames": n_frames, "n_frames_padded": n_frames_padded, "n_vec4": rank4 // 4}
+        rows = tiled_width is None and self._subtract_rows
+        subtract = self._shader("subtract_trend_rows") if rows else self._shader("subtract_trend", tiled_width)
         set_constants_and_resources(
             subtract,
-            {"n_frames": n_frames, "n_frames_padded": n_frames_padded, "n_vec4": rank4 // 4, **layout},
+            constants if rows else {**constants, **layout},
             {0: traces, 1: batch_coefficients, 2: self._basis4},
         )
         subtract.set_uniform(3, batches)
@@ -166,7 +209,17 @@ class SplineDetrender(GPUComputation):
         n_segments = -(-n_frames // self._segment_frames)
         for i, (n, first, _, _) in enumerate(batches.tolist()):
             maximin.encode(encoder, n_segments, *dispatch_grid(n), uniform_entry=i)
-            g.encode(encoder)
-            subtract.encode(encoder, *dispatch_grid(-(-n_batch_values // 256)), uniform_entry=i)
+            if self._coefficients_two_passes:
+                n_values = n * rank4 // 4
+                self._spline_partials.encode(encoder, *dispatch_grid(-(-n_splits * n_values // 256)), uniform_entry=i)
+                self._spline_sum.encode(encoder, *dispatch_grid(-(-n_values // 256)), uniform_entry=i)
+            else:
+                g.encode(encoder)
+            # workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values
+            if rows:
+                grid = dispatch_grid(-(-n // 16) * -(-n_frames // 64))
+            else:
+                grid = dispatch_grid(-(-n_batch_values // 256))
+            subtract.encode(encoder, *grid, uniform_entry=i)
             if coefficients is not None:
                 encoder.copy_buffer_to_buffer(batch_coefficients, 0, coefficients, 4 * first * rank4, 4 * n * rank4)

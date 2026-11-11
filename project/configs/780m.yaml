@@ -8,6 +8,16 @@ maximin:
   # frames of a segment of maximin.wgsl at most: shorter segments need less workgroup memory, so that more workgroups
   # run at once, but recompute more of their halos. 1536 was the fastest on the 780M for windows of 221 and 441 frames
   max_segment_frames: 1536
+subtract_trend:
+  # traces of an invocation of the kernel that subtracts the spline trends from traces in rows: 1 for
+  # subtract_trend.wgsl, one invocation per value, 4 for subtract_trend_rows.wgsl. Traces in tiles always use
+  # subtract_trend.wgsl
+  traces_per_invocation: 1
+spline_coefficients:
+  # the coefficients of the spline trends: false for a GEMM (gemm_nt.wgsl) that dispatches its splits of the frames one
+  # after another, true for spline_coefficients.wgsl, the partial values of all splits in one pass and their sums in a
+  # second, with the same results
+  two_passes: false
 hals:
   # tuned with tune_hals.py. Pairs of frames per workgroup of temporal_hals_partials
   partials_wg_size: 256

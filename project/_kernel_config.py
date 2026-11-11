@@ -22,6 +22,16 @@ class MaximinConfig:
 
 
 @dataclass(frozen=True)
+class SubtractTrendConfig:
+    traces_per_invocation: int
+
+
+@dataclass(frozen=True)
+class SplineCoefficientsConfig:
+    two_passes: bool
+
+
+@dataclass(frozen=True)
 class HALSConfig:
     partials_wg_size: int
     partials_superblock_size: int
@@ -35,6 +45,8 @@ class KernelConfig:
 
     gram: GramConfig
     maximin: MaximinConfig
+    subtract_trend: SubtractTrendConfig
+    spline_coefficients: SplineCoefficientsConfig
     hals: HALSConfig
     # shader files that replace those of the repo, by file name
     shaders: dict[str, str]
@@ -43,7 +55,7 @@ class KernelConfig:
 def load_kernel_config(path: str | Path) -> KernelConfig:
     """the kernel config of a yaml file: every key is required, unknown keys and shader files that do not exist raise"""
     sections = yaml.safe_load(Path(path).read_text())
-    names = {"gram", "maximin", "hals", "shaders"}
+    names = {"gram", "maximin", "subtract_trend", "spline_coefficients", "hals", "shaders"}
     if not isinstance(sections, dict) or set(sections) != names:
         raise ValueError(f"{path}: the sections must be {sorted(names)}")
     shaders = sections["shaders"] or {}
@@ -54,6 +66,8 @@ def load_kernel_config(path: str | Path) -> KernelConfig:
         return KernelConfig(
             gram=GramConfig(**sections["gram"]),
             maximin=MaximinConfig(**sections["maximin"]),
+            subtract_trend=SubtractTrendConfig(**sections["subtract_trend"]),
+            spline_coefficients=SplineCoefficientsConfig(**sections["spline_coefficients"]),
             hals=HALSConfig(**sections["hals"]),
             shaders=dict(shaders),
         )
