@@ -1,0 +1,8 @@
+{
+  "dependencies": {
+    "geotiff": "^3.0.5",
+    "live-server": "^1.2.2",
+    "ml-matrix": "^6.15.1",
+    "three": "^0.187.0"
+  }
+}

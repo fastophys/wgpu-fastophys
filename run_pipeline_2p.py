@@ -6,10 +6,11 @@ compression with the superpixel initialization of its config instead of the sign
 while it runs (Demixer), and export writes masknmf's DemixingResults of the pass next to the movie. The frame rate sets
 the windows of the detrenders.
 
-On top: the frames of the movie, the frames of masknmf's PMD array of the compression, the local correlation image of
-the superpixel initialization with its superpixels (red) and pure superpixels (green), and the frames of masknmf's AC
-and residual arrays. The PMD, AC and residual frames are without rescaling. Double click a signal in the PMD, AC or
-residual image to show its trace below, outside the signals to clear it.
+On top: the frames of the movie, the compressed frames, the local correlation image of the superpixel initialization
+with its superpixels (red) and pure superpixels (green), and the frames of masknmf's AC and residual arrays. The
+compressed, AC and residual frames are without rescaling. Double click a signal in the compressed, AC or residual image
+to show its trace below, outside the signals to clear it. The selector on the trace and the slider at the bottom set
+the frame.
 """
 
 import dataclasses
@@ -40,7 +41,7 @@ from project._viewer import DemixingFrames
 
 # the NVIDIA RTX A1000, through Vulkan
 adapter = next(
-    a for a in fpl.enumerate_adapters() if "A1000" in a.info["device"] and a.info["backend_type"] == "Vulkan"
+    a for a in fpl.enumerate_adapters() if "amd" in a.info["device"].lower() and a.info["backend_type"] == "Vulkan"
 )
 print(adapter.info)
 select_adapter(adapter)
@@ -60,10 +61,10 @@ results_path = movie_path.with_name(f"{movie_path.stem}_2p_results.hdf5")
 configs = TwoPhotonCalciumPipeline.default_configs()
 first_pass = configs["unfiltered_demixing_config"].DemixingConfigs[0]
 demixing_pass = dataclasses.replace(
-    first_pass, InitConfig=dataclasses.replace(first_pass.InitConfig, mad_correlation_threshold=0.65)
+    first_pass, InitConfig=dataclasses.replace(first_pass.InitConfig, mad_correlation_threshold=0.60)
 )
 
-image_names = ["movie", "pmd", "initialized", "ac", "residual"]
+image_names = ["movie", "compressed", "initialized", "ac", "residual"]
 figure = fpl.Figure(
     extents={
         **{name: (i / 5, (i + 1) / 5, 0, 0.55) for i, name in enumerate(image_names)},
@@ -75,6 +76,8 @@ figure = fpl.Figure(
 )
 
 figure.imgui_show_fps = True
+for subplot in figure:
+    subplot.tooltip.enabled = False
 
 # the frames of the movie, with the vmin and vmax of 10 frames spread across it as for the other images
 samples = movie[np.linspace(0, n_frames - 1, 10).astype(int)]
@@ -88,14 +91,16 @@ movie_t = 0
 # the contours of the signals, the selected one highlighted, in the AC and residual images after compress
 highlight = fpl.ImageHighlightSelector()
 
-# the trace of the selected signal, in the color of its contour. The line is created at the first selection: pygfx does
-# not change the revision of a buffer that is already marked for upload, so a line updated before it was ever drawn
-# keeps the bounding box of its first data, which auto_scale would fit. The traces are over the frame index
+# the trace of the selected signal, in the color of its contour, and a selector of the frame on it. The line is created
+# at the first selection: pygfx does not change the revision of a buffer that is already marked for upload, so a line
+# updated before it was ever drawn keeps the bounding box of its first data, which auto_scale would fit. The traces are
+# over the frame index
 x = np.arange(n_frames, dtype=np.float32)
 trace = None
+selector = None
 figure["traces"].camera.maintain_aspect = False
 
-# the demixer of the compression and its PMD, AC and residual frames, after compress
+# the demixer of the compression and its compressed, AC and residual frames, after compress
 demixer = None
 frames = None
 # the signals shown: of the superpixel initialization, then of the demixer during and after the pass
@@ -115,18 +120,28 @@ t = 0
 
 
 def select(signal: int | None):
-    """highlight the contour of a signal and show its trace, None for no signal"""
-    global selected, trace
+    """highlight the contour of a signal and show its trace with the selector of the frame, None for no signal"""
+    global selected, trace, selector
     selected = signal
     highlight.selection = [] if signal is None else [signal]
     if signal is None:
         if trace is not None:
             trace.visible = False
+            selector.visible = False
     elif trace is None:
         trace = figure["traces"].add_line(np.column_stack([x, signals.get_trace(signal)]), colors="red")
+        selector = trace.add_linear_selector(selection=t)
+        selector.add_event_handler(select_frame, "selection")
     else:
         trace.visible = True
+        selector.visible = True
         trace.data[:, 1] = signals.get_trace(signal)
+
+
+def select_frame(ev):
+    """the frame at the selector on the trace"""
+    global t
+    t = ev.get_selected_index()
 
 
 def update_rois():
@@ -160,16 +175,16 @@ def show_superpixels():
 
 
 def show_compression(compression: dict):
-    """the demixer of a compression and its PMD, AC and residual frames"""
+    """the demixer of a compression and its compressed, AC and residual frames"""
     global demixer, frames
     gpu_compression = CompressionBuffers(compression)
     # masknmf's frame_batch_size of TwoPhotonCalciumPipeline
     demixer = Demixer(gpu_compression, compression, frame_batch_size=300)
     frames = DemixingFrames(gpu_compression)
     frames.t = t
-    # the PMD, AC and residual frames, each with its colorbar
+    # the compressed, AC and residual frames, each with its colorbar
     vmin, vmax = frames.image_graphics[0].vmin, frames.image_graphics[0].vmax
-    for name, image in zip(["pmd", "ac", "residual"], frames.image_graphics):
+    for name, image in zip(["compressed", "ac", "residual"], frames.image_graphics):
         subplot = figure[name]
         subplot.add_graphic(image)
         subplot.add_imgui_window(ImguiColorbar(image, data_range=(vmin, vmax)), location="right", size=80)
@@ -253,7 +268,9 @@ def controls(figure):
     imgui.same_line(spacing=20)
     imgui.text(status)
     imgui.set_next_item_width(-1)
-    _, t = imgui.slider_int("##frame", t, 0, n_frames - 1, "frame %d")
+    changed, t = imgui.slider_int("##frame", t, 0, n_frames - 1, "frame %d")
+    if changed and selector is not None:
+        selector.selection = t
 
 
 def update():
@@ -271,7 +288,7 @@ def update():
         # a Compressor and a detrender of their own, so that their buffers are released before the demixing. Blocks of
         # 32 x 32 pixels: masknmf's 20 x 20 start every 10 pixels, so that the side of the cells of U divides 10, and
         # the kernels need a multiple of 4 (see CompressionBuffers)
-        pmd = Compressor(
+        compressed = Compressor(
             block_sizes=(32, 32),
             max_components=config.max_components,
             sim_conf=config.sim_conf,
@@ -280,8 +297,8 @@ def update():
             detrender=get_spline_detrender(n_frames, frame_rate, 40, 25, 0.3),
         ).compress(movie)
         compression_seconds = time.perf_counter() - start
-        show_compression(get_compression(pmd))
-        status = f"compressed, rank {pmd.compression_rank}"
+        show_compression(get_compression(compressed))
+        status = f"compressed, rank {compressed.compression_rank}"
         request = None
     elif request == "demix":
         status = "initializing..."

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>masknmf compression</title>
+        <style>
+            body {
+                margin: 0;
+                background: #1b1b1b;
+                color: #ddd;
+                font: 14px system-ui, sans-serif;
+            }
+            .bar {
+                display: flex;
+                gap: 16px;
+                align-items: center;
+                padding: 8px 12px;
+            }
+            #drop {
+                margin: 12px;
+                height: 60vh;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                border: 2px dashed #666;
+                color: #999;
+            }
+            #viewer {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+            }
+            canvas {
+                display: block;
+            }
+            #slider {
+                flex: 1;
+            }
+        </style>
+        <!-- geotiff.js and ml-matrix as their UMD bundles, the globals GeoTIFF and mlMatrix -->
+        <script src="../node_modules/geotiff/dist-browser/geotiff.js"></script>
+        <script src="../node_modules/ml-matrix/matrix.umd.js"></script>
+        <script type="importmap">
+            {
+                "imports": {
+                    "three": "../node_modules/three/build/three.webgpu.js",
+                    "three/webgpu": "../node_modules/three/build/three.webgpu.js",
+                    "three/tsl": "../node_modules/three/build/three.tsl.js"
+                }
+            }
+        </script>
+    </head>
+    <body>
+        <div class="bar">
+            <label>
+                device
+                <select id="power">
+                    <option value="high-performance">high performance</option>
+                    <option value="low-power">low power</option>
+                </select>
+            </label>
+            <label>frame rate (Hz) <input id="frame-rate" type="number" min="0" step="any" style="width: 7em" /></label>
+            <button id="compress" disabled>compress</button>
+            <span id="status">choose the device, then drop a motion corrected TIFF movie onto the page</span>
+        </div>
+        <div id="drop">drop a motion corrected TIFF movie here</div>
+        <div id="viewer"><canvas id="canvas" hidden></canvas></div>
+        <div class="bar">
+            <input id="slider" type="range" min="0" max="0" value="0" disabled />
+            <span id="frame">frame 0</span>
+        </div>
+        <script type="module" src="main.js"></script>
+    </body>
+</html>

@@ -1,0 +1,1129 @@
+// masknmf's compression of a motion corrected movie (CompressStrategy, pmd_decomposition) on the GPU, see Compressor, as
+// project/_compressor.py, the factorizations of the blocks included (block_qr.wgsl, block_pca.wgsl, block_svd.wgsl).
+
+import {
+    GPUComputation,
+    createBuffer,
+    dispatchGrid,
+    getDevice,
+    getTiledWidth,
+    loadShader,
+    readBuffers,
+    roundUp,
+    setConstantsAndResources,
+} from "./gpu.js";
+
+// the WGSL files of the Compressor, for preloadShaders
+export const COMPRESSOR_SHADERS = [
+    "block_pca.wgsl",
+    "block_products.wgsl",
+    "block_qr.wgsl",
+    "block_svd.wgsl",
+    "cell_gram.wgsl",
+    "normal.wgsl",
+    "pixel_statistics.wgsl",
+    "random.wgsl",
+    "reductions.wgsl",
+    "row_roughness.wgsl",
+    "row_sums.wgsl",
+    "rows_combination.wgsl",
+    "tile_frames.wgsl",
+];
+
+// masknmf's num_oversamples of truncated_random_svd and iters of threshold_heuristic
+const N_OVERSAMPLES = 5;
+const N_SIMULATIONS = 250;
+
+/** numpy's SeedSequence(seed).generate_state(nWords), as numpy/random/bit_generator.pyx mixes its entropy */
+function generateState(seed, nWords) {
+    const [INIT_A, MULT_A, INIT_B, MULT_B] = [0x43b0d7e5, 0x931e8875, 0x8b51f9dd, 0x58f38ded];
+    const [MIX_MULT_L, MIX_MULT_R, XSHIFT, POOL_SIZE] = [0xca01f9dd, 0x4973f715, 16, 4];
+    let hashConst = INIT_A;
+    const hashmix = (value) => {
+        value = (value ^ hashConst) >>> 0;
+        hashConst = Math.imul(hashConst, MULT_A) >>> 0;
+        value = Math.imul(value, hashConst) >>> 0;
+        return (value ^ (value >>> XSHIFT)) >>> 0;
+    };
+    const mix = (x, y) => {
+        const result = (Math.imul(MIX_MULT_L, x) - Math.imul(MIX_MULT_R, y)) >>> 0;
+        return (result ^ (result >>> XSHIFT)) >>> 0;
+    };
+
+    // the entropy of an integer seed: its 32 bit words, the least significant first, one word for 0
+    const entropy = [];
+    for (let value = BigInt(seed); entropy.length === 0 || value > 0n; value >>= 32n) {
+        entropy.push(Number(value & 0xffffffffn));
+    }
+    const pool = new Uint32Array(POOL_SIZE);
+    for (let i = 0; i < POOL_SIZE; i++) {
+        pool[i] = hashmix(i < entropy.length ? entropy[i] : 0);
+    }
+    for (let source = 0; source < POOL_SIZE; source++) {
+        for (let destination = 0; destination < POOL_SIZE; destination++) {
+            if (source !== destination) {
+                pool[destination] = mix(pool[destination], hashmix(pool[source]));
+            }
+        }
+    }
+    for (let source = POOL_SIZE; source < entropy.length; source++) {
+        for (let destination = 0; destination < POOL_SIZE; destination++) {
+            pool[destination] = mix(pool[destination], hashmix(entropy[source]));
+        }
+    }
+
+    let hash = INIT_B;
+    const state = new Uint32Array(nWords);
+    for (let i = 0; i < nWords; i++) {
+        let value = (pool[i % POOL_SIZE] ^ hash) >>> 0;
+        hash = Math.imul(hash, MULT_B) >>> 0;
+        value = Math.imul(value, hash) >>> 0;
+        state[i] = (value ^ (value >>> XSHIFT)) >>> 0;
+    }
+    return state;
+}
+
+/**
+ * The seeds of the random matrices of the blocks of the movie and of the simulated blocks of threshold_heuristic, and
+ * the seeds of the noise of each simulated block, from seed
+ */
+export function getSeeds(seed) {
+    const seeds = generateState(seed, N_SIMULATIONS + 2);
+    return [seeds[0], seeds[1], seeds.slice(2)];
+}
+
+/**
+ * masknmf's first pixels of the blocks along a dimension of the field of view: the blocks overlap by
+ * ceil(block_size / 2) pixels, and a last block ends at the edge
+ */
+export function getBlockStarts(fovSize, blockSize) {
+    const overlap = Math.ceil(blockSize / 2);
+    const starts = [];
+    for (let start = 0; start <= fovSize - blockSize; start += blockSize - overlap) {
+        starts.push(start);
+    }
+    if (starts.at(-1) !== fovSize - blockSize && fovSize - blockSize !== 0) {
+        starts.push(fovSize - blockSize);
+    }
+    return starts;
+}
+
+/**
+ * masknmf's spatial_roughness_statistic of the components [n_pixels, k] (row-major) of a block, pixels row-major, as
+ * masknmf computes it: the differences from the top left to the bottom right neighbor are counted twice, those from
+ * the bottom left to the top right not at all. NaN for a component of zeros.
+ */
+export function getSpatialRoughness(spatial, k, [height, width]) {
+    const totalTerms = (height - 1) * width + height * (width - 1) + 2 * (height - 1) * (width - 1);
+    // the pixels in order, the components of each together (Firefox runs a loop over the pixels per component nine
+    // times slower), the sums of each component in the same order
+    const vertical = new Float64Array(k);
+    const horizontal = new Float64Array(k);
+    const diagonal = new Float64Array(k);
+    const magnitude = new Float64Array(k);
+    for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+            const pixel = (y * width + x) * k;
+            const below = pixel + width * k;
+            const hasBelow = y + 1 < height;
+            const hasRight = x + 1 < width;
+            for (let c = 0; c < k; c++) {
+                const value = spatial[pixel + c];
+                magnitude[c] += Math.abs(value);
+                if (hasBelow) {
+                    vertical[c] += Math.abs(value - spatial[below + c]);
+                }
+                if (hasRight) {
+                    horizontal[c] += Math.abs(value - spatial[pixel + k + c]);
+                }
+                if (hasBelow && hasRight) {
+                    diagonal[c] += Math.abs(value - spatial[below + k + c]);
+                }
+            }
+        }
+    }
+    return Float64Array.from(
+        { length: k },
+        (_, c) => (vertical[c] + horizontal[c] + 2 * diagonal[c]) / totalTerms / (magnitude[c] / (height * width))
+    );
+}
+
+/** masknmf's temporal_roughness_statistic of n traces from their sums of row_roughness.wgsl, [n, 4] */
+export function getTemporalRoughness(sums, n, nFrames) {
+    return Float64Array.from({ length: n }, (_, i) => {
+        const denominator = sums[4 * i + 1] / nFrames;
+        return sums[4 * i] / (nFrames - 2) / (denominator === 0 ? 1 : denominator);
+    });
+}
+
+/**
+ * The chunks of 256 pixels of the blocks of block_products.wgsl's block_sketch, one per workgroup: the block and the
+ * first pixel in it, [n_chunks, 2] uint32. Ordered by the row of their first pixel in the movie and then by column,
+ * blockOffsets the offset of each block's first pixel in a frame, so that the workgroups that read the same pixels
+ * run together; with noise in the order of the blocks.
+ */
+export function getSketchChunks(blockOffsets, frameWidth, [blockHeight, blockWidth], noise) {
+    const chunks = [];
+    for (let block = 0; block < blockOffsets.length; block++) {
+        for (let pixel = 0; pixel < blockHeight * blockWidth; pixel += 256) {
+            chunks.push([block, pixel]);
+        }
+    }
+    if (!noise) {
+        const row = ([block, pixel]) => Math.floor(blockOffsets[block] / frameWidth) + Math.floor(pixel / blockWidth);
+        const col = ([block]) => blockOffsets[block] % frameWidth;
+        chunks.sort((a, b) => row(a) - row(b) || col(a) - col(b));
+    }
+    return Uint32Array.from(chunks.flat());
+}
+
+/** masknmf's check_fov_size */
+function checkFovSize(fovShape, minAllowedValue = 10) {
+    if (fovShape.some((size) => size < minAllowedValue)) {
+        throw new Error(`At least one FOV dimension is lower than ${minAllowedValue}, too small to process`);
+    }
+}
+
+/** masknmf's update_block_sizes: the block sizes truncated to the field of view */
+function updateBlockSizes(blocks, fovShape, minBlockValue = 4) {
+    if (blocks[0] < minBlockValue || blocks[1] < minBlockValue) {
+        throw new Error(
+            `One of the block dimensions was less than min allowed value of ${minBlockValue}, set to a larger value`
+        );
+    }
+    return [Math.min(blocks[0], fovShape[0]), Math.min(blocks[1], fovShape[1])];
+}
+
+/**
+ * masknmf's construct_weighting_scheme, [height * width] float32: 1 plus the distance to the nearest edge along the
+ * nearer axis. Even sizes only, masknmf's flips fail for odd ones.
+ */
+function constructWeightingScheme(height, width) {
+    if (height % 2 !== 0 || width % 2 !== 0) {
+        throw new Error(`masknmf's construct_weighting_scheme takes even block sizes, not ${height} x ${width}`);
+    }
+    return Float32Array.from({ length: height * width }, (_, i) => {
+        const y = Math.floor(i / width);
+        const x = i % width;
+        return 1 + Math.min(Math.min(y, height - 1 - y), Math.min(x, width - 1 - x));
+    });
+}
+
+/**
+ * masknmf's filter_by_failures: true up to and including the component that completes the first run of
+ * maxConsecutiveFailures rejected ones, whether these components were rejected or not, false after it
+ */
+function filterByFailures(decisions, maxConsecutiveFailures) {
+    let run = 0;
+    let done = false;
+    return decisions.map((decision) => {
+        if (done) {
+            return false;
+        }
+        run = decision ? 0 : run + 1;
+        done = run >= maxConsecutiveFailures;
+        return true;
+    });
+}
+
+/** numpy's percentile with linear interpolation, NaN if a value is NaN */
+function percentile(values, q) {
+    if (values.some(Number.isNaN)) {
+        return NaN;
+    }
+    const sorted = Float64Array.from(values).sort();
+    const index = (sorted.length - 1) * (q / 100);
+    const lower = Math.floor(index);
+    const a = sorted[lower];
+    const b = sorted[Math.min(lower + 1, sorted.length - 1)];
+    const t = index - lower;
+    return t >= 0.5 ? b - (b - a) * (1 - t) : a + (b - a) * t;
+}
+
+/**
+ * masknmf's compression of a motion corrected movie into U and V (CompressStrategy, pmd_decomposition) on the GPU,
+ * with the parameters of CompressStrategy without spatial or temporal averaging, pixel or frame weighting or
+ * denoisers, of all frames. The random matrices are drawn on the GPU (see getSeeds).
+ *
+ * blockSizes: height and width of the blocks, truncated to the field of view
+ * maxComponents: max number of components of a block
+ * simConf: percentile of the roughness statistics of simulated noise blocks below which components are kept
+ * maxConsecutiveFailures: number of rejected components after which the components of a block are no longer kept
+ * computeNormalizer: whether the pixels are normalized by their noise std
+ * detrender: masknmf's detrender (SplineDetrender): the traces of the pixels are detrended before the decompositions of
+ *     the blocks, the trend is spatialTrendBasis and temporalTrendBasis, its mean is in the mean image
+ */
+export class Compressor extends GPUComputation {
+    constructor({
+        blockSizes = [32, 32],
+        maxComponents = 20,
+        simConf = 5,
+        maxConsecutiveFailures = 1,
+        computeNormalizer = true,
+        detrender = null,
+    } = {}) {
+        super();
+        this._blockSizes = blockSizes;
+        this._maxComponents = maxComponents;
+        this._simConf = simConf;
+        this._maxConsecutiveFailures = maxConsecutiveFailures;
+        this._computeNormalizer = computeNormalizer;
+        this._detrender = detrender;
+
+        // the frames of the movie and the shape of its blocks, see _setMovieShape
+        this._nFrames = null;
+        this._nFramesPadded = null;
+        this._blockShape = null;
+        // the structure of cell_gram.wgsl for the Gram matrices of blocks of rows, per n_blocks and rows per block
+        this._gramStructures = new Map();
+        // the (row_ptr, cols) of rows_combination.wgsl for blocks of rows, see _getBlockCsr
+        this._blockCsrs = new Map();
+        // seconds waiting for the rows of the movie and for the GPU to finish stages, and waiting for the reads of the
+        // movie and uploading and tiling it, which overlap both, see getTimings
+        this._timings = { movie: 0, gpu: 0, reads: 0, uploads: 0 };
+        // the buffers that _writeTiledMovie uploads the movie through, { buffer, mapped }, during _decomposeMovie
+        this._uploads = [];
+    }
+
+    /** the frames of a movie and the shape of its blocks, masknmf's block sizes truncated to the field of view */
+    _setMovieShape(nFrames, fovShape) {
+        this._nFrames = nFrames;
+        this._nFramesPadded = roundUp(nFrames, 4);
+        this._blockShape = updateBlockSizes(this._blockSizes, fovShape);
+    }
+
+    get _nPixels() {
+        return this._blockShape[0] * this._blockShape[1];
+    }
+
+    /**
+     * seconds of the last compress: waiting for the rows of the movie (movie) and for the GPU to finish stages (gpu),
+     * the rest is the CPU's; and waiting for the reads of the movie (reads) and uploading and tiling it (uploads), which
+     * overlap both
+     */
+    getTimings() {
+        return { ...this._timings };
+    }
+
+    /**
+     * masknmf's pmd_decomposition of a TiffMovie, with the random matrices drawn from seed (see getSeeds). The movie is
+     * read in groups of rows of blocks (see _decomposeMovie).
+     *
+     * Returns the compression as masknmf's CompressionArray holds it: U [n_pixels, rank] in coalesced order (by row,
+     * then column) and u_local_projector (spatial_compressed_local_projector) with the same entries, V [rank, n_frames],
+     * the mean image and the noise std image (noise_variance_image), and with a detrender spatialTrendBasis
+     * [n_pixels, spline_rank] and temporalTrendBasis [spline_rank, n_frames]
+     */
+    async compress(movie, seed = 0) {
+        const { nFrames, height, width } = movie;
+        if (this._detrender !== null && this._detrender.basis.length / this._detrender.splineRank !== nFrames) {
+            throw new Error(
+                `the detrender is for ${this._detrender.basis.length / this._detrender.splineRank} frames, not ${nFrames}`
+            );
+        }
+        checkFovSize([height, width]);
+        this._setMovieShape(nFrames, [height, width]);
+        this._timings = { movie: 0, gpu: 0, reads: 0, uploads: 0 };
+        const [blockHeight, blockWidth] = this._blockShape;
+        if (blockWidth > 64) {
+            throw new Error(`block_products.wgsl reads rows of at most 64 pixels of a block, not ${blockWidth}`);
+        }
+        const rowStarts = getBlockStarts(height, blockHeight);
+        const colStarts = getBlockStarts(width, blockWidth);
+
+        // masknmf's roughness thresholds from the simulated blocks, whose stage is submitted first, so that the GPU runs
+        // it while the first rows of the movie are read, and the components kept in each block of the movie, blocks in
+        // masknmf's order
+        const thresholds = this._getRoughnessStatistics(seed).then(([spatialStatistics, temporalStatistics]) => [
+            percentile(spatialStatistics, this._simConf),
+            percentile(temporalStatistics, this._simConf),
+        ]);
+        const { components, meanImage, noiseStdImage, trendCoefficients } = await this._decomposeMovie(
+            movie,
+            rowStarts,
+            colStarts,
+            seed,
+            thresholds
+        );
+
+        // U, u_local_projector and V as masknmf assembles them: the spatial components weighted by the block weights
+        // over their sum over the blocks with components at each pixel, the temporal components stacked
+        const blockWeights = constructWeightingScheme(blockHeight, blockWidth);
+        const cumulativeWeights = new Float32Array(height * width);
+        const blockPositions = rowStarts.flatMap((k) => colStarts.map((j) => [k, j]));
+        let nColumns = 0;
+        let nEntries = 0;
+        components.forEach(({ nKept }, i) => {
+            if (nKept === 0) {
+                return;
+            }
+            const [k, j] = blockPositions[i];
+            for (let p = 0; p < blockHeight * blockWidth; p++) {
+                const pixel = (k + Math.floor(p / blockWidth)) * width + j + (p % blockWidth);
+                cumulativeWeights[pixel] = Math.fround(cumulativeWeights[pixel] + blockWeights[p]);
+            }
+            nColumns += nKept;
+            nEntries += nKept * blockHeight * blockWidth;
+        });
+        if (nColumns === 0) {
+            throw new Error("no block has components");
+        }
+
+        // the entries in coalesced order: counted per row, then placed block by block, whose columns increase
+        const rowPtr = new Uint32Array(height * width + 1);
+        components.forEach(({ nKept }, i) => {
+            const [k, j] = blockPositions[i];
+            for (let p = 0; nKept > 0 && p < blockHeight * blockWidth; p++) {
+                rowPtr[(k + Math.floor(p / blockWidth)) * width + j + (p % blockWidth) + 1] += nKept;
+            }
+        });
+        for (let pixel = 0; pixel < height * width; pixel++) {
+            rowPtr[pixel + 1] += rowPtr[pixel];
+        }
+        const next = rowPtr.slice(0, -1);
+        const rows = new Int32Array(nEntries);
+        const cols = new Int32Array(nEntries);
+        const weighted = new Float32Array(nEntries);
+        const unweighted = new Float32Array(nEntries);
+        const v = new Float32Array(nColumns * nFrames);
+        let firstColumn = 0;
+        components.forEach(({ nKept, spatial, temporal }, i) => {
+            if (nKept === 0) {
+                return;
+            }
+            const [k, j] = blockPositions[i];
+            for (let p = 0; p < blockHeight * blockWidth; p++) {
+                const pixel = (k + Math.floor(p / blockWidth)) * width + j + (p % blockWidth);
+                const reciprocal = Math.fround(1 / cumulativeWeights[pixel]);
+                for (let c = 0; c < nKept; c++) {
+                    const entry = next[pixel]++;
+                    const value = spatial[p * nKept + c];
+                    rows[entry] = pixel;
+                    cols[entry] = firstColumn + c;
+                    unweighted[entry] = value;
+                    weighted[entry] = Math.fround(Math.fround(value * blockWeights[p]) * reciprocal);
+                }
+            }
+            v.set(temporal, firstColumn * nFrames);
+            firstColumn += nKept;
+        });
+
+        // masknmf's trend: the coefficients of the pixels and the basis centered over the frames, its mean in the mean
+        // image
+        let spatialTrendBasis = null;
+        let temporalTrendBasis = null;
+        if (this._detrender !== null) {
+            const rank = this._detrender.splineRank;
+            const basis = this._detrender.basis;
+            const basisMean = Float64Array.from({ length: rank }, (_, r) => {
+                let total = 0;
+                for (let t = 0; t < nFrames; t++) {
+                    total += basis[t * rank + r];
+                }
+                return total / nFrames;
+            });
+            for (let pixel = 0; pixel < height * width; pixel++) {
+                let trendMean = 0;
+                for (let r = 0; r < rank; r++) {
+                    trendMean += trendCoefficients[pixel * rank + r] * basisMean[r];
+                }
+                meanImage[pixel] = meanImage[pixel] + trendMean;
+            }
+            spatialTrendBasis = trendCoefficients;
+            temporalTrendBasis = new Float32Array(rank * nFrames);
+            for (let r = 0; r < rank; r++) {
+                for (let t = 0; t < nFrames; t++) {
+                    temporalTrendBasis[r * nFrames + t] = basis[t * rank + r] - basisMean[r];
+                }
+            }
+        }
+        return {
+            shape: [nFrames, height, width],
+            rank: nColumns,
+            u: { rows, cols, values: weighted },
+            uLocalProjector: unweighted,
+            v,
+            meanImage,
+            noiseStdImage,
+            spatialTrendBasis,
+            temporalTrendBasis,
+        };
+    }
+
+    /**
+     * The decompositions of the blocks of movie (see compress), in groups of as many consecutive rows of blocks as fit
+     * in one buffer binding, the rows of each group in tiles (see TILE_WIDTH): read with movie.getRows in float32,
+     * tiled on the GPU (_writeTiledMovie) one group at a time, and detrended in place with a detrender, one GPU stage
+     * per group, submitted without waiting for the stages before. Returns the components that each block keeps, blocks
+     * in masknmf's order (see _getKeptComponents), selected with thresholds, a promise of masknmf's spatial and temporal
+     * roughness thresholds, as the results of each group arrive, so that only the kept ones are held; the mean and noise
+     * std images, and with a detrender the coefficients of the trend of each pixel [n_pixels, spline_rank].
+     */
+    async _decomposeMovie(movie, rowStarts, colStarts, seed, thresholds) {
+        const device = getDevice();
+        const { nFrames, height, width } = movie;
+        const blockHeight = this._blockShape[0];
+        // masknmf limits the components of a block to the number of frames
+        const maxComponents = Math.min(this._maxComponents, nFrames);
+        const [blocksSeed] = getSeeds(seed);
+        // the bytes of a row of all frames in tiles
+        const rowBytes = 4 * getTiledWidth(width) * nFrames;
+
+        // groups of consecutive rows of blocks whose rows of all frames fit in one buffer binding
+        const maxBindingBytes = device.limits.maxStorageBufferBindingSize;
+        const blockRowGroups = [[0]];
+        for (let k = 1; k < rowStarts.length; k++) {
+            const nRows = rowStarts[k] + blockHeight - rowStarts[blockRowGroups.at(-1)[0]];
+            if (nRows * rowBytes <= maxBindingBytes) {
+                blockRowGroups.at(-1).push(k);
+            } else {
+                blockRowGroups.push([k]);
+            }
+        }
+        if (blockHeight * rowBytes > maxBindingBytes) {
+            throw new Error(`a row of blocks of all frames needs more than ${maxBindingBytes} bytes`);
+        }
+
+        const meanImage = new Float32Array(height * width);
+        const noiseStdImage = new Float32Array(height * width);
+        let trendCoefficients = null;
+        let rank = 0;
+        let rank4 = 0;
+        if (this._detrender !== null) {
+            rank = this._detrender.splineRank;
+            rank4 = roundUp(rank, 4);
+            trendCoefficients = new Float32Array(height * width * rank);
+        }
+        // the results of the stage of each group, read back after it
+        const groups = [];
+        // the rows of the next group are read and uploaded into the other of two movie buffers while the GPU works on
+        // the stage of this one, once the stage before, the last one to use that buffer, has finished. The rows that it
+        // shares with this group are copied there on the GPU once detrended, so that only its other rows are read and
+        // detrended.
+        const rowRanges = blockRowGroups.map((rows) => [rowStarts[rows[0]], rowStarts[rows.at(-1)] + blockHeight]);
+        const getSharedRows = (g) => (g === 0 ? 0 : Math.max(0, rowRanges[g - 1][1] - rowRanges[g][0]));
+        const getMovieBuffer = (g) => this._buffer(`movie ${g % 2}`, (rowRanges[g][1] - rowRanges[g][0]) * rowBytes);
+        const writeRows = (g) => {
+            const buffer = getMovieBuffer(g);
+            const sharedRows = getSharedRows(g);
+            return this._writeTiledMovie(movie, rowRanges[g][0] + sharedRows, rowRanges[g][1], buffer, {
+                bufferRow: sharedRows,
+            }).then(() => buffer);
+        };
+        let writing = writeRows(0);
+        for (const [g, blockRows] of blockRowGroups.entries()) {
+            const [firstRow, lastRow] = rowRanges[g];
+            const nRows = lastRow - firstRow;
+            const waiting = performance.now();
+            const buffer = await writing;
+            this._timings.movie += (performance.now() - waiting) / 1000;
+            const pixelMean = this._buffer("pixel_mean", 4 * nRows * width);
+            const pixelNoiseStd = this._buffer("pixel_noise_std", 4 * nRows * width);
+            const offsets = Uint32Array.from(
+                blockRows.flatMap((k) => colStarts.map((col) => (rowStarts[k] - firstRow) * width + col))
+            );
+            const data = {
+                nBlocks: offsets.length,
+                noise: false,
+                blockOffsets: createBuffer(offsets),
+                chunks: createBuffer(getSketchChunks(offsets, width, this._blockShape, false)),
+                movie: buffer,
+                pixelMean,
+                pixelNoiseStd,
+                frameWidth: width,
+                nRows,
+            };
+            // the detrending of the rows that the group does not share with the one before (whose stage detrended those),
+            // the rows shared with the next group, the pixel statistics and the decompositions of the group's blocks in
+            // one stage and all its results read in one round: a round trip to the GPU takes about 100 ms in Firefox
+            const encoder = this._newEncoder();
+            const sharedRows = getSharedRows(g);
+            let coefficients = null;
+            if (this._detrender !== null) {
+                coefficients = this._buffer("trend_coefficients", 4 * nRows * width * rank4);
+                this._detrender.encode(encoder, buffer, nRows * width, {
+                    tiledWidth: width,
+                    coefficients,
+                    firstTrace: sharedRows * width,
+                });
+            }
+            if (g + 1 < blockRowGroups.length && getSharedRows(g + 1) > 0) {
+                const nextSharedRows = getSharedRows(g + 1);
+                const first = (lastRow - nextSharedRows - firstRow) * rowBytes;
+                encoder.copyBufferToBuffer(buffer, first, getMovieBuffer(g + 1), 0, nextSharedRows * rowBytes);
+            }
+            this._encodePixelStatistics(encoder, data);
+            const decomposition = this._encodeDecomposition(
+                encoder,
+                "movie",
+                data,
+                maxComponents,
+                blocksSeed,
+                blockRows[0] * colStarts.length
+            );
+            const rp = decomposition.rowsPerBlock;
+            const reads = [
+                ...decomposition.reads,
+                [pixelMean, Float32Array, nRows * width],
+                [pixelNoiseStd, Float32Array, nRows * width],
+                [decomposition.temporal, Float32Array, data.nBlocks * rp * this._nFramesPadded],
+            ];
+            if (coefficients !== null) {
+                reads.push([coefficients, Float32Array, nRows * width * rank4]);
+            }
+            this._submit(encoder);
+            const nDecompositionReads = decomposition.reads.length;
+            groups.push(
+                Promise.all([readBuffers(reads), thresholds]).then(([contents, blockThresholds]) => {
+                    const { spatial, roughnessSums } = decomposition.finish(contents.slice(0, nDecompositionReads));
+                    const [mean, noiseStd, temporal, trend] = contents.slice(nDecompositionReads);
+                    const components = spatial.map(({ values, k }, block) =>
+                        this._getKeptComponents(
+                            values,
+                            k,
+                            temporal.subarray(block * rp * this._nFramesPadded, (block + 1) * rp * this._nFramesPadded),
+                            roughnessSums.subarray(4 * block * rp, 4 * (block + 1) * rp),
+                            blockThresholds
+                        )
+                    );
+                    return { firstRow, nRows, sharedRows, mean, noiseStd, trend, components };
+                })
+            );
+            if (g + 1 < blockRowGroups.length) {
+                // the GPU's queue orders the uploads after the stages anyway, but it would hold those of all groups at
+                // once
+                if (g > 0) {
+                    const waitingForStage = performance.now();
+                    await groups[g - 1];
+                    this._timings.gpu += (performance.now() - waitingForStage) / 1000;
+                }
+                writing = writeRows(g + 1);
+            }
+        }
+        const waitingForStages = performance.now();
+        const results = await Promise.all(groups);
+        this._timings.gpu += (performance.now() - waitingForStages) / 1000;
+        // the GPU has copied all uploads
+        this._uploads.forEach(({ buffer }) => buffer.destroy());
+        this._uploads = [];
+
+        // the statistics and the trend of each row from the group that detrended it, the first one with the row
+        const components = [];
+        for (const { firstRow, nRows, sharedRows, mean, noiseStd, trend, components: groupComponents } of results) {
+            const firstPixel = sharedRows * width;
+            meanImage.set(mean.subarray(firstPixel), firstRow * width + firstPixel);
+            noiseStdImage.set(noiseStd.subarray(firstPixel), firstRow * width + firstPixel);
+            if (trendCoefficients !== null) {
+                for (let pixel = firstPixel; pixel < nRows * width; pixel++) {
+                    trendCoefficients.set(
+                        trend.subarray(pixel * rank4, pixel * rank4 + rank),
+                        (firstRow * width + pixel) * rank
+                    );
+                }
+            }
+            components.push(...groupComponents);
+        }
+        return { components, meanImage, noiseStdImage, trendCoefficients };
+    }
+
+    /**
+     * masknmf's rank selection of the components of a block (blockwise_decomposition_with_rank_selection): those whose
+     * spatial and temporal roughness statistics are below the thresholds, up to the first max_consecutive_failures
+     * ones that are not, as filter_by_failures keeps them, whose temporal and spatial std are above 1e-6. spatial: the
+     * components [n_pixels, k] row-major, float32 values (see _encodeDecomposition). Returns the indices of the kept
+     * components.
+     */
+    _selectComponents(spatial, k, sums, [spatialThreshold, temporalThreshold]) {
+        const spatialRoughness = getSpatialRoughness(spatial, k, this._blockShape);
+        const temporalRoughness = getTemporalRoughness(sums, k, this._nFrames);
+        const decisions = filterByFailures(
+            Array.from(
+                { length: k },
+                (_, c) => spatialRoughness[c] < spatialThreshold && temporalRoughness[c] < temporalThreshold
+            ),
+            this._maxConsecutiveFailures
+        );
+        const kept = [];
+        for (let c = 0; c < k; c++) {
+            const temporalStd = Math.sqrt(sums[4 * c + 3] / (this._nFrames - 1));
+            let mean = 0;
+            for (let p = 0; p < this._nPixels; p++) {
+                mean += spatial[p * k + c];
+            }
+            mean /= this._nPixels;
+            let variance = 0;
+            for (let p = 0; p < this._nPixels; p++) {
+                variance += (spatial[p * k + c] - mean) ** 2;
+            }
+            const spatialStd = Math.sqrt(variance / (this._nPixels - 1));
+            if (decisions[c] && temporalStd > 1e-6 && spatialStd > 1e-6) {
+                kept.push(c);
+            }
+        }
+        return kept;
+    }
+
+    /**
+     * The components of a block that masknmf keeps (see _selectComponents) from its spatial components values [n_pixels,
+     * k] row-major, its temporal components temporal [rows_per_block, n_frames_padded] and their roughness sums
+     * [rows_per_block, 4]: their number nKept, spatial [n_pixels, nKept] row-major and temporal [nKept, n_frames],
+     * copies, so that the arrays they come from can be freed.
+     */
+    _getKeptComponents(values, k, temporal, sums, thresholds) {
+        const kept = this._selectComponents(values, k, sums, thresholds);
+        const nKept = kept.length;
+        const spatial = new Float32Array(this._nPixels * nKept);
+        for (let p = 0; p < this._nPixels; p++) {
+            for (let i = 0; i < nKept; i++) {
+                spatial[p * nKept + i] = values[p * k + kept[i]];
+            }
+        }
+        const traces = new Float32Array(nKept * this._nFrames);
+        kept.forEach((c, i) => {
+            const first = c * this._nFramesPadded;
+            traces.set(temporal.subarray(first, first + this._nFrames), i * this._nFrames);
+        });
+        return { nKept, spatial, temporal: traces };
+    }
+
+    /**
+     * masknmf's threshold_heuristic up to its percentiles: the spatial and temporal roughness statistics of the rank 1
+     * decompositions of N_SIMULATIONS blocks of standard normal noise of all frames, from the seeds of getSeeds, their
+     * GPU stage submitted before the first await.
+     */
+    async _getRoughnessStatistics(seed) {
+        const [, omegaSeed, noiseSeeds] = getSeeds(seed);
+        const unused = this._buffer("unused", 16);
+        const data = {
+            nBlocks: N_SIMULATIONS,
+            noise: true,
+            blockOffsets: createBuffer(noiseSeeds),
+            chunks: createBuffer(getSketchChunks(noiseSeeds, this._blockShape[1], this._blockShape, true)),
+            movie: unused,
+            pixelMean: unused,
+            pixelNoiseStd: unused,
+            frameWidth: this._blockShape[1],
+            nRows: this._blockShape[0],
+        };
+        const encoder = this._newEncoder();
+        const stage = this._encodeDecomposition(encoder, "simulation", data, 1, omegaSeed);
+        this._submit(encoder);
+        const decomposition = { ...stage.finish(await readBuffers(stage.reads)), rowsPerBlock: stage.rowsPerBlock };
+        const nColumns = decomposition.spatial.reduce((total, { k }) => total + k, 0);
+        // the components of all blocks side by side, and the sums of their traces
+        const spatial = new Float64Array(this._nPixels * nColumns);
+        const sums = new Float64Array(4 * nColumns);
+        let first = 0;
+        decomposition.spatial.forEach(({ values, k }, block) => {
+            for (let p = 0; p < this._nPixels; p++) {
+                spatial.set(values.subarray(p * k, (p + 1) * k), p * nColumns + first);
+            }
+            const rp = decomposition.rowsPerBlock;
+            sums.set(decomposition.roughnessSums.subarray(4 * block * rp, 4 * (block * rp + k)), 4 * first);
+            first += k;
+        });
+        return [
+            getSpatialRoughness(spatial, nColumns, this._blockShape),
+            getTemporalRoughness(sums, nColumns, this._nFrames),
+        ];
+    }
+
+    /**
+     * masknmf's blockwise_decomposition (singlepass, without averaging, weighting and denoisers) of the blocks of
+     * data, with the random matrices of its truncated_random_svd drawn from seed, those of the blocks firstBlock:
+     * of a larger batch, on the GPU in float32 in one stage: the sketch and its QR (block_qr.wgsl), B = Q^T Y and its
+     * Gram matrices, through which the SVD of B and the PCA of its temporal projection with masknmf's float32 cutoff
+     * give the temporal basis tb (block_pca.wgsl), and the spatial basis S = Y tb^T, whose SVD gives the spatial
+     * components and the temporal components (block_svd.wgsl).
+     *
+     * Records the commands into encoder, so that the caller reads the results with others of its own in one round, a
+     * round trip to the GPU taking about 100 ms in Firefox. Returns the buffer temporal, the temporal components as
+     * rows k of each block [n_blocks rowsPerBlock, n_frames_padded], rowsPerBlock, the buffers to read, as [buffer,
+     * arrayType, length], and finish, which takes their contents and returns the spatial components of each block
+     * ({ values [n_pixels, k] row-major float64, k }, one component of zeros for a block that masknmf leaves empty) and
+     * the sums of row_roughness.wgsl of the temporal components [n_blocks, rowsPerBlock, 4].
+     */
+    _encodeDecomposition(encoder, key, data, rank, seed, firstBlock = 0) {
+        const device = getDevice();
+        const n = data.nBlocks;
+        const nPixels = this._nPixels;
+        const nFrames = this._nFrames;
+        const nFramesPadded = this._nFramesPadded;
+        const nSketch = rank + N_OVERSAMPLES;
+        const k4 = Math.ceil(nSketch / 4);
+        const r4 = Math.ceil(rank / 4);
+        const kp = 4 * k4;
+        const rp = 4 * r4;
+        if (nPixels > 1024 || rank > 24) {
+            throw new Error(
+                `block_qr.wgsl and block_svd.wgsl take blocks of at most 1024 pixels and ranks of at most 24, not ` +
+                    `${nPixels} pixels and rank ${rank}`
+            );
+        }
+
+        // the sketch Z = Y Omega with Omega [n_frames, n_sketch] of each block (masknmf's randn), stored transposed, and
+        // the Q of its QR
+        const omega = this._buffer(`omega ${key}`, 4 * n * kp * nFramesPadded);
+        this._encodeNormal(encoder, key, omega, n * kp, seed, firstBlock * kp);
+        const z = this._buffer(`z ${key}`, 4 * n * nPixels * kp);
+        this._encodeBlockProducts(encoder, "block_sketch", key, data, omega, k4, z);
+        const wQ = this._buffer(`w_q ${key}`, 4 * n * nPixels * kp);
+        this._encodeBlockQr(encoder, key, z, wQ, n, nSketch, k4);
+
+        // B = Q^T Y, its Gram matrices and the sums of its rows; the row after the blocks of b is ones, for the PCA's
+        // offsets in rows_combination
+        const b = this._buffer(`b ${key}`, 4 * (n * kp + 1) * nFramesPadded);
+        const ones = new Float32Array(nFramesPadded);
+        ones.fill(1, 0, nFrames);
+        device.queue.writeBuffer(b, 4 * n * kp * nFramesPadded, ones);
+        const gramB = this._buffer(`gram_b ${key}`, 4 * n * kp * kp);
+        const sumsB = this._buffer(`sums_b ${key}`, 4 * n * kp);
+        encoder.clearBuffer(b, 0, 4 * n * kp * nFramesPadded);
+        this._encodeBlockProducts(encoder, "block_projection", key, data, wQ, k4, b);
+        this._encodeBlockGram(encoder, `b ${key}`, b, n, kp, gramB);
+        this._encodeRowSums(encoder, `b ${key}`, b, nFramesPadded, 0, nFrames, sumsB, n * kp);
+
+        // the coefficients of tb and its rows of each block (masknmf's SVD of B and PCA of its temporal projection),
+        // then tb and S = Y tb^T
+        const valuesTb = this._buffer(`values_tb ${key}`, 4 * n * rp * (kp + 1));
+        const rowsTb = this._buffer(`rows_tb ${key}`, 4 * n);
+        this._encodeBlockPca(encoder, key, gramB, sumsB, valuesTb, rowsTb, n, rank);
+        const tb = this._buffer(`tb ${key}`, 4 * n * rp * nFramesPadded);
+        const s = this._buffer(`s ${key}`, 4 * n * nPixels * rp);
+        let [rowPtr, cols] = this._getBlockCsr(n, rp, kp, n * kp);
+        this._encodeRowsCombination(encoder, `tb ${key}`, rowPtr, cols, valuesTb, b, tb, n * rp);
+        this._encodeBlockProducts(encoder, "block_sketch", `tb ${key}`, data, tb, r4, s);
+
+        // the spatial components, the coefficients of the temporal components and their number of each block (masknmf's
+        // orthonormal basis of S and final projection onto tb), then the temporal components and the sums of their
+        // roughness
+        const spatialBuffer = this._buffer(`spatial ${key}`, 4 * n * nPixels * rp);
+        const valuesTemporal = this._buffer(`values_temporal ${key}`, 4 * n * rp * rp);
+        const nComponentsBuffer = this._buffer(`n_components ${key}`, 4 * n);
+        this._encodeBlockSvd(encoder, key, s, rowsTb, spatialBuffer, valuesTemporal, nComponentsBuffer, n, rp);
+        const temporal = this._buffer(`temporal ${key}`, 4 * n * rp * nFramesPadded);
+        const sums = this._buffer(`roughness ${key}`, 16 * n * rp);
+        [rowPtr, cols] = this._getBlockCsr(n, rp, rp);
+        this._encodeRowsCombination(encoder, `temporal ${key}`, rowPtr, cols, valuesTemporal, tb, temporal, n * rp);
+        this._encodeRowRoughness(encoder, `temporal ${key}`, temporal, n * rp, sums);
+        const finish = ([spatialValues, nComponents, roughnessSums]) => {
+            // one component of zeros for a block that masknmf leaves empty
+            const spatial = Array.from(nComponents, (k, block) => {
+                if (k === 0) {
+                    return { values: new Float64Array(nPixels), k: 1 };
+                }
+                const values = new Float64Array(nPixels * k);
+                for (let p = 0; p < nPixels; p++) {
+                    for (let c = 0; c < k; c++) {
+                        values[p * k + c] = spatialValues[(block * nPixels + p) * rp + c];
+                    }
+                }
+                return { values, k };
+            });
+            return { spatial, roughnessSums: Float64Array.from(roughnessSums) };
+        };
+        const reads = [
+            [spatialBuffer, Float32Array, n * nPixels * rp],
+            [nComponentsBuffer, Uint32Array, n],
+            [sums, Float32Array, 4 * n * rp],
+        ];
+        return { temporal, rowsPerBlock: rp, reads, finish };
+    }
+
+    /** one shader of block_products.wgsl per entry point and key */
+    _blockShader(entryPoint, key) {
+        const id = `block_products ${entryPoint}|${key}`;
+        if (!this._shaders.has(id)) {
+            this._shaders.set(id, loadShader("block_products.wgsl", { entryPoint, random: true }));
+        }
+        return this._shaders.get(id);
+    }
+
+    /**
+     * out of block_sketch or block_projection of block_products.wgsl for the blocks of data and w, of noise_projection
+     * for the projection of noise
+     */
+    _encodeBlockProducts(encoder, entryPoint, key, data, w, nColumns4, out) {
+        if (entryPoint === "block_projection" && data.noise) {
+            entryPoint = "noise_projection";
+        }
+        const shader = this._blockShader(entryPoint, key);
+        const movie = { 0: data.movie, 1: data.pixelMean, 2: data.pixelNoiseStd };
+        let resources;
+        let grid;
+        if (entryPoint === "block_sketch") {
+            resources = { ...movie, 5: out, 7: data.chunks };
+            grid = [data.nBlocks * Math.ceil(this._nPixels / 256), 1];
+        } else if (entryPoint === "block_projection") {
+            resources = { ...movie, 6: out };
+            grid = [data.nBlocks, Math.ceil(this._nFrames / 256)];
+        } else {
+            resources = { 6: out };
+            grid = [Math.ceil(this._nFrames / 512), data.nBlocks];
+        }
+        setConstantsAndResources(
+            shader,
+            {
+                noise: data.noise,
+                int16_values: false,
+                offset: 0,
+                block_height: this._blockShape[0],
+                block_width: this._blockShape[1],
+                frame_width: data.frameWidth,
+                n_frames: this._nFrames,
+                n_frames_padded: this._nFramesPadded,
+                n_columns4: nColumns4,
+            },
+            { ...resources, 3: data.blockOffsets, 4: w }
+        );
+        shader.encode(encoder, ...grid);
+    }
+
+    /**
+     * out [nRows, n_frames_padded] standard normal from seed, the rows firstRow: of a larger matrix, 0 beyond the
+     * frames, see normal.wgsl
+     */
+    _encodeNormal(encoder, key, out, nRows, seed, firstRow) {
+        const nFramesPadded = this._nFramesPadded;
+        const shader = this._shader("normal", key, { random: true });
+        setConstantsAndResources(
+            shader,
+            { n_rows: nRows, n_cols: nFramesPadded, n_used: nRows, n_cols_used: this._nFrames, first_row: firstRow },
+            { 0: out }
+        );
+        shader.setUniform(1, new Uint32Array([seed]));
+        shader.encode(encoder, ...dispatchGrid(Math.ceil((nRows * nFramesPadded) / 256)));
+    }
+
+    /**
+     * out [nBlocks, nRows, nRows] = X_i X_i^T for the blocks X_i of nRows rows of x [nBlocks nRows, n_frames_padded],
+     * see cell_gram.wgsl
+     */
+    _encodeBlockGram(encoder, key, x, nBlocks, nRows, out) {
+        const nFramesPadded = this._nFramesPadded;
+        const id = `${nBlocks} ${nRows}`;
+        if (!this._gramStructures.has(id)) {
+            this._gramStructures.set(id, [
+                createBuffer(Uint32Array.from({ length: nBlocks + 1 }, (_, i) => i * nRows)),
+                createBuffer(Uint32Array.from({ length: nBlocks * nRows }, (_, i) => i)),
+                createBuffer(Uint32Array.from({ length: nBlocks }, (_, i) => i * nRows * nRows)),
+            ]);
+        }
+        const [rowPtr, rows, gramPtr] = this._gramStructures.get(id);
+        const shader = this._shader("cell_gram", key);
+        setConstantsAndResources(
+            shader,
+            {
+                max_cell_cols: nRows,
+                n_k: nFramesPadded,
+                k_stride4: nFramesPadded / 4,
+                symmetric: true,
+                accumulate: false,
+                alpha: 1.0,
+            },
+            { 0: rowPtr, 1: rows, 2: gramPtr, 3: x, 4: x, 5: out }
+        );
+        const nb = nRows / 4;
+        shader.encode(encoder, nBlocks, Math.ceil(Math.floor((nb * (nb + 1)) / 2) / 256));
+    }
+
+    /**
+     * out [nOutRows, n_frames_padded] = the sparse matrix (rowPtr, cols, values) times the rows, see
+     * rows_combination.wgsl
+     */
+    _encodeRowsCombination(encoder, key, rowPtr, cols, values, rows, out, nOutRows) {
+        const n4 = this._nFramesPadded / 4;
+        const shader = this._shader("rows_combination", key);
+        setConstantsAndResources(
+            shader,
+            { n4 },
+            { 0: rowPtr, 1: cols, 2: values, 3: rows, 4: this._buffer("zeros", 16 * nOutRows * n4), 5: out }
+        );
+        shader.encode(encoder, Math.ceil(n4 / 256), nOutRows);
+    }
+
+    /**
+     * (rowPtr, cols) of rows_combination.wgsl for blocks of rows: rowsOut rows per block of out, each with the rowsIn
+     * rows of its block of the input, then the row of ones onesRow if given. The values are the coefficients that
+     * block_pca.wgsl and block_svd.wgsl write.
+     */
+    _getBlockCsr(nBlocks, rowsOut, rowsIn, onesRow = null) {
+        const id = `${nBlocks} ${rowsOut} ${rowsIn} ${onesRow}`;
+        if (!this._blockCsrs.has(id)) {
+            const rowLength = rowsIn + (onesRow === null ? 0 : 1);
+            const cols = new Uint32Array(nBlocks * rowsOut * rowLength);
+            for (let block = 0; block < nBlocks; block++) {
+                for (let j = 0; j < rowsOut; j++) {
+                    const first = (block * rowsOut + j) * rowLength;
+                    for (let l = 0; l < rowsIn; l++) {
+                        cols[first + l] = block * rowsIn + l;
+                    }
+                    if (onesRow !== null) {
+                        cols[first + rowsIn] = onesRow;
+                    }
+                }
+            }
+            const rowPtr = Uint32Array.from({ length: nBlocks * rowsOut + 1 }, (_, i) => i * rowLength);
+            this._blockCsrs.set(id, [createBuffer(rowPtr), createBuffer(cols)]);
+        }
+        return this._blockCsrs.get(id);
+    }
+
+    /** q = Q of the reduced QR of the first nColumns columns of each block of z [nBlocks, n_pixels, 4 nColumns4] */
+    _encodeBlockQr(encoder, key, z, q, nBlocks, nColumns, nColumns4) {
+        const shader = this._shader("block_qr", key);
+        setConstantsAndResources(
+            shader,
+            { n_pixels: this._nPixels, n_columns: nColumns, n_columns4: nColumns4 },
+            { 0: z, 1: q }
+        );
+        shader.encode(encoder, ...dispatchGrid(nBlocks));
+    }
+
+    /**
+     * values, the coefficients of tb for _getBlockCsr's (rowPtr, cols), and rowsTb, its rows of each block, from the
+     * Gram matrices of each block's rows of B gram [nBlocks, kp, kp] and their sums, see block_pca.wgsl
+     */
+    _encodeBlockPca(encoder, key, gram, sums, values, rowsTb, nBlocks, rank) {
+        const nSketch = rank + N_OVERSAMPLES;
+        const shader = this._shader("block_pca", key);
+        setConstantsAndResources(
+            shader,
+            {
+                n_sketch: nSketch,
+                n_rows_in: 4 * Math.ceil(nSketch / 4),
+                rank,
+                n_rows_out: 4 * Math.ceil(rank / 4),
+                n_frames: this._nFrames,
+            },
+            { 0: gram, 1: sums, 2: values, 3: rowsTb }
+        );
+        shader.encode(encoder, ...dispatchGrid(nBlocks));
+    }
+
+    /**
+     * spatial [nBlocks, n_pixels, nRows], the spatial components of each block, values, the coefficients of its
+     * temporal components for _getBlockCsr's (rowPtr, cols), and nComponents, their number, from S [nBlocks, n_pixels,
+     * nRows] and the rows of tb of each block, see block_svd.wgsl
+     */
+    _encodeBlockSvd(encoder, key, s, rowsTb, spatial, values, nComponents, nBlocks, nRows) {
+        const shader = this._shader("block_svd", key);
+        setConstantsAndResources(
+            shader,
+            { n_pixels: this._nPixels, n_rows: nRows },
+            { 0: s, 1: rowsTb, 2: spatial, 3: values, 4: nComponents }
+        );
+        shader.encode(encoder, ...dispatchGrid(nBlocks));
+    }
+
+    /** out [nRows, 4] the sums of the temporal roughness and std of the rows of x, see row_roughness.wgsl */
+    _encodeRowRoughness(encoder, key, x, nRows, out) {
+        const shader = this._shader("row_roughness", key, { reductions: true });
+        setConstantsAndResources(
+            shader,
+            { n_rows: nRows, n_frames: this._nFrames, n_frames_padded: this._nFramesPadded },
+            { 0: x, 1: out }
+        );
+        shader.encode(encoder, ...dispatchGrid(nRows));
+    }
+
+    /** the mean and the noise std of the pixels of a frame of data's movie, see pixel_statistics.wgsl */
+    _encodePixelStatistics(encoder, data) {
+        const shader = this._shader("pixel_statistics");
+        setConstantsAndResources(
+            shader,
+            {
+                width: data.frameWidth,
+                n_rows: data.nRows,
+                n_frames: this._nFrames,
+                compute_normalizer: this._computeNormalizer,
+                int16_values: false,
+                offset: 0,
+            },
+            { 0: data.movie, 1: data.pixelMean, 2: data.pixelNoiseStd }
+        );
+        shader.encode(encoder, ...dispatchGrid(Math.ceil((data.nRows * data.frameWidth) / 256)));
+    }
+
+    /**
+     * The rows firstRow:lastRow of movie into buffer in tiles (see TILE_WIDTH) from its row bufferRow on, without
+     * waiting for the GPU: read with movie.getRows in chunks of whole frames of at most chunkBytes, readAhead chunks at
+     * once (one read per frame), each chunk uploaded through a buffer of _uploads and copied into a staging buffer, which
+     * is tiled (tile_frames.wgsl) every uploadChunks chunks, one submit each. A buffer of _uploads is mapped again once
+     * the GPU has copied it, and one is added while none is mapped: in Firefox, a buffer mapped at creation per chunk
+     * costs the main thread about 1 ms per 2 MB, which slows down the reads of the worker, and writeBuffer is slower.
+     */
+    async _writeTiledMovie(
+        movie,
+        firstRow,
+        lastRow,
+        buffer,
+        { bufferRow = 0, chunkBytes = 2 ** 23, readAhead = 2, uploadChunks = 4 } = {}
+    ) {
+        const device = getDevice();
+        const { nFrames, width } = movie;
+        const nRows = lastRow - firstRow;
+        const frameBytes = 4 * nRows * width;
+        const chunkFrames = Math.max(1, Math.floor(chunkBytes / frameBytes));
+        const shader = this._shader("tile_frames");
+        const staging = this._buffer("frames", uploadChunks * chunkFrames * frameBytes);
+        const starts = Array.from({ length: Math.ceil(nFrames / chunkFrames) }, (_, i) => i * chunkFrames);
+        const read = (start) => movie.getRows(start, Math.min(start + chunkFrames, nFrames), firstRow, lastRow);
+        const pending = starts.map((start, i) => (i < readAhead ? read(start) : null));
+        // the first frame of the chunks in the staging buffer, the commands that copy them there and their uploads
+        let firstFrame = 0;
+        let encoder = this._newEncoder();
+        let uploads = [];
+        for (let i = 0; i < starts.length; i++) {
+            const stop = Math.min(starts[i] + chunkFrames, nFrames);
+            const waiting = performance.now();
+            const frames = await pending[i];
+            this._timings.reads += (performance.now() - waiting) / 1000;
+            pending[i] = null;
+            if (i + readAhead < starts.length) {
+                pending[i + readAhead] = read(starts[i + readAhead]);
+            }
+            const uploading = performance.now();
+            const nBytes = frames.length * frameBytes;
+            let upload = this._uploads.find((entry) => entry.mapped && entry.buffer.size >= nBytes);
+            if (upload === undefined) {
+                upload = {
+                    buffer: device.createBuffer({
+                        size: Math.max(chunkBytes, frameBytes),
+                        usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
+                        mappedAtCreation: true,
+                    }),
+                    mapped: true,
+                };
+                this._uploads.push(upload);
+            }
+            upload.mapped = false;
+            const mapped = new Float32Array(upload.buffer.getMappedRange(0, nBytes));
+            frames.forEach((frame, f) => mapped.set(frame, f * nRows * width));
+            upload.buffer.unmap();
+            encoder.copyBufferToBuffer(upload.buffer, 0, staging, (i % uploadChunks) * chunkFrames * frameBytes, nBytes);
+            uploads.push(upload);
+            if (i % uploadChunks === uploadChunks - 1 || i === starts.length - 1) {
+                setConstantsAndResources(
+                    shader,
+                    { width, n_rows: nRows, n_frames: nFrames, first_row: bufferRow },
+                    { 0: staging, 1: buffer }
+                );
+                shader.setUniform(2, new Uint32Array([stop - firstFrame, firstFrame, 0, 0]));
+                shader.encode(encoder, ...dispatchGrid(Math.ceil(((stop - firstFrame) * nRows * width) / 256)));
+                this._submit(encoder);
+                // mapped again once the GPU has copied them, or never if _decomposeMovie destroys them first
+                uploads.forEach((entry) =>
+                    entry.buffer.mapAsync(GPUMapMode.WRITE).then(
+                        () => (entry.mapped = true),
+                        () => {}
+                    )
+                );
+                uploads = [];
+                encoder = this._newEncoder();
+                firstFrame = stop;
+            }
+            this._timings.uploads += (performance.now() - uploading) / 1000;
+        }
+    }
+}

@@ -1,7 +1,9 @@
 """
-Draws the figures of docs/pipeline.md, docs/optimizations_compression.md and docs/optimizations_demixing.md into
-docs/figures/*.svg in the style of The WebGPU Sourcebook: workgroups as boxes with a bar of workgroup memory and circles
-for invocations, matrices as grids of elements between two vertical bars, all in black and shades of gray.
+Draws the figures of docs/pipeline.md, docs/optimizations_compression.md and docs/optimizations_demixing.md, and those
+of the memory of the gemm_nt examples (project/gemm_nt_naive.wgsl, gemm_nt_workgroup.wgsl and
+gemm_nt_workgroup_register.wgsl), into docs/figures/*.svg in the style of The WebGPU Sourcebook: workgroups as boxes
+with a bar of workgroup memory and circles for invocations, matrices as grids of elements between two vertical bars,
+all in black and shades of gray except the colors of the memory in the figures of the gemm_nt examples.
 
 python docs/figures.py              # writes docs/figures/*.svg
 python docs/figures.py --png DIR    # also writes PNG previews into DIR
@@ -2859,6 +2861,329 @@ def local_correlation_fusion():
     ], height=1.4, gap=0.8)
     flow_legend(ax, 1.0, max(bottom, top + 13 * pitch) + 1.3, {"kernel": "a kernel", "buffer": "an array in memory"})
     save(fig, "local_correlation_fusion")
+
+
+# the gemm_nt examples
+
+
+# the boxes of workgroup memory and of registers; the parts of A, B and C in the storage buffer are in grays
+WORKGROUP_MEMORY, REGISTER = "#f6c3ad", "#bbe7d7"
+
+# the columns of the workgroup figures: in the workgroup the steps of an invocation, and the workgroup memory with the
+# registers below it, each level with the steps that use it; right of the workgroup the storage buffer. 34 units are
+# the 980 pixels of the column of render.py
+WORKGROUP_X, WORKGROUP_W = 0.6, 21.8
+STEPS_X, STEPS_W, STEP_HEIGHT = 2.8, 10.3, 2.4
+MEMORY_X, MEMORY_W = 14.1, 7.8
+STORAGE_X, STORAGE_W = 23.8, 9.6
+# A, B and C, 128 × 128, as squares in the storage buffer: A and B at the top, C at the bottom
+MATRIX_SIZE, MATRIX_TOP = 3.5, 4.2
+
+
+def save_svg_and_png(fig, name: str):
+    """
+    save the SVG with the text as paths, since the SVG places the glyphs of math one by one at the positions of DejaVu
+    Sans, which other fonts do not fit, and a PNG next to it
+    """
+    with plt.rc_context({"svg.fonttype": "path"}):
+        save(fig, name)
+    fig.savefig(FIGURES / f"{name}.png", facecolor="white", dpi=200)
+
+
+def gemm_kernel(ax, title: str, label: str, steps: list[str], tops: list[float], bottom: float):
+    """the title, the workgroup with its label and the steps of an invocation at tops, and the storage buffer"""
+    text(ax, WORKGROUP_X, 0.8, title, size=13.5, ha="left", weight="bold")
+    box(ax, WORKGROUP_X, 1.7, WORKGROUP_W, bottom - 1.7, lw=1.4)
+    text(ax, WORKGROUP_X + 0.5, 2.45, label, size=12.75, ha="left")
+    for i, (y, step) in enumerate(zip(tops, steps)):
+        box(ax, STEPS_X, y, STEPS_W, STEP_HEIGHT, step, size=12.75)
+        if i:
+            arrow(ax, (STEPS_X + STEPS_W / 2, tops[i - 1] + STEP_HEIGHT), (STEPS_X + STEPS_W / 2, y))
+    node(ax, STORAGE_X, 1.7, STORAGE_W, bottom - 1.7, kind="buffer")
+    text(ax, STORAGE_X + STORAGE_W / 2, 2.45, "storage buffer", size=12.75, weight="bold")
+
+
+def loop_arrow(ax, first: float, last: float, offset: float, leave: float, enter: float):
+    """
+    the arrow out of the left of the step at top last, at the fraction leave of its height, back into the step at top
+    first, at the fraction enter of its height, offset left of the steps
+    """
+    y0, y1 = last + leave * STEP_HEIGHT, first + enter * STEP_HEIGHT
+    ax.plot([STEPS_X, STEPS_X - offset, STEPS_X - offset], [y0, y0, y1], color=BLACK, lw=1.0)
+    arrow(ax, (STEPS_X - offset, y1), (STEPS_X, y1))
+
+
+def loop_labels(ax, last: float, labels: list[str]):
+    """the ranges of the loops that end at the step at top last, below it and the loop arrows, innermost first"""
+    for i, label in enumerate(labels):
+        text(ax, STEPS_X - 1.5, last + STEP_HEIGHT + 0.65 + 0.85 * i, label, size=12.75, ha="left")
+
+
+def memory_box(ax, y: float, height: float, name: str, contents: str, fill: str):
+    """a box of memory in the column of the memory, its name at the top and what it holds below"""
+    box(ax, MEMORY_X, y, MEMORY_W, height, fill=fill)
+    text(ax, MEMORY_X + MEMORY_W / 2, y + 0.7, name, size=12.75, weight="bold")
+    text(ax, MEMORY_X + MEMORY_W / 2, y + 1.3, contents, size=12.75, va="top", linespacing=1.4)
+
+
+def matrix_square(ax, x: float, y: float, label: str, regions: list[tuple]):
+    """
+    a 128 × 128 matrix as a square with its label above it, its 16 × 16 submatrices outlined, and the regions (rows,
+    columns, fill) filled, rows and columns as (first, last + 1)
+    """
+    scale = MATRIX_SIZE / 128
+    ax.add_patch(Rectangle((x, y), MATRIX_SIZE, MATRIX_SIZE, facecolor="white", edgecolor="none"))
+    for (r0, r1), (c0, c1), fill in regions:
+        ax.add_patch(Rectangle((x + c0 * scale, y + r0 * scale), (c1 - c0) * scale, (r1 - r0) * scale, facecolor=fill,
+                               edgecolor="none"))
+    for i in range(1, 8):
+        ax.plot([x + 16 * i * scale] * 2, [y, y + MATRIX_SIZE], color=CIRCLE, lw=0.3)
+        ax.plot([x, x + MATRIX_SIZE], [y + 16 * i * scale] * 2, color=CIRCLE, lw=0.3)
+    ax.add_patch(Rectangle((x, y), MATRIX_SIZE, MATRIX_SIZE, facecolor="none", edgecolor=BLACK, lw=0.9))
+    text(ax, x + MATRIX_SIZE / 2, y - 0.75, label, size=13.5)
+
+
+def storage_matrices(ax, rows_a: tuple, rows_b: tuple, chunk: tuple, c_tile: tuple, bottom: float):
+    """
+    A and B at the top of the storage buffer and C at its bottom: the rows of A and of B of a workgroup, the chunk of
+    their columns in its workgroup memory, and its tile of C, (rows, columns)
+    """
+    for x, label, rows in [(STORAGE_X + 0.9, r"$\mathbf{A}$", rows_a),
+                           (STORAGE_X + STORAGE_W - 0.9 - MATRIX_SIZE, r"$\mathbf{B}$", rows_b)]:
+        matrix_square(ax, x, MATRIX_TOP, label, [(rows, (0, 128), GRAY), (rows, chunk, DARK)])
+    matrix_square(ax, STORAGE_X + (STORAGE_W - MATRIX_SIZE) / 2, bottom - 0.65 - MATRIX_SIZE,
+                  r"$\mathbf{C} = \mathbf{A}\mathbf{B}^{\mathsf{T}}$", [(*c_tile, GRAY)])
+
+
+@figure
+def gemm_nt_naive_memory():
+    """gemm_nt_naive.wgsl: the steps of an invocation, A and B from the storage buffer, for workgroup (2, 1)"""
+    fig, ax = new_figure(28.6, 14.0)
+    # the workgroup and its two steps, and the storage buffer with A and B level with the first step and C level with
+    # the second
+    wx, ww, sx, sw, sh, bx, bw = 0.6, 16.4, 2.4, 13.6, 2.4, 18.4, 9.6
+    top, bottom, tops = 1.7, 13.4, [4.9, 9.0]
+    text(ax, wx, 0.8, "Naive – A and B from the storage buffer", size=13.5, ha="left", weight="bold")
+    box(ax, wx, top, ww, bottom - top, lw=1.4)
+    text(ax, wx + 0.5, top + 0.75, r"workgroup: 16 × 16 invocations, one $c_{i,j}$ each", size=12.75, ha="left")
+    box(ax, sx, tops[0], sw, sh, r"$\mathrm{sum} = \mathrm{sum} + a_{i,k}\,b_{j,k}$", size=12.75)
+    box(ax, sx, tops[1], sw, sh, r"$c_{i,j} = \mathrm{sum}$", size=12.75)
+    arrow(ax, (sx + sw / 2, tops[0] + sh), (sx + sw / 2, tops[1]))
+    # the loop over k
+    ax.plot([sx, sx - 0.8, sx - 0.8], [tops[0] + 0.75 * sh, tops[0] + 0.75 * sh, tops[0] + 0.25 * sh], color=BLACK,
+            lw=1.0)
+    arrow(ax, (sx - 0.8, tops[0] + 0.25 * sh), (sx, tops[0] + 0.25 * sh))
+    text(ax, sx + 0.3, tops[0] + sh + 0.8, r"$k = 0, \ldots, 127$", size=12.75, ha="left")
+    node(ax, bx, top, bw, bottom - top, kind="buffer")
+    text(ax, bx + bw / 2, top + 0.75, "storage buffer", size=12.75, weight="bold")
+    # workgroup (2, 1): rows 16 to 31 of A and of C, rows 32 to 47 of B and columns 32 to 47 of C
+    matrix_square(ax, bx + 0.9, 4.2, r"$\mathbf{A}$", [((16, 32), (0, 128), GRAY)])
+    matrix_square(ax, bx + bw - 0.9 - MATRIX_SIZE, 4.2, r"$\mathbf{B}$", [((32, 48), (0, 128), GRAY)])
+    matrix_square(ax, bx + (bw - MATRIX_SIZE) / 2, bottom - 0.65 - MATRIX_SIZE,
+                  r"$\mathbf{C} = \mathbf{A}\mathbf{B}^{\mathsf{T}}$", [((16, 32), (32, 48), GRAY)])
+    arrow(ax, (bx, tops[0] + sh / 2), (sx + sw, tops[0] + sh / 2))
+    arrow(ax, (sx + sw, tops[1] + sh / 2), (bx, tops[1] + sh / 2))
+    save_svg_and_png(fig, "gemm_nt_naive_memory")
+
+
+@figure
+def gemm_nt_workgroup_memory():
+    """
+    gemm_nt_workgroup.wgsl: the steps of an invocation, the chunks of A and B in workgroup memory, and where they are
+    in A and B for workgroup (2, 1) at k0 = 32
+    """
+    tops, bottom = [3.8, 7.4, 12.0], 15.3
+    fig, ax = new_figure(34.0, bottom + 0.6)
+    gemm_kernel(ax, "Workgroup – 16 × 16 chunk of A and B",
+                r"workgroup: 16 × 16 invocations, one $c_{i,j}$ each", [
+                    r"1 element of $\mathbf{A}$, 1 of $\mathbf{B}$",
+                    r"$\mathrm{sum} = \mathrm{sum} + a_{i,k}\,b_{j,k}$",
+                    r"$c_{i,j} = \mathrm{sum}$",
+                ], tops, bottom)
+    loop_arrow(ax, tops[1], tops[1], 0.8, 0.65, 0.25)
+    loop_arrow(ax, tops[0], tops[1], 1.6, 0.9, 0.5)
+    loop_labels(ax, tops[1], [r"$k = k_0, \ldots, k_0 + 15$", r"$k_0 = 0, 16, \ldots, 112$"])
+    memory_box(ax, tops[0] + 1.2, tops[1] - tops[0] - 0.25, "workgroup memory",
+               "16 × 16 chunk of $\\mathbf{A}$\n16 × 16 chunk of $\\mathbf{B}$", WORKGROUP_MEMORY)
+    arrow(ax, (STORAGE_X, tops[0] + 0.6), (STEPS_X + STEPS_W, tops[0] + 0.6))
+    arrow(ax, (STEPS_X + STEPS_W, tops[0] + 1.8), (MEMORY_X, tops[0] + 1.8))
+    arrow(ax, (MEMORY_X, tops[1] + 0.6), (STEPS_X + STEPS_W, tops[1] + 0.6))
+    arrow(ax, (STEPS_X + STEPS_W, tops[2] + STEP_HEIGHT / 2), (STORAGE_X, tops[2] + STEP_HEIGHT / 2))
+    # workgroup (2, 1) at k0 = 32: rows 16 to 31 of A and of C, rows 32 to 47 of B and columns 32 to 47 of C
+    storage_matrices(ax, (16, 32), (32, 48), (32, 48), ((16, 32), (32, 48)), bottom)
+    save_svg_and_png(fig, "gemm_nt_workgroup_memory")
+
+
+@figure
+def gemm_nt_workgroup_register_memory():
+    """
+    gemm_nt_workgroup_register.wgsl: the steps of an invocation, the chunks of A and B in workgroup memory, 4 values of
+    each and 4 × 4 sums in registers, and where they are in A, B and C for workgroup (0, 1) at k0 = 32
+    """
+    tops, bottom = [3.8, 7.4, 11.0, 15.6], 18.9
+    fig, ax = new_figure(34.0, bottom + 0.6)
+    gemm_kernel(ax, "Workgroup and registers – 64 × 16 chunk of A and B",
+                r"workgroup: 16 × 16 invocations, 4 × 4 elements of $\mathbf{C}$ each", [
+                    r"4 elements of $\mathbf{A}$, 4 of $\mathbf{B}$",
+                    "$\\mathrm{a4} = (a_{i,k}, \\ldots, a_{i+3,k})$\n$\\mathrm{b4} = (b_{j,k}, \\ldots, b_{j+3,k})$",
+                    r"$\mathrm{acc} = \mathrm{acc} + \mathrm{a4}\,\mathrm{b4}^{\mathsf{T}}$",
+                    r"$c_{i,j}, \ldots, c_{i+3,j+3} = \mathrm{acc}$",
+                ], tops, bottom)
+    loop_arrow(ax, tops[1], tops[2], 0.8, 0.5, 0.5)
+    loop_arrow(ax, tops[0], tops[2], 1.6, 0.85, 0.5)
+    loop_labels(ax, tops[2], [r"$k = k_0, \ldots, k_0 + 15$", r"$k_0 = 0, 16, \ldots, 112$"])
+    memory_box(ax, tops[0] + 1.2, tops[1] - tops[0] - 0.25, "workgroup memory",
+               "64 × 16 chunk of $\\mathbf{A}$\n64 × 16 chunk of $\\mathbf{B}$", WORKGROUP_MEMORY)
+    memory_box(ax, tops[1] + 1.35, tops[3] - tops[1] - 0.15, "registers",
+               "a4: 4 values\nb4: 4 values\nacc: 4 × 4 sums", REGISTER)
+    arrow(ax, (STORAGE_X, tops[0] + 0.6), (STEPS_X + STEPS_W, tops[0] + 0.6))
+    arrow(ax, (STEPS_X + STEPS_W, tops[0] + 1.8), (MEMORY_X, tops[0] + 1.8))
+    arrow(ax, (MEMORY_X, tops[1] + 0.6), (STEPS_X + STEPS_W, tops[1] + 0.6))
+    arrow(ax, (STEPS_X + STEPS_W, tops[1] + 1.8), (MEMORY_X, tops[1] + 1.8))
+    arrow(ax, (MEMORY_X, tops[2] + 0.6), (STEPS_X + STEPS_W, tops[2] + 0.6))
+    arrow(ax, (STEPS_X + STEPS_W, tops[2] + 1.8), (MEMORY_X, tops[2] + 1.8))
+    arrow(ax, (MEMORY_X, tops[3] + 0.6), (STEPS_X + STEPS_W, tops[3] + 0.6))
+    arrow(ax, (STEPS_X + STEPS_W, tops[3] + 1.8), (STORAGE_X, tops[3] + 1.8))
+    # workgroup (0, 1) at k0 = 32: rows 64 to 127 of A and of C, rows 0 to 63 of B and columns 0 to 63 of C
+    storage_matrices(ax, (64, 128), (0, 64), (32, 48), ((64, 128), (0, 64)), bottom)
+    save_svg_and_png(fig, "gemm_nt_workgroup_register_memory")
+
+
+# the concept of kernel fusion
+
+
+def double_arrow(ax, start: tuple, end: tuple):
+    """an arrow with a head at each end"""
+    ax.annotate("", xy=end, xytext=start, arrowprops={"arrowstyle": "<|" + ARROW, "color": BLACK, "lw": 1.0,
+                                                      "shrinkA": 0, "shrinkB": 0})
+
+
+@figure
+def fusion_concept():
+    """
+    the steps of an eager implementation, each reading and writing the storage buffer, and the same steps fused into
+    one kernel, reading and writing workgroup memory or registers and writing only the result to the storage buffer
+    """
+    fig, ax = new_figure(33.2, 15.5)
+    top, bottom, sw, sh, bw = 1.7, 14.9, 5.0, 2.4, 3.4
+    # step 1, step 2, the dots, step n
+    tops, dots = [3.4, 6.8, 11.6], 10.4
+    labels = ["step 1", "step 2", "step $n$"]
+
+    # the eager implementation: every step reads and writes the storage buffer
+    ex, ebx = 0.6, 7.2
+    text(ax, ex, 0.8, "Naive eager implementation", size=13.5, ha="left", weight="bold")
+    for y, label in zip(tops, labels):
+        node(ax, ex, y, sw, sh, label, "kernel", size=12.75)
+        double_arrow(ax, (ex + sw, y + sh / 2), (ebx, y + sh / 2))
+    text(ax, ex + sw / 2, dots, "⋮", size=16)
+    node(ax, ebx, top, bw, bottom - top, kind="buffer")
+    text(ax, ebx + bw / 2, top + 0.35, "storage\nbuffer", size=12.75, weight="bold", va="top")
+
+    # the fused kernel: the steps read and write workgroup memory or registers, the storage buffer only at the start
+    # and the end
+    kx, kw, fx, mx, mw, fbx = 12.4, 15.4, 13.0, 19.4, 7.8, 29.2
+    text(ax, kx, 0.8, "Fused kernel", size=13.5, ha="left", weight="bold")
+    box(ax, kx, top, kw, bottom - top, lw=1.4)
+    text(ax, kx + 0.5, top + 0.75, "workgroup", size=12.75, ha="left")
+    for y, label in zip(tops, labels):
+        box(ax, fx, y, sw, sh, label, size=12.75)
+    arrow(ax, (fx + sw / 2, tops[0] + sh), (fx + sw / 2, tops[1]))
+    arrow(ax, (fx + sw / 2, tops[1] + sh), (fx + sw / 2, dots - 0.55))
+    text(ax, fx + sw / 2, dots, "⋮", size=16)
+    arrow(ax, (fx + sw / 2, dots + 0.55), (fx + sw / 2, tops[2]))
+    m0, m1 = tops[0] + 1.2, tops[2] + 1.2
+    box(ax, mx, m0, mw, m1 - m0, "workgroup memory /\nregisters", fill=LIGHT, size=12.75, weight="bold")
+    double_arrow(ax, (fx + sw, tops[0] + 1.8), (mx, tops[0] + 1.8))
+    double_arrow(ax, (fx + sw, tops[1] + sh / 2), (mx, tops[1] + sh / 2))
+    double_arrow(ax, (fx + sw, tops[2] + 0.6), (mx, tops[2] + 0.6))
+    node(ax, fbx, top, bw, bottom - top, kind="buffer")
+    text(ax, fbx + bw / 2, top + 0.35, "storage\nbuffer", size=12.75, weight="bold", va="top")
+    arrow(ax, (fbx, tops[0] + 0.6), (fx + sw, tops[0] + 0.6))
+    arrow(ax, (fx + sw, tops[2] + 1.8), (fbx, tops[2] + 1.8))
+    save_svg_and_png(fig, "fusion_concept")
+
+
+@figure
+def block_sketch_simple():
+    """
+    the sketch XΩ of a block computed by three kernels, each reading and writing the storage buffer, and by
+    block_sketch, which keeps the values of a pixel in registers and writes only its row of XΩ
+    """
+    fig, ax = new_figure(33.9, 18.9)
+    top, bottom, sh, bw = 1.7, 18.3, 2.0, 3.4
+
+    # eager: every kernel reads its input from the storage buffer and writes its result to it
+    ex, esw, ebx = 0.6, 6.6, 8.6
+    text(ax, ex, 0.8, "Eager implementation", size=13.5, ha="left", weight="bold")
+    for y, label in zip([3.3, 9.4, 15.5], [r"load $\mathbf{Y}$", r"$\mathbf{X} = (\mathbf{Y} - \mu)/\sigma$",
+                                           r"$\mathbf{X}\mathbf{\Omega}$"]):
+        node(ax, ex, y, esw, sh, label, "kernel", size=12.75)
+        double_arrow(ax, (ex + esw, y + sh / 2), (ebx, y + sh / 2))
+    node(ax, ebx, top, bw, bottom - top, kind="buffer")
+    text(ax, ebx + bw / 2, top + 0.35, "storage\nbuffer", size=12.75, weight="bold", va="top")
+
+    # block_sketch: the values of the pixel stay in registers, its row of XΩ is written once
+    kx, kw, fx, fsw, mx, mw, fbx = 13.0, 15.7, 14.2, 9.0, 24.4, 3.8, 29.9
+    tops = [3.3, 6.2, 9.1, 12.0, 15.5]
+    text(ax, kx, 0.8, "Fused kernel: block_sketch", size=13.5, ha="left", weight="bold")
+    box(ax, kx, top, kw, bottom - top, lw=1.4)
+    text(ax, kx + 0.5, top + 0.75, r"invocation: pixel $x$", size=12.75, ha="left")
+    for i, (y, label) in enumerate(zip(tops, ["load next 16 frames", "unpack 16 int16 values",
+                                              r"$X_{x,t} = (Y_{x,t} - \mu_x)/\sigma_x$",
+                                              r"$\mathrm{sum} = \mathrm{sum} + X_{x,t}\,\mathbf{\Omega}_t$",
+                                              r"$(\mathbf{X}\mathbf{\Omega})_x = \mathrm{sum}$"])):
+        box(ax, fx, y, fsw, sh, label, size=12.75)
+        if i:
+            arrow(ax, (fx + fsw / 2, tops[i - 1] + sh), (fx + fsw / 2, y))
+    # the loop over the steps of 16 frames
+    ax.plot([fx, fx - 0.8, fx - 0.8], [tops[3] + 0.75 * sh, tops[3] + 0.75 * sh, tops[0] + 0.25 * sh], color=BLACK,
+            lw=1.0)
+    arrow(ax, (fx - 0.8, tops[0] + 0.25 * sh), (fx, tops[0] + 0.25 * sh))
+    text(ax, fx - 0.6, tops[3] + sh + 0.75, r"$\lceil T/16 \rceil$ times", size=12.75, ha="left")
+    box(ax, mx, tops[0] + 1.0, mw, tops[4] - tops[0], "registers", fill=LIGHT, size=12.75, weight="bold")
+    double_arrow(ax, (fx + fsw, tops[0] + 1.5), (mx, tops[0] + 1.5))
+    for y in tops[1:4]:
+        double_arrow(ax, (fx + fsw, y + sh / 2), (mx, y + sh / 2))
+    double_arrow(ax, (fx + fsw, tops[4] + 0.5), (mx, tops[4] + 0.5))
+    node(ax, fbx, top, bw, bottom - top, kind="buffer")
+    text(ax, fbx + bw / 2, top + 0.35, "storage\nbuffer", size=12.75, weight="bold", va="top")
+    arrow(ax, (fbx, tops[0] + 0.5), (fx + fsw, tops[0] + 0.5))
+    arrow(ax, (fx + fsw, tops[4] + 1.5), (fbx, tops[4] + 1.5))
+    save_svg_and_png(fig, "block_sketch_simple")
+
+
+@figure
+def masknmf_pipeline_simple():
+    """
+    masknmf from the motion corrected movie: the compression UV of its blocks with patchwise SVDs, and the demixing of
+    UV with NMF into the spatial components A and the temporal components C
+    """
+    fig, ax = new_figure(33.8, 6.0)
+    top, h, gap = 0.6, 2.8, 1.1
+    # (width, "array" or "operation", lines inside, caption below)
+    boxes = [
+        (4.6, "array", [r"$\mathbf{Y}$", r"$p \times T$"], "motion corrected\nmovie"),
+        (7.4, "operation", ["compression", "patchwise SVD", r"blocks $\mathbf{X}$, sketches $\mathbf{X}\mathbf{\Omega}$"],
+         None),
+        (4.2, "array", [r"$\mathbf{U}$: $p \times r$", r"$\mathbf{V}$: $r \times T$"], "compressed\nmovie"),
+        (6.6, "operation", ["demixing", "NMF", r"$\mathbf{U}\mathbf{V} \approx \mathbf{A}\mathbf{C} + \mathbf{U} q_0 q_1$"],
+         None),
+        (4.8, "array", [r"$\mathbf{A}$: $p \times k$", r"$\mathbf{C}$: $k \times T$"], "spatial and\ntemporal components"),
+    ]
+    x = 0.8
+    for i, (w, kind, lines, caption) in enumerate(boxes):
+        # the arrays light blue, the operations light purple with the thicker outline of the kernels of the other figures
+        box(ax, x, top, w, h, fill="#cde2fb" if kind == "array" else "#ddd0f3", lw=1.0 if kind == "array" else 1.4)
+        for j, line in enumerate(lines):
+            y = top + h / 2 + (j - (len(lines) - 1) / 2) * 0.8
+            text(ax, x + w / 2, y, line, size=12.75, weight="bold" if kind == "operation" and j == 0 else "normal")
+        if caption is not None:
+            text(ax, x + w / 2, top + h + 0.45, caption, size=12.75, va="top", linespacing=1.3)
+        if i:
+            arrow(ax, (x - gap, top + h / 2), (x, top + h / 2))
+        x += w + gap
+    save_svg_and_png(fig, "masknmf_pipeline_simple")
 
 
 if __name__ == "__main__":

@@ -84,37 +84,6 @@ def get_temporal_roughness(sums: np.ndarray, n_frames: int) -> np.ndarray:
     return numerator / denominator
 
 
-def get_csr(
-    coefficients: list[np.ndarray | None],
-    in_rows: int,
-    out_rows: int,
-    offsets: list[np.ndarray] | None = None,
-    ones_row: int = 0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    (row_ptr, cols, values) of rows_combination.wgsl for blocks of rows: row j < k of block i of out is the sum over
-    l < m of coefficients[i][j, l] times row l of block i of the input, plus offsets[i][j] times the row of ones
-    ones_row. in_rows and out_rows are the rows per block of the input and of out, None for a block without rows.
-    """
-    counts = np.zeros(len(coefficients) * out_rows, dtype=np.int64)
-    cols = [np.zeros(0, dtype=np.int64)]
-    values = [np.zeros(0)]
-    for i, c in enumerate(coefficients):
-        if c is None:
-            continue
-        k, m = c.shape
-        block_cols = np.broadcast_to(i * in_rows + np.arange(m), (k, m))
-        block_values = c
-        if offsets is not None:
-            block_cols = np.concatenate([block_cols, np.full((k, 1), ones_row)], axis=1)
-            block_values = np.concatenate([c, offsets[i][:, None]], axis=1)
-        counts[i * out_rows : i * out_rows + k] = block_cols.shape[1]
-        cols.append(block_cols.ravel())
-        values.append(block_values.ravel())
-    row_ptr = np.concatenate([[0], np.cumsum(counts)])
-    return row_ptr.astype(np.uint32), np.concatenate(cols).astype(np.uint32), np.concatenate(values).astype(np.float32)
-
-
 def get_sketch_chunks(
     block_offsets: np.ndarray, frame_width: int, block_shape: tuple[int, int], noise: bool
 ) -> np.ndarray:
@@ -225,6 +194,8 @@ class Compressor(GPUComputation):
         self._block_shape = None
         # the structure of cell_gram.wgsl for the Gram matrices of blocks of rows, per (n_blocks, rows per block)
         self._gram_structures = {}
+        # the (row_ptr, cols) of rows_combination.wgsl for blocks of rows, see _get_block_csr
+        self._block_csrs = {}
 
     def _set_movie_shape(self, n_frames: int, fov_shape: tuple[int, int]):
         """the frames of a movie and the shape of its blocks, masknmf's block sizes truncated to the field of view"""
@@ -488,10 +459,10 @@ class Compressor(GPUComputation):
         """
         masknmf's blockwise_decomposition (singlepass, without averaging, weighting and denoisers) of the blocks of
         data, with the random matrices of its truncated_random_svd drawn from seed, those of the blocks first_block:
-        of a larger batch. The products with the blocks and the Gram matrices of their products are computed on the
-        GPU, the small factorizations on the CPU in float64: the QR of the sketch, the SVD of B through its Gram
-        matrices, the PCA of the temporal projection with masknmf's float32 cutoff, the SVD of the spatial basis S and
-        of masknmf's final projection onto the temporal basis tb, (Uo^T S) tb, through Uo^T S.
+        of a larger batch, on the GPU in float32 in one stage: the sketch and its QR (block_qr.wgsl), B = Q^T Y and its
+        Gram matrices, through which the SVD of B and the PCA of its temporal projection with masknmf's float32 cutoff
+        give the temporal basis tb (block_pca.wgsl), and the spatial basis S = Y tb^T, whose SVD gives the spatial
+        components and the temporal components (block_svd.wgsl).
 
         A generator of GPU stages for _run_stages: each step records the commands of a stage, yields them with the
         buffers to read after them, as (buffer, dtype, shape), and is sent their contents.
@@ -501,124 +472,68 @@ class Compressor(GPUComputation):
         n_sketch = rank + N_OVERSAMPLES
         k4, r4 = -(-n_sketch // 4), -(-rank // 4)
         kp, rp = 4 * k4, 4 * r4
+        if n_pixels > 1024 or rank > 24:
+            raise ValueError(
+                f"block_qr.wgsl and block_svd.wgsl take blocks of at most 1024 pixels and ranks of at most 24, not "
+                f"{n_pixels} pixels and rank {rank}"
+            )
 
-        # the sketch Z = Y Omega with Omega [n_frames, n_sketch] of each block (masknmf's randn), stored transposed
+        # the sketch Z = Y Omega with Omega [n_frames, n_sketch] of each block (masknmf's randn), stored transposed, and
+        # the Q of its QR
         encoder = self._new_encoder()
         omega = self._buffer(f"omega {key}", 4 * n * kp * n_frames_padded)
         self._encode_normal(encoder, key, omega, n * kp, seed, first_block * kp)
         z = self._buffer(f"z {key}", 4 * n * n_pixels * kp)
         self._encode_block_products(encoder, "block_sketch", key, data, omega, k4, z)
-        (z,) = yield encoder, [(z, np.float32, (n, n_pixels, kp))]
-        z = z[:, :, :n_sketch].astype(np.float64)
+        w_q = self._buffer(f"w_q {key}", 4 * n * n_pixels * kp)
+        self._encode_block_qr(encoder, key, z, w_q, n, n_sketch, k4)
 
-        # masknmf's QR of the sketch, then B = Q^T Y, its Gram matrices and the sums of its rows; the row after the
-        # blocks of b is ones, for the PCA's offsets in rows_combination
-        q = np.linalg.qr(z)[0]
-        w_q = np.zeros((n, n_pixels, kp), dtype=np.float32)
-        w_q[:, :, :n_sketch] = q
-        w_q_buffer = self._buffer(f"w_q {key}", w_q.nbytes)
-        device.queue.write_buffer(w_q_buffer, 0, w_q)
+        # B = Q^T Y, its Gram matrices and the sums of its rows; the row after the blocks of b is ones, for the PCA's
+        # offsets in rows_combination
         b = self._buffer(f"b {key}", 4 * (n * kp + 1) * n_frames_padded)
         ones = np.zeros(n_frames_padded, dtype=np.float32)
         ones[:n_frames] = 1.0
         device.queue.write_buffer(b, 4 * n * kp * n_frames_padded, ones)
         gram_b = self._buffer(f"gram_b {key}", 4 * n * kp * kp)
         sums_b = self._buffer(f"sums_b {key}", 4 * n * kp)
-        encoder = self._new_encoder()
         encoder.clear_buffer(b, 0, 4 * n * kp * n_frames_padded)
-        self._encode_block_products(encoder, "block_projection", key, data, w_q_buffer, k4, b)
+        self._encode_block_products(encoder, "block_projection", key, data, w_q, k4, b)
         self._encode_block_gram(encoder, f"b {key}", b, n, kp, gram_b)
         self._encode_row_sums(encoder, f"b {key}", b, n_frames_padded, 0, n_frames, sums_b, n * kp)
-        gram_b, sums_b = yield encoder, [(gram_b, np.float32, (n, kp, kp)), (sums_b, np.float32, (n, kp))]
-        gram_b = gram_b[:, :n_sketch, :n_sketch].astype(np.float64)
-        mean_b = sums_b[:, :n_sketch].astype(np.float64) / n_frames
 
-        # masknmf's SVD of B: the left singular vectors and the singular values, descending, of its Gram matrices
-        eigenvalues, u = np.linalg.eigh(gram_b)
-        u_r = u[:, :, ::-1][:, :, :rank]
-        s_r = np.sqrt(np.maximum(eigenvalues[:, ::-1][:, :rank], 0.0))
-        empty = ~np.any(s_r != 0, axis=1)
-
-        # the temporal projection P = u_r^T B through its Gram matrices; masknmf drops its rows of std 0, then its PCA
-        # with explained_var_cutoff 1.0 keeps the right singular vectors of the centered P until the float32 cumulative
-        # sum of the squared singular values reaches their sum: tb = A B - (A mean_b) 1^T
-        mean_p = np.einsum("bkr,bk->br", u_r, mean_b)
-        centered_gram_p = np.einsum("bkr,bkl,bls->brs", u_r, gram_b, u_r) - n_frames * np.einsum(
-            "br,bs->brs", mean_p, mean_p
-        )
-        a_tb = [None] * n
-        offsets_tb = [None] * n
-        # the blocks that keep the same rows of P, their eigendecompositions in one call
-        positive = np.diagonal(centered_gram_p, axis1=1, axis2=2) > 0
-        for kept_rows in np.unique(positive[~empty], axis=0):
-            blocks = np.flatnonzero(~empty & np.all(positive == kept_rows, axis=1))
-            kept = np.flatnonzero(kept_rows)
-            if kept.size == 0:
-                empty[blocks] = True
-                continue
-            eigenvalues_p, v_p = np.linalg.eigh(centered_gram_p[np.ix_(blocks, kept, kept)])
-            eigenvalues_p, v_p = eigenvalues_p[:, ::-1], v_p[:, :, ::-1]
-            squares = np.sqrt(np.maximum(eigenvalues_p, 0.0)).astype(np.float32) ** 2
-            explained = np.cumsum(squares, axis=1, dtype=np.float32) / np.sum(
-                squares, axis=1, dtype=np.float32, keepdims=True
-            )
-            reached = explained >= 1.0
-            n_components = np.where(reached.any(axis=1), reached.argmax(axis=1) + 1, kept.size)
-            with np.errstate(divide="ignore"):
-                for i, eigenvalues_i, v_i, k1 in zip(blocks, eigenvalues_p, v_p, n_components):
-                    s_p = np.sqrt(np.maximum(eigenvalues_i[:k1], 0.0))
-                    scale = np.where(s_p > 0, 1.0 / s_p, 0.0)
-                    a_tb[i] = (v_i[:, :k1] * scale).T @ u_r[i][:, kept].T
-                    offsets_tb[i] = -(a_tb[i] @ mean_b[i])
-
-        # S = Y tb^T and masknmf's orthonormal basis of it, the left singular vectors of nonzero singular values
+        # the coefficients of tb and its rows of each block (masknmf's SVD of B and PCA of its temporal projection),
+        # then tb and S = Y tb^T
+        values_tb = self._buffer(f"values_tb {key}", 4 * n * rp * (kp + 1))
+        rows_tb = self._buffer(f"rows_tb {key}", 4 * n)
+        self._encode_block_pca(encoder, key, gram_b, sums_b, values_tb, rows_tb, n, rank)
         tb = self._buffer(f"tb {key}", 4 * n * rp * n_frames_padded)
         s = self._buffer(f"s {key}", 4 * n * n_pixels * rp)
-        encoder = self._new_encoder()
-        self._encode_rows_combination(
-            encoder, f"tb {key}", get_csr(a_tb, kp, rp, offsets_tb, n * kp), b, tb, n * rp
-        )
+        row_ptr, cols = self._get_block_csr(n, rp, kp, n * kp)
+        self._encode_rows_combination(encoder, f"tb {key}", row_ptr, cols, values_tb, b, tb, n * rp)
         self._encode_block_products(encoder, "block_sketch", f"tb {key}", data, tb, r4, s)
-        (s,) = yield encoder, [(s, np.float32, (n, n_pixels, rp))]
-        s = s.astype(np.float64)
-        uo = [None] * n
-        # the blocks with the same number of rows of tb, their SVDs in one call
-        rows_tb = np.array([0 if a is None else a.shape[0] for a in a_tb])
-        for k in np.unique(rows_tb[~empty]):
-            blocks = np.flatnonzero(~empty & (rows_tb == k))
-            u_s, s_s, _ = np.linalg.svd(s[blocks, :, :k], full_matrices=False)
-            for i, u_i, s_i in zip(blocks, u_s, s_s):
-                if not np.any(s_i != 0):
-                    empty[i] = True
-                    continue
-                uo[i] = u_i[:, s_i != 0]
 
-        # masknmf's final projection onto the temporal basis, (Uo^T S) tb, and its SVD from M = Uo^T S [k2, k1]: the
-        # spatial components Uo U_M and the temporal components Sigma_M V_M^T tb of the nonzero singular values
-        spatial = [np.zeros((n_pixels, 1))] * n
-        coefficients = [None] * n
-        # the blocks with the same numbers of columns of Uo and rows of tb, their SVDs in one call
-        columns_uo = np.array([0 if u is None else u.shape[1] for u in uo])
-        for k2, k1 in np.unique(np.stack([columns_uo, rows_tb], axis=1)[~empty], axis=0):
-            blocks = np.flatnonzero(~empty & (columns_uo == k2) & (rows_tb == k1))
-            left, singular, right = np.linalg.svd(
-                np.stack([uo[i].T @ s[i, :, :k1] for i in blocks]), full_matrices=False
-            )
-            for i, left_i, singular_i, right_i in zip(blocks, left, singular, right):
-                nonzero = singular_i != 0
-                if not np.any(nonzero):
-                    continue
-                spatial[i] = uo[i] @ left_i[:, nonzero]
-                coefficients[i] = singular_i[nonzero, None] * right_i[nonzero]
-
+        # the spatial components, the coefficients of the temporal components and their number of each block (masknmf's
+        # orthonormal basis of S and final projection onto tb), then the temporal components and the sums of their
+        # roughness
+        spatial = self._buffer(f"spatial {key}", 4 * n * n_pixels * rp)
+        values_temporal = self._buffer(f"values_temporal {key}", 4 * n * rp * rp)
+        n_components = self._buffer(f"n_components {key}", 4 * n)
+        self._encode_block_svd(encoder, key, s, rows_tb, spatial, values_temporal, n_components, n, rp)
         temporal = self._buffer(f"temporal {key}", 4 * n * rp * n_frames_padded)
         sums = self._buffer(f"roughness {key}", 16 * n * rp)
-        encoder = self._new_encoder()
-        self._encode_rows_combination(
-            encoder, f"temporal {key}", get_csr(coefficients, rp, rp), tb, temporal, n * rp
-        )
+        row_ptr, cols = self._get_block_csr(n, rp, rp)
+        self._encode_rows_combination(encoder, f"temporal {key}", row_ptr, cols, values_temporal, tb, temporal, n * rp)
         self._encode_row_roughness(encoder, f"temporal {key}", temporal, n * rp, sums)
-        (roughness_sums,) = yield encoder, [(sums, np.float32, (n, rp, 4))]
+        spatial, n_components, roughness_sums = yield encoder, [
+            (spatial, np.float32, (n, n_pixels, rp)),
+            (n_components, np.uint32, (n,)),
+            (sums, np.float32, (n, rp, 4)),
+        ]
+        # one component of zeros for a block that masknmf leaves empty
+        spatial = [
+            components[:, :k].astype(np.float64) if k > 0 else np.zeros((n_pixels, 1))
+            for components, k in zip(spatial, n_components)
+        ]
         return BlockDecomposition(spatial, temporal, rp, roughness_sums.astype(np.float64))
 
     def _run_stages(self, generators: list[Generator]) -> list:
@@ -765,28 +680,127 @@ class Compressor(GPUComputation):
         self,
         encoder: wgpu.GPUCommandEncoder,
         key: str,
-        csr: tuple[np.ndarray, np.ndarray, np.ndarray],
+        row_ptr: wgpu.GPUBuffer,
+        cols: wgpu.GPUBuffer,
+        values: wgpu.GPUBuffer,
         rows: wgpu.GPUBuffer,
         out: wgpu.GPUBuffer,
         n_out_rows: int,
     ):
-        """out [n_out_rows, n_frames_padded] = the sparse matrix csr (see get_csr) times the rows, see rows_combination.wgsl"""
-        device = pygfx.renderers.wgpu.get_shared().device
+        """
+        out [n_out_rows, n_frames_padded] = the sparse matrix (row_ptr, cols, values) times the rows, see
+        rows_combination.wgsl
+        """
         n4 = self._n_frames_padded // 4
         shader = self._shader("rows_combination", key)
         set_constants_and_resources(
             shader,
             {"n4": n4},
             {
-                0: create_buffer(device, csr[0]),
-                1: create_buffer(device, csr[1]),
-                2: create_buffer(device, csr[2]),
+                0: row_ptr,
+                1: cols,
+                2: values,
                 3: rows,
                 4: self._buffer("zeros", 16 * n_out_rows * n4),
                 5: out,
             },
         )
         shader.encode(encoder, -(-n4 // 256), n_out_rows)
+
+    def _get_block_csr(
+        self, n_blocks: int, rows_out: int, rows_in: int, ones_row: int | None = None
+    ) -> tuple[wgpu.GPUBuffer, wgpu.GPUBuffer]:
+        """
+        (row_ptr, cols) of rows_combination.wgsl for blocks of rows: rows_out rows per block of out, each with the
+        rows_in rows of its block of the input, then the row of ones ones_row if given. The values are the coefficients
+        that block_pca.wgsl and block_svd.wgsl write.
+        """
+        if (n_blocks, rows_out, rows_in, ones_row) not in self._block_csrs:
+            device = pygfx.renderers.wgpu.get_shared().device
+            cols = np.broadcast_to(
+                np.arange(n_blocks)[:, None, None] * rows_in + np.arange(rows_in), (n_blocks, rows_out, rows_in)
+            )
+            if ones_row is not None:
+                cols = np.concatenate([cols, np.full((n_blocks, rows_out, 1), ones_row)], axis=2)
+            row_ptr = np.arange(n_blocks * rows_out + 1) * cols.shape[2]
+            self._block_csrs[(n_blocks, rows_out, rows_in, ones_row)] = (
+                create_buffer(device, row_ptr.astype(np.uint32)),
+                create_buffer(device, np.ascontiguousarray(cols, dtype=np.uint32)),
+            )
+        return self._block_csrs[(n_blocks, rows_out, rows_in, ones_row)]
+
+    def _encode_block_qr(
+        self,
+        encoder: wgpu.GPUCommandEncoder,
+        key: str,
+        z: wgpu.GPUBuffer,
+        q: wgpu.GPUBuffer,
+        n_blocks: int,
+        n_columns: int,
+        n_columns4: int,
+    ):
+        """q = Q of the reduced QR of the first n_columns columns of each block of z [n_blocks, n_pixels, 4 n_columns4],
+        see block_qr.wgsl"""
+        shader = self._shader("block_qr", key)
+        set_constants_and_resources(
+            shader, {"n_pixels": self._n_pixels, "n_columns": n_columns, "n_columns4": n_columns4}, {0: z, 1: q}
+        )
+        shader.encode(encoder, *dispatch_grid(n_blocks))
+
+    def _encode_block_pca(
+        self,
+        encoder: wgpu.GPUCommandEncoder,
+        key: str,
+        gram: wgpu.GPUBuffer,
+        sums: wgpu.GPUBuffer,
+        values: wgpu.GPUBuffer,
+        rows_tb: wgpu.GPUBuffer,
+        n_blocks: int,
+        rank: int,
+    ):
+        """
+        values, the coefficients of tb for _get_block_csr's (row_ptr, cols), and rows_tb, its rows of each block, from
+        the Gram matrices of each block's rows of B gram [n_blocks, kp, kp] and their sums, see block_pca.wgsl
+        """
+        n_sketch = rank + N_OVERSAMPLES
+        shader = self._shader("block_pca", key)
+        set_constants_and_resources(
+            shader,
+            {
+                "n_sketch": n_sketch,
+                "n_rows_in": 4 * -(-n_sketch // 4),
+                "rank": rank,
+                "n_rows_out": 4 * -(-rank // 4),
+                "n_frames": self._n_frames,
+            },
+            {0: gram, 1: sums, 2: values, 3: rows_tb},
+        )
+        shader.encode(encoder, *dispatch_grid(n_blocks))
+
+    def _encode_block_svd(
+        self,
+        encoder: wgpu.GPUCommandEncoder,
+        key: str,
+        s: wgpu.GPUBuffer,
+        rows_tb: wgpu.GPUBuffer,
+        spatial: wgpu.GPUBuffer,
+        values: wgpu.GPUBuffer,
+        n_components: wgpu.GPUBuffer,
+        n_blocks: int,
+        n_rows: int,
+    ):
+        """
+        spatial [n_blocks, n_pixels, n_rows], the spatial components of each block, values, the coefficients of its
+        temporal components for _get_block_csr's (row_ptr, cols), and n_components, their number, from S [n_blocks,
+        n_pixels, n_rows] and the rows of tb of each block, see block_svd.wgsl
+        """
+        shader = self._shader("block_svd", key)
+        set_constants_and_resources(
+            shader,
+            {"n_pixels": self._n_pixels, "n_rows": n_rows},
+            {0: s, 1: rows_tb, 2: spatial, 3: values, 4: n_components},
+        )
+        shader.encode(encoder, *dispatch_grid(n_blocks))
 
     def _encode_row_roughness(
         self, encoder: wgpu.GPUCommandEncoder, key: str, x: wgpu.GPUBuffer, n_rows: int, out: wgpu.GPUBuffer
