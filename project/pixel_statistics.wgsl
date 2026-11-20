@@ -2,8 +2,9 @@
 // the frames of each tile of a row contiguous, see block_products.wgsl), pixels row-major: the mean over the frames
 // and, with compute_normalizer, the noise std of masknmf's blockwise_decomposition_singlepass from the values c minus
 // the mean, sqrt of sum c[t]^2 / n_frames - sum c[t] c[t - 1] / (n_frames - 1), that is 0 below 1e-8 and then 1 if
-// below 1e-8, otherwise 1. One invocation per pixel, adjacent invocations read adjacent pixels of a frame. The sums are
-// blocked: over 64 frames, 16 of them and in total.
+// below 1e-8, otherwise 1, written from index first_pixel of pixel_mean and pixel_noise_std on. One invocation per
+// pixel, adjacent invocations read adjacent pixels of a frame. The sums are blocked: over 64 frames, 16 of them and in
+// total.
 
 // float32 values, or with int16_values int16 values two per u32 (the one of the even index in the low 16 bits) to which
 // offset is added
@@ -21,6 +22,8 @@ override n_frames: u32;
 override compute_normalizer: bool;
 override int16_values: bool;
 override offset: f32;
+// the index in pixel_mean and pixel_noise_std of the first pixel
+override first_pixel: u32 = 0u;
 
 override n_tiles: u32 = (width + tile_width - 1u) / tile_width;
 
@@ -64,7 +67,7 @@ fn pixel_statistics(@builtin(global_invocation_id) gid: vec3u, @builtin(num_work
         }
     }
     let mean = (total + (sum16 + sum)) / f32(n_frames);
-    pixel_mean[p] = mean;
+    pixel_mean[first_pixel + p] = mean;
 
     var noise_std = 1.0;
     if (compute_normalizer) {
@@ -104,5 +107,5 @@ fn pixel_statistics(@builtin(global_invocation_id) gid: vec3u, @builtin(num_work
             noise_std = 1.0;
         }
     }
-    pixel_noise_std[p] = noise_std;
+    pixel_noise_std[first_pixel + p] = noise_std;
 }

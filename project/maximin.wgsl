@@ -60,49 +60,75 @@ fn extremum(x: f32, y: f32, use_max: bool) -> f32 {
     return select(min(x, y), max(x, y), use_max);
 }
 
+fn extremum4(x: vec4<f32>, y: vec4<f32>, use_max: bool) -> vec4<f32> {
+    return select(min(x, y), max(x, y), use_max);
+}
+
+// value i of b if from_b, else of a
+fn read_value(from_b: bool, i: u32) -> f32 {
+    if (from_b) {
+        return b[i];
+    }
+    return a[i];
+}
+
+// values i:i + 4 of b if from_b, else of a, the indices clamped to last
+fn read4(from_b: bool, i: u32, last: u32) -> vec4<f32> {
+    return vec4<f32>(
+        read_value(from_b, min(i, last)),
+        read_value(from_b, min(i + 1u, last)),
+        read_value(from_b, min(i + 2u, last)),
+        read_value(from_b, min(i + 3u, last)),
+    );
+}
+
+// value i of b if to_b, else of a, set to x if i < length
+fn write_value(to_b: bool, i: u32, length: u32, x: f32) {
+    if (i < length) {
+        if (to_b) {
+            b[i] = x;
+        } else {
+            a[i] = x;
+        }
+    }
+}
+
 // the doublings of the rolling min (max with use_max) over the first n values of b (from_b) or a, returns whether the
-// result is in b. The first 3 in one pass, in registers: each invocation the extrema of 8 consecutive windows of 8
-// values from 15, faster than 3 passes although invocations read values 8 apart. The others 2 per pass, the extremum
-// of 4 values step apart
+// result is in b. The first 3 in one pass, in registers: each invocation the extrema of 9 consecutive windows of 8
+// values from 16 in vec4s, faster than 3 passes, and an odd stride so that the invocations of a wave read different
+// banks of workgroup memory. The others 2 per pass, the extremum of 4 values step apart
 fn doubling(n: u32, from_b: bool, use_max: bool, lid: u32) -> bool {
     var length = n;
     var in_b = from_b;
     var d = 0u;
     if (n_doublings >= 3u) {
         length -= 7u;
-        for (var base = 8u * lid; base < length; base += 8u * wg_size) {
-            var v: array<f32, 15>;
-            if (in_b) {
-                for (var i = 0u; i < 15u; i++) {
-                    v[i] = b[min(base + i, length + 6u)];
-                }
-            } else {
-                for (var i = 0u; i < 15u; i++) {
-                    v[i] = a[min(base + i, length + 6u)];
-                }
-            }
-            for (var i = 0u; i < 14u; i++) {
-                v[i] = extremum(v[i], v[i + 1u], use_max);
-            }
-            for (var i = 0u; i < 12u; i++) {
-                v[i] = extremum(v[i], v[i + 2u], use_max);
-            }
-            for (var i = 0u; i < 8u; i++) {
-                v[i] = extremum(v[i], v[i + 4u], use_max);
-            }
-            if (in_b) {
-                for (var e = 0u; e < 8u; e++) {
-                    if (base + e < length) {
-                        a[base + e] = v[e];
-                    }
-                }
-            } else {
-                for (var e = 0u; e < 8u; e++) {
-                    if (base + e < length) {
-                        b[base + e] = v[e];
-                    }
-                }
-            }
+        for (var base = 9u * lid; base < length; base += 9u * wg_size) {
+            // the values base:base + 16 (v), the extrema of 2 (u), 4 (w) and 8 (z) consecutive ones from each
+            let v0 = read4(in_b, base, length + 6u);
+            let v1 = read4(in_b, base + 4u, length + 6u);
+            let v2 = read4(in_b, base + 8u, length + 6u);
+            let v3 = read4(in_b, base + 12u, length + 6u);
+            let u0 = extremum4(v0, vec4<f32>(v0.yzw, v1.x), use_max);
+            let u1 = extremum4(v1, vec4<f32>(v1.yzw, v2.x), use_max);
+            let u2 = extremum4(v2, vec4<f32>(v2.yzw, v3.x), use_max);
+            let u3 = extremum4(v3, vec4<f32>(v3.yzw, v3.w), use_max);
+            let w0 = extremum4(u0, vec4<f32>(u0.zw, u1.xy), use_max);
+            let w1 = extremum4(u1, vec4<f32>(u1.zw, u2.xy), use_max);
+            let w2 = extremum4(u2, vec4<f32>(u2.zw, u3.xy), use_max);
+            let w3 = extremum(u3.x, u3.z, use_max);
+            let z0 = extremum4(w0, w1, use_max);
+            let z1 = extremum4(w1, w2, use_max);
+            let z2 = extremum(w2.x, w3, use_max);
+            write_value(!in_b, base, length, z0.x);
+            write_value(!in_b, base + 1u, length, z0.y);
+            write_value(!in_b, base + 2u, length, z0.z);
+            write_value(!in_b, base + 3u, length, z0.w);
+            write_value(!in_b, base + 4u, length, z1.x);
+            write_value(!in_b, base + 5u, length, z1.y);
+            write_value(!in_b, base + 6u, length, z1.z);
+            write_value(!in_b, base + 7u, length, z1.w);
+            write_value(!in_b, base + 8u, length, z2);
         }
         in_b = !in_b;
         d = 3u;
@@ -177,13 +203,63 @@ fn maximin(
     }
     workgroupBarrier();
 
-    // the smoothed trace in b
-    for (var t = s_lo + lid; t < s_hi; t += wg_size) {
+    // the smoothed trace in b. The blocks j_lo:j_hi of 5 consecutive frames from s_lo whose taps are all inside the
+    // trace, before blocks_end, one per invocation: an odd stride, so that the invocations of a wave read different
+    // banks of workgroup memory, from 5 values of a that move by one per tap (x, x4), 4 taps per loop iteration. The
+    // frames before and after the blocks one per invocation, from the last invocation on, which has the fewest blocks.
+    // Each frame with the same fma either way
+    let j_lo = (max(radius, s_lo) - s_lo + 4u) / 5u;
+    let blocks_end = min(s_hi, max(n_frames, radius) - radius);
+    let j_hi = max(j_lo, (max(blocks_end, s_lo) - s_lo) / 5u);
+    for (var j = j_lo + lid; j < j_hi; j += wg_size) {
+        let start = s_lo + 5u * j - radius - x_lo;
+        var x = vec4<f32>(a[start], a[start + 1u], a[start + 2u], a[start + 3u]);
+        var x4 = a[start + 4u];
+        var sum = fma(vec4<f32>(weights[0]), x, vec4<f32>(0.0));
+        var sum4 = fma(weights[0], x4, 0.0);
+        var k = 1u;
+        for (; k + 3u <= 2u * radius; k += 4u) {
+            let next = vec4<f32>(a[start + k + 4u], a[start + k + 5u], a[start + k + 6u], a[start + k + 7u]);
+            x = vec4<f32>(x.yzw, x4);
+            x4 = next.x;
+            sum = fma(vec4<f32>(weights[k]), x, sum);
+            sum4 = fma(weights[k], x4, sum4);
+            x = vec4<f32>(x.yzw, x4);
+            x4 = next.y;
+            sum = fma(vec4<f32>(weights[k + 1u]), x, sum);
+            sum4 = fma(weights[k + 1u], x4, sum4);
+            x = vec4<f32>(x.yzw, x4);
+            x4 = next.z;
+            sum = fma(vec4<f32>(weights[k + 2u]), x, sum);
+            sum4 = fma(weights[k + 2u], x4, sum4);
+            x = vec4<f32>(x.yzw, x4);
+            x4 = next.w;
+            sum = fma(vec4<f32>(weights[k + 3u]), x, sum);
+            sum4 = fma(weights[k + 3u], x4, sum4);
+        }
+        for (; k <= 2u * radius; k++) {
+            x = vec4<f32>(x.yzw, x4);
+            x4 = a[start + k + 4u];
+            sum = fma(vec4<f32>(weights[k]), x, sum);
+            sum4 = fma(weights[k], x4, sum4);
+        }
+        let q = 5u * j;
+        b[q] = sum.x;
+        b[q + 1u] = sum.y;
+        b[q + 2u] = sum.z;
+        b[q + 3u] = sum.w;
+        b[q + 4u] = sum4;
+    }
+    let head_end = min(s_lo + 5u * j_lo, s_hi);
+    let tail_start = max(min(s_lo + 5u * j_hi, s_hi), head_end);
+    let n_head = head_end - s_lo;
+    for (var i = wg_size - 1u - lid; i < n_head + s_hi - tail_start; i += wg_size) {
+        let f = select(tail_start + i - n_head, s_lo + i, i < n_head);
         var sum = 0.0;
         for (var k = 0u; k <= 2u * radius; k++) {
-            sum = fma(weights[k], a[reflect(i32(t + k) - i32(radius)) - x_lo], sum);
+            sum = fma(weights[k], a[reflect(i32(f + k) - i32(radius)) - x_lo], sum);
         }
-        b[t - s_lo] = sum;
+        b[f - s_lo] = sum;
     }
     workgroupBarrier();
 

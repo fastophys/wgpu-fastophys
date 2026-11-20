@@ -120,7 +120,9 @@ export class SplineDetrender extends GPUComputation {
         const total = gauss.reduce((sum, value) => Math.fround(sum + value), 0);
         this._weights = createBuffer(gauss.map((value) => value / total));
 
-        // masknmf's basis [n_frames, rank4] and the solve matrix [rank4, n_frames_padded], zero beyond the basis
+        // masknmf's basis and the solve matrix [rank4, n_frames_padded], zero beyond the basis. The basis as the vec4s
+        // of subtract_trend.wgsl [rank4 / 4, n_frames, 4]: those of a vec4 index for consecutive frames next to each
+        // other
         const interiorKnots = knotPositions ?? Array.from({ length: numKnots }, (_, i) => (i + 1) * (1 / (numKnots + 1)));
         const { basis, nBasis: rank } = buildBasis(nFrames, interiorKnots, degree);
         this._basis = Float32Array.from(basis);
@@ -128,7 +130,9 @@ export class SplineDetrender extends GPUComputation {
         this._rank4 = roundUp(rank, 4);
         const basis4 = new Float32Array(nFrames * this._rank4);
         for (let t = 0; t < nFrames; t++) {
-            basis4.set(this._basis.subarray(t * rank, (t + 1) * rank), t * this._rank4);
+            for (let i = 0; i < rank; i++) {
+                basis4[(Math.floor(i / 4) * nFrames + t) * 4 + (i % 4)] = this._basis[t * rank + i];
+            }
         }
         this._basis4 = createBuffer(basis4);
         const { Matrix, solve } = globalThis.mlMatrix;
@@ -151,23 +155,38 @@ export class SplineDetrender extends GPUComputation {
         return this._basis;
     }
 
+    /** the traces of a batch of encode: as many as their envelope fits in MAX_ENVELOPE_BYTES, whole rows when tiled */
+    _getBatch(nTraces, tiledWidth) {
+        const batch = Math.max(1, Math.min(nTraces, Math.floor(MAX_ENVELOPE_BYTES / (4 * this._nFramesPadded))));
+        return tiledWidth === null ? batch : Math.max(1, Math.floor(batch / tiledWidth)) * tiledWidth;
+    }
+
+    /** the bytes of the GPU buffers of encode for nTraces traces: the envelope and the coefficients of a batch */
+    getEncodeBytes(nTraces, tiledWidth = null) {
+        return 4 * this._getBatch(nTraces, tiledWidth) * (this._nFramesPadded + this._rank4);
+    }
+
     /**
      * Detrends nTraces traces in place, in rows [nTraces, n_frames_padded], or with tiledWidth the pixels in row-major
      * order of the rows of a movie in tiles (see TILE_WIDTH) of this width, nTraces a multiple of it. Writes masknmf's
-     * coeffs transposed, [nTraces, roundUp(splineRank, 4)], to coefficients if given. In batches of traces whose
-     * envelope fits in MAX_ENVELOPE_BYTES, whole rows of a tiled movie. Only the traces firstTrace:nTraces (firstTrace a
-     * multiple of tiledWidth), the others and their coefficients left as they are.
+     * coeffs transposed, [nTraces, roundUp(splineRank, 4)], to coefficients if given, from its row coefficientsOffset
+     * on. In batches of traces whose envelope fits in MAX_ENVELOPE_BYTES, whole rows of a tiled movie. Only the traces
+     * firstTrace:nTraces (firstTrace a multiple of tiledWidth), the others and their coefficients left as they are.
      */
-    encode(encoder, traces, nTraces, { tiledWidth = null, coefficients = null, firstTrace = 0 } = {}) {
+    encode(
+        encoder,
+        traces,
+        nTraces,
+        { tiledWidth = null, coefficients = null, coefficientsOffset = 0, firstTrace = 0 } = {}
+    ) {
         const rank4 = this._rank4;
         const nFrames = this._nFrames;
         const nFramesPadded = this._nFramesPadded;
-        let batch = Math.max(1, Math.min(nTraces - firstTrace, Math.floor(MAX_ENVELOPE_BYTES / (4 * nFramesPadded))));
+        const batch = this._getBatch(nTraces - firstTrace, tiledWidth);
         let layout = { tiled: false };
         let nBatchValues = batch * nFramesPadded;
         if (tiledWidth !== null) {
             const nTiles = getTiledWidth(tiledWidth) / TILE_WIDTH;
-            batch = Math.max(1, Math.floor(batch / tiledWidth)) * tiledWidth;
             layout = { tiled: true, width: tiledWidth, n_tiles: nTiles };
             nBatchValues = (batch / tiledWidth) * nTiles * TILE_WIDTH * nFrames;
         }
@@ -212,7 +231,13 @@ export class SplineDetrender extends GPUComputation {
             gemm.encode(encoder);
             subtract.encode(encoder, ...dispatchGrid(Math.ceil(nBatchValues / 256)), 1, i);
             if (coefficients !== null) {
-                encoder.copyBufferToBuffer(batchCoefficients, 0, coefficients, 4 * first * rank4, 4 * n * rank4);
+                encoder.copyBufferToBuffer(
+                    batchCoefficients,
+                    0,
+                    coefficients,
+                    4 * (coefficientsOffset + first) * rank4,
+                    4 * n * rank4
+                );
             }
         });
     }

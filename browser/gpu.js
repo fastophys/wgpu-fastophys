@@ -42,6 +42,11 @@ export function roundUp(n, m) {
     return Math.ceil(n / m) * m;
 }
 
+/** the smallest power of two of at least n, for n >= 1 */
+export function nextPowerOfTwo(n) {
+    return 2 ** (32 - Math.clz32(n - 1));
+}
+
 // the movie is stored in tiles of TILE_WIDTH pixels of a row, see project/_motion_correction.py
 export const TILE_WIDTH = 16;
 
@@ -86,17 +91,52 @@ export function checkBufferSize(buffer, nbytes) {
     return createEmptyBuffer(buffer ? Math.max(grown, nbytes) : nbytes);
 }
 
-/** the first length values of buffer as an arrayType (Float32Array, Uint32Array, ...), copied back from the GPU */
-export async function readBuffer(buffer, arrayType, length) {
+// the time between the empty submits of pollUntil
+const SUBMIT_PERIOD_MS = 0.2;
+
+/**
+ * The result of promise, with an empty submit every SUBMIT_PERIOD_MS while it has not settled: Firefox resolves a
+ * mapAsync or an onSubmittedWorkDone only when it polls the device, every 100 ms or at a submit, so that a readback
+ * took about 100 ms, 0.55 ms with these submits. The loop keeps the main thread busy, between its yields to the event
+ * loop, so it is for waits during which the main thread has nothing else to do: a busy main thread slows the reads of
+ * the movie.
+ */
+export async function pollUntil(promise) {
+    let settled = false;
+    const result = promise.finally(() => {
+        settled = true;
+    });
+    const channel = new MessageChannel();
+    let lastSubmit = -Infinity;
+    while (!settled) {
+        if (performance.now() - lastSubmit >= SUBMIT_PERIOD_MS) {
+            device.queue.submit([]);
+            lastSubmit = performance.now();
+        }
+        await new Promise((resolve) => {
+            channel.port1.onmessage = resolve;
+            channel.port2.postMessage(null);
+        });
+    }
+    channel.port1.close();
+    return result;
+}
+
+/**
+ * length values of buffer from offset (bytes, a multiple of 4) as an arrayType (Float32Array, Uint32Array, ...), copied
+ * back from the GPU, polling the device until then (see pollUntil) if poll
+ */
+export async function readBuffer(buffer, arrayType, length, { poll = true, offset = 0 } = {}) {
     if (length === 0) {
         return new arrayType(0);
     }
     const nbytes = roundUp(length * arrayType.BYTES_PER_ELEMENT, 4);
     const staging = device.createBuffer({ size: nbytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const encoder = device.createCommandEncoder();
-    encoder.copyBufferToBuffer(buffer, 0, staging, 0, nbytes);
+    encoder.copyBufferToBuffer(buffer, offset, staging, 0, nbytes);
     device.queue.submit([encoder.finish()]);
-    await staging.mapAsync(GPUMapMode.READ);
+    const mapping = staging.mapAsync(GPUMapMode.READ);
+    await (poll ? pollUntil(mapping) : mapping);
     const data = new arrayType(staging.getMappedRange().slice(0), 0, length);
     staging.destroy();
     return data;
@@ -104,9 +144,11 @@ export async function readBuffer(buffer, arrayType, length) {
 
 /**
  * the first length values of each [buffer, arrayType, length] of reads, copied back from the GPU through one buffer, the
- * copies submitted before the first await, so that they follow the commands submitted before the call
+ * copies submitted before the first await, so that they follow the commands submitted before the call; polling the
+ * device until then (see pollUntil) if poll, not while other work runs on the main thread, such as the reads of the
+ * movie: the submits of that work then resolve the readback
  */
-export async function readBuffers(reads) {
+export async function readBuffers(reads, { poll = true } = {}) {
     const sizes = reads.map(([, arrayType, length]) => roundUp(length * arrayType.BYTES_PER_ELEMENT, 4));
     const offsets = sizes.map((_, i) => sizes.slice(0, i).reduce((total, size) => total + size, 0));
     const total = offsets.at(-1) + sizes.at(-1);
@@ -118,7 +160,8 @@ export async function readBuffers(reads) {
         }
     });
     device.queue.submit([encoder.finish()]);
-    await staging.mapAsync(GPUMapMode.READ);
+    const mapping = staging.mapAsync(GPUMapMode.READ);
+    await (poll ? pollUntil(mapping) : mapping);
     const mapped = staging.getMappedRange();
     const data = reads.map(
         ([, arrayType, length], i) =>
@@ -414,6 +457,17 @@ export class ComputeShader {
         pass.dispatchWorkgroups(nx, ny, nz);
         pass.end();
     }
+
+    /**
+     * record the dispatch into a compute pass that the caller begins and ends, for kernels of many dispatches: a
+     * compute pass per dispatch costs more to record. Without the clears of encode.
+     */
+    encodeInPass(computePass, nx, ny = 1, nz = 1, uniformEntry = 0) {
+        const bindGroup = this._checkBindGroups()[uniformEntry];
+        computePass.setPipeline(this._pipeline);
+        computePass.setBindGroup(0, bindGroup);
+        computePass.dispatchWorkgroups(nx, ny, nz);
+    }
 }
 
 /**
@@ -500,6 +554,68 @@ export class GEMM {
 }
 
 /**
+ * out = x @ x^T with gram.wgsl, x is [n_rows, n_cols] row-major, n_rows a multiple of 8 and n_cols a multiple of 4. The
+ * columns are split as GEMM splits k and gemm_nt_reduce sums the partial products, so out is bitwise equal to GEMM's
+ * with a = b = x, from about half the FMAs. For more rows than supports takes, use GEMM.
+ */
+export class Gram {
+    constructor(label, { targetWorkgroups = 512 } = {}) {
+        this._targetWorkgroups = targetWorkgroups;
+        this._gram = loadShader("gram.wgsl", { label: `gram ${label}` });
+        this._reduce = loadShader("gemm_nt.wgsl", { entryPoint: "gemm_nt_reduce", label: `gemm_nt_reduce ${label}` });
+        // partial products of the splits
+        this._partial = null;
+        this._gramGrid = null;
+        this._reduceGrid = null;
+    }
+
+    /**
+     * whether gram.wgsl takes nRows on the device: one invocation per tile of the upper triangle, at least nRows, and
+     * 2 * n_tiles slots of 33 vec4s in workgroup memory. Up to 352 rows on the 780M
+     */
+    static supports(nRows) {
+        const nTiles = Math.floor(nRows / 8);
+        const wgSize = Math.ceil(Math.max((nTiles * (nTiles + 1)) / 2, nRows) / 64) * 64;
+        return (
+            wgSize <= device.limits.maxComputeInvocationsPerWorkgroup &&
+            2 * nTiles * 33 * 16 <= device.limits.maxComputeWorkgroupStorageSize
+        );
+    }
+
+    setArguments(x, out, nRows, nCols) {
+        const [nSplits, kPerSplit] = computeSplitK(nRows, nRows, nCols, this._targetWorkgroups);
+        this._gramGrid = [nSplits, 1, 1];
+        let partial = out;
+        if (nSplits === 1) {
+            this._reduceGrid = null;
+        } else {
+            this._partial = checkBufferSize(this._partial, 4 * nSplits * nRows * nRows);
+            partial = this._partial;
+            // gemm_nt's M, N, K, lda, ldb, ldc, k_per_split, n_splits, m_fastest, first_split
+            this._reduce.setUniform(
+                4,
+                new Uint32Array([nRows, nRows, nCols, nCols, nCols, nRows, kPerSplit, nSplits, 0, 0])
+            );
+            this._reduce.setResource(2, partial);
+            this._reduce.setResource(3, out);
+            this._reduceGrid = [...dispatchGrid(Math.ceil((nRows * nRows) / 4 / 256)), 1];
+        }
+        setConstantsAndResources(
+            this._gram,
+            { n_rows: nRows, n_cols: nCols, cols_per_split: kPerSplit },
+            { 0: x, 1: partial }
+        );
+    }
+
+    encode(encoder) {
+        this._gram.encode(encoder, ...this._gramGrid);
+        if (this._reduceGrid !== null) {
+            this._reduce.encode(encoder, ...this._reduceGrid);
+        }
+    }
+}
+
+/**
  * base of the computations of several kernels: their shaders, GEMMs and buffers by name, created when first used, the
  * command encoders they record into, and the small kernels they share
  */
@@ -507,6 +623,7 @@ export class GPUComputation {
     constructor() {
         this._shaders = new Map();
         this._gemms = new Map();
+        this._grams = new Map();
         this._buffers = new Map();
     }
 
@@ -529,9 +646,39 @@ export class GPUComputation {
         return this._gemms.get(name);
     }
 
+    /** one Gram per name and number of rows, whose constants they are, see _shader */
+    _gram(name, nRows) {
+        const id = `${name}|${nRows}`;
+        if (!this._grams.has(id)) {
+            this._grams.set(id, new Gram(name));
+        }
+        return this._grams.get(id);
+    }
+
     _buffer(name, nbytes) {
         this._buffers.set(name, checkBufferSize(this._buffers.get(name), nbytes));
         return this._buffers.get(name);
+    }
+
+    /** frees the buffers by name now, instead of when they are collected; they are created again when used */
+    destroy() {
+        this._buffers.forEach((buffer) => buffer.destroy());
+        this._buffers.clear();
+    }
+
+    /** out = x - y[::yStride] over n entries, see x_sub_y.wgsl */
+    _encodeXSubY(encoder, key, x, y, out, n, yStride) {
+        const shader = this._shader("x_sub_y", key);
+        setConstantsAndResources(shader, {}, { 0: x, 1: y, 2: out });
+        shader.setUniform(3, new Uint32Array([n, yStride, 0, 0]));
+        shader.encode(encoder, ...dispatchGrid(Math.ceil(n / 256)));
+    }
+
+    /** dst [nCols, dstStride] = src^T for src [nRows, nCols], see transpose.wgsl */
+    _encodeTranspose(encoder, key, src, nRows, nCols, dst, dstStride) {
+        const shader = this._shader("transpose", key);
+        setConstantsAndResources(shader, { n_rows: nRows, n_cols: nCols, dst_stride: dstStride }, { 0: src, 1: dst });
+        shader.encode(encoder, Math.ceil(nCols / 16), Math.ceil(nRows / 16));
     }
 
     /** out [nRows] = sums of the rows of x [nRows, stride] over the columns first:last, see row_sums.wgsl */

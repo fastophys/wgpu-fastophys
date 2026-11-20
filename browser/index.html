@@ -2,8 +2,11 @@
 <html lang="en">
     <head>
         <meta charset="utf-8" />
-        <title>masknmf compression</title>
+        <title>masknmf demixing</title>
         <style>
+            [hidden] {
+                display: none !important;
+            }
             body {
                 margin: 0;
                 background: #1b1b1b;
@@ -36,6 +39,36 @@
             #slider {
                 flex: 1;
             }
+            #progress {
+                width: 160px;
+            }
+            /* the colorbars over the canvas of the images, right of each image */
+            #images {
+                position: relative;
+            }
+            .colorbar {
+                position: absolute;
+                top: 0;
+                height: 100%;
+            }
+            .colorbar-input {
+                position: absolute;
+                box-sizing: border-box;
+                height: 15px;
+                padding: 0 2px;
+                font: 13px system-ui, sans-serif;
+                color: #fff;
+                background: #333;
+                border: 1px solid #888;
+            }
+            #no-webgpu {
+                margin: 0 12px;
+                padding: 8px 12px;
+                border: 1px solid #a55;
+            }
+            #no-webgpu a {
+                color: #8ab4f8;
+            }
         </style>
         <!-- geotiff.js and ml-matrix as their UMD bundles, the globals GeoTIFF and mlMatrix -->
         <script src="../node_modules/geotiff/dist-browser/geotiff.js"></script>
@@ -61,10 +94,30 @@
             </label>
             <label>frame rate (Hz) <input id="frame-rate" type="number" min="0" step="any" style="width: 7em" /></label>
             <button id="compress" disabled>compress</button>
+            <button id="demix" disabled>demix</button>
+            <span id="times"></span>
+            <progress id="progress" hidden></progress>
             <span id="status">choose the device, then drop a motion corrected TIFF movie onto the page</span>
         </div>
+        <div id="no-webgpu" hidden>
+            This browser has no WebGPU. Firefox or Chrome are recommended: get the latest version of Firefox or Chrome.
+            Guides to turn on WebGPU:
+            <a href="https://enablegpu.com/guides/firefox/" target="_blank" rel="noopener">Firefox</a>,
+            <a href="https://enablegpu.com/guides/chrome/" target="_blank" rel="noopener">Chrome</a>,
+            <a href="https://enablegpu.com/guides/safari/" target="_blank" rel="noopener">Safari</a>,
+            <a href="https://enablegpu.com/guides/edge/" target="_blank" rel="noopener">Edge</a>.
+        </div>
+        <!-- not in main.js, so that a browser that cannot load its modules also shows the notice -->
+        <script>
+            document.getElementById("no-webgpu").hidden = navigator.gpu !== undefined;
+        </script>
         <div id="drop">drop a motion corrected TIFF movie here</div>
-        <div id="viewer"><canvas id="canvas" hidden></canvas></div>
+        <div id="viewer">
+            <div id="images">
+                <canvas id="canvas" hidden></canvas>
+            </div>
+            <canvas id="trace" hidden></canvas>
+        </div>
         <div class="bar">
             <input id="slider" type="range" min="0" max="0" value="0" disabled />
             <span id="frame">frame 0</span>

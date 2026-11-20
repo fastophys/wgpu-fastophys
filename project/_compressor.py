@@ -4,7 +4,7 @@ masknmf's compression of a motion corrected movie (CompressStrategy, pmd_decompo
 
 import itertools
 import math
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 
 import numpy as np
@@ -36,6 +36,17 @@ from ._hals import (
 # masknmf's num_oversamples of truncated_random_svd and iters of threshold_heuristic
 N_OVERSAMPLES = 5
 N_SIMULATIONS = 250
+# the bindings of the parts of a row group that block_products.wgsl reads
+MAX_MOVIE_PARTS = 8
+# masknmf's GB of device_memory_gb
+GIGABYTE = 2**30
+# the bytes of a row group of more than one row of blocks: the first read and the last stage of a movie do not overlap
+# other work, and their time increases with this size (2 GB gave the best time for a movie of 12 GB on the 780M)
+MAX_ROW_GROUP_BYTES = 2 * GIGABYTE
+# the GPU memory left free of the movie and the stages, for the readbacks, the uploads and the display, and the smallest
+# buffer of measure_device_memory
+RESERVE_BYTES = GIGABYTE // 2
+MIN_MEASURED_BYTES = 64 * 2**20
 
 
 def get_seeds(seed: int) -> tuple[int, int, np.ndarray]:
@@ -57,6 +68,117 @@ def get_block_starts(fov_size: int, block_size: int) -> list[int]:
     if starts[-1] != fov_size - block_size and fov_size - block_size != 0:
         starts.append(fov_size - block_size)
     return starts
+
+
+def measure_device_memory(device: wgpu.GPUDevice, buffer_bytes: int, max_bytes: int) -> int:
+    """
+    The bytes of GPU memory that device can allocate, at most max_bytes: buffers of buffer_bytes until one cannot be
+    allocated, then of half that size down to MIN_MEASURED_BYTES, freed again. wgpu-py raises an exception for a buffer
+    that the device cannot allocate.
+    """
+    buffers = []
+    total = 0
+    size = buffer_bytes
+    while total < max_bytes and size >= MIN_MEASURED_BYTES:
+        nbytes = min(size, round_up(max_bytes - total, 4))
+        try:
+            buffers.append(device.create_buffer(size=nbytes, usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST))
+            total += nbytes
+        except wgpu.GPUError:
+            size = size // 8 * 4
+    for buffer in buffers:
+        buffer.destroy()
+    # the memory of destroyed buffers is released when the device is maintained, as for a submit
+    device.queue.submit([])
+    return total
+
+
+def get_decomposition_bytes(n_blocks: int, n_pixels: int, rank: int, n_frames_padded: int) -> int:
+    """the bytes of the GPU buffers of Compressor._decompose_blocks for n_blocks blocks of n_pixels pixels and rank"""
+    kp = 4 * -(-(rank + N_OVERSAMPLES) // 4)
+    rp = 4 * -(-rank // 4)
+    # omega, b, tb and temporal over the frames, z, w_q, s and spatial over the pixels, then gram_b, sums_b, values_tb,
+    # values_temporal, roughness, rows_tb and n_components; and the row of ones of b
+    per_block = (2 * kp + 2 * rp) * (n_frames_padded + n_pixels) + kp * kp + kp + rp * (kp + 1) + rp * rp + 4 * rp + 2
+    return 4 * (n_blocks * per_block + n_frames_padded)
+
+
+def get_movie_layout(
+    row_starts: list[int],
+    col_starts: list[int],
+    block_shape: tuple[int, int],
+    n_frames: int,
+    value_bytes: int,
+    binding_bytes: int,
+    max_parts: int,
+    max_group_bytes: int,
+    budget_bytes: float,
+    get_stage_bytes: Callable[[int, int, int, int], int],
+) -> tuple[int, int, int, int]:
+    """
+    The row groups of a movie in tiles of value_bytes values and their parts, as (rows of blocks of a row group, columns
+    of blocks of a part, width of a part, bytes). A row group holds as many consecutive rows of blocks as fit in
+    max_group_bytes, at least one, and with the next row group and the other buffers of a stage,
+    get_stage_bytes(blocks, rows, parts, width of a part), in budget_bytes. It has as few parts as fit in one binding of
+    binding_bytes each, at most max_parts, the same number of consecutive columns of blocks in each, the last one at
+    most. The bytes are those of the two row groups and of the other buffers of a stage.
+    """
+    block_height, block_width = block_shape
+
+    def get_rows(n_block_rows: int) -> int:
+        """the rows of the largest row group of n_block_rows rows of blocks"""
+        return max(
+            row_starts[min(k + n_block_rows, len(row_starts)) - 1] + block_height - row_starts[k]
+            for k in range(0, len(row_starts), n_block_rows)
+        )
+
+    def get_parts(n_rows: int) -> tuple[int, int] | None:
+        """
+        the columns of blocks of a part and its width for a row group of n_rows rows in as few parts as fit, None if a
+        block does not fit
+        """
+        for n_parts in range(1, len(col_starts) + 1):
+            n_block_cols = -(-len(col_starts) // n_parts)
+            part_width = max(
+                col_starts[min(j + n_block_cols, len(col_starts)) - 1] + block_width - col_starts[j]
+                for j in range(0, len(col_starts), n_block_cols)
+            )
+            if value_bytes * n_rows * get_tiled_width(part_width) * n_frames <= binding_bytes:
+                return n_block_cols, part_width
+        return None
+
+    def get_layout_bytes(n_block_rows: int) -> tuple[int, int] | None:
+        """
+        the bytes of two of the largest row groups of n_block_rows rows of blocks and of the other buffers of a stage,
+        and of one row group, None if a block does not fit in one binding or a row group in max_parts parts
+        """
+        n_rows = get_rows(n_block_rows)
+        parts = get_parts(n_rows)
+        if parts is None:
+            return None
+        n_block_cols, part_width = parts
+        n_parts = -(-len(col_starts) // n_block_cols)
+        if n_parts > max_parts:
+            return None
+        group_bytes = n_parts * value_bytes * n_rows * get_tiled_width(part_width) * n_frames
+        stage_bytes = get_stage_bytes(n_block_rows * len(col_starts), n_rows, n_parts, part_width)
+        return 2 * group_bytes + stage_bytes, group_bytes
+
+    smallest = get_layout_bytes(1)
+    if smallest is None:
+        raise ValueError(f"a row of blocks of all frames needs more than {max_parts} bindings of {binding_bytes} bytes")
+    if smallest[0] > budget_bytes:
+        raise ValueError(
+            f"two row groups of one row of blocks and a stage need {smallest[0]} bytes of GPU memory, "
+            f"{budget_bytes:.0f} are available"
+        )
+    n_block_rows = 1
+    while n_block_rows < len(row_starts):
+        layout_bytes = get_layout_bytes(n_block_rows + 1)
+        if layout_bytes is None or layout_bytes[0] > budget_bytes or layout_bytes[1] > max_group_bytes:
+            break
+        n_block_rows += 1
+    return n_block_rows, *get_parts(get_rows(n_block_rows)), get_layout_bytes(n_block_rows)[0]
 
 
 def get_spatial_roughness(spatial: np.ndarray, block_shape: tuple[int, int]) -> np.ndarray:
@@ -107,17 +229,18 @@ def get_sketch_chunks(
 @dataclass
 class BlockData:
     """
-    The data of a batch of blocks for block_products.wgsl: the rows first_row:last_row of the movie in tiles (see
-    TILE_WIDTH), float32 values or with int16_values int16 values two per u32 to which offset is added, with the mean
-    and noise std of its pixels [n_rows, frame_width], and the offset of each block's first pixel in a frame of movie;
-    or with noise the seed of each block. The chunks of block_sketch, see get_sketch_chunks.
+    The data of a batch of blocks for block_products.wgsl: a row group of the movie in tiles (see TILE_WIDTH), float32
+    values or with int16_values int16 values two per u32 to which offset is added, in parts of n_rows rows and
+    frame_width columns, one buffer each, with the mean and noise std of their pixels [n_parts n_rows, frame_width], the
+    rows of the parts one after the other, and the offset of each block's first pixel in a frame of these rows; or with
+    noise the seed of each block. The chunks of block_sketch, see get_sketch_chunks.
     """
 
     n_blocks: int
     noise: bool
     block_offsets: wgpu.GPUBuffer
     chunks: wgpu.GPUBuffer
-    movie: wgpu.GPUBuffer
+    movie: list[wgpu.GPUBuffer]
     pixel_mean: wgpu.GPUBuffer
     pixel_noise_std: wgpu.GPUBuffer
     frame_width: int
@@ -169,6 +292,11 @@ class Compressor(GPUComputation):
         is the CompressionArray's spatial_trend_basis and temporal_trend_basis, its mean is in the mean image. Not with
         the int16 values of the GPU motion correction (see compress)
 
+    device_memory_gb: float, optional
+        GPU memory in GB of 2^30 bytes for a row group of the movie, the next one and the other buffers of a stage, as
+        masknmf's device_memory_gb (see get_movie_layout). By default the memory that the device can allocate less
+        RESERVE_BYTES, measured by compress up to what the largest layout needs (measure_device_memory)
+
     """
 
     def __init__(
@@ -179,6 +307,7 @@ class Compressor(GPUComputation):
         max_consecutive_failures: int = 1,
         compute_normalizer: bool = True,
         detrender: SplineDetrender | None = None,
+        device_memory_gb: float | None = None,
     ):
         super().__init__()
         self._block_sizes = block_sizes
@@ -187,6 +316,7 @@ class Compressor(GPUComputation):
         self._max_consecutive_failures = max_consecutive_failures
         self._compute_normalizer = compute_normalizer
         self._detrender = detrender
+        self._device_memory_gb = device_memory_gb
 
         # the frames of the movie and the shape of its blocks, see _set_movie_shape
         self._n_frames = None
@@ -206,6 +336,29 @@ class Compressor(GPUComputation):
     @property
     def _n_pixels(self) -> int:
         return self._block_shape[0] * self._block_shape[1]
+
+    def _get_stage_bytes(self, n_blocks: int, n_rows: int, n_parts: int, part_width: int) -> int:
+        """
+        The bytes of the GPU buffers of a stage of n_blocks blocks of the movie in n_parts parts of n_rows rows and
+        part_width columns, besides the movie: those of _decompose_blocks and of the pixel statistics, and with a
+        detrender the trend coefficients and those of its encode (see get_movie_layout)
+        """
+        n_part_pixels = n_parts * n_rows * part_width
+        rank = min(self._max_components, self._n_frames)
+        stage_bytes = get_decomposition_bytes(n_blocks, self._n_pixels, rank, self._n_frames_padded) + 8 * n_part_pixels
+        if self._detrender is not None:
+            stage_bytes += 4 * n_part_pixels * round_up(self._detrender.spline_rank, 4)
+            stage_bytes += self._detrender.get_encode_bytes(n_rows * part_width, part_width)
+        return stage_bytes
+
+    def destroy(self):
+        """frees the GPU buffers of the compression now, see GPUComputation.destroy"""
+        for buffers in [*self._block_csrs.values(), *self._gram_structures.values()]:
+            for buffer in buffers:
+                buffer.destroy()
+        self._block_csrs.clear()
+        self._gram_structures.clear()
+        super().destroy()
 
     def compress(self, dataset, seed: int = 0) -> CompressionArray:
         """
@@ -240,6 +393,8 @@ class Compressor(GPUComputation):
             [self._get_roughness_statistics(seed), self._decompose_movie(dataset, row_starts, col_starts, seed)]
         )
         (spatial_statistics, temporal_statistics), (blocks, mean_image, noise_std_image, trend_coefficients) = stages
+        # the GPU work is done
+        self.destroy()
         thresholds = (
             np.percentile(spatial_statistics, self._sim_conf),
             np.percentile(temporal_statistics, self._sim_conf),
@@ -312,15 +467,15 @@ class Compressor(GPUComputation):
         tuple[wgpu.GPUCommandEncoder, list], list[np.ndarray], tuple[list, np.ndarray, np.ndarray, np.ndarray | None]
     ]:
         """
-        The decompositions of the blocks of dataset (see compress), in groups of as many consecutive rows of blocks as
-        fit in one buffer binding, the rows of each group in tiles (see TILE_WIDTH). A masknmf RigidRegistrationArray
-        or PiecewiseRigidRegistrationArray of an int16 or uint16 movie of even width is motion corrected on the GPU
-        (MotionCorrection) into int16 values, the rows of all groups at once; other datasets are read as
-        dataset[start:stop, first_row:last_row, :] in float32 and tiled on the GPU (_write_tiled_movie), one group at a
-        time, and detrended in place with a detrender. A generator of GPU stages for _run_stages that returns, per block
-        in masknmf's order, its spatial components, its temporal components [k, n_frames] and their roughness sums, the
-        mean and noise std images, and with a detrender the coefficients of the trend of each pixel [n_pixels,
-        spline_rank].
+        The decompositions of the blocks of dataset (see compress), in row groups of consecutive rows of blocks, each in
+        parts of consecutive columns of blocks in one buffer binding each (see get_movie_layout), the rows of each part
+        in tiles (see TILE_WIDTH). A masknmf RigidRegistrationArray or PiecewiseRigidRegistrationArray of an int16 or
+        uint16 movie of even width is motion corrected on the GPU (MotionCorrection) into int16 values, the rows of all
+        row groups at once, one part each; other datasets are read as dataset[start:stop, first_row:last_row, :] in
+        float32 and tiled on the GPU (_write_tiled_movie), one row group at a time, and detrended in place with a
+        detrender. A generator of GPU stages for _run_stages that returns, per block in masknmf's order, its spatial
+        components, its temporal components [k, n_frames] and their roughness sums, the mean and noise std images, and
+        with a detrender the coefficients of the trend of each pixel [n_pixels, spline_rank].
         """
         device = pygfx.renderers.wgpu.get_shared().device
         n_frames, height, width = dataset.shape
@@ -330,24 +485,39 @@ class Compressor(GPUComputation):
         blocks_seed, _, _ = get_seeds(seed)
         correction = MotionCorrection(dataset) if supports_registration(dataset) else None
         value_bytes = 4 if correction is None else 2
-        # the bytes of a row of all frames in tiles
-        row_bytes = value_bytes * get_tiled_width(width) * n_frames
 
-        # groups of consecutive rows of blocks whose rows of all frames fit in one buffer binding
-        max_binding_bytes = device.limits["max-storage-buffer-binding-size"]
-        block_row_groups = [[0]]
-        for k in range(1, len(row_starts)):
-            n_rows = row_starts[k] + block_height - row_starts[block_row_groups[-1][0]]
-            if n_rows * row_bytes <= max_binding_bytes:
-                block_row_groups[-1].append(k)
-            else:
-                block_row_groups.append([k])
-        if block_height * row_bytes > max_binding_bytes:
-            raise ValueError(f"a row of blocks of all frames needs more than {max_binding_bytes} bytes")
+        # the row groups and their parts, the first column of blocks of each part: in device_memory_gb, or in the GPU
+        # memory that the device can allocate less RESERVE_BYTES, measured up to what the largest layout needs. The GPU
+        # motion correction holds all row groups at once, each in one part.
+        binding_bytes = min(device.limits["max-storage-buffer-binding-size"], device.limits["max-buffer-size"])
+        layout_arguments = (
+            row_starts,
+            col_starts,
+            self._block_shape,
+            n_frames,
+            value_bytes,
+            binding_bytes,
+            MAX_MOVIE_PARTS if correction is None else 1,
+            MAX_ROW_GROUP_BYTES,
+        )
+        budget_bytes = math.inf if self._device_memory_gb is None else self._device_memory_gb * GIGABYTE
+        if correction is None:
+            largest_bytes = get_movie_layout(*layout_arguments, budget_bytes, self._get_stage_bytes)[3]
+            available_bytes = measure_device_memory(device, binding_bytes, largest_bytes + RESERVE_BYTES)
+            budget_bytes = min(budget_bytes, available_bytes - RESERVE_BYTES)
+        n_block_rows, n_block_cols, part_width, _ = get_movie_layout(
+            *layout_arguments, budget_bytes, self._get_stage_bytes
+        )
+        block_row_groups = [
+            list(range(k, min(k + n_block_rows, len(row_starts)))) for k in range(0, len(row_starts), n_block_rows)
+        ]
         row_ranges = [(row_starts[rows[0]], row_starts[rows[-1]] + block_height) for rows in block_row_groups]
+        part_block_cols = list(range(0, len(col_starts), n_block_cols))
+        # the bytes of a row of all frames of a part in tiles
+        part_row_bytes = value_bytes * get_tiled_width(part_width) * n_frames
         if correction is not None:
             movies = [
-                self._buffer(f"movie {i}", (last_row - first_row) * row_bytes)
+                self._buffer(f"movie {i}", (last_row - first_row) * part_row_bytes)
                 for i, (first_row, last_row) in enumerate(row_ranges)
             ]
             correction.correct([(movie, first, last - first) for movie, (first, last) in zip(movies, row_ranges)])
@@ -363,43 +533,68 @@ class Compressor(GPUComputation):
         for i, (block_rows, (first_row, last_row)) in enumerate(zip(block_row_groups, row_ranges)):
             n_rows = last_row - first_row
             if correction is None:
-                movie = self._buffer("movie", n_rows * row_bytes)
-                self._write_tiled_movie(dataset, first_row, last_row, movie)
+                parts = [self._buffer(f"movie part {p}", n_rows * part_row_bytes) for p in range(len(part_block_cols))]
+                part_first_cols = [col_starts[j] for j in part_block_cols]
+                self._write_tiled_movie(dataset, first_row, last_row, parts, part_first_cols, part_width)
             else:
-                movie = movies[i]
-            pixel_mean = self._buffer("pixel_mean", 4 * n_rows * width)
-            pixel_noise_std = self._buffer("pixel_noise_std", 4 * n_rows * width)
-            offsets = np.array([(row_starts[k] - first_row) * width + col for k in block_rows for col in col_starts])
+                parts = [movies[i]]
+            n_part_pixels = len(parts) * n_rows * part_width
+            pixel_mean = self._buffer("pixel_mean", 4 * n_part_pixels)
+            pixel_noise_std = self._buffer("pixel_noise_std", 4 * n_part_pixels)
+            # the first pixel of each block in a frame of the rows of the parts, one after the other
+            offsets = np.array(
+                [
+                    (j // n_block_cols * n_rows + row_starts[k] - first_row) * part_width
+                    + col_starts[j]
+                    - col_starts[j // n_block_cols * n_block_cols]
+                    for k in block_rows
+                    for j in range(len(col_starts))
+                ]
+            )
             data = BlockData(
                 len(offsets),
                 False,
                 create_buffer(device, offsets.astype(np.uint32)),
-                create_buffer(device, get_sketch_chunks(offsets, width, self._block_shape, False)),
-                movie,
+                create_buffer(device, get_sketch_chunks(offsets, part_width, self._block_shape, False)),
+                parts,
                 pixel_mean,
                 pixel_noise_std,
-                width,
+                part_width,
                 n_rows,
                 correction is not None,
                 0.0 if correction is None else correction.offset,
             )
             encoder = self._new_encoder()
             if self._detrender is not None:
-                coefficients = self._buffer("trend_coefficients", 4 * n_rows * width * rank4)
-                self._detrender.encode(encoder, movie, n_rows * width, tiled_width=width, coefficients=coefficients)
+                coefficients = self._buffer("trend_coefficients", 4 * n_part_pixels * rank4)
+                for p, part in enumerate(parts):
+                    self._detrender.encode(
+                        encoder,
+                        part,
+                        n_rows * part_width,
+                        tiled_width=part_width,
+                        coefficients=coefficients,
+                        coefficients_offset=p * n_rows * part_width,
+                    )
             self._encode_pixel_statistics(encoder, data)
             self._submit(encoder)
+            # the first column of each part in the field of view and its columns in it
+            part_columns = [(col_starts[j], min(part_width, width - col_starts[j])) for j in part_block_cols]
             if self._detrender is not None:
-                trend_coefficients[first_row * width : last_row * width] = read_buffer(
-                    coefficients, np.float32, (n_rows * width, rank4)
-                )[:, :rank]
+                part_coefficients = read_buffer(coefficients, np.float32, (len(parts), n_rows, part_width, rank4))
+                image_coefficients = trend_coefficients.reshape(height, width, rank)
+                for p, (first_col, n_cols) in enumerate(part_columns):
+                    image_coefficients[first_row:last_row, first_col : first_col + n_cols] = part_coefficients[
+                        p, :, :n_cols, :rank
+                    ]
             decomposition = yield from self._decompose_blocks(
                 "movie", data, max_components, blocks_seed, block_rows[0] * len(col_starts)
             )
-            mean_image[first_row:last_row] = read_buffer(pixel_mean, np.float32, (last_row - first_row, width))
-            noise_std_image[first_row:last_row] = read_buffer(
-                pixel_noise_std, np.float32, (last_row - first_row, width)
-            )
+            part_means = read_buffer(pixel_mean, np.float32, (len(parts), n_rows, part_width))
+            part_noise_stds = read_buffer(pixel_noise_std, np.float32, (len(parts), n_rows, part_width))
+            for p, (first_col, n_cols) in enumerate(part_columns):
+                mean_image[first_row:last_row, first_col : first_col + n_cols] = part_means[p, :, :n_cols]
+                noise_std_image[first_row:last_row, first_col : first_col + n_cols] = part_noise_stds[p, :, :n_cols]
             temporal = read_buffer(
                 decomposition.temporal,
                 np.float32,
@@ -441,7 +636,7 @@ class Compressor(GPUComputation):
             True,
             create_buffer(device, noise_seeds.astype(np.uint32)),
             create_buffer(device, get_sketch_chunks(noise_seeds, self._block_shape[1], self._block_shape, True)),
-            unused,
+            [unused],
             unused,
             unused,
             self._block_shape[1],
@@ -582,7 +777,10 @@ class Compressor(GPUComputation):
         if entry_point == "block_projection" and data.noise:
             entry_point = "noise_projection"
         shader = self._block_shader(entry_point, key)
-        movie = {0: data.movie, 1: data.pixel_mean, 2: data.pixel_noise_std}
+        # the parts of the movie in bindings 0 and 8:, the first part again in those beyond them
+        parts = data.movie + [data.movie[0]] * (MAX_MOVIE_PARTS - len(data.movie))
+        movie = {0: parts[0], 1: data.pixel_mean, 2: data.pixel_noise_std}
+        movie.update({7 + p: part for p, part in enumerate(parts[1:], start=1)})
         if entry_point == "block_sketch":
             resources = {**movie, 5: out, 7: data.chunks}
             grid = (data.n_blocks * -(-self._n_pixels // 256), 1)
@@ -604,6 +802,11 @@ class Compressor(GPUComputation):
                 "n_frames": self._n_frames,
                 "n_frames_padded": self._n_frames_padded,
                 "n_columns4": n_columns4,
+                "n_parts": len(data.movie),
+                "part_words": data.n_rows
+                * get_tiled_width(data.frame_width)
+                * self._n_frames
+                // (2 if data.int16_values else 1),
             },
             {**resources, 3: data.block_offsets, 4: w},
         )
@@ -815,31 +1018,44 @@ class Compressor(GPUComputation):
         shader.encode(encoder, *dispatch_grid(n_rows))
 
     def _encode_pixel_statistics(self, encoder: wgpu.GPUCommandEncoder, data: BlockData):
-        """the mean and the noise std of the pixels of a frame of data's movie, see pixel_statistics.wgsl"""
-        shader = self._shader("pixel_statistics")
-        set_constants_and_resources(
-            shader,
-            {
-                "width": data.frame_width,
-                "n_rows": data.n_rows,
-                "n_frames": self._n_frames,
-                "compute_normalizer": self._compute_normalizer,
-                "int16_values": data.int16_values,
-                "offset": data.offset,
-            },
-            {0: data.movie, 1: data.pixel_mean, 2: data.pixel_noise_std},
-        )
-        shader.encode(encoder, *dispatch_grid(-(-data.n_rows * data.frame_width // 256)))
+        """the mean and the noise std of the pixels of a frame of data's movie, part by part, see pixel_statistics.wgsl"""
+        n_part_pixels = data.n_rows * data.frame_width
+        for p, part in enumerate(data.movie):
+            # one shader per part, whose first pixel differs
+            shader = self._shader("pixel_statistics", p)
+            set_constants_and_resources(
+                shader,
+                {
+                    "width": data.frame_width,
+                    "n_rows": data.n_rows,
+                    "n_frames": self._n_frames,
+                    "compute_normalizer": self._compute_normalizer,
+                    "int16_values": data.int16_values,
+                    "offset": data.offset,
+                    "first_pixel": p * n_part_pixels,
+                },
+                {0: part, 1: data.pixel_mean, 2: data.pixel_noise_std},
+            )
+            shader.encode(encoder, *dispatch_grid(-(-n_part_pixels // 256)))
 
-    def _write_tiled_movie(self, dataset, first_row: int, last_row: int, movie: wgpu.GPUBuffer, chunk_frames: int = 64):
+    def _write_tiled_movie(
+        self,
+        dataset,
+        first_row: int,
+        last_row: int,
+        parts: list[wgpu.GPUBuffer],
+        part_first_cols: list[int],
+        part_width: int,
+        chunk_frames: int = 64,
+    ):
         """
-        The rows first_row:last_row of dataset in float32 into movie in tiles (see TILE_WIDTH), read as
-        dataset[start:stop, first_row:last_row, :], uploaded and tiled (tile_frames.wgsl) chunk_frames frames at a
-        time, without waiting for the GPU
+        The rows first_row:last_row of dataset in float32 into parts of part_width columns from the columns
+        part_first_cols in tiles (see TILE_WIDTH), read as dataset[start:stop, first_row:last_row, :], uploaded and tiled
+        (tile_frames.wgsl) chunk_frames frames at a time, without waiting for the GPU
         """
         device = pygfx.renderers.wgpu.get_shared().device
         n_frames, _, width = dataset.shape
-        shader = self._shader("tile_frames")
+        n_rows = last_row - first_row
         for start in range(0, n_frames, chunk_frames):
             stop = min(start + chunk_frames, n_frames)
             frames = dataset[start:stop, first_row:last_row, :]
@@ -848,10 +1064,21 @@ class Compressor(GPUComputation):
             frames = np.ascontiguousarray(frames, dtype=np.float32)
             chunk = self._buffer("frames", frames.nbytes)
             device.queue.write_buffer(chunk, 0, frames)
-            set_constants_and_resources(
-                shader, {"width": width, "n_rows": last_row - first_row, "n_frames": n_frames}, {0: chunk, 1: movie}
-            )
-            shader.set_uniform(2, np.array([stop - start, start, 0, 0], dtype=np.uint32))
             encoder = self._new_encoder()
-            shader.encode(encoder, *dispatch_grid(-(-frames.size // 256)))
+            for p, (part, first_col) in enumerate(zip(parts, part_first_cols)):
+                # one shader per part, whose first column differs
+                shader = self._shader("tile_frames", p)
+                set_constants_and_resources(
+                    shader,
+                    {
+                        "width": part_width,
+                        "source_width": width,
+                        "first_column": first_col,
+                        "n_rows": n_rows,
+                        "n_frames": n_frames,
+                    },
+                    {0: chunk, 1: part},
+                )
+                shader.set_uniform(2, np.array([stop - start, start, 0, 0], dtype=np.uint32))
+                shader.encode(encoder, *dispatch_grid(-(-(stop - start) * n_rows * part_width // 256)))
             self._submit(encoder)

@@ -9,7 +9,8 @@ var<storage, read_write> traces: array<f32>;
 // [traces of the call, 4 n_vec4]
 @group(0) @binding(1)
 var<storage, read> coefficients: array<vec4<f32>>;
-// [n_frames, 4 n_vec4]
+// [n_vec4, n_frames] the vec4s of the basis, those of a vec4 index for consecutive frames next to each other: the
+// invocations of consecutive frames load consecutive vec4s
 @group(0) @binding(2)
 var<storage, read> basis: array<vec4<f32>>;
 // x: traces of the call, y: its first trace; a uniform since it changes with the calls
@@ -54,7 +55,7 @@ fn subtract_trend(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgr
 
     var trend = 0.0;
     for (var k = 0u; k < n_vec4; k++) {
-        trend += dot(coefficients[trace * n_vec4 + k], basis[t * n_vec4 + k]);
+        trend += dot(coefficients[trace * n_vec4 + k], basis[k * n_frames + t]);
     }
     traces[address] -= trend;
 }

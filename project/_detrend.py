@@ -82,7 +82,9 @@ class SplineDetrender(GPUComputation):
         gauss = torch.exp(-(t**2) / (2 * sigma**2))
         self._weights = create_buffer(device, (gauss / gauss.sum()).numpy())
 
-        # masknmf's basis [n_frames, rank4] and the solve matrix [rank4, n_frames_padded], zero beyond the basis
+        # masknmf's basis and the solve matrix [rank4, n_frames_padded], zero beyond the basis. The basis as the vec4s
+        # of subtract_trend.wgsl [rank4 / 4, n_frames, 4]: those of a vec4 index for consecutive frames next to each
+        # other
         basis = MaximinSplineDetrend._build_basis(
             n_frames, MaximinSplineDetrend._resolve_interior_knots(num_knots, knot_positions), degree
         )
@@ -91,7 +93,7 @@ class SplineDetrender(GPUComputation):
         self._rank4 = round_up(rank, 4)
         basis4 = np.zeros((n_frames, self._rank4), dtype=np.float32)
         basis4[:, :rank] = basis
-        self._basis4 = create_buffer(device, basis4)
+        self._basis4 = create_buffer(device, basis4.reshape(n_frames, self._rank4 // 4, 4).transpose(1, 0, 2).copy())
         solve = np.zeros((self._rank4, self._n_frames_padded), dtype=np.float32)
         solve[:rank, :n_frames] = np.linalg.solve(basis.T @ basis, basis.T)
         self._solve = create_buffer(device, solve)
@@ -105,6 +107,17 @@ class SplineDetrender(GPUComputation):
         """[n_frames, spline_rank] float32, masknmf's basis"""
         return self._basis
 
+    def _get_batch(self, n_traces: int, tiled_width: int | None) -> int:
+        """the traces of a batch of encode: as many as their envelope fits in MAX_ENVELOPE_BYTES, whole rows when tiled"""
+        batch = max(1, min(n_traces, MAX_ENVELOPE_BYTES // (4 * self._n_frames_padded)))
+        if tiled_width is not None:
+            batch = max(1, batch // tiled_width) * tiled_width
+        return batch
+
+    def get_encode_bytes(self, n_traces: int, tiled_width: int | None = None) -> int:
+        """the bytes of the GPU buffers of encode for n_traces traces: the envelope and the coefficients of a batch"""
+        return 4 * self._get_batch(n_traces, tiled_width) * (self._n_frames_padded + self._rank4)
+
     def encode(
         self,
         encoder: wgpu.GPUCommandEncoder,
@@ -112,21 +125,22 @@ class SplineDetrender(GPUComputation):
         n_traces: int,
         tiled_width: int | None = None,
         coefficients: wgpu.GPUBuffer | None = None,
+        coefficients_offset: int = 0,
     ):
         """
         Detrends n_traces traces in place, in rows [n_traces, n_frames_padded], or with tiled_width the pixels in
         row-major order of the rows of a movie in tiles (see TILE_WIDTH) of this width, n_traces a multiple of it.
-        Writes masknmf's coeffs transposed, [n_traces, round_up(spline_rank, 4)], to coefficients if given. In batches
-        of traces whose envelope fits in MAX_ENVELOPE_BYTES, whole rows of a tiled movie.
+        Writes masknmf's coeffs transposed, [n_traces, round_up(spline_rank, 4)], to coefficients if given, from its
+        row coefficients_offset on. In batches of traces whose envelope fits in MAX_ENVELOPE_BYTES, whole rows of a
+        tiled movie.
         """
         rank4 = self._rank4
         n_frames, n_frames_padded = self._n_frames, self._n_frames_padded
-        batch = max(1, min(n_traces, MAX_ENVELOPE_BYTES // (4 * n_frames_padded)))
+        batch = self._get_batch(n_traces, tiled_width)
         layout = {"tiled": False}
         n_batch_values = batch * n_frames_padded
         if tiled_width is not None:
             n_tiles = get_tiled_width(tiled_width) // TILE_WIDTH
-            batch = max(1, batch // tiled_width) * tiled_width
             layout = {"tiled": True, "width": tiled_width, "n_tiles": n_tiles}
             n_batch_values = batch // tiled_width * n_tiles * TILE_WIDTH * n_frames
         firsts = range(0, n_traces, batch)
@@ -168,4 +182,6 @@ class SplineDetrender(GPUComputation):
             g.encode(encoder)
             subtract.encode(encoder, *dispatch_grid(-(-n_batch_values // 256)), uniform_entry=i)
             if coefficients is not None:
-                encoder.copy_buffer_to_buffer(batch_coefficients, 0, coefficients, 4 * first * rank4, 4 * n * rank4)
+                encoder.copy_buffer_to_buffer(
+                    batch_coefficients, 0, coefficients, 4 * (coefficients_offset + first) * rank4, 4 * n * rank4
+                )

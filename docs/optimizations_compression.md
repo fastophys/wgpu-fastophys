@@ -295,10 +295,10 @@ frames and the words of a row of a block in the same way. `add_row` calls `add_r
 with constant offsets, so the `switch` of `row_word`, which picks the word of a pixel, has a constant argument in each
 call.
 
-Two kernels keep arrays in local memory, indexed by loops whose bounds are known when the compute pipeline is created.
-`noise_projection` keeps its sums in arrays of `max_columns4` vec4s, indexed by loops over `n_columns4`, and the first
-pass of the rolling minimum of `maximin` keeps 15 values in an array, indexed by loops of fixed length. The driver
-reports no scratch memory for either. Table 3 lists what the driver reports for each kernel.
+One kernel keeps arrays in local memory, indexed by loops whose bounds are known when the compute pipeline is created:
+`noise_projection` keeps its sums in arrays of `max_columns4` vec4s, indexed by loops over `n_columns4`. The driver
+reports no scratch memory for it. The first pass of the rolling minimum of `maximin` keeps its 16 values in four vec4
+variables, which stay in registers. Table 3 lists what the driver reports for each kernel.
 
 **Table 3** Registers and workgroup memory of the kernels of the compression on the Radeon 780M
 
@@ -315,7 +315,7 @@ reports no scratch memory for either. Table 3 lists what the driver reports for 
 | `row_sums` | 16 | 0 | 0 | 2,048 | 32 |
 | `rows_combination` | 16 | 0 | 0 | 0 | 32 |
 | `row_roughness` | 16 | 0 | 0 | 1,024 | 32 |
-| `maximin`, a window of 441 frames | 24 | 0 | 0 | 19,456 | 14 |
+| `maximin`, a window of 441 frames | 32 | 0 | 0 | 19,456 | 14 |
 | `subtract_trend` | 32 | 0 | 0 | 0 | 32 |
 
 The vector registers are those of one invocation, each 32 bits. A SIMD is the unit of the GPU that executes subgroups,
@@ -501,11 +501,21 @@ shows the stages.
 
 **Figure 13** The stages of a workgroup of `maximin`.
 
-As shown, the workgroup reads the trace once and writes only the envelope. The rolling minimum and maximum are computed
-by doublings that move the values between `a` and `b`, and their first pass runs three doublings in registers: each
-invocation reads 15 consecutive values and writes the extrema of 8 runs of 8 values. Segments of 1,536 frames were the
-fastest on the Radeon 780M for windows of 221 and 441 frames. Shorter segments need less workgroup memory, so that more
-workgroups run at once, but they read and compute more halos.
+As shown, the workgroup reads the trace once and writes only the envelope. The smoothing gives each invocation a block
+of 5 consecutive frames: the invocation reads the 5 + 2 `radius` values that the block needs once, keeps 5 of them in
+registers and moves them by one value per tap, 4 taps per loop iteration. The frames outside whole blocks, near the
+ends of the trace and at the end of the segment, go one to an invocation, so that no invocation computes several of
+them while the others wait at the barrier. The rolling minimum and maximum are computed by doublings that move the
+values between `a` and `b`, and their first pass runs three doublings in registers: each invocation reads 16
+consecutive values and writes the extrema of 9 runs of 8 values.
+
+Both counts are odd because of the banks of workgroup memory. Workgroup memory has 32 banks of 4 bytes, and a read of
+32 floats that lie 4 apart hits only 8 of the banks, 4 floats in each, which the bank reads one after the other.
+Floats that lie 5 or 9 apart are in 32 different banks.
+
+Segments of 1,536 frames were the fastest on the Radeon 780M for a window of 221 frames, and within 1% of the fastest
+for a window of 441 frames. Shorter segments need less workgroup memory, so that more workgroups run at once, but they
+read and compute more halos.
 
 ---
 

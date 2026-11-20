@@ -1097,6 +1097,12 @@ class GPUComputation:
         self._buffers[name] = check_buffer_size(self._buffers.get(name), nbytes)
         return self._buffers[name]
 
+    def destroy(self):
+        """frees the buffers by name now, instead of when they are collected; they are created again when used"""
+        for buffer in self._buffers.values():
+            buffer.destroy()
+        self._buffers.clear()
+
     def _encode_x_sub_y(
         self,
         encoder: wgpu.GPUCommandEncoder,

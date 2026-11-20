@@ -377,6 +377,17 @@ class ComputeShader:
         compute_pass.dispatch_workgroups(nx, ny, nz)
         compute_pass.end()
 
+    def encode_in_pass(self, compute_pass: wgpu.GPUComputePassEncoder, nx, ny=1, nz=1, uniform_entry: int = 0):
+        """
+        Record the dispatch into a compute pass that the caller begins and ends, for kernels of many dispatches: a
+        compute pass per dispatch costs more to record. Without the clears and the pygfx resources of ``encode``.
+        """
+        bind_group = self._check_bind_groups()[uniform_entry]
+        self._changed = False
+        compute_pass.set_pipeline(self._pipeline)
+        compute_pass.set_bind_group(0, bind_group)
+        compute_pass.dispatch_workgroups(int(nx), int(ny), int(nz))
+
     def dispatch(self, nx, ny=1, nz=1, uniform_entry: int = 0) -> None | float:
         """
         Dispatch the workgroups, i.e. run the shader.

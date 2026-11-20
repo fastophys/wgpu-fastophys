@@ -7,7 +7,9 @@
 // y_b(p, t) is the movie normalized as masknmf normalizes a block, (x - mean) / noise_std of the pixel, from the rows
 // first_row:last_row of the movie in tiles: the rows of each frame in tiles of tile_width pixels, the frames of each
 // tile of a row contiguous, pixel (r, c) of frame t at ((r n_tiles + c / tile_width) n_frames + t) tile_width +
-// c % tile_width. With noise (and noise_projection for W_b^T Y_b) it is the standard normal of index p n_frames_padded
+// c % tile_width. The movie can be in n_parts bindings, at most 8 (movie, then movie1 to movie7), the words
+// i part_words:(i + 1) part_words of the movie in part i: the parts of a row group, their rows one after the other.
+// With noise (and noise_projection for W_b^T Y_b) it is the standard normal of index p n_frames_padded
 // + t of seed block_offsets[b] (random.wgsl), one transform per pair of frames: the values of normal.wgsl's [n_pixels,
 // n_frames_padded], masknmf's randn(n_frames, n_pixels) of a simulated block transposed. Frames from n_frames on are 0.
 //
@@ -39,6 +41,21 @@ var<storage, read_write> out_projection: array<f32>;
 // block_sketch: the block and the first pixel in it of the wg_size pixels of each workgroup
 @group(0) @binding(7)
 var<storage, read> chunks: array<vec2<u32>>;
+// the parts of the movie after the first, see movie_word
+@group(0) @binding(8)
+var<storage, read> movie1: array<u32>;
+@group(0) @binding(9)
+var<storage, read> movie2: array<u32>;
+@group(0) @binding(10)
+var<storage, read> movie3: array<u32>;
+@group(0) @binding(11)
+var<storage, read> movie4: array<u32>;
+@group(0) @binding(12)
+var<storage, read> movie5: array<u32>;
+@group(0) @binding(13)
+var<storage, read> movie6: array<u32>;
+@group(0) @binding(14)
+var<storage, read> movie7: array<u32>;
 
 override noise: bool;
 override int16_values: bool;
@@ -50,6 +67,9 @@ override n_frames: u32;
 override n_frames_padded: u32;
 // vec4s of columns, at most max_columns4
 override n_columns4: u32;
+// the bindings of the movie and the words of each, see movie_word
+override n_parts: u32 = 1u;
+override part_words: u32 = 0u;
 
 override n_pixels: u32 = block_height * block_width;
 override n_frames4: u32 = n_frames_padded / 4u;
@@ -78,6 +98,25 @@ fn add_columns(x: Columns, y: Columns) -> Columns {
 // the index in movie of the word of pixel (row, col) of frame t
 fn word_index(t: u32, row: u32, col: u32) -> u32 {
     return (((row * n_tiles + col / tile_width) * n_frames + t) * tile_width + col % tile_width) / pixels_per_word;
+}
+
+// the word of index of the movie, from the binding of its part; the same part for a whole workgroup
+fn movie_word(index: u32) -> u32 {
+    if (n_parts == 1u) {
+        return movie[index];
+    }
+    let part = index / part_words;
+    let i = index - part * part_words;
+    switch part {
+        case 0u: { return movie[i]; }
+        case 1u: { return movie1[i]; }
+        case 2u: { return movie2[i]; }
+        case 3u: { return movie3[i]; }
+        case 4u: { return movie4[i]; }
+        case 5u: { return movie5[i]; }
+        case 6u: { return movie6[i]; }
+        default: { return movie7[i]; }
+    }
 }
 
 // the value in a word of the pixel of index i, with int16 values the one in the low 16 bits for an even i
@@ -110,10 +149,10 @@ fn load_words4(index: u32, t: u32) -> vec4<u32> {
     let step = tile_width / pixels_per_word;
     let last = n_frames - 1u;
     return vec4<u32>(
-        movie[index + min(t, last) * step],
-        movie[index + min(t + 1u, last) * step],
-        movie[index + min(t + 2u, last) * step],
-        movie[index + min(t + 3u, last) * step],
+        movie_word(index + min(t, last) * step),
+        movie_word(index + min(t + 1u, last) * step),
+        movie_word(index + min(t + 2u, last) * step),
+        movie_word(index + min(t + 3u, last) * step),
     );
 }
 
@@ -322,10 +361,10 @@ struct RowWords {
 // the words i:i + 4 of load_row
 fn load_row_words4(t: u32, row: u32, col: u32, i: u32) -> vec4<u32> {
     return vec4<u32>(
-        movie[word_index(t, row, col + i * pixels_per_word)],
-        movie[word_index(t, row, col + (i + 1u) * pixels_per_word)],
-        movie[word_index(t, row, col + (i + 2u) * pixels_per_word)],
-        movie[word_index(t, row, col + (i + 3u) * pixels_per_word)],
+        movie_word(word_index(t, row, col + i * pixels_per_word)),
+        movie_word(word_index(t, row, col + (i + 1u) * pixels_per_word)),
+        movie_word(word_index(t, row, col + (i + 2u) * pixels_per_word)),
+        movie_word(word_index(t, row, col + (i + 3u) * pixels_per_word)),
     );
 }
 

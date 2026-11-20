@@ -1440,8 +1440,8 @@ cover it. Figure 43 shows this for a window of 11 values, which needs three doub
 
 The doublings run in passes: a pass reads the values from one of the two arrays and writes its results into the other,
 and a `workgroupBarrier` separates it from the next pass. With at least three doublings, the first pass runs doublings
-0 to 2 in registers: each invocation reads 15 consecutive values and writes the minimums of the 8 runs of 8 values that
-start at the first 8 of them. Each later pass runs two doublings: it takes the minimum of 4 runs that follow each other,
+0 to 2 in registers: each invocation reads 16 consecutive values and writes the minimums of the 9 runs of 8 values that
+start at the first 9 of them. Each later pass runs two doublings: it takes the minimum of 4 runs that follow each other,
 which gives a run 4 times as long. When one doubling is left, the last pass runs it. The rolling maximum runs in the
 same way.
 
