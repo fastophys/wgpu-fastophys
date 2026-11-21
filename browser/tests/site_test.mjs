@@ -1,0 +1,57 @@
+// The site of build_site.py: it holds no documentation and no tests, and every folder holds an index.html. On Python's
+// http.server, which lists the files of a folder without an index.html, every folder opens the page of browser/.
+// Usage, from the root of the repository:
+//
+//     node browser/tests/site_test.mjs
+//
+// On Linux without a display, run it with xvfb-run. To test the UI on the site, serve the site and run ui_test.mjs
+// with URL.
+
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createChecks, launchFirefox, newPage, REPOSITORY, serve } from "./helpers.mjs";
+
+/** the folders, "" for folder itself, and the files under folder, as paths relative to it */
+function walk(folder, prefix = "") {
+    const folders = [prefix];
+    const files = [];
+    for (const entry of readdirSync(join(folder, prefix), { withFileTypes: true })) {
+        const path = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+        if (entry.isDirectory()) {
+            const inner = walk(folder, path);
+            folders.push(...inner.folders);
+            files.push(...inner.files);
+        } else {
+            files.push(path);
+        }
+    }
+    return { folders, files };
+}
+
+const { check, report } = createChecks();
+const temporary = mkdtempSync(join(tmpdir(), "site-"));
+const site = join(temporary, "site");
+const build = spawnSync("python3", [join(REPOSITORY, "build_site.py"), site], { encoding: "utf8" });
+check("build_site.py runs", build.status === 0, `${build.stdout}${build.stderr}`.trim());
+
+const { folders, files } = walk(site);
+const unwanted = files.filter((file) => file.endsWith(".md") || /^browser\/(docs|tests)\//.test(file));
+check("the site holds no documentation and no tests", unwanted.length === 0, unwanted.slice(0, 3).join(", "));
+const withoutIndex = folders.filter((folder) => !existsSync(join(site, folder, "index.html")));
+check("every folder holds an index.html", withoutIndex.length === 0, withoutIndex.join(", "));
+
+const server = await serve(site);
+const browser = await launchFirefox();
+const page = await newPage(browser);
+for (const folder of folders) {
+    await page.goto(`${server.url}${folder === "" ? "" : `${folder}/`}`);
+    await page.waitForURL("**/browser/", { timeout: 10000 }).catch(() => null);
+    const shown = await page.evaluate(() => document.getElementById("status") !== null);
+    check(`/${folder} opens the page`, shown && new URL(page.url()).pathname === "/browser/", page.url());
+}
+await browser.close();
+server.close();
+rmSync(temporary, { recursive: true });
+report();

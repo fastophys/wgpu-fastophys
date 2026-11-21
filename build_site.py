@@ -1,10 +1,10 @@
 """
 Copies the browser version into one folder, ready to upload to a static web server with HTTPS, in the layout of the
-repository: browser/, the WGSL kernels of project/ that gpu.js loads from ../project/, and the files that
-browser/index.html loads from ../node_modules/ with the modules that they import and the licenses of their packages.
-At the top and in every other folder without one, an index.html that opens browser/, so that no web server lists the
-files of a folder: only the page of browser/ can be browsed. The files that the page loads stay public, as a browser
-must load them.
+repository: browser/ without its documentation and tests (*.md, docs/, tests/), the WGSL kernels of project/ that
+gpu.js loads from ../project/, and the files that browser/index.html loads from ../node_modules/ with the modules that
+they import and the licenses of their packages. At the top and in every other folder without one, an index.html that
+opens browser/, so that no web server lists the files of a folder: only the page of browser/ can be browsed. The files
+that the page loads stay public, as a browser must load them.
 
 Usage: python build_site.py [destination], from anywhere; the destination is site/ in the repository by default. The
 destination of an earlier run is replaced, any other one must be new or empty.
@@ -62,8 +62,9 @@ def main():
         sys.exit(f"{destination} is not empty and not from build_site.py, choose a new or empty folder")
     destination.mkdir(parents=True, exist_ok=True)
 
+    # browser/ without its documentation and its tests, which must not be public
     browser = REPOSITORY / "browser"
-    shutil.copytree(browser, destination / "browser")
+    shutil.copytree(browser, destination / "browser", ignore=shutil.ignore_patterns("*.md", "docs", "tests"))
     for source in (REPOSITORY / "project").glob("*.wgsl"):
         copy(source, destination)
 

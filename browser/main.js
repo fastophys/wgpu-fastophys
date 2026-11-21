@@ -152,12 +152,54 @@ function showTimes() {
 }
 
 /**
+ * The device menu: one entry for each adapter that a power preference gives, as WebGPU has no list of the adapters.
+ * Two preferences give the same adapter if its information, limits and features are the same: Firefox gives no names
+ * of adapters, but their limits differ. An entry shows the name that the browser gives, and the preference if there are
+ * two entries. Its value is the preference.
+ */
+async function listAdapters() {
+    if (navigator.gpu === undefined) {
+        power.disabled = true;
+        return;
+    }
+    const adapters = [];
+    for (const powerPreference of ["high-performance", "low-power"]) {
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference });
+        if (adapter === null) {
+            continue;
+        }
+        const { vendor, architecture, device, description } = adapter.info;
+        const limits = [];
+        for (const name in adapter.limits) {
+            limits.push(adapter.limits[name]);
+        }
+        const key = JSON.stringify([vendor, architecture, device, description, limits, [...adapter.features].sort()]);
+        if (!adapters.some((known) => known.key === key)) {
+            const name = description || [vendor, architecture || device].filter((part) => part !== "").join(" ");
+            adapters.push({ powerPreference, key, name });
+        }
+    }
+    power.replaceChildren(
+        ...adapters.map(({ powerPreference, name }) => {
+            const preference = powerPreference.replace("-", " ");
+            const label =
+                adapters.length === 1 ? name || "the only adapter" : `${preference}${name ? `: ${name}` : ""}`;
+            return new Option(label, powerPreference);
+        })
+    );
+    power.disabled = adapters.length === 0;
+}
+
+/**
  * the adapter of the chosen power preference and a device with all of its limits and features: a device gets WebGPU's
  * defaults for the limits it does not request
  */
 async function createDevice(powerPreference) {
     if (navigator.gpu === undefined) {
         throw new Error("this browser has no WebGPU, see the guides below");
+    }
+    if (powerPreference === "") {
+        throw new Error("this browser gives no WebGPU adapter");
     }
     const adapter = await navigator.gpu.requestAdapter({ powerPreference });
     if (adapter === null) {
@@ -387,6 +429,7 @@ async function loadMovie(file) {
     }
     try {
         if (device === null) {
+            await adaptersListed;
             showStatus("requesting the WebGPU device...");
             device = await createDevice(power.value);
             power.disabled = true;
@@ -786,6 +829,8 @@ function pan(event) {
     render();
 }
 
+// the entries of the device menu, which the first drop waits for
+const adaptersListed = listAdapters();
 document.addEventListener("dragover", (event) => event.preventDefault());
 document.addEventListener("drop", (event) => {
     event.preventDefault();

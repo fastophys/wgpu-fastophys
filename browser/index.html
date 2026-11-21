@@ -87,10 +87,8 @@
         <div class="bar">
             <label>
                 device
-                <select id="power">
-                    <option value="high-performance">high performance</option>
-                    <option value="low-power">low power</option>
-                </select>
+                <!-- the adapters that the browser gives, see listAdapters in main.js -->
+                <select id="power"></select>
             </label>
             <label>frame rate (Hz) <input id="frame-rate" type="number" min="0" step="any" style="width: 7em" /></label>
             <button id="compress" disabled>compress</button>

@@ -4,5 +4,8 @@
     "live-server": "^1.2.2",
     "ml-matrix": "^6.15.1",
     "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1"
   }
 }

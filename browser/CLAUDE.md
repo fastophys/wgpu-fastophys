@@ -1,0 +1,189 @@
+# The browser version
+
+This folder holds the browser version of `run_pipeline_2p.py`. It is one web page. The page compresses and demixes a
+two-photon calcium imaging movie on the GPU of the user, with WebGPU. It reads the movie from the disk of the user and
+sends nothing to a server.
+
+This file gives the terms, the rules and the structure. Two more files give the details:
+
+- `docs/ui.md`: the page, the rendering, the interactions, and how to extend the UI.
+- `docs/computation.md`: the compression, the demixing, their API, the GPU helpers, the tests of the port and the
+  performance.
+
+Read `docs/ui.md` before you change the UI. Read `docs/computation.md` before you call or change a computation.
+
+## Terms
+
+Each term has one meaning in this file and in `docs/`.
+
+| Term | Meaning |
+|---|---|
+| movie | The motion corrected recording: `n_frames` frames of `height` x `width` pixels, float32. |
+| field of view | The `height` x `width` pixels of a frame. |
+| compression | masknmf's PMD decomposition of the movie: U `[n_pixels, rank]`, sparse, and V `[rank, n_frames]`, with a mean image and a noise image. |
+| PMD frame | Frame t of U V. Its values are in the units of the compression: the movie less its mean and trend, divided by the noise of each pixel. |
+| signal | One source that the demixing finds, usually a neuron. masknmf calls it a component. |
+| footprint | The spatial part `a` of a signal: values on the pixels of its support. |
+| support | The pixels where the footprint of a signal has entries. |
+| trace | The temporal part `c` of a signal: one value per frame. |
+| static baseline | `b`, one value per pixel. The demixing loop keeps it at 0. |
+| ring term | The model of the fluctuating background: U q0 q1. |
+| AC frame | Frame t of `a c^T`, the sum of all signals. |
+| residual frame | Frame t of U V - U q0 q1 - `a c^T` - `b`. |
+| pass | One run of the demixing loop: its iterations, 40 in `main.js`, then despeckle and the outputs. |
+| superpixel | A peak of the local correlation image, the seed of a new signal. A pure superpixel is a superpixel that the initialization keeps. |
+| readback | A copy of a GPU buffer or texture to the CPU. |
+| adapter | WebGPU's object for one GPU. `navigator.gpu.requestAdapter` gives it. |
+| view | The region of the field of view that all images show. Pan and zoom change it. |
+
+## How to run it
+
+1. In the root of the repository, run `npm install`. It installs three.js, geotiff.js, ml-matrix, live-server and, for
+   the tests, Playwright.
+2. In the root of the repository, run `npx live-server --no-browser --port=8888 --ignore=node_modules,data`.
+3. Open `http://localhost:8888/browser/` in a browser with WebGPU. The tests of the port used Firefox only.
+4. Choose the device. The menu has one entry for each adapter that the browser gives. With two GPUs, "low power"
+   usually selects the integrated GPU and "high performance" the discrete GPU.
+5. Drop a movie onto the page.
+6. Type the frame rate if the file does not give it.
+7. Click "compress", then "demix".
+
+Any static web server can serve the page, for example `python3 -m http.server`. The page needs the folders `browser/`,
+`project/` and `node_modules/` at their places in the repository.
+
+## How to publish it
+
+1. In the root of the repository, run `python build_site.py web_upload`.
+2. Upload the contents of `web_upload/` to a static web server with HTTPS.
+
+`build_site.py` copies `browser/` without `*.md`, `docs/` and `tests/`, the `.wgsl` files of `project/`, and the
+library files that `index.html` loads, with their license files. It writes an `index.html` that opens `browser/` into
+every other folder. So no web server shows a list of the files of a folder. The files that the page loads stay public,
+because the browser of each visitor must download them.
+
+## Tests
+
+The folder `tests/` holds three tests of the UI. Each test opens the page in Firefox with WebGPU, with Playwright. Each
+test writes one line for each check, and exits with code 1 if a check fails.
+
+| Test | What it checks |
+|---|---|
+| `ui_test.mjs` | The UI on a movie. It drops the movie, compresses it and runs a pass. It checks the steps of the compression, the progress bar, the colorbars, the selection of a signal, and pan and zoom. It also checks that the page shows no errors. |
+| `no_webgpu_test.mjs` | The WebGPU notice. Without WebGPU, the notice shows its four guides and a drop shows an error. With WebGPU, the notice is hidden. |
+| `site_test.mjs` | The site of `build_site.py`: no `*.md`, `docs/` or `tests/`, an `index.html` in every folder, and every folder opens the page. |
+
+`helpers.mjs` holds the functions that the tests share: the web server, the Firefox, the page, the drop of a file and
+the checks.
+
+To run the tests, in the root of the repository:
+
+1. Run `npm install`, then `npx playwright install firefox`. The second command downloads the Firefox of Playwright.
+2. Run `node browser/tests/no_webgpu_test.mjs`.
+3. Run `node browser/tests/site_test.mjs`.
+4. Run `MOVIE=movie.tif FRAME_RATE=20 node browser/tests/ui_test.mjs`. This test compresses and demixes the movie. The
+   comment at the top of `ui_test.mjs` gives all its variables.
+
+The tests use `python3` for the web server and for `build_site.py`. They use a headed Firefox, because a headless
+Firefox reports WebGPU as blocked. On Linux without an X server, start each test with
+`xvfb-run -a -s "-screen 0 1920x1080x24"`. `ui_test.mjs` limits the storage bindings and the buffers of the device to
+1 GiB, as Firefox gave them on the development machine. `ui_test.mjs` does not compare the results with the Python
+version.
+
+## Requirements and limits
+
+| Item | Requirement |
+|---|---|
+| Browser | WebGPU. A browser without WebGPU shows a notice with guides to turn it on (`index.html`). |
+| Address | HTTPS or `localhost`. Browsers give WebGPU only to secure pages. |
+| Movie file | TIFF, little-endian, uncompressed, one float32 sample per pixel, the frames one after another. |
+| Number of frames | In the description of the first page: tifffile's `{"shape": [n_frames, height, width]}` or ImageJ's `images=`. |
+| Frame rate | ImageJ's `finterval` in the description, or typed in by the user. |
+| Field of view | At least 10 pixels in each dimension (`checkFovSize` in `compressor.js`). |
+| GPU memory of the compression | Two row groups of one row of blocks and the buffers of one stage. A row of blocks of all frames has 32 x `width` x `n_frames` x 4 bytes. `compress` stops with an error if they do not fit. |
+| Storage bindings of the compression | A row of blocks of all frames must fit in 8 bindings (`MAX_MOVIE_PARTS` in `compressor.js`). |
+| Frames of the demixing | At most 32,768 (`LocalCorrelationImage` in `local_correlation.js`). |
+| Columns of U per cell | At most 192 (`CorrelationImages` in `correlation.js`). |
+
+## Files
+
+All JavaScript files in this folder are ES modules. Each module of the computations repeats one module of the Python
+version in `../project/`.
+
+| File | Role | Python counterpart |
+|---|---|---|
+| `index.html` | The page: top bar, WebGPU notice, drop zone, image canvas, trace canvas, slider. It loads the libraries. | UI of `run_pipeline_2p.py` |
+| `main.js` | The UI: device, rendering, layout, interactions, and the calls of the compression and the demixing. | UI of `run_pipeline_2p.py` |
+| `colorbar.js` | The colorbar of the contrast limits of one image. | fastplotlib's `ImguiColorbar` |
+| `rois.js` | The contours and centers of the signals, and the signal at a pixel. | masknmf's `compute_contours`, `component_at_pixel` |
+| `rois_worker.js` | Runs the contours and centers of `rois.js` in a Web Worker. | none |
+| `plasma.js` | The plasma colormap, 256 RGBA colors. | matplotlib's plasma |
+| `tiff.js` | Opens a TIFF movie from a `File`, and reads frames and rows of frames. | tifffile |
+| `tiff_rows_worker.js` | Reads rows of frames for the compression in a Web Worker. | none |
+| `compressor.js` | The compression. | `_compressor.py` |
+| `detrender.js` | masknmf's spline detrender. | `_detrend.py` |
+| `compression.js` | The compression on the GPU for the demixing and the frames: U in tiles, V, the images. | `_compression.py` |
+| `frames.js` | The PMD, AC and residual frames as textures. | `_viewer.py` |
+| `demixer.js` | The superpixel initialization and the demixing pass. | `_demixer.py` |
+| `hals.js` | The buffers of the signals, their index structures, and the HALS updates. | `_hals.py` |
+| `correlation.js` | The correlation images, the merge test, the deletion test, the mask expansion. | `_correlation.py` |
+| `local_correlation.js` | The local correlation image. | `_local_correlation.py` |
+| `background.js` | The ring model of the background. | `_background.py` |
+| `linalg.js` | The QR and the eigendecomposition on the GPU. | `_linalg.py` |
+| `merge.js` | The merge of signals. | `_merge.py` |
+| `superpixels.js` | The pure superpixels. | `_superpixels.py` |
+| `arrays.js` | numpy's integer, sorting and statistics functions on typed arrays. | numpy |
+| `gpu.js` | The device, the buffers, the shaders, the readbacks, GEMM. | helpers of `_hals.py` and `_spmv.py` |
+| `tests/` | The tests of the UI, see "Tests". | none |
+
+The WGSL kernels are in `../project/`, not in this folder. `../build_site.py` builds the public site.
+
+## Architecture
+
+The code has three layers:
+
+1. The UI: `index.html`, `main.js`, `colorbar.js`, `rois.js` and `rois_worker.js`.
+2. The computations: `Compressor`, `CompressionBuffers`, `DemixingFrames`, `Demixer` and the modules that they use.
+3. The GPU helpers of `gpu.js`, which run the WGSL kernels of `../project/`.
+
+One WebGPU device runs the computations and draws the images. `main.js` creates the device and gives it to `gpu.js` with
+`setDevice`. The three.js renderer uses the same device. So the UI shows the textures that the kernels write, with no
+copy (`THREE.ExternalTexture`).
+
+The data moves in this order:
+
+1. A drop of a file opens it as a `TiffMovie`. The UI shows its frames.
+2. "compress" runs `Compressor.compress`. The result holds U, V and the images on the CPU.
+3. `CompressionBuffers` uploads the compression to the GPU. `DemixingFrames` computes the PMD, AC and residual frames
+   from it. `Demixer.create` prepares the demixing.
+4. "demix" runs `Demixer.initializeSignals`, then the async generator `Demixer.demix`. The generator yields after each
+   iteration. The UI updates the frames, the contours and the progress after each yield.
+5. After the last iteration, the generator despeckles the footprints and computes the outputs of the pass.
+
+Two Web Workers keep the main thread free:
+
+- `tiff_rows_worker.js` reads the rows of frames for the compression while the GPU works.
+- `rois_worker.js` computes the contours while the next iteration runs.
+
+## Rules for changes
+
+- Keep the WGSL kernels in `../project/`. The Python version runs the same files. A change of a kernel changes both
+  versions. Test both.
+- Keep one JavaScript module per Python module. Use the Python names in camelCase.
+- Keep the results equal to those of the Python version. Compare a changed computation with the Python version on the
+  same data, see `docs/computation.md`.
+- Add each new WGSL file to the `*_SHADERS` list of its module. `preloadShaders` fetches only the files of these
+  lists.
+- Avoid readbacks in the UI between two iterations of `demix`. A readback waits for all GPU work that came before it.
+- After each yield of `demix`, read `demixer.signals`. If it is a new object, call `frames.setSignals` with it and
+  compute its contours again, as `showSignals` in `main.js` does.
+- In a kernel, do not read a storage buffer that the same dispatch writes. On the Radeon 780M, other workgroups can
+  read old values.
+- Test with storage bindings of 1 GiB. Firefox gave 1 GiB on the development machine, and the compression adapts its
+  layout to this size.
+- Do not use `SharedArrayBuffer`. The site has no cross-origin isolation headers.
+- Do not put private files into `browser/`. `build_site.py` publishes all files of `browser/`, except `*.md`, `docs/`
+  and `tests/`.
+- After a change of the UI, run the tests of `tests/`. For a new feature of the UI, add a check to `ui_test.mjs`.
+- Format the code as the existing code: 4 spaces, double quotes, semicolons, lines of at most 120 characters.
+- Write a comment above each function and class. Say what it computes, and name the masknmf function that it repeats.
+- Update this file and `docs/` when a change makes them wrong.
