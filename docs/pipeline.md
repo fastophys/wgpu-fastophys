@@ -117,6 +117,11 @@ keyword `read_write`, the kernel can write to `out`, and it can only read `x` an
 n and `y_stride`. A uniform buffer is a small buffer of parameters, and the Python code writes it with the method
 `set_uniform` of `ComputeShader`.
 
+A kernel binds at most 16 storage buffers, the number that Chrome gives (`maxStorageBuffersPerShaderStage`). Firefox
+and wgpu-native give more, but the browser version runs the same kernels in Chrome. For this reason,
+`spatial_hals.wgsl`, `temporal_hals_projection.wgsl`, `residual_pixels.wgsl` and `residual_image_values.wgsl` each have
+two entry points, and the second one reads values that the first one writes (Sections 6.3 to 6.5).
+
 The entry point, `x_sub_y`, is preceded by `@compute` and `@workgroup_size(wg_size)`, and `wg_size` is 256, so each
 workgroup contains 256 invocations. The Python code dispatches `dispatch_grid(⌈n / 256⌉)` workgroups. As a result,
 there is one invocation for each element of `out`, and the invocations whose index `i` is n or greater return without
@@ -458,7 +463,7 @@ creates each of them the first time it's used. Table 4 lists its methods.
 
 | Method | Description |
 |---|---|
-| `_shader(name, key=None, reductions=False, random=False)` | Returns the `ComputeShader` of the kernel `name.wgsl` for `key`. Two uses of one kernel with different values of its overridden variables get different keys, so that each keeps its own compute pipeline. |
+| `_shader(name, key=None, reductions=False, random=False, entry_point=None)` | Returns the `ComputeShader` of the kernel `name.wgsl` for `key`, with the entry point `name`, or `entry_point` for a file with two entry points. Two uses of one kernel with different values of its overridden variables get different keys, so that each keeps its own compute pipeline. |
 | `_gemm(name, target_workgroups=512, n_splits=None, accumulate_splits=False)` | Returns the `GEMM` of `name` (Section 1.5) |
 | `_gram(name, n_rows)` | Returns the `Gram` of `name` for `n_rows` rows, one for each number of rows, because the number of rows is an overridden variable of its kernel (Section 1.5) |
 | `_buffer(name, nbytes)` | Returns the scratch buffer of `name`, made larger with `check_buffer_size` when needed |
@@ -2219,6 +2224,7 @@ they run.
 | `temporal_gram` | $c_i \cdot \mathbf{1}$ and $c_i \cdot c_i$ for each signal $i$, and $c_i \cdot c_j$ for each edge $(i, j)$ of the overlap graph | One for each signal |
 | `gemm_nt` | $\mathbf{C} q_1^\mathsf{T}$, when the signals have a ring term (Section 1.5) | Section 1.5 |
 | `spatial_hals_diff` | The entries of each $\Delta_i$, in the buffer `diff` | One for each work item: a superblock and up to 32 signals |
+| `spatial_hals_u_diff` | $(\mathbf{U}\Delta_i)_x$ for each entry $(x, i)$ of $\mathbf{A}$, in the buffer `u_diff` | One for each 64 entries of a signal |
 | `spatial_hals` | The footprints of the signals of a group, one dispatch for each group | One for each 64 entries of a signal |
 
 **`temporal_gram`.** `temporal_gram.wgsl` computes the sums $c_i \cdot \mathbf{1}$ and $c_i \cdot c_i$ of each signal
@@ -2298,32 +2304,35 @@ A lane sums the products of a chunk for each component of the vec4s, adds the 4 
 and adds `sums` to `totals` after every 16 chunks. These three levels of sums keep the float32 rounding error of sums
 over thousands of frames small.
 
-**`spatial_hals`.** `spatial_hals.wgsl` updates the footprints of the signals of a group, one dispatch for each group. A
-workgroup has 64 invocations and computes up to 64 entries of one signal (`compute_spatial_items`), one per invocation,
-so the entries of a large footprint are spread over many workgroups: a footprint of 5,000 pixels takes 79 workgroups.
-Figure 64 shows the workgroups of a group of two signals, with footprints of 151 and 41 pixels.
+**`spatial_hals_u_diff` and `spatial_hals`.** `spatial_hals.wgsl` has two entry points, because one kernel for the
+update bound 22 storage buffers ([An Example Kernel](#an-example-kernel)). `spatial_hals_u_diff` computes $(\mathbf{U}\Delta_i)_x$ for every entry
+of $\mathbf{A}$ into the buffer `u_diff`, in one dispatch before the groups, because this term doesn't depend on
+$\mathbf{A}$. Then `spatial_hals` updates the footprints of the signals of a group, one dispatch for each group. In
+both, a workgroup has 64 invocations and computes up to 64 entries of one signal (`compute_spatial_items`), one per
+invocation, so the entries of a large footprint are spread over many workgroups: a footprint of 5,000 pixels takes 79
+workgroups. Figure 64 shows the workgroups of a group of two signals, with footprints of 151 and 41 pixels.
 
 ![The workgroups of spatial_hals for footprints of 151 and 41 pixels](figures/spatial_hals_items.svg)
 
 **Figure 64** The workgroups of `spatial_hals` for footprints of 151 and 41 pixels.
 
-Before it computes the entries, the workgroup copies four arrays of its signal $i$ into workgroup memory. Table 20 lists
+Before it computes the entries, the workgroup copies two arrays of its signal $i$ into workgroup memory. Table 20 lists
 them.
 
 **Table 20** Workgroup variables of `spatial_hals.wgsl`
 
-| Workgroup variable | Holds |
-|---|---|
-| `signal_blocks` | The blocks of the pairs of signal $i$ (Section 2.3), in increasing order |
-| `signal_block_offsets` | The start of the values of each of these pairs in `diff` |
-| `neighbor_ids` | The neighbors $j$ of signal $i$ in the overlap graph |
-| `neighbor_ctc` | The weight $c_j \cdot c_i / \lVert c_i \rVert^2$ of each neighbor $j$ |
+| Workgroup variable | Entry point | Holds |
+|---|---|---|
+| `signal_blocks` | `spatial_hals_u_diff` | The blocks of the pairs of signal $i$ (Section 2.3), in increasing order |
+| `signal_block_offsets` | `spatial_hals_u_diff` | The start of the values of each of these pairs in `diff` |
+| `neighbor_ids` | `spatial_hals` | The neighbors $j$ of signal $i$ in the overlap graph |
+| `neighbor_ctc` | `spatial_hals` | The weight $c_j \cdot c_i / \lVert c_i \rVert^2$ of each neighbor $j$ |
 
 The size of these arrays is a power of two, at least the largest number of pairs or of neighbors of a signal
-(`HALS.set_signals`). Invocation `lid` updates entry `lid` of the work item, at pixel $x$. It computes
-$(\mathbf{U}\Delta_i)_x$ from the tile of the pixel's cell (Section 2.2). The columns of the cell are the columns of its
-blocks, block after block, and the values of a pair in `diff` follow the columns of its block. For this reason, for each
-block of the cell, the invocation finds the pair of $i$ and the block with a binary search in `signal_blocks`, and
+(`HALS.set_signals`). Invocation `lid` of `spatial_hals_u_diff` computes $(\mathbf{U}\Delta_i)_x$ for entry `lid` of
+the work item, at pixel $x$, from the tile of the pixel's cell (Section 2.2). The columns of the cell are the columns of
+its blocks, block after block, and the values of a pair in `diff` follow the columns of its block. For this reason, for
+each block of the cell, the invocation finds the pair of $i$ and the block with a binary search in `signal_blocks`, and
 multiplies the pixel's values in the block's tile columns by the pair's values, in order. Figure 65 shows this for a
 pixel of cell (1, 1).
 
@@ -2331,9 +2340,10 @@ pixel of cell (1, 1).
 
 **Figure 65** The values of a pixel of cell (1, 1) in its tile columns, and the values of `diff` that they multiply.
 
-Then the invocation computes the sum over $j$ from the entries of $\mathbf{A}$ at $x$ (`pixel_ptr`, Section 2.3), with
-the weight 1 for $i$ and the weight in `neighbor_ctc` for the other signals, and writes the new $a_{xi}$. The signals of
-a group don't overlap, so the entries of the other signals at $x$ don't change during the group.
+Invocation `lid` of `spatial_hals` updates the same entry. It computes the sum over $j$ from the entries of
+$\mathbf{A}$ at $x$ (`pixel_ptr`, Section 2.3), with the weight 1 for $i$ and the weight in `neighbor_ctc` for the other
+signals, reads $(\mathbf{U}\Delta_i)_x$ from `u_diff`, and writes the new $a_{xi}$. The signals of a group don't
+overlap, so the entries of the other signals at $x$ don't change during the group.
 
 ### 6.4 HALS Temporal Update
 
@@ -2359,7 +2369,8 @@ the order in which they run.
 | Kernel | Computes | Workgroups |
 |---|---|---|
 | `temporal_hals_w` | $a_i^\mathsf{T} \mathbf{U}$ at the columns of the blocks that overlap the support of $i$: the weights `w` of `temporal_hals_partials` | One for each pair of a signal and a block |
-| `temporal_hals_projection` | $a_i^\mathsf{T} \mathbf{U} q_0$, $a_i \cdot b$ and $\lVert a_i \rVert^2$ for each signal $i$, and $a_i \cdot a_j$ for each edge $(i, j)$ | One for each signal |
+| `temporal_hals_ring_w` | $a_i^\mathsf{T} \mathbf{U} q_0$ for each signal $i$, when the signals have a ring term | One for each signal |
+| `temporal_hals_projection` | $a_i \cdot b$ and $\lVert a_i \rVert^2$ for each signal $i$, and $a_i \cdot a_j$ for each edge $(i, j)$ | One for each signal |
 | `gemm_nn` | The ring term $(a_i^\mathsf{T} \mathbf{U} q_0)\, q_1$ of all signals, when the signals have a ring term | Section 1.5 |
 | `temporal_hals_partials` | The partial rows of $a_i^\mathsf{T} \mathbf{U}\mathbf{V}$, one for each signal and superblock | One for each 512 frames and work item: up to 32 signals of a superblock |
 | `temporal_hals` | The traces of the signals of a group, one dispatch for each group | One for each 256 frames and signal of the group |
@@ -2394,17 +2405,19 @@ of a work item and its second block writes.
 
 **Figure 67** The slabs of weights of a work item, and the weights of signal 5 and its second block.
 
-**`temporal_hals_projection`.** `temporal_hals_projection.wgsl` computes the terms that depend only on $\mathbf{A}$.
-Workgroup i has 64 invocations and computes three terms of signal $i$:
+**`temporal_hals_ring_w` and `temporal_hals_projection`.** `temporal_hals_projection.wgsl` computes the terms that
+depend only on $\mathbf{A}$. It has two entry points, because one kernel for all terms bound 19 storage buffers
+([An Example Kernel](#an-example-kernel)). In both, workgroup i has 64 invocations and computes terms of signal $i$:
 
-- $a_i^\mathsf{T} \mathbf{U} q_0$, from the weights. Invocation `lid` computes the columns `lid`, `lid` + 64, `lid` +
-  128, and so on, of the row of $i$, two at a time. For each column $l$ of the blocks of the pairs of $i$, all
-  invocations read the same weight and their own values of row $l$ of $q_0$, four columns $l$ per step.
-- $a_i \cdot b$ and $\lVert a_i \rVert^2$. Each invocation adds the products of every 64th entry of $a_i$, and
-  `workgroup_sum` adds them over the workgroup (Section 1.6).
-- $a_i \cdot a_j$ for each neighbor $j$. Invocation `lid` computes the edges `lid`, `lid` + 64, and so on, of $i$. It
-  walks the entries of $a_i$ from the first pixel of $a_j$ to its last one, and finds the entry of $j$ at each pixel
-  among the entries of the pixel (`pixel_ptr`, Section 2.3).
+- $a_i^\mathsf{T} \mathbf{U} q_0$, in `temporal_hals_ring_w`, from the weights, only when the signals have a ring term.
+  Invocation `lid` computes the columns `lid`, `lid` + 64, `lid` + 128, and so on, of the row of $i$, two at a time. For
+  each column $l$ of the blocks of the pairs of $i$, all invocations read the same weight and their own values of row
+  $l$ of $q_0$, four columns $l$ per step.
+- $a_i \cdot b$ and $\lVert a_i \rVert^2$, in `temporal_hals_projection`. Each invocation adds the products of every
+  64th entry of $a_i$, and `workgroup_sum` adds them over the workgroup (Section 1.6).
+- $a_i \cdot a_j$ for each neighbor $j$, in `temporal_hals_projection`. Invocation `lid` computes the edges `lid`,
+  `lid` + 64, and so on, of $i$. It walks the entries of $a_i$ from the first pixel of $a_j$ to its last one, and finds
+  the entry of $j$ at each pixel among the entries of the pixel (`pixel_ptr`, Section 2.3).
 
 **`gemm_nn`.** `gemm_nn.wgsl` (Section 1.5) computes the ring term $(a_i^\mathsf{T} \mathbf{U} q_0)\, q_1$ of all
 signals with `GEMMNN` when the subgroups have 64 invocations, and otherwise `gemm_nt.wgsl` computes it with
@@ -2458,8 +2471,8 @@ a command encoder. `HALS.set_signals(signals)` builds the structures of the part
 (`compute_superblock_structures`), the work items of `spatial_hals_diff` (`compute_diff_structures`) and those of
 `spatial_hals` (`compute_spatial_items`), and binds all buffers. It writes the groups as uniforms with one row for each
 group: for `temporal_hals`, the first signal of the group and its number of signals, and for `spatial_hals`, the first
-work item of the group and its number of work items. A compute pipeline is created again only when a workgroup array has
-to grow past a power of two. `HALS.default_tuning` holds the constants that I tuned for the Radeon 780M.
+work item of the group and its number of work items. The uniform of `spatial_hals_u_diff` has one row with all work
+items. A compute pipeline is created again only when a workgroup array has to grow past a power of two. `HALS.default_tuning` holds the constants that I tuned for the Radeon 780M.
 
 `Demixer._update_signals` runs the HALS updates and the deletions of Figure 56. It records the spatial update with the
 sums of the footprints, and submits it. `a_spmm_t.wgsl` computes these sums: it multiplies $\mathbf{A}^\mathsf{T}$ by a
@@ -2668,9 +2681,11 @@ The residual correlation images, the deletion and the mask expansion run the ker
 | `gemm_nt`, `assemble_columns` | $\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}$ of the new signals, in `w` | Section 1.5, and one invocation for each value |
 | `gemm_nt`, `row_sums`, `x_sub_y` | $(\mathbf{V} - q_0 q_1)\tilde{\mathbf{C}}^\mathsf{T}$ in `w_prime` and $(\mathbf{V} - q_0 q_1)\mathbf{1}$ in `v_prime`, with a ring term | Sections 1.5 and 4, and one invocation for each value |
 | `trace_products` | $c_s \cdot \tilde{c}_i$ for the neighbors $s$ of $i$ in the overlap graph, and $c_i \cdot \tilde{c}_i$ | One for each signal |
-| `residual_pixels` | The parts of the images at each pixel, and $u_x^\mathsf{T} (\mathbf{V} - q_0 q_1)\tilde{c}_i$ for each entry $(x, i)$ | One for each cell |
+| `residual_pixels_x` | $u_x^\mathsf{T} (\mathbf{V} - q_0 q_1)\mathbf{1}$ at each pixel, in `uv_sums`, and $u_x^\mathsf{T} (\mathbf{V} - q_0 q_1)\tilde{c}_i$ for each entry $(x, i)$, in `x_entries` | One for each cell |
+| `residual_pixels` | The parts of the images at each pixel | One for each cell |
 | `residual_support_values` | $\rho^{\mathrm{res}}_i$ on the support of $i$, its largest value and the brightness | One for each signal |
 | `trace_products` | $c_s \cdot \tilde{c}_i$ for the neighbors $s$ of $i$ in the dilated overlap graph | One for each signal |
+| `residual_image_values_x` | $u_x^\mathsf{T} (\mathbf{V} - q_0 q_1)\tilde{c}_i$ at the pixels $x$ of the dilated support of $i$ off its support | One for each signal |
 | `residual_image_values` | $\rho^{\mathrm{res}}_i$ on the dilated support of $i$ | One for each signal |
 | `scatter` | The values of the expanded footprints | One invocation for each old entry |
 
@@ -2692,27 +2707,32 @@ a graph, and $c_i \cdot \tilde{c}_i$. For the residual correlation images, the g
 For the mask expansion, it's the dilated overlap graph of `compute_dilated_overlap_graph`, in which the neighbors of $i$
 are the signals with an entry at a pixel of the dilated support of $i$.
 
-**`residual_pixels`.** `residual_pixels.wgsl` computes the parts of the residual correlation images at each pixel $x$:
-the mean of the pixel's trace in $\mathbf{U}(\mathbf{V} - q_0 q_1)$, which is masknmf's
+**`residual_pixels_x` and `residual_pixels`.** `residual_pixels.wgsl` computes the parts of the residual correlation
+images at each pixel $x$: the mean of the pixel's trace in $\mathbf{U}(\mathbf{V} - q_0 q_1)$, which is masknmf's
 `residual_correlation_image_mean`, the squared norm of $e_x - \bar{e}_x$ (`norm2`), the normalizer
 $\sqrt{\lVert e_x - \bar{e}_x \rVert^2 + T \eta^2}$ of the images off the supports, and
 $u_x^\mathsf{T} (\mathbf{V} - q_0 q_1)\tilde{c}_i$ for each entry $(x, i)$ of $\mathbf{A}$ at the pixel (`x_entries`).
-Workgroup c has 256 invocations, one for each pixel of cell c, and invocation `lid` reads value `lid` of each tile
-column of the cell, so that adjacent invocations read adjacent values (Figure 27). For each tile column, all invocations
-read the same value of `v_prime`. For each entry at its pixel, an invocation reads the column of `w_prime` of the
-entry's signal at the cell's columns, and the products of the signals of the other entries at the pixel.
+It has two entry points, because one kernel bound 19 storage buffers ([An Example Kernel](#an-example-kernel)). In
+both, workgroup c has 256 invocations, one for each pixel of cell c. First, `residual_pixels_x` computes the products
+with the row $u_x$ of $\mathbf{U}$: invocation `lid` reads value `lid` of each tile column of the cell, so that adjacent
+invocations read adjacent values (Figure 27). For each tile column, all invocations read the same value of `v_prime`,
+for $u_x^\mathsf{T} (\mathbf{V} - q_0 q_1)\mathbf{1}$ (`uv_sums`). For each entry at its pixel, an invocation reads the
+column of `w_prime` of the entry's signal at the cell's columns. Then `residual_pixels` reads `uv_sums` and
+`x_entries`, and the products of the signals of the other entries at the pixel, and computes the parts.
 
 **`residual_support_values`.** `residual_support_values.wgsl` computes $\rho^{\mathrm{res}}_i$ at the entries of $a_i$
 from `x_entries`, `norm2` and the products. Workgroup i has 256 invocations, and invocation `lid` computes the entries
 `lid`, `lid` + 256, and so on. `workgroup_max` gives the largest value and the largest $\lvert a_{xi} \rvert$, and the
 brightness is the latter times the largest $\lvert c_i \rvert$ of `standardize`.
 
-**`residual_image_values`.** `residual_image_values.wgsl` computes $\rho^{\mathrm{res}}_i$ at the pixels of the dilated
-support of $i$, which `dilate_supports` lists on the CPU. Workgroup i has 256 invocations, and invocation `lid` computes
-the pixels `lid`, `lid` + 256, and so on. At a pixel of the support, it copies the value of `residual_support_values`.
-At another pixel $x$, it computes $u_x^\mathsf{T} (\mathbf{V} - q_0 q_1)\tilde{c}_i$ from the tile of the pixel's cell
-and `w_prime`, subtracts $a_{xs}\, c_s \cdot \tilde{c}_i$ for the signals $s$ with an entry at $x$, and divides by the
-normalizer of $x$.
+**`residual_image_values_x` and `residual_image_values`.** `residual_image_values.wgsl` computes
+$\rho^{\mathrm{res}}_i$ at the pixels of the dilated support of $i$, which `dilate_supports` lists on the CPU. It has two
+entry points, because one kernel bound 17 storage buffers ([An Example Kernel](#an-example-kernel)). In both, workgroup
+i has 256 invocations, and invocation `lid` computes the pixels `lid`, `lid` + 256, and so on. At each pixel $x$ off
+the support, `residual_image_values_x` computes $u_x^\mathsf{T} (\mathbf{V} - q_0 q_1)\tilde{c}_i$ from the tile of the
+pixel's cell and `w_prime`. Then `residual_image_values` copies the value of `residual_support_values` at a pixel of
+the support. At another pixel, it subtracts $a_{xs}\, c_s \cdot \tilde{c}_i$ for the signals $s$ with an entry at $x$
+from the product of `residual_image_values_x`, and divides by the normalizer of $x$.
 
 **`scatter`.** `scatter.wgsl` builds the values of the expanded footprints. The new supports are computed on the CPU
 from the values on the dilated supports, and `scatter` writes the value of each kept entry at its place among the new
@@ -2891,21 +2911,24 @@ the methods that run the kernels, and the sections that describe them.
 | `normal` | | `Compressor._encode_normal`, `FluctuatingBaseline._encode_omega`, `CompressionFilters._encode_omega` | 4, 6.2 |
 | `pixel_statistics` | | `Compressor._encode_pixel_statistics` | 4 |
 | `rank_1_nmf_fit` | | `SignalMerger.merge` | 6.5 |
-| `residual_image_values` | | `CorrelationImages.expand_masks` | 6.5 |
-| `residual_pixels`, `residual_support_values` | | `CorrelationImages.update_residual` | 6.5 |
+| `residual_image_values` | `residual_image_values_x`, `residual_image_values` | `CorrelationImages.expand_masks` | 6.5 |
+| `residual_pixels` | `residual_pixels_x`, `residual_pixels` | `CorrelationImages.update_residual` | 6.5 |
+| `residual_support_values` | | `CorrelationImages.update_residual` | 6.5 |
 | `ring` | generated by `ring_wgsl` | `FluctuatingBaseline.update` | 6.2 |
 | `ring_weights` | | `FluctuatingBaseline.update` | 6.2 |
 | `row_roughness` | | `Compressor._encode_row_roughness` | 4 |
 | `row_sums` | | `GPUComputation._encode_row_sums` | Compute Shaders, 4, 5, 6.4, 6.5, 6.6 |
 | `rows_combination` | | `Compressor._encode_rows_combination`, `FluctuatingBaseline`, `CompressionFilters._encode_rows_subtraction` | 4, 6.2 |
 | `scatter` | | `CorrelationImages.expand_masks` | 6.5 |
-| `spatial_hals`, `spatial_hals_diff`, `temporal_gram` | | `HALS.spatial_update` | 6.3 |
+| `spatial_hals` | `spatial_hals_u_diff`, `spatial_hals` | `HALS.spatial_update` | 6.3 |
+| `spatial_hals_diff`, `temporal_gram` | | `HALS.spatial_update` | 6.3 |
 | `spline_coefficients` | `spline_partials`, `spline_sum` | `SplineDetrender.encode` if the kernel config gives two passes | 1.8, 4 |
 | `standard_image_bitmasks` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `standardize` | | `CorrelationImages.get_merge_pairs`, `update_residual` | 6.5 |
 | `subtract_trend_rows` | | `SplineDetrender.encode`, for traces in rows if the kernel config gives 4 traces per invocation | 1.8, 4 |
 | `temporal_hals` | | `HALS.temporal_update` | 6.4 |
-| `temporal_hals_partials`, `temporal_hals_projection`, `temporal_hals_w` | | `HALS.temporal_update` | 6.4 |
+| `temporal_hals_partials`, `temporal_hals_w` | | `HALS.temporal_update` | 6.4 |
+| `temporal_hals_projection` | `temporal_hals_ring_w`, `temporal_hals_projection` | `HALS.temporal_update` | 6.4 |
 | `tile_frames` | | `Compressor._write_tiled_movie` | 4 |
 | `trace_products` | | `CorrelationImages.update_residual`, `expand_masks`, `Demixer._select_pure_superpixels` | 5, 6.5 |
 | `trace_statistics_unrolled` | `trace_statistics` | In place of `trace_statistics` if the kernel config gives it | 1.8 |

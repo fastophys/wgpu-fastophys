@@ -24,7 +24,8 @@ const wg_size: u32 = 256u;
 @compute @workgroup_size(wg_size)
 fn signal_trace(@builtin(local_invocation_index) lid: u32) {
     let row = trace.signal * n_frames_padded;
-    var trace_max = -3.40282347e38;
+    // -FLT_MAX, the lowest finite f32, exactly: Chrome's WGSL compiler rejects a literal beyond it
+    var trace_max = -3.4028234663852886e38;
     for (var i = lid; i < n_frames; i += wg_size) {
         let value = temporal_demixed[row + i];
         positions[3u * i + 1u] = value;

@@ -91,14 +91,16 @@ fn pair_row(blocks: vec2<u32>, l: u32) -> u32 {
     return select(blocks.y * block_size + l - block_size, blocks.x * block_size + l, l < block_size);
 }
 
-// whether the sweep before this one rotated, and d_max, read by every invocation (barriers)
+// whether the sweep before this one rotated, and d_max, read by every invocation (barriers). Both with
+// workgroupUniformLoad, so that the result is uniform and a barrier after a test of it is in uniform control flow, as
+// Chrome's WGSL compiler requires
 fn read_state(lid: u32) -> vec2<f32> {
     if (lid == 0u) {
         s[0] = select(f32(atomicLoad(&state[step.sweep])), 1.0, step.sweep == 0u);
         s[1] = bitcast<f32>(atomicLoad(&state[0]));
     }
     let previous_rotated = workgroupUniformLoad(&s[0]);
-    let d_max = s[1];
+    let d_max = workgroupUniformLoad(&s[1]);
     // every invocation has read s[1] before s is written
     workgroupBarrier();
     return vec2<f32>(previous_rotated, d_max);

@@ -486,6 +486,14 @@ what the driver reports for the kernels of the demixing.</p>
   <td>6</td>
 </tr>
 <tr>
+  <td><code>spatial_hals_u_diff</code></td>
+  <td>16</td>
+  <td>0</td>
+  <td>0</td>
+  <td>512</td>
+  <td>32</td>
+</tr>
+<tr>
   <td><code>spatial_hals</code></td>
   <td>16</td>
   <td>0</td>
@@ -499,6 +507,14 @@ what the driver reports for the kernels of the demixing.</p>
   <td>0</td>
   <td>0</td>
   <td>512</td>
+  <td>32</td>
+</tr>
+<tr>
+  <td><code>temporal_hals_ring_w</code></td>
+  <td>16</td>
+  <td>0</td>
+  <td>0</td>
+  <td>0</td>
   <td>32</td>
 </tr>
 <tr>
@@ -622,8 +638,16 @@ what the driver reports for the kernels of the demixing.</p>
   <td>20</td>
 </tr>
 <tr>
-  <td><code>residual_pixels</code></td>
+  <td><code>residual_pixels_x</code></td>
+  <td>8</td>
+  <td>0</td>
+  <td>0</td>
+  <td>0</td>
   <td>32</td>
+</tr>
+<tr>
+  <td><code>residual_pixels</code></td>
+  <td>24</td>
   <td>0</td>
   <td>0</td>
   <td>0</td>
@@ -934,8 +958,8 @@ pixels, half a cell apart, so that each value that it reads serves both: 18 to 1
 <li>In <code>temporal_hals_partials</code>, each value of <span class="math inline">\mathbf{V}</span> is read by one invocation, and the weights come from scalar
 loads (Section 2.4).</li>
 <li>In <code>temporal_hals</code>, each invocation updates its own vec4 of frames of a trace.</li>
-<li>In <code>residual_pixels</code>, each invocation computes one pixel of a cell, and for each tile column of the cell, the sum of
-the row of <span class="math inline">\mathbf{V} - q_0 q_1</span> over the frames is the same for the whole workgroup.</li>
+<li>In <code>residual_pixels_x</code>, each invocation computes one pixel of a cell, and for each tile column of the cell, the sum
+of the row of <span class="math inline">\mathbf{V} - q_0 q_1</span> over the frames is the same for the whole workgroup.</li>
 </ul>
 <hr />
 <h2 id="4-kernel-fusion">4. Kernel Fusion</h2>
@@ -991,8 +1015,8 @@ writes to memory.</p>
 </tr>
 <tr>
   <td>For each group: two selections of rows, gathers, products and <code>index_add_</code> for <span class="math inline">\mathbf{U}</span> and for <span class="math inline">\mathbf{A}</span>, an addition, <code>relu_</code> and <code>masked_scatter_</code> (<code>regression_update.py:79–83</code>)</td>
-  <td><code>spatial_hals</code>: for each entry, <span class="math inline">(\mathbf{U}\Delta_i)_x</span> from the cell's tile, the term of the neighbors and the clipping at 0</td>
-  <td>The new values of the footprints</td>
+  <td><code>spatial_hals_u_diff</code>: for each entry, <span class="math inline">(\mathbf{U}\Delta_i)_x</span> from the cell's tile, for all groups at once. <code>spatial_hals</code>: the term of the neighbors and the clipping at 0</td>
+  <td><span class="math inline">(\mathbf{U}\Delta_i)_x</span> of each entry, then the new values of the footprints</td>
 </tr>
 <tr>
   <td><code>support * images</code>, <code>pad</code>, <code>rfft2</code>, a product, <code>irfft2</code>, a crop, a reshape and <code>weights *</code> (<code>background_estimation.py:113–159</code>), twice</td>
@@ -1016,7 +1040,7 @@ writes to memory.</p>
 </tr>
 <tr>
   <td><code>sparse.mm(a_sparse_t, u_sparse)</code>, the products with <span class="math inline">q_0</span>, <span class="math inline">\mathbf{A}^\mathsf{T} b</span> and <span class="math inline">\mathbf{A}^\mathsf{T}\mathbf{A}</span> (<code>regression_update.py:118–140</code>)</td>
-  <td><code>temporal_hals_w</code> and <code>temporal_hals_projection</code></td>
+  <td><code>temporal_hals_w</code>, <code>temporal_hals_ring_w</code> and <code>temporal_hals_projection</code></td>
   <td><span class="math inline">a_i^\mathsf{T}\mathbf{U}</span>, <span class="math inline">a_i^\mathsf{T}\mathbf{U} q_0</span>, <span class="math inline">a_i \cdot b</span>, <span class="math inline">\lVert a_i \rVert^2</span> and <span class="math inline">a_i \cdot a_j</span></td>
 </tr>
 </tbody>
@@ -1030,6 +1054,9 @@ on the CPU are 4–7% of an iteration.</p>
 <ul>
 <li><span class="math inline">\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}</span>, an <span class="math inline">r</span>-by-<span class="math inline">k</span> matrix of 65.5 MB, in each update of the supports</li>
 <li>the entries of the <span class="math inline">\Delta_i</span> and the partial rows of the HALS updates, in each iteration</li>
+<li>the values that the first entry point of <code>spatial_hals.wgsl</code>, <code>residual_pixels.wgsl</code> and <code>residual_image_values.wgsl</code>
+writes for the second one, one value per entry, pixel or coordinate, so that each kernel binds at most the 16 storage
+buffers that Chrome gives</li>
 <li><span class="math inline">\mathbf{C} q_1^\mathsf{T}</span> and the background term of the temporal update, <span class="math inline">k</span> rows of <span class="math inline">T</span> values, in each iteration</li>
 <li><span class="math inline">\mathbf{V} - q_0 q_1</span>, 852 MB, and the residual traces of a band, 639 MB, for the local correlation image</li>
 </ul>

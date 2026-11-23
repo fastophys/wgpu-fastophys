@@ -615,16 +615,32 @@ class CorrelationImages(GPUComputation):
         n_pixels = self._n_pixels
         norm2 = self._buffer("norm2", 4 * n_pixels)
         x_entries = self._buffer("x_entries", 4 * s["a_pixels"].size)
-        shader = self._shader("residual_pixels")
+        uv_sums = self._buffer("uv_sums", 4 * n_pixels)
+        constants = {"cell_size": comp.cell_size, "n_cells_x": comp.n_cells[1], "n_frames": float(comp.n_frames)}
+        shader = self._shader("residual_pixels", entry_point="residual_pixels_x")
         set_constants_and_resources(
             shader,
-            {"cell_size": comp.cell_size, "n_cells_x": comp.n_cells[1], "n_frames": float(comp.n_frames)},
+            constants,
             {
                 0: tiles.cell_col_ptr,
                 1: tiles.cell_cols,
                 2: tiles.tiles,
                 3: w_prime,
                 4: v_prime,
+                5: b["pixel_ptr"],
+                6: b["pixel_entries"],
+                7: b["pixel_signals"],
+                18: x_entries,
+                20: uv_sums,
+            },
+        )
+        shader.set_uniform(19, sizes)
+        shader.encode(encoder, comp.n_cells[0] * comp.n_cells[1])
+        shader = self._shader("residual_pixels")
+        set_constants_and_resources(
+            shader,
+            constants,
+            {
                 5: b["pixel_ptr"],
                 6: b["pixel_entries"],
                 7: b["pixel_signals"],
@@ -639,6 +655,7 @@ class CorrelationImages(GPUComputation):
                 16: self._resid_corr_img_normalizer,
                 17: norm2,
                 18: x_entries,
+                20: uv_sums,
             },
         )
         shader.set_uniform(19, sizes)
@@ -764,18 +781,37 @@ class CorrelationImages(GPUComputation):
         shader.set_uniform(6, np.array([n, 0, 0, 0], dtype=np.uint32))
         shader.encode(encoder, *dispatch_grid(n))
         values = self._buffer("dilated_values", 4 * pixels.size)
-        shader = self._shader("residual_image_values")
+        dilated_x = self._buffer("dilated_x", 4 * pixels.size)
+        dilated_ptr_buffer = create_buffer(device, dilated_ptr.astype(np.uint32))
+        pixels_buffer = create_buffer(device, pixels.astype(np.uint32))
+        a_entries_buffer = create_buffer(device, a_entries)
+        constants = {"cell_size": comp.cell_size, "n_cells_x": comp.n_cells[1]}
+        sizes = np.array([n, round_up(n, 4), 0, 0], dtype=np.uint32)
+        shader = self._shader("residual_image_values", entry_point="residual_image_values_x")
         set_constants_and_resources(
             shader,
-            {"cell_size": comp.cell_size, "n_cells_x": comp.n_cells[1]},
+            constants,
             {
-                0: create_buffer(device, dilated_ptr.astype(np.uint32)),
-                1: create_buffer(device, pixels.astype(np.uint32)),
-                2: create_buffer(device, a_entries),
+                0: dilated_ptr_buffer,
+                1: pixels_buffer,
+                2: a_entries_buffer,
                 3: tiles.cell_col_ptr,
                 4: tiles.cell_cols,
                 5: tiles.tiles,
                 6: self._residual_buffers["w_prime"],
+                18: dilated_x,
+            },
+        )
+        shader.set_uniform(17, sizes)
+        shader.encode(encoder, *dispatch_grid(n))
+        shader = self._shader("residual_image_values")
+        set_constants_and_resources(
+            shader,
+            constants,
+            {
+                0: dilated_ptr_buffer,
+                1: pixels_buffer,
+                2: a_entries_buffer,
                 7: self._resid_corr_img_normalizer,
                 8: b["pixel_ptr"],
                 9: b["pixel_entries"],
@@ -786,9 +822,10 @@ class CorrelationImages(GPUComputation):
                 14: products,
                 15: self._resid_corr_img_support_values,
                 16: values,
+                18: dilated_x,
             },
         )
-        shader.set_uniform(17, np.array([n, round_up(n, 4), 0, 0], dtype=np.uint32))
+        shader.set_uniform(17, sizes)
         shader.encode(encoder, *dispatch_grid(n))
         self._submit(encoder)
 

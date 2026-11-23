@@ -1104,12 +1104,17 @@ class GPUComputation:
         self._grams = {}
         self._buffers = {}
 
-    def _shader(self, name: str, key=None, reductions: bool = False, random: bool = False) -> ComputeShader:
+    def _shader(
+        self, name: str, key=None, reductions: bool = False, random: bool = False, entry_point: str | None = None
+    ) -> ComputeShader:
         """one shader object per kernel and key, so that sets of constants that alternate (e.g. for the sketch and
-        the rank of the background) do not recreate each other's pipelines"""
-        if (name, key) not in self._shaders:
-            self._shaders[(name, key)] = load_shader(f"{name}.wgsl", reductions=reductions, random=random)
-        return self._shaders[(name, key)]
+        the rank of the background) do not recreate each other's pipelines; the kernel is the entry point name of
+        name.wgsl, or entry_point if given"""
+        if (name, entry_point, key) not in self._shaders:
+            self._shaders[(name, entry_point, key)] = load_shader(
+                f"{name}.wgsl", entry_point=entry_point, reductions=reductions, random=random
+            )
+        return self._shaders[(name, entry_point, key)]
 
     def _gemm(
         self, name: str, target_workgroups: int = 512, n_splits: int | None = None, accumulate_splits: bool = False
@@ -1247,8 +1252,12 @@ class HALS:
 
         self._temporal_gram = load_shader("temporal_gram.wgsl", reductions=True)
         self._spatial_hals_diff = load_shader("spatial_hals_diff.wgsl")
+        self._spatial_hals_u_diff = load_shader("spatial_hals.wgsl", entry_point="spatial_hals_u_diff")
         self._spatial_hals = load_shader("spatial_hals.wgsl")
         self._temporal_hals_w = load_shader("temporal_hals_w.wgsl")
+        self._temporal_hals_ring_w = load_shader(
+            "temporal_hals_projection.wgsl", entry_point="temporal_hals_ring_w", reductions=True
+        )
         self._temporal_hals_projection = load_shader(
             "temporal_hals_projection.wgsl", reductions=True
         )
@@ -1314,6 +1323,8 @@ class HALS:
 
         # work items of spatial_hals, and the first work item and number of work items of each group
         spatial_items, self._spatial_groups = compute_spatial_items(s)
+        self._n_spatial_items = len(spatial_items)
+        spatial_items_buffer = create_buffer(device, spatial_items)
 
         self._temp.update(
             {
@@ -1324,6 +1335,7 @@ class HALS:
                 "atb": create_empty_buffer(device, 4 * n_signals),
                 "a_sq": create_empty_buffer(device, 4 * n_signals),
                 "diff": create_empty_buffer(device, 4 * s["n_pair_values"]),
+                "u_diff": create_empty_buffer(device, 4 * s["a_pixels"].size),
                 # weights of the work items of temporal_hals_partials, a new buffer so that the weights
                 # where a signal does not overlap a block are zero
                 "w": create_empty_buffer(device, 4 * sb["n_w"]),
@@ -1388,22 +1400,19 @@ class HALS:
         )
         self._spatial_hals_diff.set_uniform(9, np.array([rrp], dtype=np.uint32))
 
+        spatial_hals_constants = {
+            "cell_size": compression.cell_size,
+            "fov_width": compression.fov_shape[1],
+            "max_signal_pairs": sizes["max_signal_pairs"],
+            "max_neighbors": sizes["max_neighbors"],
+        }
         set_constants_and_resources(
-            self._spatial_hals,
+            self._spatial_hals_u_diff,
+            spatial_hals_constants,
             {
-                "cell_size": compression.cell_size,
-                "fov_width": compression.fov_shape[1],
-                "max_signal_pairs": sizes["max_signal_pairs"],
-                "max_neighbors": sizes["max_neighbors"],
-            },
-            {
-                1: create_buffer(device, spatial_items),
+                1: spatial_items_buffer,
                 2: buf["a_ptr"],
                 3: buf["a_pixels"],
-                4: buf["a_values"],
-                5: buf["pixel_ptr"],
-                6: buf["pixel_entries"],
-                7: buf["pixel_signals"],
                 8: tiles.cell_col_ptr,
                 9: tiles.cell_cols,
                 10: tiles.tiles,
@@ -1413,12 +1422,30 @@ class HALS:
                 14: buf["pair_blocks"],
                 15: buf["pair_value_offsets"],
                 16: self._temp["diff"],
+                23: self._temp["u_diff"],
+            },
+        )
+        # all work items in one dispatch
+        self._spatial_hals_u_diff.set_uniform(0, np.array([0, self._n_spatial_items], dtype=np.uint32))
+
+        set_constants_and_resources(
+            self._spatial_hals,
+            spatial_hals_constants,
+            {
+                1: spatial_items_buffer,
+                2: buf["a_ptr"],
+                3: buf["a_pixels"],
+                4: buf["a_values"],
+                5: buf["pixel_ptr"],
+                6: buf["pixel_entries"],
+                7: buf["pixel_signals"],
                 17: buf["neighbor_ptr"],
                 18: buf["neighbors"],
                 19: self._temp["gram"],
                 20: self._temp["c_sum"],
                 21: self._temp["c_sq"],
                 22: buf["b"],
+                23: self._temp["u_diff"],
             },
         )
         self._spatial_hals.set_uniform(0, self._spatial_groups)
@@ -1448,6 +1475,22 @@ class HALS:
         self._temporal_hals_w.set_uniform(12, np.array([s["pair_blocks"].size], dtype=np.uint32))
 
         set_constants_and_resources(
+            self._temporal_hals_ring_w,
+            {},
+            {
+                6: compression.block_col_ptr,
+                7: buf["pair_ptr"],
+                8: buf["pair_blocks"],
+                9: sb_buf["w_offsets"],
+                10: self._temp["w"],
+                11: buf["ring_left"],
+                12: self._temp["ring_w"],
+                14: self._temp["atb"],
+            },
+        )
+        self._temporal_hals_ring_w.set_uniform(19, np.array([rrp], dtype=np.uint32))
+
+        set_constants_and_resources(
             self._temporal_hals_projection,
             {},
             {
@@ -1457,13 +1500,6 @@ class HALS:
                 3: buf["pixel_ptr"],
                 4: buf["pixel_entries"],
                 5: buf["pixel_signals"],
-                6: compression.block_col_ptr,
-                7: buf["pair_ptr"],
-                8: buf["pair_blocks"],
-                9: sb_buf["w_offsets"],
-                10: self._temp["w"],
-                11: buf["ring_left"],
-                12: self._temp["ring_w"],
                 13: buf["b"],
                 14: self._temp["atb"],
                 15: self._temp["a_sq"],
@@ -1472,7 +1508,6 @@ class HALS:
                 18: self._temp["ata"],
             },
         )
-        self._temporal_hals_projection.set_uniform(19, np.array([rrp], dtype=np.uint32))
 
         set_constants_and_resources(
             self._temporal_hals_partials,
@@ -1569,6 +1604,8 @@ class HALS:
         if n_items > 0:
             self._spatial_hals_diff.encode(encoder, *dispatch_grid(n_items))
 
+        if self._n_spatial_items > 0:
+            self._spatial_hals_u_diff.encode(encoder, *dispatch_grid(self._n_spatial_items))
         for group, (_, count) in enumerate(self._spatial_groups):
             if count > 0:
                 self._spatial_hals.encode(encoder, *dispatch_grid(int(count)), uniform_entry=group)
@@ -1592,6 +1629,8 @@ class HALS:
         n_pairs = self._signals.structures["pair_blocks"].size
         if n_pairs > 0:
             self._temporal_hals_w.encode(encoder, *dispatch_grid(n_pairs))
+        if self._signals.ring_rank_padded > 0:
+            self._temporal_hals_ring_w.encode(encoder, *dispatch_grid(n_signals))
         self._temporal_hals_projection.encode(encoder, *dispatch_grid(n_signals))
 
         if self._signals.ring_rank_padded > 0:

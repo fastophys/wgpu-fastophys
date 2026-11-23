@@ -9,6 +9,9 @@
 // 0 into 0) and the sum over the signals s with an entry of a at p, whose products trace_products.wgsl computes for a
 // graph with them among the neighbors of i (compute_dilated_overlap_graph). One workgroup per signal, a strided set
 // of its entries per invocation.
+// Two entry points, so that each kernel binds at most 16 storage buffers, the limit of Chrome:
+// residual_image_values_x computes u_p^T W'_i of each entry (p, i) where a has no entry, and residual_image_values
+// reads it and computes the values.
 
 // the entries of signal i are entry_pixels[entry_ptr[i]:entry_ptr[i + 1]]
 @group(0) @binding(0)
@@ -57,6 +60,9 @@ struct Sizes {
 // uniforms, since they change with the signals
 @group(0) @binding(17)
 var<uniform> sizes: Sizes;
+// u_p^T W'_i of each entry (p, i) where a has no entry, written by residual_image_values_x
+@group(0) @binding(18)
+var<storage, read_write> x_values: array<f32>;
 
 override cell_size: u32;
 // number of cells along the fov width
@@ -81,7 +87,7 @@ fn product(i: u32, s: u32) -> f32 {
 }
 
 @compute @workgroup_size(wg_size)
-fn residual_image_values(
+fn residual_image_values_x(
     @builtin(workgroup_id) wid: vec3u,
     @builtin(num_workgroups) nwg: vec3u,
     @builtin(local_invocation_index) lid: u32,
@@ -93,9 +99,7 @@ fn residual_image_values(
     let n_cell_pixels = cell_size * cell_size;
     let width = n_cells_x * cell_size;
     for (var e = entry_ptr[i] + lid; e < entry_ptr[i + 1u]; e += wg_size) {
-        let entry = a_entries[e];
-        if (entry != no_entry) {
-            values[e] = support_values[entry];
+        if (a_entries[e] != no_entry) {
             continue;
         }
 
@@ -112,6 +116,28 @@ fn residual_image_values(
         for (var k = 0u; k < n_cols; k++) {
             x = fma(tiles[t + k * n_cell_pixels], w[cell_cols[col_start + k] * sizes.w_stride + i], x);
         }
+        x_values[e] = x;
+    }
+}
+
+@compute @workgroup_size(wg_size)
+fn residual_image_values(
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(num_workgroups) nwg: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let i = wid.y * nwg.x + wid.x;
+    if (i >= sizes.n_signals) {
+        return;
+    }
+    for (var e = entry_ptr[i] + lid; e < entry_ptr[i + 1u]; e += wg_size) {
+        let entry = a_entries[e];
+        if (entry != no_entry) {
+            values[e] = support_values[entry];
+            continue;
+        }
+        let p = entry_pixels[e];
+        let x = x_values[e];
 
         // the signals with an entry at p, which i has not
         var a_c = 0.0;

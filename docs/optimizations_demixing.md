@@ -231,8 +231,10 @@ what the driver reports for the kernels of the demixing.
 |---|---|---|---|---|---|
 | `temporal_gram` | 48 | 0 | 0 | 1,024 | 20 |
 | `spatial_hals_diff` | 168 | 0 | 0 | 18,432 | 6 |
+| `spatial_hals_u_diff` | 16 | 0 | 0 | 512 | 32 |
 | `spatial_hals` | 16 | 0 | 0 | 512 | 32 |
 | `temporal_hals_w` | 16 | 0 | 0 | 512 | 32 |
+| `temporal_hals_ring_w` | 16 | 0 | 0 | 0 | 32 |
 | `temporal_hals_projection` | 16 | 0 | 0 | 512 | 32 |
 | `temporal_hals_partials` | 72 | 0 | 0 | 0 | 14 |
 | `temporal_hals` | 24 | 0 | 0 | 0 | 32 |
@@ -248,7 +250,8 @@ what the driver reports for the kernels of the demixing.
 | `bitmask_overlaps` | 16 | 0 | 0 | 1,024 | 32 |
 | `rank_1_nmf_fit` | 32 | 0 | 0 | 1,536 | 32 |
 | `trace_products` | 48 | 0 | 0 | 1,024 | 20 |
-| `residual_pixels` | 32 | 0 | 0 | 0 | 32 |
+| `residual_pixels_x` | 8 | 0 | 0 | 0 | 32 |
+| `residual_pixels` | 24 | 0 | 0 | 0 | 32 |
 | `residual_support_values` | 16 | 0 | 0 | 1,024 | 32 |
 | `residual_traces` | 80 | 0 | 0 | 9,728 | 12 |
 | `trace_statistics` | 40 | 0 | 0 | 4,608 | 24 |
@@ -518,8 +521,8 @@ Some kernels use no workgroup memory because their invocations share no values e
 - In `temporal_hals_partials`, each value of $\mathbf{V}$ is read by one invocation, and the weights come from scalar
   loads (Section 2.4).
 - In `temporal_hals`, each invocation updates its own vec4 of frames of a trace.
-- In `residual_pixels`, each invocation computes one pixel of a cell, and for each tile column of the cell, the sum of
-  the row of $\mathbf{V} - q_0 q_1$ over the frames is the same for the whole workgroup.
+- In `residual_pixels_x`, each invocation computes one pixel of a cell, and for each tile column of the cell, the sum
+  of the row of $\mathbf{V} - q_0 q_1$ over the frames is the same for the whole workgroup.
 
 ---
 
@@ -578,12 +581,12 @@ writes to memory.
 | masknmf's operations | Kernel | What the kernel writes |
 |---|---|---|
 | For each group: `v @ c_sub`, `q[1] @ c_sub`, `q[0] @ ...`, `-=`, `/=` and `c.T @ c_sub` (`regression_update.py:71–76`) | `spatial_hals_diff`: the dot products that are used, the background term in the same register tile, and the division by $\lVert c_i \rVert^2$ | The entries of each $\Delta_i$ |
-| For each group: two selections of rows, gathers, products and `index_add_` for $\mathbf{U}$ and for $\mathbf{A}$, an addition, `relu_` and `masked_scatter_` (`regression_update.py:79–83`) | `spatial_hals`: for each entry, $(\mathbf{U}\Delta_i)_x$ from the cell's tile, the term of the neighbors and the clipping at 0 | The new values of the footprints |
+| For each group: two selections of rows, gathers, products and `index_add_` for $\mathbf{U}$ and for $\mathbf{A}$, an addition, `relu_` and `masked_scatter_` (`regression_update.py:79–83`) | `spatial_hals_u_diff`: for each entry, $(\mathbf{U}\Delta_i)_x$ from the cell's tile, for all groups at once. `spatial_hals`: the term of the neighbors and the clipping at 0 | $(\mathbf{U}\Delta_i)_x$ of each entry, then the new values of the footprints |
 | `support * images`, `pad`, `rfft2`, a product, `irfft2`, a crop, a reshape and `weights *` (`background_estimation.py:113–159`), twice | `ring` and `ring_weights` | The sums of the rings, and the weight of each pixel |
 | The images of all signals, a reshaped copy, `> threshold`, `nonzero` and counts from sorted keys | `standard_image_bitmasks` and `bitmask_overlaps` | One bit per pixel and signal, and the overlap of each pair |
 | For each merged component, in a Python loop: dense vectors of $p$ values and 5 alternating updates as separate products (`signal_demixer.py:2186–2203` and `2230`) | `rank_1_nmf_fit`: one workgroup for each component, the dot products in workgroup memory | The merged footprint and trace |
 | The sums of the traces, $\mathbf{C}^\mathsf{T}$ times the traces of a group | `temporal_gram`: $c_i \cdot \mathbf{1}$, $\lVert c_i \rVert^2$ and $c_i \cdot c_j$ of the pairs that overlap | Three kinds of sums |
-| `sparse.mm(a_sparse_t, u_sparse)`, the products with $q_0$, $\mathbf{A}^\mathsf{T} b$ and $\mathbf{A}^\mathsf{T}\mathbf{A}$ (`regression_update.py:118–140`) | `temporal_hals_w` and `temporal_hals_projection` | $a_i^\mathsf{T}\mathbf{U}$, $a_i^\mathsf{T}\mathbf{U} q_0$, $a_i \cdot b$, $\lVert a_i \rVert^2$ and $a_i \cdot a_j$ |
+| `sparse.mm(a_sparse_t, u_sparse)`, the products with $q_0$, $\mathbf{A}^\mathsf{T} b$ and $\mathbf{A}^\mathsf{T}\mathbf{A}$ (`regression_update.py:118–140`) | `temporal_hals_w`, `temporal_hals_ring_w` and `temporal_hals_projection` | $a_i^\mathsf{T}\mathbf{U}$, $a_i^\mathsf{T}\mathbf{U} q_0$, $a_i \cdot b$, $\lVert a_i \rVert^2$ and $a_i \cdot a_j$ |
 
 ---
 
@@ -597,6 +600,9 @@ The kernels still write these intermediate results to memory and read them back:
 
 - $\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}$, an $r$-by-$k$ matrix of 65.5 MB, in each update of the supports
 - the entries of the $\Delta_i$ and the partial rows of the HALS updates, in each iteration
+- the values that the first entry point of `spatial_hals.wgsl`, `residual_pixels.wgsl` and `residual_image_values.wgsl`
+  writes for the second one, one value per entry, pixel or coordinate, so that each kernel binds at most the 16 storage
+  buffers that Chrome gives
 - $\mathbf{C} q_1^\mathsf{T}$ and the background term of the temporal update, $k$ rows of $T$ values, in each iteration
 - $\mathbf{V} - q_0 q_1$, 852 MB, and the residual traces of a band, 639 MB, for the local correlation image
 

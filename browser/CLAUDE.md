@@ -54,6 +54,13 @@ Each term has one meaning in this file and in `docs/`.
 Any static web server can serve the page, for example `python3 -m http.server`. The page needs the folders `browser/`,
 `project/` and `node_modules/` at their places in the repository.
 
+Chrome on Linux needs `--enable-unsafe-webgpu --enable-features=Vulkan`. It draws a WebGPU canvas only with a device on
+the GPU of its compositor, and loses the device of another GPU at the first image. On a computer with two GPUs, choose
+the device of the compositor's GPU, usually the GPU of the display with Chrome's default ANGLE backend. To use an
+NVIDIA GPU that does not drive the display, start Chrome with `__NV_PRIME_RENDER_OFFLOAD=1
+__GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only` in its environment and `--use-angle=vulkan`, so
+that the compositor runs on the NVIDIA GPU too.
+
 ## How to publish it
 
 Each push to `main` publishes the site: the workflow `../.github/workflows/site-deploy.yml` installs the npm packages
@@ -97,8 +104,8 @@ To run the tests, in the root of the repository:
 The tests use `python3` for the web server and for `build_site.py`. They use a headed Firefox, because a headless
 Firefox reports WebGPU as blocked. On Linux without an X server, start each test with
 `xvfb-run -a -s "-screen 0 1920x1080x24"`. `ui_test.mjs` limits the storage bindings and the buffers of the device to
-1 GiB, as Firefox gave them on the development machine. `ui_test.mjs` does not compare the results with the Python
-version.
+1 GiB, as Firefox gave them on the development machine, and the storage buffers of a kernel to 16, as Chrome gives
+them. `ui_test.mjs` does not compare the results with the Python version.
 
 ## Requirements and limits
 
@@ -108,6 +115,7 @@ version.
 | Address | HTTPS or `localhost`. Browsers give WebGPU only to secure pages. |
 | Browser storage | `localStorage` holds the kernel configs. Without it, the page tunes the kernels at each visit. |
 | Workgroup memory | At least 32 KiB, which many GPUs give. `block_qr.wgsl` needs 32,768 bytes. |
+| Storage buffers of a kernel | At least 16 (`maxStorageBuffersPerShaderStage`). Chrome gives 16, Firefox 64. |
 | Movie file | TIFF, little-endian, uncompressed, one float32 sample per pixel, the frames one after another. |
 | Number of frames | In the description of the first page: tifffile's `{"shape": [n_frames, height, width]}` or ImageJ's `images=`. |
 | Frame rate | ImageJ's `finterval` in the description, or typed in by the user. |
@@ -205,6 +213,11 @@ Two Web Workers keep the main thread free:
   layout to this size.
 - Test with 32 KiB of workgroup memory: `WORKGROUP_KIB=32` in `ui_test.mjs`. A kernel that needs more must stage less
   data at once on such a device, with the same results, as `gemm_nt.wgsl` does with `tile_k` (`getFittingConstant`).
+- Bind at most 16 storage buffers in a kernel, the number that Chrome gives. Divide a kernel that needs more into two
+  entry points of its file, the first one writing values that the second one reads, as `spatial_hals.wgsl` does.
+- Write WGSL that Chrome's compiler accepts. Firefox accepts these two mistakes: an f32 literal above the largest f32
+  (write it exactly, 3.4028234663852886e38), and a barrier after a test of a workgroup value from a plain load (read
+  it with `workgroupUniformLoad`).
 - Write large data with `createBuffer`, not with one `queue.writeBuffer`. On some GPUs, Firefox stages the writes and
   the `MAP_WRITE` buffers in a small memory heap (96 MiB on an RTX 3080) and loses the device when they do not fit.
 - Do not use `SharedArrayBuffer`. The site has no cross-origin isolation headers.

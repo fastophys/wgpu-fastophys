@@ -824,8 +824,13 @@ export class HALS {
 
         this._temporalGram = loadShader("temporal_gram.wgsl", { reductions: true });
         this._spatialHalsDiff = loadShader("spatial_hals_diff.wgsl");
+        this._spatialHalsUDiff = loadShader("spatial_hals.wgsl", { entryPoint: "spatial_hals_u_diff" });
         this._spatialHals = loadShader("spatial_hals.wgsl");
         this._temporalHalsW = loadShader("temporal_hals_w.wgsl");
+        this._temporalHalsRingW = loadShader("temporal_hals_projection.wgsl", {
+            entryPoint: "temporal_hals_ring_w",
+            reductions: true,
+        });
         this._temporalHalsProjection = loadShader("temporal_hals_projection.wgsl", { reductions: true });
         this._temporalHalsPartials = loadShader("temporal_hals_partials.wgsl");
         this._temporalHalsShaders = new Map(
@@ -875,6 +880,8 @@ export class HALS {
         // work items of spatial_hals, and the first work item and number of work items of each group
         const [spatialItems, spatialGroups] = computeSpatialItems(s);
         this._spatialGroups = spatialGroups;
+        this._nSpatialItems = spatialItems.length / 2;
+        const spatialItemsBuffer = createBuffer(spatialItems);
 
         Object.assign(this._temp, {
             cSum: createEmptyBuffer(4 * nSignals),
@@ -884,6 +891,7 @@ export class HALS {
             atb: createEmptyBuffer(4 * nSignals),
             aSq: createEmptyBuffer(4 * nSignals),
             diff: createEmptyBuffer(4 * s.nPairValues),
+            uDiff: createEmptyBuffer(4 * s.aPixels.length),
             // weights of the work items of temporal_hals_partials, a new buffer so that the weights where a signal does
             // not overlap a block are zero
             w: createEmptyBuffer(4 * sb.nW),
@@ -945,39 +953,46 @@ export class HALS {
         );
         this._spatialHalsDiff.setUniform(9, new Uint32Array([rrp]));
 
-        setConstantsAndResources(
-            this._spatialHals,
-            {
-                cell_size: compression.cellSize,
-                fov_width: compression.fovShape[1],
-                max_signal_pairs: sizes.maxSignalPairs,
-                max_neighbors: sizes.maxNeighbors,
-            },
-            {
-                1: createBuffer(spatialItems),
-                2: buf.aPtr,
-                3: buf.aPixels,
-                4: buf.aValues,
-                5: buf.pixelPtr,
-                6: buf.pixelEntries,
-                7: buf.pixelSignals,
-                8: tiles.cellColPtr,
-                9: tiles.cellCols,
-                10: tiles.tiles,
-                11: compression.colBlock,
-                12: compression.blockColPtr,
-                13: buf.pairPtr,
-                14: buf.pairBlocks,
-                15: buf.pairValueOffsets,
-                16: this._temp.diff,
-                17: buf.neighborPtr,
-                18: buf.neighbors,
-                19: this._temp.gram,
-                20: this._temp.cSum,
-                21: this._temp.cSq,
-                22: buf.b,
-            }
-        );
+        const spatialHalsConstants = {
+            cell_size: compression.cellSize,
+            fov_width: compression.fovShape[1],
+            max_signal_pairs: sizes.maxSignalPairs,
+            max_neighbors: sizes.maxNeighbors,
+        };
+        setConstantsAndResources(this._spatialHalsUDiff, spatialHalsConstants, {
+            1: spatialItemsBuffer,
+            2: buf.aPtr,
+            3: buf.aPixels,
+            8: tiles.cellColPtr,
+            9: tiles.cellCols,
+            10: tiles.tiles,
+            11: compression.colBlock,
+            12: compression.blockColPtr,
+            13: buf.pairPtr,
+            14: buf.pairBlocks,
+            15: buf.pairValueOffsets,
+            16: this._temp.diff,
+            23: this._temp.uDiff,
+        });
+        // all work items in one dispatch
+        this._spatialHalsUDiff.setUniform(0, new Uint32Array([0, this._nSpatialItems]));
+
+        setConstantsAndResources(this._spatialHals, spatialHalsConstants, {
+            1: spatialItemsBuffer,
+            2: buf.aPtr,
+            3: buf.aPixels,
+            4: buf.aValues,
+            5: buf.pixelPtr,
+            6: buf.pixelEntries,
+            7: buf.pixelSignals,
+            17: buf.neighborPtr,
+            18: buf.neighbors,
+            19: this._temp.gram,
+            20: this._temp.cSum,
+            21: this._temp.cSq,
+            22: buf.b,
+            23: this._temp.uDiff,
+        });
         this._spatialHals.setUniform(
             0,
             Array.from({ length: spatialGroups.length / 2 }, (_, g) => spatialGroups.subarray(2 * g, 2 * g + 2))
@@ -1008,6 +1023,22 @@ export class HALS {
         this._temporalHalsW.setUniform(12, new Uint32Array([s.pairBlocks.length]));
 
         setConstantsAndResources(
+            this._temporalHalsRingW,
+            {},
+            {
+                6: compression.blockColPtr,
+                7: buf.pairPtr,
+                8: buf.pairBlocks,
+                9: sbBuf.wOffsets,
+                10: this._temp.w,
+                11: buf.ringLeft,
+                12: this._temp.ringW,
+                14: this._temp.atb,
+            }
+        );
+        this._temporalHalsRingW.setUniform(19, new Uint32Array([rrp]));
+
+        setConstantsAndResources(
             this._temporalHalsProjection,
             {},
             {
@@ -1017,13 +1048,6 @@ export class HALS {
                 3: buf.pixelPtr,
                 4: buf.pixelEntries,
                 5: buf.pixelSignals,
-                6: compression.blockColPtr,
-                7: buf.pairPtr,
-                8: buf.pairBlocks,
-                9: sbBuf.wOffsets,
-                10: this._temp.w,
-                11: buf.ringLeft,
-                12: this._temp.ringW,
                 13: buf.b,
                 14: this._temp.atb,
                 15: this._temp.aSq,
@@ -1032,7 +1056,6 @@ export class HALS {
                 18: this._temp.ata,
             }
         );
-        this._temporalHalsProjection.setUniform(19, new Uint32Array([rrp]));
 
         setConstantsAndResources(
             this._temporalHalsPartials,
@@ -1124,6 +1147,9 @@ export class HALS {
             this._spatialHalsDiff.encode(commandEncoder, ...dispatchGrid(nItems));
         }
 
+        if (this._nSpatialItems > 0) {
+            this._spatialHalsUDiff.encode(commandEncoder, ...dispatchGrid(this._nSpatialItems));
+        }
         for (let group = 0; group < this._spatialGroups.length / 2; group++) {
             const count = this._spatialGroups[2 * group + 1];
             if (count > 0) {
@@ -1147,6 +1173,9 @@ export class HALS {
         const nPairs = this._signals.structures.pairBlocks.length;
         if (nPairs > 0) {
             this._temporalHalsW.encode(commandEncoder, ...dispatchGrid(nPairs));
+        }
+        if (this._signals.ringRankPadded > 0) {
+            this._temporalHalsRingW.encode(commandEncoder, ...dispatchGrid(nSignals));
         }
         this._temporalHalsProjection.encode(commandEncoder, ...dispatchGrid(nSignals));
 

@@ -5,6 +5,9 @@
 //   atb_i = a_i . b
 //   a_sq_i = a_i . a_i
 //   ata[e] = a_i . a_j for each edge e = (i, j) of the overlap graph
+//
+// Two entry points, so that each kernel binds at most 16 storage buffers, the limit of Chrome: temporal_hals_ring_w
+// computes ring_w, only when the signals have a ring term, and temporal_hals_projection the others.
 
 // a, signal-major
 @group(0) @binding(0)
@@ -76,7 +79,7 @@ fn find_entry(first: u32, last: u32, pixel: u32) -> u32 {
 }
 
 @compute @workgroup_size(wg_size)
-fn temporal_hals_projection(
+fn temporal_hals_ring_w(
     @builtin(workgroup_id) wid: vec3u,
     @builtin(num_workgroups) nwg: vec3u,
     @builtin(local_invocation_index) lid: u32,
@@ -88,8 +91,6 @@ fn temporal_hals_projection(
 
     let pair_start = pair_ptr[i];
     let pair_end = pair_ptr[i + 1u];
-    let entry_start = a_ptr[i];
-    let entry_end = a_ptr[i + 1u];
 
     // ring_w_i = w_i q0, over the columns of the signal's pairs in order. Two columns of the ring term per invocation
     // and four columns of U per step, so that the step's loads are in flight together
@@ -144,6 +145,21 @@ fn temporal_hals_projection(
             ring_w[i * ring_rank_padded + rho_b] = sum_b;
         }
     }
+}
+
+@compute @workgroup_size(wg_size)
+fn temporal_hals_projection(
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(num_workgroups) nwg: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let i = wid.y * nwg.x + wid.x;
+    if (i >= arrayLength(&atb)) {
+        return;
+    }
+
+    let entry_start = a_ptr[i];
+    let entry_end = a_ptr[i + 1u];
 
     // a_i . b and a_i . a_i
     var ab = 0.0;

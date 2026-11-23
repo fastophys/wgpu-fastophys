@@ -3,6 +3,9 @@
 //   a[p, i] = max(0, a[p, i] + (U diff_i)[p] - sum_j a[p, j] ctc[j, i] - b[p] sum(c_i) / ||c_i||^2)
 //
 // for each pixel p in the support of signal i, where ctc[j, i] = c_j . c_i / ||c_i||^2.
+// Two entry points, so that each kernel binds at most 16 storage buffers, the limit of Chrome: spatial_hals_u_diff
+// computes (U diff_i)[p] of all entries of a in one dispatch before the groups, since it does not depend on a, and
+// spatial_hals then updates the signals of one group.
 // The signals of one group are updated in parallel, one workgroup per work item of up to 64 entries of one signal
 // (see compute_spatial_items), so that the entries of a large signal are spread over many workgroups. Groups are
 // dispatched in order. No two signals of a group overlap in a (see compute_hals_schedule), so the entries of the other
@@ -10,7 +13,7 @@
 // values of a before the group. Each a[p, i] is written only by the invocation that reads it, so there are no races.
 
 struct Group {
-    // first work item of the group and number of work items
+    // first work item and number of work items: of a group for spatial_hals, all of them for spatial_hals_u_diff
     start: u32,
     count: u32,
 }
@@ -71,6 +74,9 @@ var<storage, read> c_sq: array<f32>;
 // static baseline
 @group(0) @binding(22)
 var<storage, read> b: array<f32>;
+// (U diff_i)[p] of each entry of a, signal-major, written by spatial_hals_u_diff
+@group(0) @binding(23)
+var<storage, read_write> u_diff: array<f32>;
 
 override cell_size: u32;
 override fov_width: u32;
@@ -100,8 +106,9 @@ fn find_slot(block: u32, n_pairs: u32) -> u32 {
     return lo;
 }
 
+// (U diff_i)[p] of each entry of the work items group.start:group.start + group.count
 @compute @workgroup_size(wg_size)
-fn spatial_hals(
+fn spatial_hals_u_diff(
     @builtin(workgroup_id) wid: vec3u,
     @builtin(num_workgroups) nwg: vec3u,
     @builtin(local_invocation_index) lid: u32,
@@ -119,6 +126,51 @@ fn spatial_hals(
         signal_blocks[s] = pair_blocks[pair_start + s];
         signal_block_offsets[s] = pair_value_offsets[pair_start + s];
     }
+    workgroupBarrier();
+
+    let e = item.y + lid;
+    if (e >= a_ptr[i + 1u]) {
+        return;
+    }
+
+    let n_cells_x = fov_width / cell_size;
+    let n_cell_pixels = cell_size * cell_size;
+
+    let p = a_pixels[e];
+    let row = p / fov_width;
+    let col = p % fov_width;
+    let cell = (row / cell_size) * n_cells_x + col / cell_size;
+    let cell_pixel = (row % cell_size) * cell_size + col % cell_size;
+
+    // the columns of U at p are the columns of p's cell: all columns of each block that contains the cell, consecutive
+    // in the cell's columns (see CompressionBuffers) and in the block's values of diff
+    var term1 = 0.0;
+    var tc = cell_col_ptr[cell];
+    let tc_end = cell_col_ptr[cell + 1u];
+    while (tc < tc_end) {
+        let block = col_block[cell_cols[tc]];
+        let n_cols = block_col_ptr[block + 1u] - block_col_ptr[block];
+        let values = signal_block_offsets[find_slot(block, n_pairs)];
+        for (var r = 0u; r < n_cols; r++) {
+            term1 = fma(tiles[(tc + r) * n_cell_pixels + cell_pixel], diff[values + r], term1);
+        }
+        tc += n_cols;
+    }
+    u_diff[e] = term1;
+}
+
+@compute @workgroup_size(wg_size)
+fn spatial_hals(
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(num_workgroups) nwg: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let item_index = wid.y * nwg.x + wid.x;
+    if (item_index >= group.count) {
+        return;
+    }
+    let item = items[group.start + item_index];
+    let i = item.x;
 
     let c_sq_i = c_sq[i];
     let nb_start = neighbor_ptr[i];
@@ -135,29 +187,7 @@ fn spatial_hals(
     }
 
     let b_scale = c_sum[i] / c_sq_i;
-    let n_cells_x = fov_width / cell_size;
-    let n_cell_pixels = cell_size * cell_size;
-
     let p = a_pixels[e];
-    let row = p / fov_width;
-    let col = p % fov_width;
-    let cell = (row / cell_size) * n_cells_x + col / cell_size;
-    let cell_pixel = (row % cell_size) * cell_size + col % cell_size;
-
-    // (U diff_i)[p], the columns of U at p are the columns of p's cell: all columns of each block that contains the
-    // cell, consecutive in the cell's columns (see CompressionBuffers) and in the block's values of diff
-    var term1 = 0.0;
-    var tc = cell_col_ptr[cell];
-    let tc_end = cell_col_ptr[cell + 1u];
-    while (tc < tc_end) {
-        let block = col_block[cell_cols[tc]];
-        let n_cols = block_col_ptr[block + 1u] - block_col_ptr[block];
-        let values = signal_block_offsets[find_slot(block, n_pairs)];
-        for (var r = 0u; r < n_cols; r++) {
-            term1 = fma(tiles[(tc + r) * n_cell_pixels + cell_pixel], diff[values + r], term1);
-        }
-        tc += n_cols;
-    }
 
     // sum_j a[p, j] ctc[j, i], ctc[i, i] = 1
     var term2 = 0.0;
@@ -175,5 +205,5 @@ fn spatial_hals(
         term2 = fma(a_values[pixel_entries[q]], weight, term2);
     }
 
-    a_values[e] = max(0.0, a_values[e] + term1 - term2 - b[p] * b_scale);
+    a_values[e] = max(0.0, a_values[e] + u_diff[e] - term2 - b[p] * b_scale);
 }

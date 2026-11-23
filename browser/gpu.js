@@ -676,12 +676,13 @@ export class GPUComputation {
 
     /**
      * one shader object per kernel and key, so that sets of constants that alternate (e.g. for the sketch and the
-     * rank of the background) do not recreate each other's pipelines
+     * rank of the background) do not recreate each other's pipelines; the kernel is the entry point name of name.wgsl,
+     * or entryPoint if given
      */
-    _shader(name, key = null, { reductions = false, random = false } = {}) {
-        const id = `${name}|${key}`;
+    _shader(name, key = null, { reductions = false, random = false, entryPoint = null } = {}) {
+        const id = `${name}|${entryPoint}|${key}`;
         if (!this._shaders.has(id)) {
-            this._shaders.set(id, loadShader(`${name}.wgsl`, { reductions, random }));
+            this._shaders.set(id, loadShader(`${name}.wgsl`, { entryPoint, reductions, random }));
         }
         return this._shaders.get(id);
     }

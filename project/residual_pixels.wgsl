@@ -13,6 +13,8 @@
 // of c): u_p^T V' c_i = n_i x_i + m_i u_p^T v' with x_i = u_p^T W'_i, W' = V' c~, and c_s . c_i = n_i (c_s . c~_i) +
 // m_i S_s with the products of trace_products.wgsl. x_i is also written for each entry of a, for
 // residual_support_values.wgsl. One workgroup per cell, one pixel per invocation.
+// Two entry points, so that each kernel binds at most 16 storage buffers, the limit of Chrome: residual_pixels_x
+// computes u_p^T v' of each pixel and x_i of each entry, and residual_pixels reads them and computes the rest.
 
 @group(0) @binding(0)
 var<storage, read> cell_col_ptr: array<u32>;
@@ -67,6 +69,9 @@ struct Sizes {
 // uniforms, since they change with the signals and passes
 @group(0) @binding(19)
 var<uniform> sizes: Sizes;
+// u_p^T v' of each pixel, written by residual_pixels_x
+@group(0) @binding(20)
+var<storage, read_write> uv_sums: array<f32>;
 
 override cell_size: u32;
 // number of cells along the fov width
@@ -91,8 +96,9 @@ fn product(i: u32, s: u32) -> f32 {
     return products[lo];
 }
 
+// u_p^T v' of each pixel p of a cell, and x_i = u_p^T W'_i of each entry (p, i) of a
 @compute @workgroup_size(cell_size * cell_size)
-fn residual_pixels(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
+fn residual_pixels_x(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
     let n_cell_pixels = cell_size * cell_size;
     let cell = wid.x;
     let col_start = cell_col_ptr[cell];
@@ -107,6 +113,25 @@ fn residual_pixels(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_
     for (var k = 0u; k < n_cols; k++) {
         y = fma(tiles[t + k * n_cell_pixels], v_sums[cell_cols[col_start + k]], y);
     }
+    uv_sums[p] = y;
+
+    for (var e = pixel_ptr[p]; e < pixel_ptr[p + 1u]; e++) {
+        let i = pixel_signals[e];
+        var x = 0.0;
+        for (var k = 0u; k < n_cols; k++) {
+            x = fma(tiles[t + k * n_cell_pixels], w[cell_cols[col_start + k] * sizes.w_stride + i], x);
+        }
+        x_entries[pixel_entries[e]] = x;
+    }
+}
+
+@compute @workgroup_size(cell_size * cell_size)
+fn residual_pixels(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
+    let cell = wid.x;
+    let width = n_cells_x * cell_size;
+    let row = (cell / n_cells_x) * cell_size + lid / cell_size;
+    let p = row * width + (cell % n_cells_x) * cell_size + lid % cell_size;
+    let y = uv_sums[p];
 
     let e_start = pixel_ptr[p];
     let e_end = pixel_ptr[p + 1u];
@@ -132,12 +157,7 @@ fn residual_pixels(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_
         let i = pixel_signals[e];
         let a_i = a_values[entry];
         let stats_i = stats[i];
-        var x = 0.0;
-        for (var k = 0u; k < n_cols; k++) {
-            x = fma(tiles[t + k * n_cell_pixels], w[cell_cols[col_start + k] * sizes.w_stride + i], x);
-        }
-        x_entries[entry] = x;
-        cross = fma(a_i, fma(stats_i.y, x, stats_i.x * y), cross);
+        cross = fma(a_i, fma(stats_i.y, x_entries[entry], stats_i.x * y), cross);
 
         var a_c = 0.0;
         for (var e2 = e_start; e2 < e_end; e2++) {

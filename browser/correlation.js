@@ -673,32 +673,41 @@ export class CorrelationImages extends GPUComputation {
         const noiseBits = new Uint32Array(noiseTerm.buffer)[0];
         const norm2 = this._buffer("norm2", 4 * this._nPixels);
         const xEntries = this._buffer("x_entries", 4 * s.aPixels.length);
+        const uvSums = this._buffer("uv_sums", 4 * this._nPixels);
+        const constants = { cell_size: comp.cellSize, n_cells_x: comp.nCells[1], n_frames: comp.nFrames };
+        shader = this._shader("residual_pixels", null, { entryPoint: "residual_pixels_x" });
+        setConstantsAndResources(shader, constants, {
+            0: tiles.cellColPtr,
+            1: tiles.cellCols,
+            2: tiles.tiles,
+            3: wPrime,
+            4: vPrime,
+            5: b.pixelPtr,
+            6: b.pixelEntries,
+            7: b.pixelSignals,
+            18: xEntries,
+            20: uvSums,
+        });
+        shader.setUniform(19, new Uint32Array([n4, noiseBits]));
+        shader.encode(encoder, comp.nCells[0] * comp.nCells[1]);
         shader = this._shader("residual_pixels");
-        setConstantsAndResources(
-            shader,
-            { cell_size: comp.cellSize, n_cells_x: comp.nCells[1], n_frames: comp.nFrames },
-            {
-                0: tiles.cellColPtr,
-                1: tiles.cellCols,
-                2: tiles.tiles,
-                3: wPrime,
-                4: vPrime,
-                5: b.pixelPtr,
-                6: b.pixelEntries,
-                7: b.pixelSignals,
-                8: b.aValues,
-                9: stats,
-                10: b.neighborPtr,
-                11: b.neighbors,
-                12: products,
-                13: selfProducts,
-                14: this._uvNorms,
-                15: this._residCorrImgMean,
-                16: this._residCorrImgNormalizer,
-                17: norm2,
-                18: xEntries,
-            }
-        );
+        setConstantsAndResources(shader, constants, {
+            5: b.pixelPtr,
+            6: b.pixelEntries,
+            7: b.pixelSignals,
+            8: b.aValues,
+            9: stats,
+            10: b.neighborPtr,
+            11: b.neighbors,
+            12: products,
+            13: selfProducts,
+            14: this._uvNorms,
+            15: this._residCorrImgMean,
+            16: this._residCorrImgNormalizer,
+            17: norm2,
+            18: xEntries,
+            20: uvSums,
+        });
         shader.setUniform(19, new Uint32Array([n4, noiseBits]));
         shader.encode(encoder, comp.nCells[0] * comp.nCells[1]);
 
@@ -824,31 +833,43 @@ export class CorrelationImages extends GPUComputation {
         shader.setUniform(6, new Uint32Array([n, 0, 0, 0]));
         shader.encode(encoder, ...dispatchGrid(n));
         const values = this._buffer("dilated_values", 4 * pixels.length);
+        const dilatedX = this._buffer("dilated_x", 4 * pixels.length);
+        const dilatedPtrBuffer = createBuffer(dilatedPtr);
+        const pixelsBuffer = createBuffer(pixels);
+        const aEntriesBuffer = createBuffer(aEntries);
+        const constants = { cell_size: comp.cellSize, n_cells_x: comp.nCells[1] };
+        const sizes = new Uint32Array([n, roundUp(n, 4), 0, 0]);
+        shader = this._shader("residual_image_values", null, { entryPoint: "residual_image_values_x" });
+        setConstantsAndResources(shader, constants, {
+            0: dilatedPtrBuffer,
+            1: pixelsBuffer,
+            2: aEntriesBuffer,
+            3: tiles.cellColPtr,
+            4: tiles.cellCols,
+            5: tiles.tiles,
+            6: this._residualBuffers.wPrime,
+            18: dilatedX,
+        });
+        shader.setUniform(17, sizes);
+        shader.encode(encoder, ...dispatchGrid(n));
         shader = this._shader("residual_image_values");
-        setConstantsAndResources(
-            shader,
-            { cell_size: comp.cellSize, n_cells_x: comp.nCells[1] },
-            {
-                0: createBuffer(dilatedPtr),
-                1: createBuffer(pixels),
-                2: createBuffer(aEntries),
-                3: tiles.cellColPtr,
-                4: tiles.cellCols,
-                5: tiles.tiles,
-                6: this._residualBuffers.wPrime,
-                7: this._residCorrImgNormalizer,
-                8: b.pixelPtr,
-                9: b.pixelEntries,
-                10: b.pixelSignals,
-                11: b.aValues,
-                12: neighborPtrBuffer,
-                13: neighborsBuffer,
-                14: products,
-                15: this._residCorrImgSupportValues,
-                16: values,
-            }
-        );
-        shader.setUniform(17, new Uint32Array([n, roundUp(n, 4), 0, 0]));
+        setConstantsAndResources(shader, constants, {
+            0: dilatedPtrBuffer,
+            1: pixelsBuffer,
+            2: aEntriesBuffer,
+            7: this._residCorrImgNormalizer,
+            8: b.pixelPtr,
+            9: b.pixelEntries,
+            10: b.pixelSignals,
+            11: b.aValues,
+            12: neighborPtrBuffer,
+            13: neighborsBuffer,
+            14: products,
+            15: this._residCorrImgSupportValues,
+            16: values,
+            18: dilatedX,
+        });
+        shader.setUniform(17, sizes);
         shader.encode(encoder, ...dispatchGrid(n));
         this._submit(encoder);
 

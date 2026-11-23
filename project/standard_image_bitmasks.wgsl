@@ -101,7 +101,9 @@ fn signals_fma(x: Signals, u: vec4<f32>, w0: vec4<f32>, w1: vec4<f32>, w2: vec4<
 // the 4 bits of pixel quad q for signal j of the chunk, in their word of the cell
 fn store_bits(j: u32, x: vec4<f32>, m: vec4<f32>, n: vec4<f32>, q: u32) {
     let image = (x - m * stats[min(j, sizes.x - 1u)].z) / n;
-    let above = (n > vec4<f32>()) & (abs(image) <= vec4<f32>(3.4028235e38)) & (image > vec4<f32>(threshold));
+    // finite: |image| at most FLT_MAX, the largest finite f32, exactly, since Chrome's WGSL compiler rejects a literal
+    // beyond it
+    let above = (n > vec4<f32>()) & (abs(image) <= vec4<f32>(3.4028234663852886e38)) & (image > vec4<f32>(threshold));
     let nibble = dot(vec4<u32>(above), vec4<u32>(1u, 2u, 4u, 8u));
     if (nibble != 0u) {
         atomicOr(&word_tile[n_words * (j % chunk_signals) + q / 8u], nibble << (4u * (q % 8u)));

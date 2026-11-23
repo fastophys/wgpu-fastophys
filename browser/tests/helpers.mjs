@@ -40,10 +40,11 @@ export function launchFirefox({ webgpu = true } = {}) {
 
 /**
  * a page of browser that records the errors of the page and of its console in errors. Its storage bindings and buffers
- * are limited to bindingGib GiB, as Firefox gave them on the development machine, and its workgroup memory to
- * workgroupKib KiB, as many GPUs have 32 KiB, 0 for the limits of the adapter
+ * are limited to bindingGib GiB, as Firefox gave them on the development machine, its workgroup memory to
+ * workgroupKib KiB, as many GPUs have 32 KiB, and the storage buffers of a kernel to storageBuffers, as Chrome gives
+ * 16; 0 for the limits of the adapter
  */
-export async function newPage(browser, { bindingGib = 1, workgroupKib = 0, errors = [] } = {}) {
+export async function newPage(browser, { bindingGib = 1, workgroupKib = 0, storageBuffers = 16, errors = [] } = {}) {
     const page = await browser.newPage({ viewport: { width: 1800, height: 1000 } });
     page.on("console", (message) => {
         if (message.type() === "error") {
@@ -51,16 +52,21 @@ export async function newPage(browser, { bindingGib = 1, workgroupKib = 0, error
         }
     });
     page.on("pageerror", (error) => errors.push(error.message));
-    if (bindingGib > 0 || workgroupKib > 0) {
+    if (bindingGib > 0 || workgroupKib > 0 || storageBuffers > 0) {
         await page.addInitScript(
-            ([bindingBytes, workgroupBytes]) => {
+            ([bindingBytes, workgroupBytes, maxStorageBuffers]) => {
                 if (typeof GPUAdapter === "undefined") {
                     return;
                 }
+                // the storage buffers of the vertex and fragment stages too: with more of them, Firefox gives that
+                // number to every stage
                 const caps = {
                     maxStorageBufferBindingSize: bindingBytes,
                     maxBufferSize: bindingBytes,
                     maxComputeWorkgroupStorageSize: workgroupBytes,
+                    maxStorageBuffersPerShaderStage: maxStorageBuffers,
+                    maxStorageBuffersInVertexStage: maxStorageBuffers,
+                    maxStorageBuffersInFragmentStage: maxStorageBuffers,
                 };
                 const requestDevice = GPUAdapter.prototype.requestDevice;
                 GPUAdapter.prototype.requestDevice = function (descriptor = {}) {
@@ -73,7 +79,7 @@ export async function newPage(browser, { bindingGib = 1, workgroupKib = 0, error
                     return requestDevice.call(this, { ...descriptor, requiredLimits });
                 };
             },
-            [bindingGib * 2 ** 30, workgroupKib * 2 ** 10]
+            [bindingGib * 2 ** 30, workgroupKib * 2 ** 10, storageBuffers]
         );
     }
     return page;

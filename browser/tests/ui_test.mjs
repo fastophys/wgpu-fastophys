@@ -8,7 +8,8 @@
 // MOVIE is a TIFF movie as ../CLAUDE.md describes it. FRAME_RATE is needed if the file gives no frame rate. POWER
 // chooses the entry of the device menu by its value, "high-performance" or "low-power", the first entry by default.
 // With one adapter, the menu has only the entry "high-performance". BINDING_GIB limits the storage bindings, 1 by
-// default, and WORKGROUP_KIB the workgroup memory, not by default, see helpers.mjs. Without URL, the test serves the
+// default, and WORKGROUP_KIB the workgroup memory, not by default, see helpers.mjs. The storage buffers of a kernel are
+// always limited to 16, as Chrome gives them. Without URL, the test serves the
 // repository with Python's http.server. With URL, it opens the page there, for example on a site of build_site.py. On
 // Linux without a display, run it with xvfb-run.
 
