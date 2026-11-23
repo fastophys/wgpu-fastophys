@@ -7,7 +7,8 @@
 //
 // One workgroup per cell of the band and group of frames, one invocation per pixel of the cell: the values y of the
 // cell's pixels, of the row above and of the columns to the left and right, (cell_size + 1) x (cell_size + 2) pixels,
-// are staged in workgroup memory for chunk4 vec4s of frames at a time.
+// are staged in workgroup memory for chunk4 vec4s of frames at a time. The FMAs of a pixel are the same, in the same
+// order, for every chunk4: the frames beyond the group add exact zeros.
 
 // [n_cells_x cell_size^2, n4]
 @group(0) @binding(0)
@@ -39,7 +40,8 @@ override group4: u32;
 // 0: unconstrained, 1: positive, 2: negative
 override sign: u32;
 
-const chunk4: u32 = 8u;
+// vec4s of frames staged at a time, fewer on a device with less workgroup memory than 8 take
+override chunk4: u32 = 8u;
 
 var<workgroup> values: array<vec4<f32>, (cell_size + 1u) * (cell_size + 2u) * chunk4>;
 

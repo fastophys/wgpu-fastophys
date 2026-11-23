@@ -11,6 +11,7 @@ This file describes the objects that the UI uses, their data, the GPU helpers, t
 
 | Object | Module | Created by | Holds | Lifetime |
 |---|---|---|---|---|
+| `KernelConfig` | `kernel_config.js` | `tuneKernelConfig()`, or `loadKernelConfig(key)` from the browser storage | The parameters of the kernels for the GPU, see "The kernel config and the tuner". | The page |
 | `TiffMovie` | `tiff.js` | `TiffMovie.open(file)` | The `File`, the shape, the offset of the frames, the frame rate. | The page |
 | `SplineDetrender` | `detrender.js` | `new SplineDetrender(nFrames, options)` | The Gaussian weights, the B-spline basis, the solve matrix. | Until `destroy()` |
 | `Compressor` | `compressor.js` | `new Compressor(options)` | The shaders and buffers of the compression. | `compress` frees its buffers at its end. |
@@ -66,8 +67,9 @@ The `Demixer` does not destroy the buffers of old `SignalBuffers`. So the UI can
 2. It puts consecutive rows of blocks into row groups. A row group holds as many rows of blocks as fit in the memory
    and in 2 GiB. Its columns are in parts, one storage binding each.
 3. It submits the decompositions of 250 blocks of simulated noise. They give the roughness thresholds.
-4. For each row group, `tiff_rows_worker.js` reads the rows of all frames. The main thread uploads them and tiles them
-   on the GPU.
+4. For each row group, `tiff_rows_worker.js` reads the rows of all frames. The main thread uploads them through
+   `MAP_WRITE` buffers, at most `uploadBytes` of the kernel config (64 MiB without it), and tiles them on the GPU.
+   While all these buffers wait for the GPU, the reads go on, and the frames wait in memory.
 5. One GPU stage per row group detrends the rows, computes the pixel statistics and decomposes the blocks.
 6. `compress` reads the results of a stage in one readback and keeps the components that pass the thresholds. While
    the GPU runs a stage, the worker reads the rows of the next row group.
@@ -96,8 +98,16 @@ frames, as masknmf's pipelines do:
 | `window` | `trunc(windowSeconds * frameRate)` |
 | `sigma` | `max(2, sigmaSeconds * frameRate)` |
 
-The compression uses 40 s, 25 s and 0.3 s. The demixing uses 20 s, 20 s and 0.3 s. The kernels are `maximin.wgsl`
-(smoothing, rolling minimum and maximum), a GEMM (the coefficients) and `subtract_trend.wgsl`.
+The compression uses 40 s, 25 s and 0.3 s. The demixing uses 20 s, 20 s and 0.3 s. The kernels are:
+
+| Step | Kernel |
+|---|---|
+| Smoothing, rolling minimum and maximum | `maximin.wgsl`, in segments of frames. The kernel config sets the segment length. |
+| Coefficients of the B-spline fit | A GEMM, or `spline_coefficients.wgsl` if `splineTwoPasses` of the kernel config is `true`. |
+| Subtraction of the trend | `subtract_trend.wgsl`. For traces in rows, `subtract_trend_rows.wgsl` if `subtractTrendTracesPerInvocation` of the kernel config is 4. |
+
+The detrender reads the kernel config when it is created. `encodeMaximin(encoder, traces, nTraces, { tiledWidth })`
+encodes the envelopes alone, for the tuner.
 
 ## `CompressionBuffers`: `compression.js`
 
@@ -228,10 +238,11 @@ The main index structures:
 |---|---|
 | `setDevice(device)`, `getDevice()` | The device of all computations. |
 | `preloadShaders(filenames)` | Fetches WGSL files of `../project/` once. After that, `loadShader` is synchronous, as in Python. |
-| `loadShader(filename, { entryPoint, reductions, random })` | A `ComputeShader` of a WGSL file, optionally with the helpers of `reductions.wgsl` and `random.wgsl`. |
+| `loadShader(filename, { entryPoint, reductions, random })` | A `ComputeShader` of a WGSL file, or of the file that `shaders` of the kernel config gives for it, optionally with the helpers of `reductions.wgsl` and `random.wgsl`. The entry point keeps the name of `filename`. |
 | `ComputeShader` | `setResource`, `setUniform`, `setConstant`, `encode`, `encodeInPass`. It creates the pipeline again only when a constant changes, and the bind group only when a resource changes. |
 | `setConstantsAndResources(shader, constants, resources)` | Sets the override constants and the bindings of a shader in one call. |
-| `createBuffer(typedArray)`, `createEmptyBuffer(nbytes)` | Storage buffers that can also be copied from and to. |
+| `createBuffer(typedArray)`, `createEmptyBuffer(nbytes)` | Storage buffers that can also be copied from and to. `createBuffer` writes the data in pieces of at most `MAX_WRITE_BYTES` (16 MiB), each submitted at once, see "WebGPU constraints". |
+| `getFittingConstant(filename, constants, name, values)` | The first of `values` for the override constant `name` whose workgroup memory, with the other `constants`, fits the device. |
 | `checkBufferSize(buffer, nbytes)` | The buffer if it has at least `nbytes`. Otherwise a new buffer: of `nbytes` for a first buffer, of 1.5 times `nbytes` after that, at most the binding size. |
 | `readBuffer(buffer, ArrayType, length, { poll, offset })` | A readback. |
 | `readBuffers(reads, { poll })` | Several readbacks through one buffer. |
@@ -245,11 +256,13 @@ Each computation module exports the list of its WGSL files:
 | List | Module | Content |
 |---|---|---|
 | `COMPRESSOR_SHADERS` | `compressor.js` | The kernels of the compression. |
-| `DETRENDER_SHADERS` | `detrender.js` | `maximin.wgsl`, `subtract_trend.wgsl`, `gemm_nt.wgsl` |
+| `DETRENDER_SHADERS` | `detrender.js` | `maximin.wgsl`, `subtract_trend.wgsl`, `subtract_trend_rows.wgsl`, `spline_coefficients.wgsl`, `gemm_nt.wgsl` |
 | `FRAMES_SHADERS` | `frames.js` | `demixing_frames.wgsl`, `ring_frame.wgsl` |
 | `DEMIXER_SHADERS` | `demixer.js` | The kernels of `background.js`, `correlation.js`, `hals.js`, `local_correlation.js`, `merge.js`, `linalg.js`, and some more. |
+| `TUNING_SHADERS` | `tuning.js` | The kernels that the tuner times, and `count_differences.wgsl`, `hardware_probes.wgsl` and `normal.wgsl`. |
 
-`main.js` preloads the union of these lists at the first drop.
+`main.js` preloads `TUNING_SHADERS` before the tuning, and the union of the other lists at the first drop. A list holds
+the variants of its kernels too, because the kernel config can replace a kernel with its variant.
 
 ### Readbacks
 
@@ -264,11 +277,82 @@ readback can take 100 ms.
 
 | Constraint | What the code does |
 |---|---|
-| Firefox has no subgroups. | The local correlation image uses `trace_statistics_workgroup.wgsl`. The Python version uses `trace_statistics.wgsl` with subgroups. |
+| Firefox has no subgroups. | The local correlation image uses `trace_statistics_workgroup.wgsl` or its variant. The Python version uses `trace_statistics.wgsl` with subgroups. |
 | Firefox gave storage bindings of 1 GiB on the development machine. | The compression splits each row group into parts of one binding each. |
 | A pipeline can exceed the workgroup memory of the device. | `ComputeShader` checks the workgroup memory of each pipeline and throws an error above the limit of the device. |
+| Many GPUs give 32 KiB of workgroup memory. | `gemm_nt.wgsl`, `block_svd.wgsl` and `neighbor_correlations.wgsl` choose with `getFittingConstant` how much they stage in workgroup memory at once (`tile_k`, `pair_batch`, `chunk4`). The results are the same. The other kernels need at most 32 KiB. |
+| On some GPUs, Firefox puts `MAP_WRITE` buffers and the staging memory of writes into a small memory heap: 96 MiB on an RTX 3080. When they do not fit, Firefox loses the device. | `createBuffer` writes in pieces of 16 MiB. The compression uploads its movie through at most `uploadBytes` of `MAP_WRITE` buffers, which the tuner measures, see "The tuner". |
 | On the Radeon 780M, a dispatch can read old values of a storage buffer that it writes. | No dispatch reads a storage buffer that it also writes. |
 | WGSL has no float64. | The CPU computes some small steps in float64, as numpy does: the least squares of the reassignment and the successive projection. |
+
+## The kernel config and the tuner: `kernel_config.js`, `tuning.js`
+
+The fastest parameters of some kernels depend on the GPU. The `KernelConfig` of the device holds them. The tuner
+measures them for each adapter, and `main.js` stores them in the browser. Each tuned value gives the same results, bit
+for bit, as the default value.
+
+### The parameters
+
+| Parameter | Default | Candidates | Read by |
+|---|---|---|---|
+| `maximinSegments` | `[]`: segments of at most 1,536 frames | 1,024, 1,536, 2,048, 3,072 and 4,096 frames, at most what the workgroup memory holds | `SplineDetrender`, when it is created |
+| `subtractTrendTracesPerInvocation` | 1: `subtract_trend.wgsl` | 1, or 4: `subtract_trend_rows.wgsl` | `SplineDetrender`, for traces in rows |
+| `splineTwoPasses` | `false`: the GEMM | `false`, or `true`: `spline_coefficients.wgsl` | `SplineDetrender` |
+| `gramMaxInvocations` | `null`: the device limit | The workgroup sizes of `gram.wgsl` for 128, 192, 256, 320 and 352 rows | `Gram.supports` |
+| `shaders` | `{}` | `cell_spmm_t_unrolled.wgsl` for `cell_spmm_t.wgsl`, `trace_statistics_workgroup_unrolled.wgsl` for `trace_statistics_workgroup.wgsl` | `loadShader` |
+
+The tuner measures the segment length of `maximin.wgsl` on a grid: traces in tiles, as the compression has them, with
+windows of 40 s, and traces in rows, as the demixing has them, with windows of 20 s. Each layout has the windows of
+10, 20 and 40 Hz, for 12,000 and 30,000 frames. `getSegmentFrames(tiled, window, nFrames, maxFrames)` gives the
+length for a movie: the tuned length of the nearest window, then of the nearest number of frames, by ratio. Then it
+takes the length of equal segments that is nearest to the tuned length.
+
+The objects read the config when they are created. `setKernelConfig(config)` sets the config for the objects that are
+created after it. `getKernelConfig()` returns it. Until the first `setKernelConfig`, it is the default config.
+
+### The storage
+
+| Function | Use |
+|---|---|
+| `getAdapterKey(powerPreference, adapter)` | The key of the config of an adapter: `TUNING_VERSION`, the power preference, the user agent, the information, the limits and the features of the adapter. |
+| `loadKernelConfig(key)` | The config in `localStorage`, or the config that this page load saved, or `null`. |
+| `saveKernelConfig(key, config)` | Stores the config in `localStorage` as JSON, and in memory for this page load. So a browser that blocks `localStorage` still uses the tuned config until the page is closed. |
+| `removeKernelConfig(key)` | Removes the stored config. |
+
+A new version of the browser changes the user agent, and so the key. The page then tunes again. Increase
+`TUNING_VERSION` in `kernel_config.js` and `../project/_kernel_config.py` when a tuned kernel or a list of candidates
+changes. The keys then change, and the old configs are not used.
+
+### The tuner
+
+`await tuneKernelConfig(onProgress)` measures the config of the device of `gpu.js` and returns it. It calls
+`onProgress(part, nParts, description)` at the start of each part:
+
+| Part | What it measures | Seconds in Firefox, Radeon 780M / RTX A1000 |
+|---|---|---|
+| `hardware` | The read bandwidth for sizes from 256 KiB to 64 MiB, the L2 size, the bandwidth of the memory, and the workgroups that run at the same time with the largest workgroup memory (`hardware_probes.wgsl`) | 0.2 / 0.3 |
+| `maximin` | The segment length for each point of the grid, on a batch of 256 MiB of traces | 10.2 / 8.2 |
+| `detrender` | The subtraction and the coefficients of the demixing detrender, for 12,000 frames | 1.5 / 1.4 |
+| `gram` | `gram.wgsl` and the GEMM for each number of rows, with 12,000 columns | 0.3 / 1.1 |
+| `shaders` | The variants, on a random compression of 256 x 256 pixels and 6,000 frames | 1.2 / 1.8 |
+
+For each candidate, the tuner runs the kernels once, so that they compile, then times 2 runs and keeps the shorter
+time. For the segment lengths, 2 rounds time each candidate once. The times are the GPU times of the compute passes,
+from timestamp queries. Without the feature `timestamp-query`, they are the times until the queue is done.
+`count_differences.wgsl` compares the output of each candidate with the output of the default value, on the GPU. The
+tuner keeps the fastest candidate whose bits are equal.
+
+The config also holds what the tuner measured: `hardware`, the hardware values, and `measurements`, the seconds of
+each part and the times of each candidate, with the candidates whose bits differ. The "tuning" panel shows them.
+
+After the tuning, `main.js` calls `measureUploadBytes(adapter)`. It measures how many bytes of `MAP_WRITE` buffers of
+8 MiB a device allocates, in rounds of 64 MiB up to 2 GiB, and stops at the first round with an error or a lost device.
+Firefox loses the device when these buffers do not fit, so the measurement uses a device of its own. The value is
+`hardware.uploadBytes`: 64 MiB on an RTX 3080, 2 GiB on the Radeon 780M and the RTX A1000. The compression uploads its
+movie through at most this memory, less 16 MiB for the writes of `createBuffer`.
+
+The Python version tunes the same parameters, and also the kernel of the ring term of HALS, `gemm_nn.wgsl` or
+`gemm_nt.wgsl`, with subgroups of 64. The browser version has no subgroups and uses `gemm_nt.wgsl`.
 
 ## Tests of the port
 
@@ -321,3 +405,5 @@ These points keep the UI fast:
 | Gaussian weights of the detrender | torch, float32 | Computed in float64, then rounded to float32. Some weights differ by 1 float32 step. |
 | Export of the results | `get_results`, masknmf's `DemixingResults` | None |
 | Custom initialization | Yes | None |
+| Storage of the kernel config | A YAML file per adapter in `project/configs/tuned/` | `localStorage`, one entry per adapter |
+| Kernel of the ring term of HALS | Tuned with subgroups of 64: `gemm_nn.wgsl` or `gemm_nt.wgsl` | `gemm_nt.wgsl` |

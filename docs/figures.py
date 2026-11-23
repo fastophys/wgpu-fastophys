@@ -1408,20 +1408,19 @@ def block_projection_reads():
 
 @figure
 def compression_stages():
-    """the four GPU stages of the decomposition of a batch of blocks and the work on the CPU between them"""
-    fig, ax = new_figure(28, 23.3)
+    """the kernels of the GPU stage of a batch of blocks and the work on the CPU after it"""
+    fig, ax = new_figure(28, 20.6)
     flow(ax, 2.0, 0.6, 22.0, [
-        ("stage 1: normal writes Ω, block_sketch computes S₁ = XΩ", "kernel"),
-        ("the QR decomposition of S₁", "cpu"),
-        ("stage 2: block_projection computes P₁ = QᵀX,\n"
+        ("normal writes Ω, block_sketch computes S₁ = XΩ,\nblock_qr the Q of its QR decomposition", "kernel"),
+        ("block_projection computes P₁ = QᵀX,\n"
          "cell_gram its Gram matrix P₁P₁ᵀ, row_sums the sums of its rows", "kernel"),
-        ("the SVD of P₁ from its Gram matrix, the PCA of the projection", "cpu"),
-        ("stage 3: rows_combination computes D, block_sketch S₂ = XDᵀ", "kernel"),
-        ("the SVD of S₂ gives O, the SVD of M = OᵀS₂,\nthe spatial components O U_M", "cpu"),
-        ("stage 4: rows_combination computes the temporal components,\nrow_roughness their roughness", "kernel"),
+        ("block_pca: the SVD of P₁ from its Gram matrix,\nthe PCA of the projection", "kernel"),
+        ("rows_combination computes D, block_sketch S₂ = XDᵀ", "kernel"),
+        ("block_svd: the SVD of S₂ gives the spatial components O", "kernel"),
+        ("rows_combination computes the temporal components,\nrow_roughness the sums of their roughness", "kernel"),
         ("the roughness statistics and the selection", "cpu"),
     ], height=1.8, gap=0.9)
-    flow_legend(ax, 2.0, 22.5, {"kernel": "a stage of kernels on the GPU", "cpu": "work on the CPU"})
+    flow_legend(ax, 2.0, 19.8, {"kernel": "kernels of the GPU stage", "cpu": "work on the CPU after the readback"})
     save(fig, "compression_stages")
 
 

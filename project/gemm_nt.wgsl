@@ -7,7 +7,8 @@
 // (register double buffering, WGSL has no async copies). The loads are unconditional, with the rows and k
 // clamped into the matrices, and the values out of range are zeroed when a chunk is stored to workgroup
 // memory, so that the loads of a chunk are in flight together: behind bounds checks each load waited for
-// its data before the next one (RADV).
+// its data before the next one (RADV). On a device with less workgroup memory than a chunk of BK takes, the
+// chunk goes through workgroup memory in parts of tile_k, the same FMAs in the same order.
 //
 // Split-K: workgroup z computes the partial product over its range of K and writes it to out[z].
 // gemm_nt_reduce sums the partial products in a fixed order, so the result is deterministic. With accumulate,
@@ -64,13 +65,15 @@ const wg_size: u32 = 256u;
 
 // chunk_fma writes out the steps of a chunk
 const_assert BK == 32u;
+// the k of a chunk in workgroup memory at once: BK, or BK / 2 or BK / 4 with less workgroup memory than BK takes
+override tile_k: u32 = BK;
 
-// transposed chunks, BK rows of BM / 4 + 1 vec4s, one vec4 of padding per row against bank conflicts. Two
+// transposed chunks, tile_k rows of BM / 4 + 1 vec4s, one vec4 of padding per row against bank conflicts. Two
 // dimensional so that naga clamps the row and the column index separately, see chunk_fma
 const a_row: u32 = BM / 4u + 1u;
 const b_row: u32 = BN / 4u + 1u;
-var<workgroup> a_tile: array<array<vec4<f32>, a_row>, BK>;
-var<workgroup> b_tile: array<array<vec4<f32>, b_row>, BK>;
+var<workgroup> a_tile: array<array<vec4<f32>, a_row>, tile_k>;
+var<workgroup> b_tile: array<array<vec4<f32>, b_row>, tile_k>;
 
 // each invocation loads the vec4 at k offset 4 * (lid % 8) of 4 consecutive rows, 4 * (lid / 8):
 // adjacent invocations read adjacent vec4s of a row, and the 4 x 4 block is stored transposed as vec4s
@@ -148,9 +151,10 @@ fn masked(x: Rows, valid: vec4<bool>) -> Rows {
     );
 }
 
-fn store_chunk(ra: Rows, rb: Rows, lid: u32) {
+// the k first_k:first_k + tile_k of the chunk, from the invocations that loaded them
+fn store_chunk(ra: Rows, rb: Rows, lid: u32, first_k: u32) {
     let row4 = lid / 8u;
-    let k4 = 4u * (lid % 8u);
+    let k4 = 4u * (lid % 8u) - first_k;
     a_tile[k4][row4] = vec4<f32>(ra.r0.x, ra.r1.x, ra.r2.x, ra.r3.x);
     a_tile[k4 + 1u][row4] = vec4<f32>(ra.r0.y, ra.r1.y, ra.r2.y, ra.r3.y);
     a_tile[k4 + 2u][row4] = vec4<f32>(ra.r0.z, ra.r1.z, ra.r2.z, ra.r3.z);
@@ -200,16 +204,21 @@ fn steps_fma(x: RegisterTile, k0: u32, tx: u32, ty: u32) -> RegisterTile {
     return step_fma(y, k0 + 7u, tx, ty);
 }
 
-// the tile plus the products of the chunk in workgroup memory. The steps are written out so that kk is a
-// constant in each: the column indices, and naga's clamps of them, are then the same in every step, so each read
-// from workgroup memory can be a fixed offset from one of 4 addresses, with no loop control between the FMAs. As
-// a loop, which the compiler did not unroll, each step also ran 12 VALU instructions for the addresses and 9
+// the tile plus the products of the tile_k steps of the chunk in workgroup memory. The steps are written out so
+// that kk is a constant in each: the column indices, and naga's clamps of them, are then the same in every step, so
+// each read from workgroup memory can be a fixed offset from one of 4 addresses, with no loop control between the
+// FMAs. As a loop, which the compiler did not unroll, each step also ran 12 VALU instructions for the addresses and 9
 // scalar instructions and 3 branches of loop control (RADV)
 fn chunk_fma(x: RegisterTile, tx: u32, ty: u32) -> RegisterTile {
     var y = steps_fma(x, 0u, tx, ty);
-    y = steps_fma(y, 8u, tx, ty);
-    y = steps_fma(y, 16u, tx, ty);
-    return steps_fma(y, 24u, tx, ty);
+    if (tile_k >= 16u) {
+        y = steps_fma(y, 8u, tx, ty);
+    }
+    if (tile_k == 32u) {
+        y = steps_fma(y, 16u, tx, ty);
+        y = steps_fma(y, 24u, tx, ty);
+    }
+    return y;
 }
 
 // writes cols n:n + 4 from row0 and n + 64:n + 68 from row1 of row m, or adds them to it with accumulate after the
@@ -260,15 +269,32 @@ fn gemm_nt(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l
     for (var k = k_start; k < k_end; k += BK) {
         // zero the rows beyond M and N and the vec4s beyond the end of the split
         let k_valid = vec4<bool>(k + 4u * (lid % 8u) < k_end);
-        store_chunk(masked(ra, a_valid & k_valid), masked(rb, b_valid & k_valid), lid);
-        workgroupBarrier();
+        if (tile_k == BK) {
+            store_chunk(masked(ra, a_valid & k_valid), masked(rb, b_valid & k_valid), lid, 0u);
+            workgroupBarrier();
 
-        // prefetch the next chunk while this one is used, after the last chunk this reads its last vec4s again
-        ra = load_a(m0, k + BK, k_end, lid);
-        rb = load_b(n0, k + BK, k_end, lid);
+            // prefetch the next chunk while this one is used, after the last chunk this reads its last vec4s again
+            ra = load_a(m0, k + BK, k_end, lid);
+            rb = load_b(n0, k + BK, k_end, lid);
 
-        acc = chunk_fma(acc, tx, ty);
-        workgroupBarrier();
+            acc = chunk_fma(acc, tx, ty);
+            workgroupBarrier();
+        } else {
+            let a_chunk = masked(ra, a_valid & k_valid);
+            let b_chunk = masked(rb, b_valid & k_valid);
+            ra = load_a(m0, k + BK, k_end, lid);
+            rb = load_b(n0, k + BK, k_end, lid);
+            // the parts of tile_k of the chunk, each stored by the invocations whose k is in it (the difference wraps
+            // around below first_k)
+            for (var first_k = 0u; first_k < BK; first_k += tile_k) {
+                if (4u * (lid % 8u) - first_k < tile_k) {
+                    store_chunk(a_chunk, b_chunk, lid, first_k);
+                }
+                workgroupBarrier();
+                acc = chunk_fma(acc, tx, ty);
+                workgroupBarrier();
+            }
+        }
     }
 
     write_row(m0 + 4u * ty + 0u, n0 + 4u * tx, wid.z, acc.a00, acc.a01);

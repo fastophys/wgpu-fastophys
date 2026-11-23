@@ -10,11 +10,24 @@
 // without rescaling. The wheel zooms the images around the pixel under the pointer and a drag pans them, all images
 // together. Double click a signal in the compressed, AC or residual image to show its trace below, outside the signals
 // to clear it. The trace and the slider at the bottom set the frame.
+//
+// At the first visit, the tuner (tuning.js) measures the parameters of the kernels for each adapter of the device menu
+// and stores them in the browser, with an overlay that shows its progress. "tuning" shows the stored parameters.
 
 import * as THREE from "three/webgpu";
 import { clamp, float, ivec2, min, texture, textureLoad, uniform, uv, vec2 } from "three/tsl";
 
 import { preloadShaders, setDevice } from "./gpu.js";
+import {
+    KernelConfig,
+    getAdapterKey,
+    loadKernelConfig,
+    removeKernelConfig,
+    saveKernelConfig,
+    setKernelConfig,
+} from "./kernel_config.js";
+import { TUNING_SHADERS, measureUploadBytes, tuneKernelConfig } from "./tuning.js";
+import { showTuning } from "./tuning_panel.js";
 import { TiffMovie } from "./tiff.js";
 import { DETRENDER_SHADERS, SplineDetrender } from "./detrender.js";
 import { COMPRESSOR_SHADERS, Compressor } from "./compressor.js";
@@ -26,6 +39,12 @@ import { Colorbar } from "./colorbar.js";
 import { PLASMA } from "./plasma.js";
 
 const power = document.getElementById("power");
+const tuningButton = document.getElementById("tuning");
+const tuningOverlay = document.getElementById("tuning-overlay");
+const tuningStep = document.getElementById("tuning-step");
+const tuningProgress = document.getElementById("tuning-progress");
+const tuningPanel = document.getElementById("tuning-panel");
+const tuneAgainButton = document.getElementById("tune-again");
 const frameRateInput = document.getElementById("frame-rate");
 const compressButton = document.getElementById("compress");
 const demixButton = document.getElementById("demix");
@@ -155,12 +174,13 @@ function showTimes() {
  * The device menu: one entry for each adapter that a power preference gives, as WebGPU has no list of the adapters.
  * Two preferences give the same adapter if its information, limits and features are the same: Firefox gives no names
  * of adapters, but their limits differ. An entry shows the name that the browser gives, and the preference if there are
- * two entries. Its value is the preference.
+ * two entries. Its value is the preference. Returns the entries, { powerPreference, label, configKey } each, configKey
+ * the key of the stored config of the adapter
  */
 async function listAdapters() {
     if (navigator.gpu === undefined) {
         power.disabled = true;
-        return;
+        return [];
     }
     const adapters = [];
     for (const powerPreference of ["high-performance", "low-power"]) {
@@ -176,18 +196,17 @@ async function listAdapters() {
         const key = JSON.stringify([vendor, architecture, device, description, limits, [...adapter.features].sort()]);
         if (!adapters.some((known) => known.key === key)) {
             const name = description || [vendor, architecture || device].filter((part) => part !== "").join(" ");
-            adapters.push({ powerPreference, key, name });
+            adapters.push({ powerPreference, key, name, configKey: getAdapterKey(powerPreference, adapter) });
         }
     }
-    power.replaceChildren(
-        ...adapters.map(({ powerPreference, name }) => {
-            const preference = powerPreference.replace("-", " ");
-            const label =
-                adapters.length === 1 ? name || "the only adapter" : `${preference}${name ? `: ${name}` : ""}`;
-            return new Option(label, powerPreference);
-        })
-    );
+    for (const entry of adapters) {
+        const preference = entry.powerPreference.replace("-", " ");
+        const named = `${preference}${entry.name ? `: ${entry.name}` : ""}`;
+        entry.label = adapters.length === 1 ? entry.name || "the only adapter" : named;
+    }
+    power.replaceChildren(...adapters.map(({ powerPreference, label }) => new Option(label, powerPreference)));
     power.disabled = adapters.length === 0;
+    return adapters;
 }
 
 /**
@@ -214,9 +233,56 @@ async function createDevice(powerPreference) {
         console.error(event.error);
         showStatus(`WebGPU error: ${event.error.message}`);
     });
-    device.lost.then((info) => showStatus(`the WebGPU device was lost: ${info.message}`));
+    device.lost.then((info) => {
+        if (info.reason !== "destroyed") {
+            showStatus(`the WebGPU device was lost: ${info.message}`);
+        }
+    });
     console.log("adapter", adapter.info, "limits", requiredLimits, "features", [...adapter.features]);
     return device;
+}
+
+/**
+ * The tuning of the kernels (tuning.js) for each adapter of adapters, the entries of the device menu, that has no
+ * stored config, at the first visit, on a device of its own that it destroys after, with the overlay that shows its
+ * progress. A failed tuning stores no config: the kernels of the adapter use the values before the tuning, and the next
+ * visit tunes it again.
+ */
+async function tuneAdapters(adapters) {
+    const untuned = adapters.filter(({ configKey }) => loadKernelConfig(configKey) === null);
+    for (const [index, { powerPreference, label, configKey }] of untuned.entries()) {
+        tuningOverlay.hidden = false;
+        tuningStep.textContent = label;
+        let tuningDevice = null;
+        try {
+            tuningDevice = await createDevice(powerPreference);
+            setDevice(tuningDevice);
+            await preloadShaders(TUNING_SHADERS);
+            tuningDevice.pushErrorScope("out-of-memory");
+            tuningDevice.pushErrorScope("validation");
+            const config = await tuneKernelConfig((part, nParts, description) => {
+                tuningStep.textContent = `${label}: ${description}`;
+                tuningProgress.value = (index * nParts + part) / (untuned.length * nParts);
+            });
+            const errors = [await tuningDevice.popErrorScope(), await tuningDevice.popErrorScope()];
+            const error = errors.find((scopeError) => scopeError !== null);
+            if (error !== undefined) {
+                throw new Error(`the tuning of ${label} failed: ${error.message}`);
+            }
+            tuningDevice.destroy();
+            const adapter = await navigator.gpu.requestAdapter({ powerPreference });
+            config.hardware.uploadBytes = await measureUploadBytes(adapter);
+            saveKernelConfig(configKey, config);
+            console.log("kernel config", label, config);
+        } catch (error) {
+            console.error(error);
+            showStatus(`error: ${error.message}, the kernels of ${label} use their values before the tuning`);
+        } finally {
+            tuningDevice?.destroy();
+        }
+    }
+    tuningOverlay.hidden = true;
+    tuningButton.disabled = adapters.length === 0;
 }
 
 /** a colormap texture [256] from RGBA bytes */
@@ -429,10 +495,17 @@ async function loadMovie(file) {
     }
     try {
         if (device === null) {
-            await adaptersListed;
+            const adapters = await adaptersListed;
+            if (!tuningOverlay.hidden) {
+                showStatus("waiting for the kernel parameters...");
+            }
+            await adaptersTuned;
             showStatus("requesting the WebGPU device...");
             device = await createDevice(power.value);
             power.disabled = true;
+            tuneAgainButton.disabled = true;
+            const entry = adapters.find(({ powerPreference }) => powerPreference === power.value);
+            setKernelConfig(loadKernelConfig(entry.configKey) ?? new KernelConfig());
             setDevice(device);
             await preloadShaders([
                 ...new Set([...COMPRESSOR_SHADERS, ...DETRENDER_SHADERS, ...FRAMES_SHADERS, ...DEMIXER_SHADERS]),
@@ -829,8 +902,17 @@ function pan(event) {
     render();
 }
 
-// the entries of the device menu, which the first drop waits for
+// the entries of the device menu and the tuning of their adapters, which the first drop waits for
 const adaptersListed = listAdapters();
+const adaptersTuned = adaptersListed.then(tuneAdapters);
+tuningButton.addEventListener("click", async () => showTuning(tuningPanel, await adaptersListed));
+// the stored configs removed, the reload tunes all adapters again
+tuneAgainButton.addEventListener("click", async () => {
+    for (const { configKey } of await adaptersListed) {
+        removeKernelConfig(configKey);
+    }
+    location.reload();
+});
 document.addEventListener("dragover", (event) => event.preventDefault());
 document.addEventListener("drop", (event) => {
     event.preventDefault();

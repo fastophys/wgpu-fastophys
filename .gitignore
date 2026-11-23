@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# the kernel configs that the tuner writes for the adapters of this machine
+project/configs/tuned/

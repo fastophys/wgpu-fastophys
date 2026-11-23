@@ -69,6 +69,42 @@
             #no-webgpu a {
                 color: #8ab4f8;
             }
+            /* the progress of the tuning of the kernels at the first visit, at the bottom right */
+            #tuning-overlay {
+                position: fixed;
+                right: 12px;
+                bottom: 12px;
+                width: 360px;
+                padding: 8px 12px;
+                background: #2a2a2a;
+                border: 1px solid #666;
+            }
+            #tuning-step {
+                margin: 4px 0;
+                color: #aaa;
+            }
+            #tuning-progress {
+                width: 100%;
+            }
+            #tuning-panel {
+                max-width: min(1100px, 90vw);
+                max-height: 85vh;
+                color: #ddd;
+                background: #1b1b1b;
+                border: 1px solid #666;
+            }
+            #tuning-panel table {
+                margin-bottom: 12px;
+                border-collapse: collapse;
+                font-size: 13px;
+            }
+            #tuning-panel th,
+            #tuning-panel td {
+                padding: 2px 8px;
+                text-align: left;
+                vertical-align: top;
+                border-bottom: 1px solid #333;
+            }
         </style>
         <!-- geotiff.js and ml-matrix as their UMD bundles, the globals GeoTIFF and mlMatrix -->
         <script src="../node_modules/geotiff/dist-browser/geotiff.js"></script>
@@ -90,6 +126,8 @@
                 <!-- the adapters that the browser gives, see listAdapters in main.js -->
                 <select id="power"></select>
             </label>
+            <!-- the stored parameters of the kernels of each adapter, see tuning_panel.js -->
+            <button id="tuning" disabled>tuning</button>
             <label>frame rate (Hz) <input id="frame-rate" type="number" min="0" step="any" style="width: 7em" /></label>
             <button id="compress" disabled>compress</button>
             <button id="demix" disabled>demix</button>
@@ -120,6 +158,20 @@
             <input id="slider" type="range" min="0" max="0" value="0" disabled />
             <span id="frame">frame 0</span>
         </div>
+        <!-- the tuning of the kernels of the adapters without a stored config, see tuneAdapters in main.js -->
+        <div id="tuning-overlay" hidden>
+            <div>determining the kernel parameters for the detected GPUs</div>
+            <div id="tuning-step"></div>
+            <progress id="tuning-progress" max="1" value="0"></progress>
+        </div>
+        <dialog id="tuning-panel">
+            <form method="dialog" class="bar">
+                <button autofocus>close</button>
+                <!-- removes the stored configs and reloads, before the first drop only -->
+                <button id="tune-again" type="button">tune again</button>
+            </form>
+            <div class="tuning-content"></div>
+        </dialog>
         <script type="module" src="main.js"></script>
     </body>
 </html>

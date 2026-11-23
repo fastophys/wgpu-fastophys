@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
   "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
-<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="604.8pt" height="503.28pt" viewBox="0 0 604.8 503.28" xmlns="http://www.w3.org/2000/svg" version="1.1">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="604.8pt" height="444.96pt" viewBox="0 0 604.8 444.96" xmlns="http://www.w3.org/2000/svg" version="1.1">
  <metadata>
   <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
    <cc:Work>
@@ -9,7 +9,7 @@
     <dc:format>image/svg+xml</dc:format>
     <dc:creator>
      <cc:Agent>
-      <dc:title>Matplotlib v3.11.0, https://matplotlib.org/</dc:title>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
      </cc:Agent>
     </dc:creator>
    </cc:Work>
@@ -20,8 +20,8 @@
  </defs>
  <g id="figure_1">
   <g id="patch_1">
-   <path d="M 0 503.28 
-L 604.8 503.28 
+   <path d="M 0 444.96 
+L 604.8 444.96 
 L 604.8 0 
 L 0 0 
 z
@@ -34,20 +34,15 @@ L 518.4 12.96
 L 518.4 51.84 
 L 43.2 51.84 
 z
-" clip-path="url(#p73092afd2d)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+" clip-path="url(#p5a2f1ccea5)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
    </g>
    <g id="patch_3">
-    <path d="M 56.16 71.28 
-L 505.44 71.28 
-Q 518.4 71.28 518.4 84.24 
-L 518.4 97.2 
-Q 518.4 110.16 505.44 110.16 
-L 56.16 110.16 
-Q 43.2 110.16 43.2 97.2 
-L 43.2 84.24 
-Q 43.2 71.28 56.16 71.28 
+    <path d="M 43.2 71.28 
+L 518.4 71.28 
+L 518.4 110.16 
+L 43.2 110.16 
 z
-" clip-path="url(#p73092afd2d)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+" clip-path="url(#p5a2f1ccea5)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
    </g>
    <g id="patch_4">
     <path d="M 43.2 129.6 
@@ -55,20 +50,15 @@ L 518.4 129.6
 L 518.4 168.48 
 L 43.2 168.48 
 z
-" clip-path="url(#p73092afd2d)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+" clip-path="url(#p5a2f1ccea5)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
    </g>
    <g id="patch_5">
-    <path d="M 56.16 187.92 
-L 505.44 187.92 
-Q 518.4 187.92 518.4 200.88 
-L 518.4 213.84 
-Q 518.4 226.8 505.44 226.8 
-L 56.16 226.8 
-Q 43.2 226.8 43.2 213.84 
-L 43.2 200.88 
-Q 43.2 187.92 56.16 187.92 
+    <path d="M 43.2 187.92 
+L 518.4 187.92 
+L 518.4 226.8 
+L 43.2 226.8 
 z
-" clip-path="url(#p73092afd2d)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+" clip-path="url(#p5a2f1ccea5)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
    </g>
    <g id="patch_6">
     <path d="M 43.2 246.24 
@@ -76,67 +66,55 @@ L 518.4 246.24
 L 518.4 285.12 
 L 43.2 285.12 
 z
-" clip-path="url(#p73092afd2d)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+" clip-path="url(#p5a2f1ccea5)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
    </g>
    <g id="patch_7">
-    <path d="M 56.16 304.56 
-L 505.44 304.56 
-Q 518.4 304.56 518.4 317.52 
-L 518.4 330.48 
-Q 518.4 343.44 505.44 343.44 
-L 56.16 343.44 
-Q 43.2 343.44 43.2 330.48 
-L 43.2 317.52 
-Q 43.2 304.56 56.16 304.56 
+    <path d="M 43.2 304.56 
+L 518.4 304.56 
+L 518.4 343.44 
+L 43.2 343.44 
 z
-" clip-path="url(#p73092afd2d)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+" clip-path="url(#p5a2f1ccea5)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
    </g>
    <g id="patch_8">
-    <path d="M 43.2 362.88 
-L 518.4 362.88 
-L 518.4 401.76 
-L 43.2 401.76 
+    <path d="M 56.16 362.88 
+L 505.44 362.88 
+Q 518.4 362.88 518.4 375.84 
+L 518.4 388.8 
+Q 518.4 401.76 505.44 401.76 
+L 56.16 401.76 
+Q 43.2 401.76 43.2 388.8 
+L 43.2 375.84 
+Q 43.2 362.88 56.16 362.88 
 z
-" clip-path="url(#p73092afd2d)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+" clip-path="url(#p5a2f1ccea5)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
    </g>
    <g id="patch_9">
-    <path d="M 56.16 421.2 
-L 505.44 421.2 
-Q 518.4 421.2 518.4 434.16 
-L 518.4 447.12 
-Q 518.4 460.08 505.44 460.08 
-L 56.16 460.08 
-Q 43.2 460.08 43.2 447.12 
-L 43.2 434.16 
-Q 43.2 421.2 56.16 421.2 
+    <path d="M 43.2 419.04 
+L 71.28 419.04 
+L 71.28 436.32 
+L 43.2 436.32 
 z
-" clip-path="url(#p73092afd2d)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+" clip-path="url(#p5a2f1ccea5)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
    </g>
    <g id="patch_10">
-    <path d="M 43.2 477.36 
-L 71.28 477.36 
-L 71.28 494.64 
-L 43.2 494.64 
+    <path d="M 222.48 419.04 
+L 233.28 419.04 
+Q 241.92 419.04 241.92 427.68 
+L 241.92 427.68 
+Q 241.92 436.32 233.28 436.32 
+L 222.48 436.32 
+Q 213.84 436.32 213.84 427.68 
+L 213.84 427.68 
+Q 213.84 419.04 222.48 419.04 
 z
-" clip-path="url(#p73092afd2d)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
-   </g>
-   <g id="patch_11">
-    <path d="M 244.08 477.36 
-L 254.88 477.36 
-Q 263.52 477.36 263.52 486 
-L 263.52 486 
-Q 263.52 494.64 254.88 494.64 
-L 244.08 494.64 
-Q 235.44 494.64 235.44 486 
-L 235.44 486 
-Q 235.44 477.36 244.08 477.36 
-z
-" clip-path="url(#p73092afd2d)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+" clip-path="url(#p5a2f1ccea5)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
    </g>
    <g id="text_1">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="280.8" y="34.60834" transform="rotate(-0 280.8 34.60834)">stage 1: normal writes Ω, block_sketch computes S₁ = XΩ</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(175.281797 29.507178)">normal writes Ω, block_sketch computes S₁ = XΩ,</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(197.847969 39.709502)">block_qr the Q of its QR decomposition</text>
    </g>
-   <g id="patch_12">
+   <g id="patch_11">
     <path d="M 280.8 51.84 
 Q 280.8 61.56 280.8 70.0385 
 " style="fill: none; stroke: #000000; stroke-linecap: round"/>
@@ -147,9 +125,10 @@ z
 " style="stroke: #000000; stroke-linecap: round"/>
    </g>
    <g id="text_2">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="280.8" y="92.92834" transform="rotate(-0 280.8 92.92834)">the QR decomposition of S₁</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(202.734805 87.827178)">block_projection computes P₁ = QᵀX,</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(145.993984 98.029502)">cell_gram its Gram matrix P₁P₁ᵀ, row_sums the sums of its rows</text>
    </g>
-   <g id="patch_13">
+   <g id="patch_12">
     <path d="M 280.8 110.16 
 Q 280.8 119.88 280.8 128.3585 
 " style="fill: none; stroke: #000000; stroke-linecap: round"/>
@@ -160,10 +139,10 @@ z
 " style="stroke: #000000; stroke-linecap: round"/>
    </g>
    <g id="text_3">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(184.099883 146.147178)">stage 2: block_projection computes P₁ = QᵀX,</text>
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(145.993984 156.349502)">cell_gram its Gram matrix P₁P₁ᵀ, row_sums the sums of its rows</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(181.365938 146.147178)">block_pca: the SVD of P₁ from its Gram matrix,</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(227.688281 156.349502)">the PCA of the projection</text>
    </g>
-   <g id="patch_14">
+   <g id="patch_13">
     <path d="M 280.8 168.48 
 Q 280.8 178.2 280.8 186.6785 
 " style="fill: none; stroke: #000000; stroke-linecap: round"/>
@@ -174,9 +153,9 @@ z
 " style="stroke: #000000; stroke-linecap: round"/>
    </g>
    <g id="text_4">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="280.8" y="209.56834" transform="rotate(-0 280.8 209.56834)">the SVD of P₁ from its Gram matrix, the PCA of the projection</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="280.8" y="209.56834" transform="rotate(-0 280.8 209.56834)">rows_combination computes D, block_sketch S₂ = XDᵀ</text>
    </g>
-   <g id="patch_15">
+   <g id="patch_14">
     <path d="M 280.8 226.8 
 Q 280.8 236.52 280.8 244.9985 
 " style="fill: none; stroke: #000000; stroke-linecap: round"/>
@@ -187,9 +166,9 @@ z
 " style="stroke: #000000; stroke-linecap: round"/>
    </g>
    <g id="text_5">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="280.8" y="267.88834" transform="rotate(-0 280.8 267.88834)">stage 3: rows_combination computes D, block_sketch S₂ = XDᵀ</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="280.8" y="267.88834" transform="rotate(-0 280.8 267.88834)">block_svd: the SVD of S₂ gives the spatial components O</text>
    </g>
-   <g id="patch_16">
+   <g id="patch_15">
     <path d="M 280.8 285.12 
 Q 280.8 294.84 280.8 303.3185 
 " style="fill: none; stroke: #000000; stroke-linecap: round"/>
@@ -200,10 +179,10 @@ z
 " style="stroke: #000000; stroke-linecap: round"/>
    </g>
    <g id="text_6">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(187.760195 321.107178)">the SVD of S₂ gives O, the SVD of M = OᵀS₂,</text>
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(215.768359 331.309502)">the spatial components O U_M</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(162.135352 321.107178)">rows_combination computes the temporal components,</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(187.806016 331.309502)">row_roughness the sums of their roughness</text>
    </g>
-   <g id="patch_17">
+   <g id="patch_16">
     <path d="M 280.8 343.44 
 Q 280.8 353.16 280.8 361.6385 
 " style="fill: none; stroke: #000000; stroke-linecap: round"/>
@@ -214,33 +193,19 @@ z
 " style="stroke: #000000; stroke-linecap: round"/>
    </g>
    <g id="text_7">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(143.50043 379.427178)">stage 4: rows_combination computes the temporal components,</text>
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(214.190547 389.629502)">row_roughness their roughness</text>
-   </g>
-   <g id="patch_18">
-    <path d="M 280.8 401.76 
-Q 280.8 411.48 280.8 419.9585 
-" style="fill: none; stroke: #000000; stroke-linecap: round"/>
-    <path d="M 283 414.9585 
-L 280.8 419.9585 
-L 278.6 414.9585 
-z
-" style="stroke: #000000; stroke-linecap: round"/>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="280.8" y="384.52834" transform="rotate(-0 280.8 384.52834)">the roughness statistics and the selection</text>
    </g>
    <g id="text_8">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="280.8" y="442.84834" transform="rotate(-0 280.8 442.84834)">the roughness statistics and the selection</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="79.92" y="429.88834" transform="rotate(-0 79.92 429.88834)">kernels of the GPU stage</text>
    </g>
    <g id="text_9">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="79.92" y="488.20834" transform="rotate(-0 79.92 488.20834)">a stage of kernels on the GPU</text>
-   </g>
-   <g id="text_10">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="272.16" y="488.20834" transform="rotate(-0 272.16 488.20834)">work on the CPU</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="250.56" y="429.88834" transform="rotate(-0 250.56 429.88834)">work on the CPU after the readback</text>
    </g>
   </g>
  </g>
  <defs>
-  <clipPath id="p73092afd2d">
-   <rect x="0" y="0" width="604.8" height="503.28"/>
+  <clipPath id="p5a2f1ccea5">
+   <rect x="0" y="0" width="604.8" height="444.96"/>
   </clipPath>
  </defs>
 </svg>

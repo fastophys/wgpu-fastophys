@@ -1,7 +1,8 @@
 # The UI of the browser version
 
 The UI repeats the UI of `run_pipeline_2p.py`, which uses fastplotlib. It consists of `index.html`, `main.js`,
-`colorbar.js`, `rois.js`, `rois_worker.js` and `plasma.js`. `main.js` holds all state of the UI in module variables.
+`colorbar.js`, `rois.js`, `rois_worker.js`, `plasma.js` and `tuning_panel.js`. `main.js` holds all state of the UI in
+module variables.
 It has no framework: plain DOM, three.js for the images, and 2D canvases for the colorbars and the trace.
 
 ## The page
@@ -11,6 +12,9 @@ It has no framework: plain DOM, three.js for the images, and 2D canvases for the
 | Element | `id` or class | Role |
 |---|---|---|
 | Device menu | `power` | One entry for each adapter that the browser gives, see `listAdapters`. The value of an entry is a power preference: `high-performance` or `low-power`. `main.js` reads it at the first drop only. |
+| Tuning button | `tuning` | Opens the tuning panel. Disabled until the tuning ends. |
+| Tuning overlay | `tuning-overlay`, with `tuning-step` and `tuning-progress` | A box at the bottom right, visible while the page tunes the kernels: the adapter, the part of the tuning, and a progress bar of all parts of all adapters. |
+| Tuning panel | `tuning-panel`, with `tune-again` | A modal `dialog` with the stored config of each adapter, see `tuning_panel.js`. "tune again" removes the stored configs and reloads the page. It is disabled after the first drop. |
 | Frame rate | `frame-rate` | Frames per second. The movie file can set it. "compress" stays disabled until it is above 0. |
 | Compress button | `compress` | Runs `compress()`. |
 | Demix button | `demix` | Runs `demix()`. |
@@ -36,6 +40,8 @@ page also shows the notice.
 
 | Variable | Holds | Set by |
 |---|---|---|
+| `adaptersListed` | A promise of the entries of the device menu: `{ powerPreference, label, configKey }` each. | `listAdapters`, at the load of the page |
+| `adaptersTuned` | A promise that resolves when the tuning ends. | `tuneAdapters`, at the load of the page |
 | `device` | The `GPUDevice` of the computations and of three.js. | `loadMovie`, at the first drop |
 | `renderer` | The `THREE.WebGPURenderer` of the image canvas, on `device`. | `loadMovie`, at the first drop |
 | `scene`, `camera` | The three.js scene and its `OrthographicCamera`. | `loadMovie`. `resize` sets the left and right of the camera. |
@@ -74,13 +80,41 @@ different GPUs differ.
 The name of an adapter is its `description`. If the description is empty, the name is the `vendor` and the
 `architecture` or `device`. Firefox gives none of them. The value of each entry is its power preference.
 
+`listAdapters` returns the entries. Each entry holds the text of the menu as `label`, and the key of the stored config
+of its adapter as `configKey`, see `getAdapterKey` in `docs/computation.md`.
+
+### The tuning at the first visit: `tuneAdapters(adapters)`
+
+After `listAdapters`, `tuneAdapters` tunes the kernels of each adapter that has no stored config. For each adapter, it
+does these steps:
+
+1. It shows the tuning overlay.
+2. `createDevice` creates a device of the adapter for the tuning. `setDevice` gives it to the computations.
+3. `preloadShaders(TUNING_SHADERS)` fetches the kernels of the tuner.
+4. `tuneKernelConfig` measures the config. Its `onProgress` writes the adapter and the part into the overlay and sets
+   the progress bar.
+5. Two error scopes catch the validation errors and the out-of-memory errors of the tuning. If there is an error, the
+   tuning of the adapter failed.
+6. `saveKernelConfig` stores the config.
+7. `tuningDevice.destroy()` frees the device and all its buffers.
+
+A failed tuning writes an error into the status and stores no config. The kernels of the adapter then use the default
+config, and the next load of the page tunes the adapter again. At the end, `tuneAdapters` hides the overlay and enables
+the tuning button.
+
+The tuning of one adapter takes about 13 s in Firefox on the Radeon 780M and on the RTX A1000. A second load of the
+page finds the stored configs and does not tune.
+
 ### A drop of a movie: `loadMovie(file)`
 
-1. At the first drop only, `loadMovie` waits until `listAdapters` ends. Then `createDevice` requests the adapter of the
-   chosen power preference. It requests a device with all limits and all features of the adapter. `main.js` disables
-   the device menu.
-2. `createDevice` shows each uncaptured WebGPU error and the loss of the device in the status.
-3. `setDevice(device)` gives the device to the computations.
+1. At the first drop only, `loadMovie` waits until `listAdapters` and `tuneAdapters` end. While the tuning runs, the
+   status shows "waiting for the kernel parameters...". Then `createDevice` requests the adapter of the chosen power
+   preference. It requests a device with all limits and all features of the adapter. `main.js` disables the device
+   menu and "tune again".
+2. `createDevice` shows each uncaptured WebGPU error and the loss of the device in the status. It does not show the
+   loss of a device that the page destroyed.
+3. `setKernelConfig` sets the stored config of the adapter, or the default config if there is none. Then
+   `setDevice(device)` gives the device to the computations.
 4. `preloadShaders` fetches all WGSL files of the computations from `../project/`.
 5. `main.js` creates the renderer on the image canvas and the device, and the two colormaps.
 6. `TiffMovie.open(file)` reads the metadata of the file.
@@ -313,6 +347,8 @@ right-click menu.
 
 | Phase | Status | Progress bar |
 |---|---|---|
+| First drop during the tuning | "waiting for the kernel parameters..." | Hidden |
+| Failed tuning | "error: the tuning of name failed: ..., the kernels of name use their values before the tuning" | Hidden |
 | First drop | "requesting the WebGPU device...", then "opening name..." | Hidden |
 | Movie open | "name: N frames of H x W pixels" | Hidden |
 | Compression | "compressing...", then "compressing, step k of N: rows a to b of H" | Hidden |
@@ -331,6 +367,24 @@ The times in the top bar:
 - "compression" is the time of `Compressor.compress`.
 - "demixing" is the time of `initializeSignals` and of the `next()` calls of the generator. It does not count the UI
   work between the iterations.
+
+## The tuning panel: `tuning_panel.js`
+
+`showTuning(panel, adapters)` fills the tuning panel and opens it with `showModal()`. It has one section per entry of
+the device menu, with the stored config of its adapter:
+
+- The seconds of the tuning and of each part.
+- A table of the hardware values that the tuner measured: the L2 size, the read bandwidth for each size, the bandwidth
+  of the memory, the workgroups that run at the same time with the largest workgroup memory, the workgroup memory, the
+  invocations per workgroup, whether the times come from timestamp queries, and the memory of the buffers that the
+  compression uploads through.
+- A table of the parameters: one row per point of the grid of `maximin.wgsl`, the two parameters of the detrender, one
+  row per Gram matrix, the largest workgroup of `gram.wgsl`, and the two variants. Each row has the chosen value and the
+  time of each candidate. The chosen candidate is bold. "(other bits)" marks a candidate whose output differs from the
+  output of the default value.
+
+An adapter without a stored config has the line "no stored tuning: the kernels use their values before the tuning".
+The "close" button has the focus when the panel opens. So the panel opens at its top.
 
 ## How to extend the UI
 
@@ -375,4 +429,5 @@ does not offer it: `updateButtons` disables the demix button while `signals` is 
 - One row of five images. In a small window the images are small.
 - The trace shows one signal and has no zoom.
 - The device menu shows at most two adapters, one for each power preference. Two equal GPUs give one entry.
+- The first load of the page tunes the kernels of each adapter, about 13 s each in Firefox. A drop waits for it.
 - The tests used Firefox only.

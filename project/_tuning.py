@@ -1,0 +1,504 @@
+"""
+The tuner of the kernel config of the adapter (_kernel_config.py). For each parameter, it runs the kernels of its
+candidate values on generated data, measures their GPU time with timestamp queries, and compares their outputs bit for
+bit with those of the default value. It keeps the fastest candidate with equal bits, so that the results do not depend
+on the tuning. It also measures hardware values that WebGPU does not give (hardware_probes.wgsl): the workgroups that
+run at the same time, the L2 size and the read bandwidth. select_adapter runs it once per adapter.
+"""
+
+import time
+from collections.abc import Callable
+
+import numpy as np
+import pygfx
+import torch
+import wgpu
+
+from ._compression import CompressionBuffers
+from ._detrend import MAX_ENVELOPE_BYTES, SplineDetrender
+from ._hals import (
+    GEMM,
+    GEMMNN,
+    Gram,
+    create_buffer,
+    create_empty_buffer,
+    dispatch_grid,
+    get_subgroup_size,
+    load_shader,
+    read_buffer,
+    round_up,
+    set_constants_and_resources,
+)
+from ._kernel_config import KernelConfig, TunedSegment, set_kernel_config
+from ._local_correlation import LocalCorrelationImage
+from ._motion_correction import get_tiled_width
+from ._roofline import time_compute_passes
+
+# the grid of maximin.wgsl: the windows in tiles, of the compression, are 40 s, and in rows, of the demixing, 20 s, for
+# 10, 20 and 40 Hz, each with the Gaussian of its frame rate. The frame counts, and the segment lengths besides the
+# default, bounded by the workgroup memory of the device. The fastest lengths for 12000 and 30000 frames, taken by
+# get_segment_frames for other frame counts, cost a mean 0 to 0.3% and at most 3.8% more time of maximin.wgsl for 2000
+# and 6000 frames on the Radeon 780M, the RTX A1000 and the RTX 3080 than the fastest for each frame count
+MAXIMIN_WINDOWS = {True: ((401, 10.0), (801, 20.0), (1601, 40.0)), False: ((201, 10.0), (401, 20.0), (801, 40.0))}
+MAXIMIN_FRAME_COUNTS = (12000, 30000)
+MAXIMIN_SEGMENTS = (1024, 1536, 2048, 3072, 4096)
+# rounds of the timings of maximin.wgsl, each times every candidate of a grid point once, so that a change of the GPU
+# clocks affects all of them; the least time of a candidate is its time
+N_ROUNDS = 2
+# the width of the movie of the traces in tiles
+TILED_WIDTH = 512
+# the traces of a measurement of the detrender, a batch of encode divided by this: the number of traces of a batch
+# changes the fastest segment length, as it changes how many workgroups run at the same time
+BATCH_DIVISOR = 1
+# the frames of the other kernels, the detrender of the demixing (a window of 20 s and a knot every 20 s at 19.7 Hz),
+# and the rows of the Gram matrices
+FRAMES = 12000
+DETRENDER = {"num_knots": 30, "window": 393, "sigma": 0.3 * 19.6568}
+GRAM_ROWS = (128, 192, 256, 320, 352)
+# the ring term: signals, ring rank, frames
+RING_TERM_SHAPE = (256, 240, FRAMES)
+# timed runs of a candidate after the run that compiles it, their least time is its time
+N_RUNS = 2
+# compute passes of one timing at most
+MAX_PASSES = 512
+
+
+class GPUTimer:
+    """
+    the GPU times of the compute passes that a function encodes, by label, with timestamp queries
+    (time_compute_passes), or without the feature timestamp-query the time until the queue is done, under the empty
+    label
+    """
+
+    def __init__(self):
+        self._device = pygfx.renderers.wgpu.get_shared().device
+        self.timestamps = "timestamp-query" in self._device.features
+        self._probe = create_empty_buffer(self._device, 16)
+
+    def time(self, encode: Callable[[wgpu.GPUCommandEncoder], None]) -> dict[str, float]:
+        """ms of the compute passes that encode records, summed by label"""
+        if self.timestamps:
+            # floats, so that yaml can store them
+            return {label: float(ms) for label, ms in time_compute_passes(encode, MAX_PASSES)[0].items()}
+        encoder = self._device.create_command_encoder()
+        encode(encoder)
+        start = time.perf_counter()
+        self._device.queue.submit([encoder.finish()])
+        self._device.queue.read_buffer(self._probe)
+        return {"": 1000 * (time.perf_counter() - start)}
+
+    def time_runs(self, encode: Callable[[wgpu.GPUCommandEncoder], None]) -> dict[str, float]:
+        """the least ms by label of N_RUNS timings of encode, after one that compiles its kernels"""
+        runs = [self.time(encode) for _ in range(N_RUNS + 1)][1:]
+        return {label: min(run[label] for run in runs) for label in runs[0]}
+
+
+def sum_labels(times: dict[str, float], prefixes: tuple[str, ...] = ("",)) -> float:
+    """the ms of the labels of times that start with one of prefixes, the total of a timing without timestamps"""
+    if "" in times:
+        return times[""]
+    return sum(ms for label, ms in times.items() if label.startswith(prefixes))
+
+
+class BitCheck:
+    """counts the 32-bit words that differ between two buffers on the GPU (count_differences.wgsl)"""
+
+    def __init__(self):
+        self._device = pygfx.renderers.wgpu.get_shared().device
+        self._shader = load_shader("count_differences.wgsl")
+        self._count = create_empty_buffer(self._device, 16)
+
+    def count(self, a: wgpu.GPUBuffer, b: wgpu.GPUBuffer, n_words: int) -> int:
+        self._device.queue.write_buffer(self._count, 0, np.zeros(4, dtype=np.uint32))
+        set_constants_and_resources(self._shader, {"n": n_words}, {0: a, 1: b, 2: self._count})
+        encoder = self._device.create_command_encoder()
+        self._shader.encode(encoder, *dispatch_grid(-(-n_words // 256)))
+        self._device.queue.submit([encoder.finish()])
+        return int(read_buffer(self._count, np.uint32, (1,))[0])
+
+
+def generate_normal(n_values: int, seed: int) -> wgpu.GPUBuffer:
+    """a buffer of n_values standard normal floats or more, drawn on the GPU (normal.wgsl)"""
+    device = pygfx.renderers.wgpu.get_shared().device
+    n_cols = 4096
+    n_rows = -(-n_values // n_cols)
+    out = create_empty_buffer(device, 4 * n_rows * n_cols)
+    shader = load_shader("normal.wgsl", random=True)
+    constants = {"n_rows": n_rows, "n_cols": n_cols, "n_used": n_rows, "n_cols_used": n_cols}
+    set_constants_and_resources(shader, constants, {0: out})
+    shader.set_uniform(1, np.array([seed], dtype=np.uint32))
+    encoder = device.create_command_encoder()
+    shader.encode(encoder, *dispatch_grid(-(-n_rows * n_cols // 256)))
+    device.queue.submit([encoder.finish()])
+    return out
+
+
+def copy_buffer(source: wgpu.GPUBuffer) -> wgpu.GPUBuffer:
+    """a copy of source on the GPU"""
+    device = pygfx.renderers.wgpu.get_shared().device
+    out = create_empty_buffer(device, source.size)
+    encoder = device.create_command_encoder()
+    encoder.copy_buffer_to_buffer(source, 0, out, 0, source.size)
+    device.queue.submit([encoder.finish()])
+    return out
+
+
+def get_fastest(times: dict, differ: list) -> object:
+    """the candidate with the least ms in times of those not in differ, the first of equal times"""
+    return min((candidate for candidate in times if candidate not in differ), key=lambda candidate: times[candidate])
+
+
+def tune_maximin(timer: GPUTimer, bits: BitCheck) -> tuple[tuple[TunedSegment, ...], list[dict]]:
+    """
+    the fastest segment length of maximin.wgsl for each layout, window and frame count of the grid, on a part of a
+    batch of traces, whose envelope is bitwise equal to that of the default length
+    """
+    device = pygfx.renderers.wgpu.get_shared().device
+    segments, measurements = [], []
+    for n_frames in MAXIMIN_FRAME_COUNTS:
+        n_frames_padded = round_up(n_frames, 4)
+        for tiled in (False, True):
+            n_traces = MAX_ENVELOPE_BYTES // (4 * n_frames_padded) // BATCH_DIVISOR
+            width, n_values = None, n_traces * n_frames_padded
+            if tiled:
+                width = TILED_WIDTH
+                n_traces = n_traces // width * width
+                n_values = n_traces // width * get_tiled_width(width) * n_frames
+            traces = generate_normal(n_values, n_frames)
+            reference = create_empty_buffer(device, 4 * n_traces * n_frames_padded)
+            for window, frame_rate in MAXIMIN_WINDOWS[tiled]:
+                # a detrender per segment length, the default first, whose envelope is the reference
+                detrenders = {}
+                for candidate in (None, *MAXIMIN_SEGMENTS):
+                    segment = () if candidate is None else (TunedSegment(tiled, window, n_frames, candidate),)
+                    set_kernel_config(KernelConfig(maximin_segments=segment))
+                    detrender = SplineDetrender(n_frames, num_knots=1, window=window, sigma=max(2.0, 0.3 * frame_rate))
+                    detrenders.setdefault(detrender.get_segment_frames(tiled), detrender)
+                times, differ = {length: float("inf") for length in detrenders}, []
+                for round_index in range(N_ROUNDS):
+                    for length, detrender in detrenders.items():
+                        ms = sum_labels(timer.time(lambda e: detrender.encode_maximin(e, traces, n_traces, width)))
+                        times[length] = min(times[length], ms)
+                        if round_index == 0 and length == next(iter(detrenders)):
+                            encoder = device.create_command_encoder()
+                            encoder.copy_buffer_to_buffer(detrender.envelope, 0, reference, 0, reference.size)
+                            device.queue.submit([encoder.finish()])
+                        elif round_index == 0 and bits.count(detrender.envelope, reference, reference.size // 4) > 0:
+                            differ.append(length)
+                        # frees the envelope, a later round creates it again
+                        detrender.destroy()
+                fastest = get_fastest(times, differ)
+                segments.append(TunedSegment(tiled, window, n_frames, fastest))
+                measurements.append(
+                    {"tiled": tiled, "window": window, "n_frames": n_frames, "times": times, "differ": differ}
+                )
+            traces.destroy()
+            reference.destroy()
+    return tuple(segments), measurements
+
+
+def tune_detrender_variants(timer: GPUTimer, bits: BitCheck) -> tuple[int, bool, dict]:
+    """
+    the traces per invocation of the subtraction of the trends of traces in rows, and two passes or the GEMM for the
+    coefficients, each the faster of the two with traces and coefficients bitwise equal to those of the default, on a
+    part of a batch of traces of the detrender of the demixing
+    """
+    device = pygfx.renderers.wgpu.get_shared().device
+    n_frames_padded = round_up(FRAMES, 4)
+    n_traces = MAX_ENVELOPE_BYTES // (4 * n_frames_padded) // BATCH_DIVISOR
+    source = generate_normal(n_traces * n_frames_padded, 1)
+    traces = create_empty_buffer(device, source.size)
+    candidates = {
+        "default": KernelConfig(),
+        "4 traces per invocation": KernelConfig(subtract_trend_traces_per_invocation=4),
+        "two passes": KernelConfig(spline_two_passes=True),
+    }
+    times, outputs = {}, {}
+    for name, config in candidates.items():
+        set_kernel_config(config)
+        detrender = SplineDetrender(FRAMES, **DETRENDER)
+        coefficients = create_empty_buffer(device, 4 * n_traces * round_up(detrender.spline_rank, 4))
+
+        def encode(encoder: wgpu.GPUCommandEncoder):
+            encoder.copy_buffer_to_buffer(source, 0, traces, 0, source.size)
+            detrender.encode(encoder, traces, n_traces, coefficients=coefficients)
+
+        label_times = timer.time_runs(encode)
+        times[name] = {
+            "subtract": sum_labels(label_times, ("subtract_trend",)),
+            "coefficients": sum_labels(label_times, ("gemm_nt coefficients", "gemm_nt_reduce coefficients", "spline_")),
+        }
+        outputs[name] = (copy_buffer(traces), coefficients)
+        detrender.destroy()
+    differ = [
+        name
+        for name in candidates
+        if any(bits.count(a, b, a.size // 4) for a, b in zip(outputs[name], outputs["default"]))
+    ]
+    for buffers in outputs.values():
+        for buffer in buffers:
+            buffer.destroy()
+    source.destroy()
+    traces.destroy()
+    rows = "4 traces per invocation" not in differ
+    rows = rows and times["4 traces per invocation"]["subtract"] < times["default"]["subtract"]
+    two_passes = "two passes" not in differ
+    two_passes = two_passes and times["two passes"]["coefficients"] < times["default"]["coefficients"]
+    return 4 if rows else 1, two_passes, {"times": times, "differ": differ}
+
+
+def tune_gram(timer: GPUTimer, bits: BitCheck) -> tuple[int, dict]:
+    """
+    the invocations of a workgroup of gram.wgsl at most: those of the largest Gram matrix of GRAM_ROWS that it computes
+    faster than the GEMM, with equal bits, 0 if none
+    """
+    device = pygfx.renderers.wgpu.get_shared().device
+    set_kernel_config(KernelConfig())
+    x = generate_normal(max(GRAM_ROWS) * FRAMES, 2)
+    times, differ = {}, []
+    max_invocations = 0
+    for n_rows in GRAM_ROWS:
+        if not Gram.supports(n_rows):
+            continue
+        gram_out = create_empty_buffer(device, 4 * n_rows * n_rows)
+        gemm_out = create_empty_buffer(device, 4 * n_rows * n_rows)
+        gram, gemm = Gram("tune"), GEMM("tune")
+        gram.set_arguments(x, gram_out, n_rows, FRAMES)
+        gemm.set_arguments(x, x, gemm_out, n_rows, n_rows, FRAMES)
+        times[n_rows] = {
+            "gram": sum_labels(timer.time_runs(gram.encode)),
+            "gemm": sum_labels(timer.time_runs(gemm.encode)),
+        }
+        if bits.count(gram_out, gemm_out, n_rows * n_rows) > 0:
+            differ.append(n_rows)
+        elif times[n_rows]["gram"] < times[n_rows]["gemm"]:
+            max_invocations = max(max_invocations, Gram.get_workgroup_size(n_rows))
+        gram_out.destroy()
+        gemm_out.destroy()
+    x.destroy()
+    return max_invocations, {"times": times, "differ": differ}
+
+
+def tune_ring_term(timer: GPUTimer, bits: BitCheck) -> tuple[str | None, dict]:
+    """
+    with subgroups of 64, gemm_nn.wgsl or gemm_nt.wgsl for the ring term of HALS, the faster with equal bits, None
+    without subgroups of 64, where only gemm_nt.wgsl runs it
+    """
+    if get_subgroup_size() != 64:
+        return None, {}
+    device = pygfx.renderers.wgpu.get_shared().device
+    set_kernel_config(KernelConfig())
+    m, k, n = RING_TERM_SHAPE
+    rng = np.random.default_rng(3)
+    b = rng.standard_normal((k, n), dtype=np.float32)
+    a, b_nn, b_nt = (create_buffer(device, x) for x in (rng.standard_normal((m, k), dtype=np.float32), b, b.T.copy()))
+    out_nn, out_nt = create_empty_buffer(device, 4 * m * n), create_empty_buffer(device, 4 * m * n)
+    gemm_nn, gemm_nt = GEMMNN("tune"), GEMM("tune")
+    gemm_nn.set_arguments(a, b_nn, out_nn, m, n, k)
+    gemm_nt.set_arguments(a, b_nt, out_nt, m, n, k)
+    times = {
+        "gemm_nn": sum_labels(timer.time_runs(gemm_nn.encode)),
+        "gemm_nt": sum_labels(timer.time_runs(gemm_nt.encode)),
+    }
+    differ = bits.count(out_nn, out_nt, m * n) > 0
+    for buffer in (a, b_nn, b_nt, out_nn, out_nt):
+        buffer.destroy()
+    kernel = None if differ or times["gemm_nn"] <= times["gemm_nt"] else "gemm_nt"
+    return kernel, {"times": times, "differ": ["gemm_nt"] if differ else []}
+
+
+def make_compression(
+    height: int = 256, width: int = 256, n_frames: int = 6000, block: int = 32, n_block_cols: int = 4
+) -> dict:
+    """
+    the compression results of a random U whose columns lie in blocks of block x block pixels that overlap by half a
+    block, n_block_cols columns per block, as the compressor's, so that the cells have block / 2 pixels per side, and of
+    a random V
+    """
+    rng = np.random.default_rng(4)
+    rows, cols = [], []
+    for by in range(0, height - block + 1, block // 2):
+        for bx in range(0, width - block + 1, block // 2):
+            pixels = ((by + np.arange(block))[:, None] * width + bx + np.arange(block)).ravel()
+            for _ in range(n_block_cols):
+                rows.append(pixels)
+                cols.append(np.full(pixels.size, len(cols)))
+    rank = len(cols)
+    indices = torch.from_numpy(np.stack([np.concatenate(rows), np.concatenate(cols)]).astype(np.int64))
+    values = torch.from_numpy(rng.standard_normal(indices.shape[1], dtype=np.float32))
+    return {
+        "shape": (n_frames, height, width),
+        "u": torch.sparse_coo_tensor(indices, values, (height * width, rank)),
+        "u_local_projector": torch.sparse_coo_tensor(indices, values, (height * width, rank)),
+        "v": torch.from_numpy(rng.standard_normal((rank, n_frames), dtype=np.float32)),
+        "mean_img": torch.zeros(height, width),
+        "var_img": torch.ones(height, width),
+    }
+
+
+class RecordingLocalCorrelationImage(LocalCorrelationImage):
+    """a LocalCorrelationImage whose compute records into encoder instead of a command encoder of its own"""
+
+    encoder: wgpu.GPUCommandEncoder | None = None
+
+    def _new_encoder(self) -> wgpu.GPUCommandEncoder:
+        return self.encoder
+
+    def _submit(self, encoder: wgpu.GPUCommandEncoder):
+        pass
+
+
+def tune_shader_variants(timer: GPUTimer, bits: BitCheck) -> tuple[dict, dict]:
+    """
+    the variants of cell_spmm_t.wgsl and of the trace statistics of the local correlation image, each where it is
+    faster than the original with equal bits, on a random compression of 256 x 256 pixels
+    """
+    device = pygfx.renderers.wgpu.get_shared().device
+    set_kernel_config(KernelConfig())
+    comp = CompressionBuffers(make_compression())
+    shaders, measurements = {}, {}
+
+    # cell_spmm_t: the projection of 256 rows of x [256, n_pixels] onto the tiles of U, as _filters.py
+    n_j = 256
+    height, width = comp.fov_shape
+    x = generate_normal(n_j * height * width, 5)
+    ones = create_buffer(device, np.ones(height * width, dtype=np.float32))
+    tiles = comp.spatial_compressed
+    n_tile_cols = comp.get_cell_structure()[1].size
+    outputs, times = {}, {}
+    for original, variant in (("cell_spmm_t.wgsl", None), ("cell_spmm_t.wgsl", "cell_spmm_t_unrolled.wgsl")):
+        set_kernel_config(KernelConfig(shaders={} if variant is None else {original: variant}))
+        shader = load_shader(original)
+        partial = create_empty_buffer(device, 4 * n_tile_cols * n_j)
+        set_constants_and_resources(
+            shader,
+            {"cell_size": comp.cell_size, "n_cells_x": comp.n_cells[1], "n_cells_y": comp.n_cells[0], "n_j": n_j},
+            {0: tiles.cell_col_ptr, 1: tiles.tiles, 2: x, 3: ones, 4: partial},
+        )
+        name = variant or original
+        times[name] = sum_labels(
+            timer.time_runs(lambda e: shader.encode(e, -(-n_j // 64), comp.n_cells[0] * comp.n_cells[1]))
+        )
+        outputs[name] = partial
+    differ = [name for name in outputs if bits.count(outputs[name], outputs["cell_spmm_t.wgsl"], n_tile_cols * n_j)]
+    if "cell_spmm_t_unrolled.wgsl" not in differ and get_fastest(times, differ) == "cell_spmm_t_unrolled.wgsl":
+        shaders["cell_spmm_t.wgsl"] = "cell_spmm_t_unrolled.wgsl"
+    measurements["cell_spmm_t"] = {"times": times, "differ": differ}
+    for buffer in (x, ones, *outputs.values()):
+        buffer.destroy()
+
+    # the trace statistics of the local correlation image of U V, with subgroups trace_statistics.wgsl
+    subgroups = (get_subgroup_size() or 0) >= 32
+    original = "trace_statistics.wgsl" if subgroups else "trace_statistics_workgroup.wgsl"
+    variant = "trace_statistics_unrolled.wgsl" if subgroups else "trace_statistics_workgroup_unrolled.wgsl"
+    images, times = {}, {}
+    for name, config in ((original, KernelConfig()), (variant, KernelConfig(shaders={original: variant}))):
+        set_kernel_config(config)
+        local = RecordingLocalCorrelationImage(comp)
+
+        def encode(encoder: wgpu.GPUCommandEncoder):
+            local.encoder = encoder
+            local.compute(1.0, 1, "positive")
+
+        times[name] = sum_labels(timer.time_runs(encode), ("trace_statistics",))
+        images[name] = local.get_image().view(np.uint32)
+    differ = [name for name in images if not np.array_equal(images[name], images[original])]
+    if variant not in differ and get_fastest(times, differ) == variant:
+        shaders[original] = variant
+    measurements["trace_statistics"] = {"times": times, "differ": differ}
+    return shaders, measurements
+
+
+def measure_hardware(timer: GPUTimer) -> dict:
+    """
+    the subgroup size, and with hardware_probes.wgsl: the workgroups that run at the same time with the largest
+    workgroup memory, one or two per compute unit, the L2 size as the power of two at or above it, the size read before
+    the largest drop of the read bandwidth, and the read bandwidth from memory
+    """
+    device = pygfx.renderers.wgpu.get_shared().device
+    limits = device.limits
+    values = {
+        "subgroup_size": get_subgroup_size(),
+        "max_workgroup_memory": limits["max-compute-workgroup-storage-size"],
+        "max_invocations_per_workgroup": limits["max-compute-invocations-per-workgroup"],
+        "timestamps": timer.timestamps,
+    }
+    data = generate_normal((64 << 20) // 4, 6)
+    out = create_empty_buffer(device, 4 << 20)
+
+    # read_sweep: 512 MiB read per size, from 256 KiB to 64 MiB
+    n_workgroups, reads = 2048, 64
+    bandwidths = {}
+    for size in (1 << k for k in range(18, 27)):
+        shader = load_shader("hardware_probes.wgsl", entry_point="read_sweep")
+        stride4 = int(size // 16 * 0.6180339887) | 1
+        set_constants_and_resources(shader, {"n4": size // 16, "reads": reads, "stride4": stride4}, {0: data, 1: out})
+        ms = sum_labels(timer.time_runs(lambda e: shader.encode(e, n_workgroups)))
+        bandwidths[size] = n_workgroups * 256 * reads * 16 / ms / 1e6
+    values["read_bandwidth_gb_per_s"] = {size >> 10: round(b, 1) for size, b in bandwidths.items()}
+    values["memory_bandwidth_gb_per_s"] = round(bandwidths[64 << 20], 1)
+    # the size before the largest drop of the bandwidth from one size to the next, twice as large
+    sizes = sorted(bandwidths)
+    values["l2_bytes"] = max(sizes[:-1], key=lambda size: bandwidths[size] / bandwidths[2 * size])
+
+    # occupy with the largest workgroup memory: the most workgroups whose time is at most 1.3 times that of one, by
+    # doubling, then bisection. With less workgroup memory the time grows when the loops fill the compute units, before
+    # the workgroups stop fitting
+    shader = load_shader("hardware_probes.wgsl", entry_point="occupy")
+    n_floats = limits["max-compute-workgroup-storage-size"] // 4
+    set_constants_and_resources(shader, {"n_floats": n_floats, "iterations": 20000}, {1: out})
+
+    def fits(n: int) -> bool:
+        return sum_labels(timer.time_runs(lambda e: shader.encode(e, *dispatch_grid(n)))) <= 1.3 * single
+
+    single = sum_labels(timer.time_runs(lambda e: shader.encode(e, 1)))
+    low, high = 1, 2
+    while high * 256 * 4 <= out.size and fits(high):
+        low, high = high, 2 * high
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (middle, high) if fits(middle) else (low, middle)
+    values["concurrent_workgroups_largest_memory"] = low
+    data.destroy()
+    out.destroy()
+    return values
+
+
+def tune_kernel_config() -> KernelConfig:
+    """the kernel config of the adapter of select_adapter, measured, see the module docstring"""
+    start = time.perf_counter()
+    timer, bits = GPUTimer(), BitCheck()
+    seconds = {}
+
+    def run(name: str, tune: Callable[[], tuple]) -> tuple:
+        """the result of tune, its seconds in seconds[name]"""
+        part_start = time.perf_counter()
+        result = tune()
+        seconds[name] = round(time.perf_counter() - part_start, 2)
+        return result
+
+    hardware = run("hardware", lambda: measure_hardware(timer))
+    maximin_segments, maximin = run("maximin", lambda: tune_maximin(timer, bits))
+    traces_per_invocation, two_passes, detrender = run("detrender", lambda: tune_detrender_variants(timer, bits))
+    gram_max_invocations, gram = run("gram", lambda: tune_gram(timer, bits))
+    ring_term_kernel, ring_term = run("ring_term", lambda: tune_ring_term(timer, bits))
+    shaders, shader_measurements = run("shaders", lambda: tune_shader_variants(timer, bits))
+    seconds["total"] = round(time.perf_counter() - start, 1)
+    set_kernel_config(KernelConfig())
+    return KernelConfig(
+        maximin_segments=maximin_segments,
+        subtract_trend_traces_per_invocation=traces_per_invocation,
+        spline_two_passes=two_passes,
+        gram_max_invocations=gram_max_invocations,
+        ring_term_kernel=ring_term_kernel,
+        shaders=shaders,
+        hardware=hardware,
+        measurements={
+            "seconds": seconds,
+            "maximin": maximin,
+            "detrender": detrender,
+            "gram": gram,
+            "ring_term": ring_term,
+            **shader_measurements,
+        },
+    )

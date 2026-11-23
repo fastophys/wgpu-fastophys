@@ -1,4 +1,5 @@
 import functools
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
@@ -6,8 +7,9 @@ import torch
 import wgpu
 import pygfx
 
-from ._spmv import ComputeShader
+from ._spmv import ComputeShader, get_workgroup_storage_size
 from ._compression import CompressionBuffers
+from ._kernel_config import get_kernel_config
 
 
 SHADER_DIR = Path(__file__).parent
@@ -60,16 +62,31 @@ def load_shader(
     random: bool = False,
 ) -> ComputeShader:
     """
-    ComputeShader from a wgsl file in this directory, optionally with the workgroup_sum and workgroup_max helpers and
-    with the standard_normal generator of random.wgsl
+    ComputeShader from a wgsl file in this directory, or from the file that the kernel config replaces it with, with the
+    entry point of filename, optionally with the workgroup_sum and workgroup_max helpers and with the standard_normal
+    generator of random.wgsl
     """
-    wgsl = SHADER_DIR.joinpath(filename).read_text()
+    wgsl = SHADER_DIR.joinpath(get_kernel_config().shaders.get(filename, filename)).read_text()
     if reductions:
         wgsl = SHADER_DIR.joinpath("reductions.wgsl").read_text() + wgsl
     if random:
         wgsl = SHADER_DIR.joinpath("random.wgsl").read_text() + wgsl
 
     return ComputeShader(wgsl, entry_point=entry_point or Path(filename).stem, label=label)
+
+
+def get_fitting_constant(filename: str, constants: dict, name: str, values: Iterable[int]) -> int:
+    """
+    the first of values of the override constant name of filename whose workgroup memory, with the other constants,
+    fits the device: for kernels whose workgroup memory grows with a constant that does not change their results, such
+    as the frames or the pairs that they stage at once
+    """
+    wgsl = SHADER_DIR.joinpath(get_kernel_config().shaders.get(filename, filename)).read_text()
+    limit = pygfx.renderers.wgpu.get_shared().device.limits["max-compute-workgroup-storage-size"]
+    for value in values:
+        if get_workgroup_storage_size(wgsl, {**constants, name: value}) <= limit:
+            return value
+    raise ValueError(f"{filename} needs more workgroup memory than the {limit} bytes that the device allows")
 
 
 def set_constants_and_resources(
@@ -908,6 +925,10 @@ class GEMM:
         self._reduce = load_shader(
             "gemm_nt.wgsl", entry_point="gemm_nt_reduce", label=f"gemm_nt_reduce {label}"
         )
+        # the k of a chunk in workgroup memory, for both entry points of the module
+        tile_k = get_fitting_constant("gemm_nt.wgsl", {}, "tile_k", (32, 16, 8))
+        self._gemm.set_constant("tile_k", tile_k)
+        self._reduce.set_constant("tile_k", tile_k)
 
         # partial products of the splits
         self._partial = None
@@ -975,6 +996,7 @@ class Gram:
         self._target_workgroups = target_workgroups
         self._gram = load_shader("gram.wgsl", label=f"gram {label}")
         self._reduce = load_shader("gemm_nt.wgsl", entry_point="gemm_nt_reduce", label=f"gemm_nt_reduce {label}")
+        self._reduce.set_constant("tile_k", get_fitting_constant("gemm_nt.wgsl", {}, "tile_k", (32, 16, 8)))
 
         # partial products of the splits
         self._partial = None
@@ -985,15 +1007,24 @@ class Gram:
     def supports(n_rows: int) -> bool:
         """
         whether gram.wgsl takes n_rows on the shared device: one invocation per tile of the upper triangle, at least
-        n_rows, and 2 * n_tiles slots of 33 vec4s in workgroup memory. Up to 352 rows on the 780M
+        n_rows, at most the device limit and gram_max_invocations of the kernel config, and 2 * n_tiles slots of 33
+        vec4s in workgroup memory. Up to 352 rows on the 780M
         """
         limits = pygfx.renderers.wgpu.get_shared().device.limits
-        n_tiles = n_rows // 8
-        wg_size = -(-max(n_tiles * (n_tiles + 1) // 2, n_rows) // 64) * 64
+        max_invocations = limits["max-compute-invocations-per-workgroup"]
+        if get_kernel_config().gram_max_invocations is not None:
+            max_invocations = min(max_invocations, get_kernel_config().gram_max_invocations)
         return (
-            wg_size <= limits["max-compute-invocations-per-workgroup"]
-            and 2 * n_tiles * 33 * 16 <= limits["max-compute-workgroup-storage-size"]
+            Gram.get_workgroup_size(n_rows) <= max_invocations
+            and 2 * (n_rows // 8) * 33 * 16 <= limits["max-compute-workgroup-storage-size"]
         )
+
+    @staticmethod
+    def get_workgroup_size(n_rows: int) -> int:
+        """the invocations of the workgroups of gram.wgsl for n_rows rows: one per tile of the upper triangle, at least
+        n_rows, a multiple of 64"""
+        n_tiles = n_rows // 8
+        return -(-max(n_tiles * (n_tiles + 1) // 2, n_rows) // 64) * 64
 
     def set_arguments(self, x: wgpu.GPUBuffer, out: wgpu.GPUBuffer, n_rows: int, n_cols: int):
         n_splits, k_per_split = compute_split_k(n_rows, n_rows, n_cols, self._target_workgroups)
@@ -1227,9 +1258,14 @@ class HALS:
         }
         # ring_c = c q1^T, reduction over frames, split-K
         self._ring_c_gemm = GEMM("ring_c")
-        # ring term of the cumulator = ring_w q1, read by temporal_hals: gemm_nn with q1 for subgroups of 64,
-        # otherwise gemm_nt with q1^T
-        if get_subgroup_size() == 64:
+        # ring term of the cumulator = ring_w q1, read by temporal_hals: gemm_nn with q1, only for subgroups of 64,
+        # or gemm_nt with q1^T, as the kernel config chooses, by default gemm_nn for subgroups of 64
+        ring_term_kernel = get_kernel_config().ring_term_kernel
+        if ring_term_kernel is None:
+            ring_term_kernel = "gemm_nn" if get_subgroup_size() == 64 else "gemm_nt"
+        if ring_term_kernel == "gemm_nn" and get_subgroup_size() != 64:
+            raise ValueError(f"gemm_nn.wgsl needs subgroups of 64, got {get_subgroup_size()}")
+        if ring_term_kernel == "gemm_nn":
             self._ring_term_gemm, self._ring_term_b = GEMMNN("ring_term"), "ring_right"
         else:
             self._ring_term_gemm, self._ring_term_b = GEMM("ring_term"), "ring_right_t"

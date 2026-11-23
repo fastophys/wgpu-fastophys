@@ -40,9 +40,10 @@ export function launchFirefox({ webgpu = true } = {}) {
 
 /**
  * a page of browser that records the errors of the page and of its console in errors. Its storage bindings and buffers
- * are limited to bindingGib GiB, as Firefox gave them on the development machine, 0 for the limits of the adapter
+ * are limited to bindingGib GiB, as Firefox gave them on the development machine, and its workgroup memory to
+ * workgroupKib KiB, as many GPUs have 32 KiB, 0 for the limits of the adapter
  */
-export async function newPage(browser, { bindingGib = 1, errors = [] } = {}) {
+export async function newPage(browser, { bindingGib = 1, workgroupKib = 0, errors = [] } = {}) {
     const page = await browser.newPage({ viewport: { width: 1800, height: 1000 } });
     page.on("console", (message) => {
         if (message.type() === "error") {
@@ -50,20 +51,30 @@ export async function newPage(browser, { bindingGib = 1, errors = [] } = {}) {
         }
     });
     page.on("pageerror", (error) => errors.push(error.message));
-    if (bindingGib > 0) {
-        await page.addInitScript((bytes) => {
-            if (typeof GPUAdapter === "undefined") {
-                return;
-            }
-            const requestDevice = GPUAdapter.prototype.requestDevice;
-            GPUAdapter.prototype.requestDevice = function (descriptor) {
-                const requiredLimits = { ...descriptor.requiredLimits };
-                for (const name of ["maxStorageBufferBindingSize", "maxBufferSize"]) {
-                    requiredLimits[name] = Math.min(requiredLimits[name], bytes);
+    if (bindingGib > 0 || workgroupKib > 0) {
+        await page.addInitScript(
+            ([bindingBytes, workgroupBytes]) => {
+                if (typeof GPUAdapter === "undefined") {
+                    return;
                 }
-                return requestDevice.call(this, { ...descriptor, requiredLimits });
-            };
-        }, bindingGib * 2 ** 30);
+                const caps = {
+                    maxStorageBufferBindingSize: bindingBytes,
+                    maxBufferSize: bindingBytes,
+                    maxComputeWorkgroupStorageSize: workgroupBytes,
+                };
+                const requestDevice = GPUAdapter.prototype.requestDevice;
+                GPUAdapter.prototype.requestDevice = function (descriptor = {}) {
+                    const requiredLimits = { ...descriptor.requiredLimits };
+                    for (const [name, cap] of Object.entries(caps)) {
+                        if (cap > 0 && name in requiredLimits) {
+                            requiredLimits[name] = Math.min(requiredLimits[name], cap);
+                        }
+                    }
+                    return requestDevice.call(this, { ...descriptor, requiredLimits });
+                };
+            },
+            [bindingGib * 2 ** 30, workgroupKib * 2 ** 10]
+        );
     }
     return page;
 }

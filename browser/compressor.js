@@ -3,9 +3,11 @@
 
 import {
     GPUComputation,
+    MAX_WRITE_BYTES,
     createBuffer,
     dispatchGrid,
     getDevice,
+    getFittingConstant,
     getTiledWidth,
     loadShader,
     pollUntil,
@@ -13,6 +15,7 @@ import {
     roundUp,
     setConstantsAndResources,
 } from "./gpu.js";
+import { getKernelConfig } from "./kernel_config.js";
 
 // the WGSL files of the Compressor, for preloadShaders
 export const COMPRESSOR_SHADERS = [
@@ -45,6 +48,12 @@ const MAX_ROW_GROUP_BYTES = 2 * GIGABYTE;
 // buffer of measureDeviceMemory
 const RESERVE_BYTES = GIGABYTE / 2;
 const MIN_MEASURED_BYTES = 64 * 2 ** 20;
+// the most bytes of a chunk of frames that _writeTiledMovie reads and uploads at once, the bytes of the buffers that it
+// uploads through without a measurement of the adapter (see _decomposeMovie), and the time between the empty submits
+// while it waits for such a buffer
+const CHUNK_BYTES = 2 ** 23;
+const DEFAULT_UPLOAD_BYTES = 2 ** 26;
+const UPLOAD_POLL_MS = 2;
 
 /** numpy's SeedSequence(seed).generate_state(nWords), as numpy/random/bit_generator.pyx mixes its entropy */
 function generateState(seed, nWords) {
@@ -420,8 +429,10 @@ export class Compressor extends GPUComputation {
         // seconds waiting for the rows of the movie and for the GPU to finish stages, and waiting for the reads of the
         // movie and uploading and tiling it, which overlap both, see getTimings
         this._timings = { movie: 0, gpu: 0, reads: 0, uploads: 0 };
-        // the buffers that _writeTiledMovie uploads the movie through, { buffer, mapped }, during _decomposeMovie
+        // the buffers that _writeTiledMovie uploads the movie through, { buffer, mapped, mapping }, during
+        // _decomposeMovie, and the most of them, see _decomposeMovie
         this._uploads = [];
+        this._maxUploads = Infinity;
         // the layout of the last compress, see getLayout
         this._layout = null;
     }
@@ -444,8 +455,8 @@ export class Compressor extends GPUComputation {
     /**
      * The bytes of the GPU buffers of a stage of nBlocks blocks of the movie in nParts parts of nRows rows and partWidth
      * columns, besides the movie: those of _encodeDecomposition and of the pixel statistics, with a detrender the trend
-     * coefficients and those of its encode, and those of _uploads, which hold up to the rows of a row group when its
-     * uploads wait for the stage before (see getMovieLayout)
+     * coefficients and those of its encode, and those of _uploads and of the chunks that wait for them, which hold up
+     * to the rows of a row group when its uploads wait for the stage before (see getMovieLayout)
      */
     _getStageBytes(nBlocks, nRows, nParts, partWidth) {
         const nPartPixels = nParts * nRows * partWidth;
@@ -726,6 +737,14 @@ export class Compressor extends GPUComputation {
                 partWidth,
             }).then(() => parts);
         };
+        // the buffers that _writeTiledMovie uploads through: in the MAP_WRITE memory that the tuner measured on the
+        // adapter (uploadBytes of the hardware values of the kernel config, see measureUploadBytes in tuning.js), or in
+        // DEFAULT_UPLOAD_BYTES, less a write of createBuffer. Firefox puts MAP_WRITE buffers and the staging memory of
+        // writes into a small memory heap on some GPUs, 96 MiB on an RTX 3080, and loses the device when they do not
+        // fit
+        const frameBytes = Math.max(...rowRanges.map(([first, last]) => 4 * (last - first) * width));
+        const uploadBytes = (getKernelConfig().hardware.uploadBytes ?? DEFAULT_UPLOAD_BYTES) - MAX_WRITE_BYTES;
+        this._maxUploads = Math.max(1, Math.floor(uploadBytes / Math.max(CHUNK_BYTES, frameBytes)));
         let writing = writeRows(0);
         for (const [g, blockRows] of blockRowGroups.entries()) {
             const [firstRow, lastRow] = rowRanges[g];
@@ -1256,11 +1275,11 @@ export class Compressor extends GPUComputation {
      */
     _encodeBlockSvd(encoder, key, s, rowsTb, spatial, values, nComponents, nBlocks, nRows) {
         const shader = this._shader("block_svd", key);
-        setConstantsAndResources(
-            shader,
-            { n_pixels: this._nPixels, n_rows: nRows },
-            { 0: s, 1: rowsTb, 2: spatial, 3: values, 4: nComponents }
-        );
+        const constants = { n_pixels: this._nPixels, n_rows: nRows };
+        // the pairs of columns summed at once, as many as the workgroup memory of the device holds
+        const pairBatches = Array.from({ length: 12 }, (_, i) => 12 - i);
+        constants.pair_batch = getFittingConstant("block_svd.wgsl", constants, "pair_batch", pairBatches);
+        setConstantsAndResources(shader, constants, { 0: s, 1: rowsTb, 2: spatial, 3: values, 4: nComponents });
         shader.encode(encoder, ...dispatchGrid(nBlocks));
     }
 
@@ -1301,11 +1320,13 @@ export class Compressor extends GPUComputation {
     /**
      * The rows firstRow:lastRow of movie into parts in tiles (see TILE_WIDTH) from their row bufferRow on, part p the
      * columns partFirstColumns[p]:partFirstColumns[p] + partWidth, without waiting for the GPU: read with movie.getRows
-     * in chunks of whole frames of at most chunkBytes, readAhead chunks at once (one read per frame), each chunk uploaded
-     * through a buffer of _uploads and copied into a staging buffer, which is tiled (tile_frames.wgsl) into the parts
-     * every uploadChunks chunks, one submit each. A buffer of _uploads is mapped again once the GPU has copied it, and
-     * one is added while none is mapped: in Firefox, a buffer mapped at creation per chunk costs the main thread about
-     * 1 ms per 2 MB, which slows down the reads of the worker, and writeBuffer is slower.
+     * in chunks of whole frames of at most chunkBytes, readAhead chunks at once (one read per frame), each read started
+     * when the read readAhead chunks before it has arrived. Each chunk is uploaded through a buffer of _uploads and
+     * copied into a staging buffer, which is tiled (tile_frames.wgsl) into the parts every uploadChunks chunks, one
+     * submit each. A buffer of _uploads is mapped again once the GPU has copied it, and one is added while none is
+     * mapped, up to _maxUploads: in Firefox, a buffer mapped at creation per chunk costs the main thread about 1 ms per
+     * 2 MB, which slows down the reads of the worker, and writeBuffer is slower. While _maxUploads buffers wait for the
+     * GPU, the chunks that arrive wait in memory, and the reads go on.
      */
     async _writeTiledMovie(
         movie,
@@ -1316,7 +1337,7 @@ export class Compressor extends GPUComputation {
             bufferRow = 0,
             partFirstColumns = [0],
             partWidth = movie.width,
-            chunkBytes = 2 ** 23,
+            chunkBytes = CHUNK_BYTES,
             readAhead = 2,
             uploadChunks = 4,
         } = {}
@@ -1328,71 +1349,139 @@ export class Compressor extends GPUComputation {
         const chunkFrames = Math.max(1, Math.floor(chunkBytes / frameBytes));
         const staging = this._buffer("frames", uploadChunks * chunkFrames * frameBytes);
         const starts = Array.from({ length: Math.ceil(nFrames / chunkFrames) }, (_, i) => i * chunkFrames);
-        const read = (start) => movie.getRows(start, Math.min(start + chunkFrames, nFrames), firstRow, lastRow);
-        const pending = starts.map((start, i) => (i < readAhead ? read(start) : null));
-        // the first frame of the chunks in the staging buffer, the commands that copy them there and their uploads
+        const reads = [];
+        const startRead = () => {
+            const i = reads.length;
+            if (i < starts.length) {
+                const stop = Math.min(starts[i] + chunkFrames, nFrames);
+                reads.push(
+                    movie.getRows(starts[i], stop, firstRow, lastRow).then((frames) => {
+                        startRead();
+                        return frames;
+                    })
+                );
+            }
+        };
+        for (let i = 0; i < readAhead; i++) {
+            startRead();
+        }
+        // the chunks in the staging buffer, their frames and the first one, the commands that copy them there and their
+        // uploads
+        let nStaged = 0;
+        let stagedFrames = 0;
         let firstFrame = 0;
         let encoder = this._newEncoder();
         let uploads = [];
-        for (let i = 0; i < starts.length; i++) {
-            const stop = Math.min(starts[i] + chunkFrames, nFrames);
-            const waiting = performance.now();
-            const frames = await pending[i];
-            this._timings.reads += (performance.now() - waiting) / 1000;
-            pending[i] = null;
-            if (i + readAhead < starts.length) {
-                pending[i + readAhead] = read(starts[i + readAhead]);
+
+        // tiles the staged chunks into the parts and submits, their uploads mapped again once the GPU has copied them,
+        // or never if _decomposeMovie destroys them first
+        const flush = () => {
+            parts.forEach((part, p) => {
+                // one shader per part, whose first column differs
+                const shader = this._shader("tile_frames", p);
+                setConstantsAndResources(
+                    shader,
+                    {
+                        width: partWidth,
+                        source_width: width,
+                        first_column: partFirstColumns[p],
+                        n_rows: nRows,
+                        n_frames: nFrames,
+                        first_row: bufferRow,
+                    },
+                    { 0: staging, 1: part }
+                );
+                shader.setUniform(2, new Uint32Array([stagedFrames, firstFrame, 0, 0]));
+                shader.encode(encoder, ...dispatchGrid(Math.ceil((stagedFrames * nRows * partWidth) / 256)));
+            });
+            this._submit(encoder);
+            for (const entry of uploads) {
+                entry.mapping = entry.buffer.mapAsync(GPUMapMode.WRITE).then(
+                    () => {
+                        entry.mapped = true;
+                        entry.mapping = null;
+                    },
+                    () => {
+                        entry.mapping = null;
+                    }
+                );
             }
+            uploads = [];
+            encoder = this._newEncoder();
+            firstFrame += stagedFrames;
+            nStaged = 0;
+            stagedFrames = 0;
+        };
+
+        // until a buffer of _uploads is mapped again: Firefox resolves a mapAsync when it polls the device, which an
+        // empty submit makes it do
+        const waitForUpload = async () => {
+            const mappings = this._uploads.map((entry) => entry.mapping).filter((mapping) => mapping !== null);
+            if (mappings.length === 0) {
+                throw new Error("no upload buffer is waiting to be mapped again");
+            }
+            let mapped = false;
+            Promise.race(mappings).then(() => {
+                mapped = true;
+            });
+            while (!mapped) {
+                device.queue.submit([]);
+                await new Promise((resolve) => setTimeout(resolve, UPLOAD_POLL_MS));
+            }
+        };
+
+        // a mapped buffer of _uploads for nBytes: one that is mapped, a new one while there are fewer than _maxUploads,
+        // or else the first one that the GPU frees, the staged chunks submitted first so that theirs can be freed. A
+        // mapped buffer that is too small makes room for a larger one
+        const getUpload = async (nBytes) => {
+            for (;;) {
+                const free = this._uploads.filter((entry) => entry.mapped);
+                const upload = free.find((entry) => entry.buffer.size >= nBytes);
+                if (upload !== undefined) {
+                    return upload;
+                }
+                if (free.length > 0 && this._uploads.length >= this._maxUploads) {
+                    free[0].buffer.destroy();
+                    this._uploads.splice(this._uploads.indexOf(free[0]), 1);
+                }
+                if (this._uploads.length < this._maxUploads) {
+                    const created = {
+                        buffer: device.createBuffer({
+                            size: Math.max(chunkBytes, frameBytes),
+                            usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
+                            mappedAtCreation: true,
+                        }),
+                        mapped: true,
+                        mapping: null,
+                    };
+                    this._uploads.push(created);
+                    return created;
+                }
+                if (nStaged > 0) {
+                    flush();
+                }
+                await waitForUpload();
+            }
+        };
+
+        for (let i = 0; i < starts.length; i++) {
+            const waiting = performance.now();
+            const frames = await reads[i];
+            reads[i] = null;
+            this._timings.reads += (performance.now() - waiting) / 1000;
             const uploading = performance.now();
             const nBytes = frames.length * frameBytes;
-            let upload = this._uploads.find((entry) => entry.mapped && entry.buffer.size >= nBytes);
-            if (upload === undefined) {
-                upload = {
-                    buffer: device.createBuffer({
-                        size: Math.max(chunkBytes, frameBytes),
-                        usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
-                        mappedAtCreation: true,
-                    }),
-                    mapped: true,
-                };
-                this._uploads.push(upload);
-            }
+            const upload = await getUpload(nBytes);
             upload.mapped = false;
             const mapped = new Float32Array(upload.buffer.getMappedRange(0, nBytes));
             frames.forEach((frame, f) => mapped.set(frame, f * nRows * width));
             upload.buffer.unmap();
-            encoder.copyBufferToBuffer(upload.buffer, 0, staging, (i % uploadChunks) * chunkFrames * frameBytes, nBytes);
+            encoder.copyBufferToBuffer(upload.buffer, 0, staging, nStaged * chunkFrames * frameBytes, nBytes);
             uploads.push(upload);
-            if (i % uploadChunks === uploadChunks - 1 || i === starts.length - 1) {
-                parts.forEach((part, p) => {
-                    // one shader per part, whose first column differs
-                    const shader = this._shader("tile_frames", p);
-                    setConstantsAndResources(
-                        shader,
-                        {
-                            width: partWidth,
-                            source_width: width,
-                            first_column: partFirstColumns[p],
-                            n_rows: nRows,
-                            n_frames: nFrames,
-                            first_row: bufferRow,
-                        },
-                        { 0: staging, 1: part }
-                    );
-                    shader.setUniform(2, new Uint32Array([stop - firstFrame, firstFrame, 0, 0]));
-                    shader.encode(encoder, ...dispatchGrid(Math.ceil(((stop - firstFrame) * nRows * partWidth) / 256)));
-                });
-                this._submit(encoder);
-                // mapped again once the GPU has copied them, or never if _decomposeMovie destroys them first
-                uploads.forEach((entry) =>
-                    entry.buffer.mapAsync(GPUMapMode.WRITE).then(
-                        () => (entry.mapped = true),
-                        () => {}
-                    )
-                );
-                uploads = [];
-                encoder = this._newEncoder();
-                firstFrame = stop;
+            nStaged += 1;
+            stagedFrames += frames.length;
+            if (nStaged === uploadChunks || i === starts.length - 1) {
+                flush();
             }
             this._timings.uploads += (performance.now() - uploading) / 1000;
         }

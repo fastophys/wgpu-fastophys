@@ -1,6 +1,8 @@
 // The WebGPU helpers of project/_hals.py and project/_spmv.py for the ported computations: the shared device, buffers,
 // shaders from the WGSL files of project/, ComputeShader, GPUComputation and GEMM
 
+import { getKernelConfig } from "./kernel_config.js";
+
 let device = null;
 
 /** the device that the computations and three.js share, set once before any computation */
@@ -69,11 +71,22 @@ export function createEmptyBuffer(nbytes) {
     });
 }
 
-/** storage buffer with the data of a typed array, see createEmptyBuffer */
+// the most bytes of a write of createBuffer: Firefox stages the writes in a small memory heap on some GPUs (96 MiB on
+// an RTX 3080) and loses the device when a write does not fit
+export const MAX_WRITE_BYTES = 2 ** 24;
+
+/**
+ * storage buffer with the data of a typed array, see createEmptyBuffer, written in pieces of at most MAX_WRITE_BYTES,
+ * each submitted at once so that the GPU frees its staging memory
+ */
 export function createBuffer(data) {
     const buffer = createEmptyBuffer(data.byteLength);
-    if (data.byteLength > 0) {
-        device.queue.writeBuffer(buffer, 0, data);
+    const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    for (let start = 0; start < bytes.length; start += MAX_WRITE_BYTES) {
+        device.queue.writeBuffer(buffer, start, bytes, start, Math.min(MAX_WRITE_BYTES, bytes.length - start));
+        if (bytes.length > MAX_WRITE_BYTES) {
+            device.queue.submit([]);
+        }
     }
     return buffer;
 }
@@ -172,11 +185,12 @@ export async function readBuffers(reads, { poll = true } = {}) {
 }
 
 /**
- * ComputeShader from a wgsl file of project/, optionally with the workgroup_sum and workgroup_max helpers of
- * reductions.wgsl and with the standard_normal generator of random.wgsl
+ * ComputeShader from a wgsl file of project/, or from the file that the kernel config replaces it with, with the entry
+ * point of filename, optionally with the workgroup_sum and workgroup_max helpers of reductions.wgsl and with the
+ * standard_normal generator of random.wgsl
  */
 export function loadShader(filename, { entryPoint = null, reductions = false, label = null, random = false } = {}) {
-    let wgsl = getShaderSource(filename);
+    let wgsl = getShaderSource(getKernelConfig().shaders[filename] ?? filename);
     if (reductions) {
         wgsl = getShaderSource("reductions.wgsl") + wgsl;
     }
@@ -184,6 +198,22 @@ export function loadShader(filename, { entryPoint = null, reductions = false, la
         wgsl = getShaderSource("random.wgsl") + wgsl;
     }
     return new ComputeShader(wgsl, { entryPoint: entryPoint ?? filename.replace(/\.wgsl$/, ""), label });
+}
+
+/**
+ * the first of values of the override constant name of filename whose workgroup memory, with the other constants, fits
+ * the device: for kernels whose workgroup memory grows with a constant that does not change their results, such as the
+ * frames or the pairs that they stage at once
+ */
+export function getFittingConstant(filename, constants, name, values) {
+    const wgsl = getShaderSource(getKernelConfig().shaders[filename] ?? filename);
+    const limit = device.limits.maxComputeWorkgroupStorageSize;
+    const fits = (candidate) => getWorkgroupStorageSize(wgsl, { ...constants, [name]: candidate }) <= limit;
+    const value = values.find(fits);
+    if (value === undefined) {
+        throw new Error(`${filename} needs more workgroup memory than the ${limit} bytes that the device allows`);
+    }
+    return value;
 }
 
 /** the pipeline is only recreated if a constant changed, the bind group if a resource changed */
@@ -497,6 +527,10 @@ export class GEMM {
         this._gemm = loadShader("gemm_nt.wgsl", { entryPoint: "gemm_nt", label: `gemm_nt ${label}` });
         this._gemm.setConstant("accumulate", accumulateSplits);
         this._reduce = loadShader("gemm_nt.wgsl", { entryPoint: "gemm_nt_reduce", label: `gemm_nt_reduce ${label}` });
+        // the k of a chunk in workgroup memory, for both entry points of the module
+        const tileK = getFittingConstant("gemm_nt.wgsl", {}, "tile_k", [32, 16, 8]);
+        this._gemm.setConstant("tile_k", tileK);
+        this._reduce.setConstant("tile_k", tileK);
 
         // partial products of the splits
         this._partial = null;
@@ -563,6 +597,7 @@ export class Gram {
         this._targetWorkgroups = targetWorkgroups;
         this._gram = loadShader("gram.wgsl", { label: `gram ${label}` });
         this._reduce = loadShader("gemm_nt.wgsl", { entryPoint: "gemm_nt_reduce", label: `gemm_nt_reduce ${label}` });
+        this._reduce.setConstant("tile_k", getFittingConstant("gemm_nt.wgsl", {}, "tile_k", [32, 16, 8]));
         // partial products of the splits
         this._partial = null;
         this._gramGrid = null;
@@ -570,16 +605,28 @@ export class Gram {
     }
 
     /**
-     * whether gram.wgsl takes nRows on the device: one invocation per tile of the upper triangle, at least nRows, and
-     * 2 * n_tiles slots of 33 vec4s in workgroup memory. Up to 352 rows on the 780M
+     * whether gram.wgsl takes nRows on the device: one invocation per tile of the upper triangle, at least nRows, at
+     * most the device limit and gramMaxInvocations of the kernel config, and 2 * n_tiles slots of 33 vec4s in
+     * workgroup memory. Up to 352 rows on the 780M
      */
     static supports(nRows) {
-        const nTiles = Math.floor(nRows / 8);
-        const wgSize = Math.ceil(Math.max((nTiles * (nTiles + 1)) / 2, nRows) / 64) * 64;
+        let maxInvocations = device.limits.maxComputeInvocationsPerWorkgroup;
+        if (getKernelConfig().gramMaxInvocations !== null) {
+            maxInvocations = Math.min(maxInvocations, getKernelConfig().gramMaxInvocations);
+        }
         return (
-            wgSize <= device.limits.maxComputeInvocationsPerWorkgroup &&
-            2 * nTiles * 33 * 16 <= device.limits.maxComputeWorkgroupStorageSize
+            Gram.getWorkgroupSize(nRows) <= maxInvocations &&
+            2 * Math.floor(nRows / 8) * 33 * 16 <= device.limits.maxComputeWorkgroupStorageSize
         );
+    }
+
+    /**
+     * the invocations of the workgroups of gram.wgsl for nRows rows: one per tile of the upper triangle, at least
+     * nRows, a multiple of 64
+     */
+    static getWorkgroupSize(nRows) {
+        const nTiles = Math.floor(nRows / 8);
+        return Math.ceil(Math.max((nTiles * (nTiles + 1)) / 2, nRows) / 64) * 64;
     }
 
     setArguments(x, out, nRows, nCols) {

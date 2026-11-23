@@ -6,6 +6,8 @@ import {
     createBuffer,
     createEmptyBuffer,
     dispatchGrid,
+    getDevice,
+    getFittingConstant,
     nextPowerOfTwo,
     readBuffer,
     roundUp,
@@ -20,6 +22,7 @@ export const LOCAL_CORRELATION_SHADERS = [
     "residual_traces.wgsl",
     "subtract_ring.wgsl",
     "trace_statistics_workgroup.wgsl",
+    "trace_statistics_workgroup_unrolled.wgsl",
 ];
 
 const SIGNS = { unconstrained: 0, positive: 1, negative: 2 };
@@ -47,9 +50,12 @@ export class LocalCorrelationImage extends GPUComputation {
         this._nGroups = nFrameGroups;
         const [height, width] = compression.fovShape;
         const nPixels = height * width;
-        if (compression.nFramesPadded > 4 * 1024 * 8) {
+        // 8 vec4s of frames per invocation of a workgroup
+        const maxFrames = 4 * 8 * getDevice().limits.maxComputeInvocationsPerWorkgroup;
+        if (compression.nFramesPadded > maxFrames) {
             throw new Error(
-                `trace_statistics_workgroup.wgsl holds at most 32768 frames per trace, got ${compression.nFramesPadded}`
+                `trace_statistics_workgroup.wgsl holds at most ${maxFrames} frames per trace on this device, got ` +
+                    `${compression.nFramesPadded}`
             );
         }
 
@@ -155,19 +161,25 @@ export class LocalCorrelationImage extends GPUComputation {
         const noiseTerm = new Float32Array([Math.fround(comp.nFrames) * Math.fround(Math.fround(noise) ** 2)]);
         statistics.setUniform(2, new Uint32Array([nBandPixels, new Uint32Array(noiseTerm.buffer)[0], 0, 0]));
         const correlations = this._shader("neighbor_correlations");
-        setConstantsAndResources(
-            correlations,
-            {
-                cell_size: cellSize,
-                n_cells_x: nCellsX,
-                n_cells_y: nCellsY,
-                n4,
-                n_frames: comp.nFrames,
-                group4: roundUp(Math.ceil(n4 / this._nGroups), 4),
-                sign: signIndex,
-            },
-            { 0: this._traces, 1: this._carryTraces, 2: this._stats, 3: this._carryStats, 4: this._partial }
-        );
+        const constants = {
+            cell_size: cellSize,
+            n_cells_x: nCellsX,
+            n_cells_y: nCellsY,
+            n4,
+            n_frames: comp.nFrames,
+            group4: roundUp(Math.ceil(n4 / this._nGroups), 4),
+            sign: signIndex,
+        };
+        // the vec4s of frames staged at once, as many as the workgroup memory of the device holds
+        const chunks = Array.from({ length: 8 }, (_, i) => 8 - i);
+        constants.chunk4 = getFittingConstant("neighbor_correlations.wgsl", constants, "chunk4", chunks);
+        setConstantsAndResources(correlations, constants, {
+            0: this._traces,
+            1: this._carryTraces,
+            2: this._stats,
+            3: this._carryStats,
+            4: this._partial,
+        });
         correlations.setUniform(5, bands);
 
         const lastRow = (cellSize - 1) * width;

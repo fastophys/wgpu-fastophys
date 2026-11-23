@@ -27,6 +27,7 @@ from ._hals import (
     GPUComputation,
     create_buffer,
     dispatch_grid,
+    get_fitting_constant,
     load_shader,
     read_buffer,
     round_up,
@@ -998,11 +999,10 @@ class Compressor(GPUComputation):
         n_pixels, n_rows] and the rows of tb of each block, see block_svd.wgsl
         """
         shader = self._shader("block_svd", key)
-        set_constants_and_resources(
-            shader,
-            {"n_pixels": self._n_pixels, "n_rows": n_rows},
-            {0: s, 1: rows_tb, 2: spatial, 3: values, 4: n_components},
-        )
+        constants = {"n_pixels": self._n_pixels, "n_rows": n_rows}
+        # the pairs of columns summed at once, as many as the workgroup memory of the device holds
+        constants["pair_batch"] = get_fitting_constant("block_svd.wgsl", constants, "pair_batch", range(12, 0, -1))
+        set_constants_and_resources(shader, constants, {0: s, 1: rows_tb, 2: spatial, 3: values, 4: n_components})
         shader.encode(encoder, *dispatch_grid(n_blocks))
 
     def _encode_row_roughness(

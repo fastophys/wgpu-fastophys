@@ -33,6 +33,7 @@ export const BACKGROUND_SHADERS = [
     "a_spmm_t.wgsl",
     "cell_spmm.wgsl",
     "cell_spmm_t.wgsl",
+    "cell_spmm_t_unrolled.wgsl",
     "col_reduce.wgsl",
     "gather_columns.wgsl",
     "gemm_nt.wgsl",

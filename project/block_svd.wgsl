@@ -11,7 +11,9 @@
 // precision, |a_i . a_j| <= eps |a_i| |a_j|, the singular values are the norms of the columns and V the product of the
 // rotations. The pairs of a step are disjoint (the circle method), so a step rotates all of them at once. One workgroup
 // per block, each invocation holds the rows lid + wg_size i of the block's S in registers; the products of the columns
-// of a step's pairs are summed over the workgroup at once, a vector per invocation.
+// of pair_batch pairs of a step are summed over the workgroup at once, a vector per invocation. With fewer pairs per
+// batch than the step has, as on a device with less workgroup memory, a batch rotates its pairs before the next one is
+// summed, which leaves the columns of the next batch as they are: the results are the same.
 
 // [n_blocks, n_pixels, n_rows]
 @group(0) @binding(0)
@@ -40,10 +42,13 @@ const max_columns: u32 = 24u;
 const max_pairs: u32 = max_columns / 2u;
 const max_sweeps: u32 = 30u;
 const eps: f32 = 1.1920929e-7;
+// the pairs whose products are summed at once, at most max_pairs
+override pair_batch: u32 = max_pairs;
 
 var<private> rows: array<array<f32, max_columns>, max_rows>;
-// per pair of a step its alpha = a_i . a_i, beta = a_j . a_j and gamma = a_i . a_j
-var<workgroup> partials: array<array<f32, 3u * max_pairs>, wg_size>;
+// per pair of a batch its alpha = a_i . a_i, beta = a_j . a_j and gamma = a_i . a_j, then the norms of the columns,
+// the values of each invocation
+var<workgroup> partials: array<array<f32, wg_size>, 3u * pair_batch>;
 var<workgroup> v: array<array<f32, max_columns>, max_columns>;
 var<workgroup> sigma: array<f32, max_columns>;
 // the columns in descending order of their singular values
@@ -52,13 +57,13 @@ var<workgroup> k1: u32;
 var<workgroup> n_nonzero: u32;
 var<workgroup> rotated: u32;
 
-// partials[0][:n] = the sums of partials[:][:n] over the invocations
+// partials[:n][0] = the sums of partials[:n][:] over the invocations
 fn sum_partials(lid: u32, n: u32) {
     workgroupBarrier();
     for (var stride = wg_size / 2u; stride > 0u; stride /= 2u) {
         if (lid < stride) {
             for (var c = 0u; c < n; c++) {
-                partials[lid][c] += partials[lid + stride][c];
+                partials[c][lid] += partials[c][lid + stride];
             }
         }
         workgroupBarrier();
@@ -108,73 +113,87 @@ fn block_svd(
             rotated = 0u;
         }
         for (var r = 0u; r + 1u < n; r++) {
-            for (var m = 0u; m < n / 2u; m++) {
-                let pair = get_pair(r, m, n);
-                var alpha = 0.0;
-                var beta = 0.0;
-                var gamma = 0.0;
-                for (var i = 0u; i < max_rows; i++) {
-                    let x = rows[i][pair.x];
-                    let y = rows[i][pair.y];
-                    alpha += x * x;
-                    beta += y * y;
-                    gamma += x * y;
+            // the pairs m of the step in batches first:end
+            for (var first = 0u; first < n / 2u; first += pair_batch) {
+                let end = min(first + pair_batch, n / 2u);
+                for (var m = first; m < end; m++) {
+                    let pair = get_pair(r, m, n);
+                    var alpha = 0.0;
+                    var beta = 0.0;
+                    var gamma = 0.0;
+                    for (var i = 0u; i < max_rows; i++) {
+                        let x = rows[i][pair.x];
+                        let y = rows[i][pair.y];
+                        alpha += x * x;
+                        beta += y * y;
+                        gamma += x * y;
+                    }
+                    partials[3u * (m - first)][lid] = alpha;
+                    partials[3u * (m - first) + 1u][lid] = beta;
+                    partials[3u * (m - first) + 2u][lid] = gamma;
                 }
-                partials[lid][3u * m] = alpha;
-                partials[lid][3u * m + 1u] = beta;
-                partials[lid][3u * m + 2u] = gamma;
-            }
-            sum_partials(lid, 3u * (n / 2u));
-            for (var m = 0u; m < n / 2u; m++) {
-                let pair = get_pair(r, m, n);
-                let alpha = partials[0][3u * m];
-                let beta = partials[0][3u * m + 1u];
-                let gamma = partials[0][3u * m + 2u];
-                // the rotation that makes columns i and j orthogonal, G&VL's sym.schur2 of their Gram matrix
-                var c = 1.0;
-                var sn = 0.0;
-                if (pair.y < k && abs(gamma) > eps * sqrt(alpha * beta)) {
-                    let zeta = (beta - alpha) / (2.0 * gamma);
-                    let t = select(-1.0, 1.0, zeta >= 0.0) / (abs(zeta) + sqrt(1.0 + zeta * zeta));
-                    c = 1.0 / sqrt(1.0 + t * t);
-                    sn = t * c;
-                    if (lid == 0u) {
-                        rotated = 1u;
+                sum_partials(lid, 3u * (end - first));
+                for (var m = first; m < end; m++) {
+                    let pair = get_pair(r, m, n);
+                    let alpha = partials[3u * (m - first)][0];
+                    let beta = partials[3u * (m - first) + 1u][0];
+                    let gamma = partials[3u * (m - first) + 2u][0];
+                    // the rotation that makes columns i and j orthogonal, G&VL's sym.schur2 of their Gram matrix
+                    var c = 1.0;
+                    var sn = 0.0;
+                    if (pair.y < k && abs(gamma) > eps * sqrt(alpha * beta)) {
+                        let zeta = (beta - alpha) / (2.0 * gamma);
+                        let t = select(-1.0, 1.0, zeta >= 0.0) / (abs(zeta) + sqrt(1.0 + zeta * zeta));
+                        c = 1.0 / sqrt(1.0 + t * t);
+                        sn = t * c;
+                        if (lid == 0u) {
+                            rotated = 1u;
+                        }
+                    }
+                    for (var i = 0u; i < max_rows; i++) {
+                        let x = rows[i][pair.x];
+                        let y = rows[i][pair.y];
+                        rows[i][pair.x] = c * x - sn * y;
+                        rows[i][pair.y] = sn * x + c * y;
+                    }
+                    if (lid < k) {
+                        let x = v[lid][pair.x];
+                        let y = v[lid][pair.y];
+                        v[lid][pair.x] = c * x - sn * y;
+                        v[lid][pair.y] = sn * x + c * y;
                     }
                 }
-                for (var i = 0u; i < max_rows; i++) {
-                    let x = rows[i][pair.x];
-                    let y = rows[i][pair.y];
-                    rows[i][pair.x] = c * x - sn * y;
-                    rows[i][pair.y] = sn * x + c * y;
-                }
-                if (lid < k) {
-                    let x = v[lid][pair.x];
-                    let y = v[lid][pair.y];
-                    v[lid][pair.x] = c * x - sn * y;
-                    v[lid][pair.y] = sn * x + c * y;
-                }
+                // the sums are read before the next batch or step writes its own
+                workgroupBarrier();
             }
-            // the sums are read before the next step writes its own
-            workgroupBarrier();
         }
         if (workgroupUniformLoad(&rotated) == 0u) {
             break;
         }
     }
 
-    // the singular values, the norms of the columns, in descending order, and how many are not 0
-    for (var c = 0u; c < k; c++) {
-        var sum = 0.0;
-        for (var i = 0u; i < max_rows; i++) {
-            sum += rows[i][c] * rows[i][c];
+    // the singular values, the norms of the columns, in batches of the columns first:end, then in descending order,
+    // and how many are not 0
+    for (var first = 0u; first < max_columns; first += 3u * pair_batch) {
+        let end = min(first + 3u * pair_batch, max_columns);
+        for (var c = first; c < min(end, k); c++) {
+            var sum = 0.0;
+            for (var i = 0u; i < max_rows; i++) {
+                sum += rows[i][c] * rows[i][c];
+            }
+            partials[c - first][lid] = sum;
         }
-        partials[lid][c] = sum;
+        sum_partials(lid, min(end, k) - min(first, k));
+        if (lid == 0u) {
+            for (var c = first; c < end; c++) {
+                sigma[c] = select(0.0, sqrt(partials[c - first][0]), c < k);
+            }
+        }
+        // the sums are read before the next batch writes its own
+        workgroupBarrier();
     }
-    sum_partials(lid, k);
     if (lid == 0u) {
         for (var c = 0u; c < max_columns; c++) {
-            sigma[c] = select(0.0, sqrt(partials[0][c]), c < k);
             order[c] = c;
         }
         for (var c = 0u; c < k; c++) {

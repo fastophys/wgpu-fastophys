@@ -4,24 +4,31 @@
 import {
     GPUComputation,
     TILE_WIDTH,
+    computeSplitK,
     createBuffer,
     dispatchGrid,
+    getDevice,
     getTiledWidth,
+    loadShader,
     roundUp,
     setConstantsAndResources,
 } from "./gpu.js";
+import { getKernelConfig } from "./kernel_config.js";
 
 // the WGSL files of SplineDetrender, for preloadShaders
-export const DETRENDER_SHADERS = ["maximin.wgsl", "subtract_trend.wgsl", "gemm_nt.wgsl"];
+export const DETRENDER_SHADERS = [
+    "maximin.wgsl",
+    "subtract_trend.wgsl",
+    "subtract_trend_rows.wgsl",
+    "spline_coefficients.wgsl",
+    "gemm_nt.wgsl",
+];
 
-// the floats of each of the two arrays of workgroup memory of maximin.wgsl at most
+// the floats of each of the two arrays of workgroup memory of maximin.wgsl at most, and at most what the workgroup
+// memory of the device holds
 const SEGMENT_CAPACITY = 8000;
-// the frames of a segment of maximin.wgsl at most: shorter segments need less workgroup memory, so that more
-// workgroups run at once, but recompute more of their halos. 1536 was the fastest on the 780M for windows of 221 and
-// 441 frames
-const MAX_SEGMENT_FRAMES = 1536;
 // the max size of the envelope of a batch of traces
-const MAX_ENVELOPE_BYTES = 2 ** 28;
+export const MAX_ENVELOPE_BYTES = 2 ** 28;
 
 /**
  * masknmf's B-spline basis (MaximinSplineDetrend._build_basis) at nFrames points from 0 to 1, [nFrames, nBasis]
@@ -72,7 +79,8 @@ export function buildBasis(nFrames, interiorKnots, degree) {
  * B-spline basis, the envelope the rolling max of the rolling min over window frames of the trace smoothed by a
  * Gaussian of width sigma (maximin.wgsl). The Gaussian and the basis are masknmf's, the solve matrix (B^T B)^-1 B^T
  * is computed in float64 (masknmf: float32). The coefficients are a GEMM of the envelope with the solve matrix,
- * subtract_trend.wgsl subtracts the trend.
+ * subtract_trend.wgsl subtracts the trend. The kernel config at its creation sets the segment length of maximin.wgsl,
+ * and selects the variants spline_coefficients.wgsl and subtract_trend_rows.wgsl (see kernel_config.js).
  */
 export class SplineDetrender extends GPUComputation {
     /** nFrames, numKnots, knotPositions, degree, window, sigma: masknmf's parameters of the same names */
@@ -95,22 +103,24 @@ export class SplineDetrender extends GPUComputation {
         this.window = window;
         this._halfWindow = Math.floor(window / 2);
         this._radius = Math.max(1, Math.trunc(3 * sigma));
-        const maxSegmentFrames = Math.min(MAX_SEGMENT_FRAMES, SEGMENT_CAPACITY - 4 * this._halfWindow - 2 * this._radius);
-        if (maxSegmentFrames < 1) {
+        const capacity = Math.min(SEGMENT_CAPACITY, Math.floor(getDevice().limits.maxComputeWorkgroupStorageSize / 8));
+        // the frames of a segment at most, the halos are 4 half windows and 2 Gaussian radii
+        this._maxSegmentFrames = capacity - 4 * this._halfWindow - 2 * this._radius;
+        if (this._maxSegmentFrames < 1) {
             throw new Error(
-                `maximin.wgsl holds 4 half windows and 2 Gaussian radii of at most ${SEGMENT_CAPACITY} frames, got ` +
-                    `${window} and ${2 * this._radius + 1} frames`
+                `maximin.wgsl holds 4 half windows and 2 Gaussian radii of at most ${capacity} frames on this ` +
+                    `device, got ${window} and ${2 * this._radius + 1} frames`
             );
         }
-        // segments of equal lengths, and the largest extent of their stages: the trace, the smoothed trace and the
-        // padded rolling min
-        this._segmentFrames = Math.ceil(nFrames / Math.ceil(nFrames / maxSegmentFrames));
-        this._capacity = Math.max(
-            Math.min(nFrames, this._segmentFrames + 4 * this._halfWindow + 2 * this._radius),
-            Math.min(nFrames, this._segmentFrames + 2 * this._halfWindow) + 2 * this._halfWindow
-        );
         this._nFrames = nFrames;
         this._nFramesPadded = roundUp(nFrames, 4);
+        const config = getKernelConfig();
+        // the segment length of maximin.wgsl and the largest extent of the stages of a segment, in rows and in tiles
+        this._segments = new Map([false, true].map((tiled) => [tiled, this._getSegments(config, tiled)]));
+        // traces in rows with 4 traces per invocation use subtract_trend_rows.wgsl, see encode
+        this._subtractRows = config.subtractTrendTracesPerInvocation === 4;
+        // the coefficients with spline_coefficients.wgsl instead of the GEMM, see encode
+        this._coefficientsTwoPasses = config.splineTwoPasses;
 
         // masknmf's Gaussian in float32, computed in float64 (torch: float32), so up to float32 rounding
         const gauss = Float32Array.from(
@@ -144,6 +154,18 @@ export class SplineDetrender extends GPUComputation {
             solve4.set(solveMatrix.getRow(i), i * this._nFramesPadded);
         }
         this._solve = createBuffer(solve4);
+        if (this._coefficientsTwoPasses) {
+            // the solve matrix transposed, [n_frames_padded, rank4]
+            const solveT = new Float32Array(this._nFramesPadded * this._rank4);
+            for (let i = 0; i < this._rank4; i++) {
+                for (let t = 0; t < this._nFramesPadded; t++) {
+                    solveT[t * this._rank4 + i] = solve4[i * this._nFramesPadded + t];
+                }
+            }
+            this._solveT = createBuffer(solveT);
+            this._splinePartials = loadShader("spline_coefficients.wgsl", { entryPoint: "spline_partials" });
+            this._splineSum = loadShader("spline_coefficients.wgsl", { entryPoint: "spline_sum" });
+        }
     }
 
     get splineRank() {
@@ -155,15 +177,99 @@ export class SplineDetrender extends GPUComputation {
         return this._basis;
     }
 
+    /** the envelopes of the last batch of encode or encodeMaximin, [batch, n_frames_padded] */
+    get envelope() {
+        return this._buffers.get("envelope");
+    }
+
+    /** the segment length of maximin.wgsl for traces in tiles or in rows */
+    getSegmentFrames(tiled) {
+        return this._segments.get(tiled)[0];
+    }
+
+    /**
+     * the segment length of maximin.wgsl in a layout, see KernelConfig.getSegmentFrames, and the largest extent of the
+     * stages of a segment: the trace, the smoothed trace and the padded rolling min
+     */
+    _getSegments(config, tiled) {
+        const segmentFrames = config.getSegmentFrames(tiled, this.window, this._nFrames, this._maxSegmentFrames);
+        const capacity = Math.max(
+            Math.min(this._nFrames, segmentFrames + 4 * this._halfWindow + 2 * this._radius),
+            Math.min(this._nFrames, segmentFrames + 2 * this._halfWindow) + 2 * this._halfWindow
+        );
+        return [segmentFrames, capacity];
+    }
+
     /** the traces of a batch of encode: as many as their envelope fits in MAX_ENVELOPE_BYTES, whole rows when tiled */
     _getBatch(nTraces, tiledWidth) {
         const batch = Math.max(1, Math.min(nTraces, Math.floor(MAX_ENVELOPE_BYTES / (4 * this._nFramesPadded))));
         return tiledWidth === null ? batch : Math.max(1, Math.floor(batch / tiledWidth)) * tiledWidth;
     }
 
-    /** the bytes of the GPU buffers of encode for nTraces traces: the envelope and the coefficients of a batch */
+    /**
+     * the bytes of the GPU buffers of encode for nTraces traces: the envelope and the coefficients of a batch, and the
+     * partial coefficients of its splits with spline_coefficients.wgsl
+     */
     getEncodeBytes(nTraces, tiledWidth = null) {
-        return 4 * this._getBatch(nTraces, tiledWidth) * (this._nFramesPadded + this._rank4);
+        const batch = this._getBatch(nTraces, tiledWidth);
+        let nBytes = 4 * batch * (this._nFramesPadded + this._rank4);
+        if (this._coefficientsTwoPasses) {
+            const nFramesPadded = this._nFramesPadded;
+            const [nSplits] = computeSplitK(batch, this._rank4, nFramesPadded, 512, Math.floor(nFramesPadded / 256));
+            nBytes += 4 * nSplits * batch * this._rank4;
+        }
+        return nBytes;
+    }
+
+    /** [n, first, 0, 0] for each batch of encode of the traces firstTrace:nTraces, the uniforms of its kernels */
+    _getBatches(nTraces, tiledWidth, firstTrace = 0) {
+        const batch = this._getBatch(nTraces - firstTrace, tiledWidth);
+        const batches = [];
+        for (let first = firstTrace; first < nTraces; first += batch) {
+            batches.push(new Uint32Array([Math.min(batch, nTraces - first), first, 0, 0]));
+        }
+        return batches;
+    }
+
+    /** the layout constants of maximin.wgsl and subtract_trend.wgsl, for traces in rows or in tiles */
+    static _getLayout(tiledWidth) {
+        if (tiledWidth === null) {
+            return { tiled: false };
+        }
+        return { tiled: true, width: tiledWidth, n_tiles: getTiledWidth(tiledWidth) / TILE_WIDTH };
+    }
+
+    /** maximin.wgsl for the batches of traces, into the buffer envelope */
+    _setMaximin(traces, tiledWidth, batches) {
+        const [segmentFrames, capacity] = this._segments.get(tiledWidth !== null);
+        const maximin = this._shader("maximin", tiledWidth);
+        setConstantsAndResources(
+            maximin,
+            {
+                n_frames: this._nFrames,
+                n_frames_padded: this._nFramesPadded,
+                radius: this._radius,
+                half_window: this._halfWindow,
+                n_doublings: 31 - Math.clz32(this.window),
+                segment_frames: segmentFrames,
+                capacity,
+                ...SplineDetrender._getLayout(tiledWidth),
+            },
+            { 0: traces, 1: this._weights, 2: this._buffer("envelope", 4 * batches[0][0] * this._nFramesPadded) }
+        );
+        maximin.setUniform(3, batches);
+        return maximin;
+    }
+
+    /**
+     * encodes the envelopes of encode alone (maximin.wgsl), batch after batch into the buffer envelope, so that the
+     * tuner (tuning.js) can time them
+     */
+    encodeMaximin(encoder, traces, nTraces, { tiledWidth = null } = {}) {
+        const batches = this._getBatches(nTraces, tiledWidth);
+        const maximin = this._setMaximin(traces, tiledWidth, batches);
+        const nSegments = Math.ceil(this._nFrames / this.getSegmentFrames(tiledWidth !== null));
+        batches.forEach(([n], i) => maximin.encode(encoder, nSegments, ...dispatchGrid(n), i));
     }
 
     /**
@@ -183,53 +289,67 @@ export class SplineDetrender extends GPUComputation {
         const nFrames = this._nFrames;
         const nFramesPadded = this._nFramesPadded;
         const batch = this._getBatch(nTraces - firstTrace, tiledWidth);
-        let layout = { tiled: false };
+        const layout = SplineDetrender._getLayout(tiledWidth);
         let nBatchValues = batch * nFramesPadded;
         if (tiledWidth !== null) {
-            const nTiles = getTiledWidth(tiledWidth) / TILE_WIDTH;
-            layout = { tiled: true, width: tiledWidth, n_tiles: nTiles };
-            nBatchValues = (batch / tiledWidth) * nTiles * TILE_WIDTH * nFrames;
+            nBatchValues = (batch / tiledWidth) * layout.n_tiles * TILE_WIDTH * nFrames;
         }
-        const batches = [];
-        for (let first = firstTrace; first < nTraces; first += batch) {
-            batches.push(new Uint32Array([Math.min(batch, nTraces - first), first, 0, 0]));
-        }
+        const batches = this._getBatches(nTraces, tiledWidth, firstTrace);
 
         const envelope = this._buffer("envelope", 4 * batch * nFramesPadded);
         const batchCoefficients = this._buffer("coefficients", 4 * batch * rank4);
-        const maximin = this._shader("maximin", tiledWidth);
-        setConstantsAndResources(
-            maximin,
-            {
-                n_frames: nFrames,
-                n_frames_padded: nFramesPadded,
-                radius: this._radius,
-                half_window: this._halfWindow,
-                n_doublings: 31 - Math.clz32(this.window),
-                segment_frames: this._segmentFrames,
-                capacity: this._capacity,
-                ...layout,
-            },
-            { 0: traces, 1: this._weights, 2: envelope }
-        );
-        maximin.setUniform(3, batches);
+        const maximin = this._setMaximin(traces, tiledWidth, batches);
         // the shortest splits of the frames that the GEMM takes, sums of 256 frames or more: the solve matrix's rows
         // change sign, the sums cancel
-        const gemm = this._gemm("coefficients", { nSplits: Math.floor(nFramesPadded / 256), accumulateSplits: true });
-        gemm.setArguments(envelope, this._solve, batchCoefficients, batch, rank4, nFramesPadded);
-        const subtract = this._shader("subtract_trend", tiledWidth);
-        setConstantsAndResources(
-            subtract,
-            { n_frames: nFrames, n_frames_padded: nFramesPadded, n_vec4: rank4 / 4, ...layout },
-            { 0: traces, 1: batchCoefficients, 2: this._basis4 }
-        );
+        let gemm = null;
+        let nSplits = 0;
+        if (this._coefficientsTwoPasses) {
+            // spline_coefficients.wgsl with the splits of the GEMM: the partial values of all splits, then their sums
+            let kPerSplit;
+            [nSplits, kPerSplit] = computeSplitK(batch, rank4, nFramesPadded, 512, Math.floor(nFramesPadded / 256));
+            const partial = this._buffer("coefficient_partials", 4 * nSplits * batch * rank4);
+            const coefficientConstants = {
+                K: nFramesPadded,
+                lda: nFramesPadded,
+                n4: rank4 / 4,
+                k_per_split: kPerSplit,
+                n_splits: nSplits,
+            };
+            setConstantsAndResources(this._splinePartials, coefficientConstants, {
+                0: envelope,
+                1: this._solveT,
+                2: partial,
+            });
+            setConstantsAndResources(this._splineSum, coefficientConstants, { 2: partial, 3: batchCoefficients });
+            this._splinePartials.setUniform(4, batches);
+            this._splineSum.setUniform(4, batches);
+        } else {
+            gemm = this._gemm("coefficients", { nSplits: Math.floor(nFramesPadded / 256), accumulateSplits: true });
+            gemm.setArguments(envelope, this._solve, batchCoefficients, batch, rank4, nFramesPadded);
+        }
+        const constants = { n_frames: nFrames, n_frames_padded: nFramesPadded, n_vec4: rank4 / 4 };
+        const rows = tiledWidth === null && this._subtractRows;
+        const subtract = rows ? this._shader("subtract_trend_rows") : this._shader("subtract_trend", tiledWidth);
+        setConstantsAndResources(subtract, rows ? constants : { ...constants, ...layout }, {
+            0: traces,
+            1: batchCoefficients,
+            2: this._basis4,
+        });
         subtract.setUniform(3, batches);
 
-        const nSegments = Math.ceil(nFrames / this._segmentFrames);
+        const nSegments = Math.ceil(nFrames / this.getSegmentFrames(tiledWidth !== null));
         batches.forEach(([n, first], i) => {
             maximin.encode(encoder, nSegments, ...dispatchGrid(n), i);
-            gemm.encode(encoder);
-            subtract.encode(encoder, ...dispatchGrid(Math.ceil(nBatchValues / 256)), 1, i);
+            if (this._coefficientsTwoPasses) {
+                const nValues = (n * rank4) / 4;
+                this._splinePartials.encode(encoder, ...dispatchGrid(Math.ceil((nSplits * nValues) / 256)), 1, i);
+                this._splineSum.encode(encoder, ...dispatchGrid(Math.ceil(nValues / 256)), 1, i);
+            } else {
+                gemm.encode(encoder);
+            }
+            // workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values
+            const nGroups = rows ? Math.ceil(n / 16) * Math.ceil(nFrames / 64) : Math.ceil(nBatchValues / 256);
+            subtract.encode(encoder, ...dispatchGrid(nGroups), 1, i);
             if (coefficients !== null) {
                 encoder.copyBufferToBuffer(
                     batchCoefficients,

@@ -34,6 +34,7 @@ Each term has one meaning in this file and in `docs/`.
 | superpixel | A peak of the local correlation image, the seed of a new signal. A pure superpixel is a superpixel that the initialization keeps. |
 | readback | A copy of a GPU buffer or texture to the CPU. |
 | adapter | WebGPU's object for one GPU. `navigator.gpu.requestAdapter` gives it. |
+| kernel config | The parameters of the kernels for one adapter, for example the segment length of `maximin.wgsl`. The tuner measures them at the first visit, see `kernel_config.js` and `tuning.js`. |
 | view | The region of the field of view that all images show. Pan and zoom change it. |
 
 ## How to run it
@@ -41,7 +42,9 @@ Each term has one meaning in this file and in `docs/`.
 1. In the root of the repository, run `npm install`. It installs three.js, geotiff.js, ml-matrix, live-server and, for
    the tests, Playwright.
 2. In the root of the repository, run `npx live-server --no-browser --port=8888 --ignore=node_modules,data`.
-3. Open `http://localhost:8888/browser/` in a browser with WebGPU. The tests of the port used Firefox only.
+3. Open `http://localhost:8888/browser/` in a browser with WebGPU. The tests of the port used Firefox only. At the
+   first visit, the page tunes the kernels of each adapter, about 13 s each. A box at the bottom right shows the
+   progress. "tuning" shows the results.
 4. Choose the device. The menu has one entry for each adapter that the browser gives. With two GPUs, "low power"
    usually selects the integrated GPU and "high performance" the discrete GPU.
 5. Drop a movie onto the page.
@@ -52,6 +55,14 @@ Any static web server can serve the page, for example `python3 -m http.server`. 
 `project/` and `node_modules/` at their places in the repository.
 
 ## How to publish it
+
+Each push to `main` publishes the site: the workflow `../.github/workflows/site-deploy.yml` installs the npm packages
+(`npm ci --omit=dev`), runs `python build_site.py site`, and copies the contents of `site/` with SCP to
+`/home/<DOCS_USERNAME>/public_html_fast-ophys/` on the web server. It needs the repository secrets `DOCS_SERVER`,
+`DOCS_USERNAME`, `DOCS_PORT`, `DOCS_KEY` and `DOCS_PASS`, as fastplotlib's docs workflow. SCP does not delete files
+that a later version no longer has.
+
+To publish by hand:
 
 1. In the root of the repository, run `python build_site.py web_upload`.
 2. Upload the contents of `web_upload/` to a static web server with HTTPS.
@@ -68,7 +79,7 @@ test writes one line for each check, and exits with code 1 if a check fails.
 
 | Test | What it checks |
 |---|---|
-| `ui_test.mjs` | The UI on a movie. It drops the movie, compresses it and runs a pass. It checks the steps of the compression, the progress bar, the colorbars, the selection of a signal, and pan and zoom. It also checks that the page shows no errors. |
+| `ui_test.mjs` | The UI on a movie. First it checks the tuning at the first visit: the overlay, a stored config for each adapter, the tuning panel, and no tuning after a reload. Then it drops the movie, compresses it and runs a pass. It checks the steps of the compression, the progress bar, the colorbars, the selection of a signal, and pan and zoom. It also checks that the page shows no errors. |
 | `no_webgpu_test.mjs` | The WebGPU notice. Without WebGPU, the notice shows its four guides and a drop shows an error. With WebGPU, the notice is hidden. |
 | `site_test.mjs` | The site of `build_site.py`: no `*.md`, `docs/` or `tests/`, an `index.html` in every folder, and every folder opens the page. |
 
@@ -80,8 +91,8 @@ To run the tests, in the root of the repository:
 1. Run `npm install`, then `npx playwright install firefox`. The second command downloads the Firefox of Playwright.
 2. Run `node browser/tests/no_webgpu_test.mjs`.
 3. Run `node browser/tests/site_test.mjs`.
-4. Run `MOVIE=movie.tif FRAME_RATE=20 node browser/tests/ui_test.mjs`. This test compresses and demixes the movie. The
-   comment at the top of `ui_test.mjs` gives all its variables.
+4. Run `MOVIE=movie.tif FRAME_RATE=20 node browser/tests/ui_test.mjs`, and once more with `WORKGROUP_KIB=32`. This
+   test compresses and demixes the movie. The comment at the top of `ui_test.mjs` gives all its variables.
 
 The tests use `python3` for the web server and for `build_site.py`. They use a headed Firefox, because a headless
 Firefox reports WebGPU as blocked. On Linux without an X server, start each test with
@@ -95,6 +106,8 @@ version.
 |---|---|
 | Browser | WebGPU. A browser without WebGPU shows a notice with guides to turn it on (`index.html`). |
 | Address | HTTPS or `localhost`. Browsers give WebGPU only to secure pages. |
+| Browser storage | `localStorage` holds the kernel configs. Without it, the page tunes the kernels at each visit. |
+| Workgroup memory | At least 32 KiB, which many GPUs give. `block_qr.wgsl` needs 32,768 bytes. |
 | Movie file | TIFF, little-endian, uncompressed, one float32 sample per pixel, the frames one after another. |
 | Number of frames | In the description of the first page: tifffile's `{"shape": [n_frames, height, width]}` or ImageJ's `images=`. |
 | Frame rate | ImageJ's `finterval` in the description, or typed in by the user. |
@@ -116,6 +129,7 @@ version in `../project/`.
 | `colorbar.js` | The colorbar of the contrast limits of one image. | fastplotlib's `ImguiColorbar` |
 | `rois.js` | The contours and centers of the signals, and the signal at a pixel. | masknmf's `compute_contours`, `component_at_pixel` |
 | `rois_worker.js` | Runs the contours and centers of `rois.js` in a Web Worker. | none |
+| `tuning_panel.js` | The tuning panel: the stored kernel config of each adapter. | none |
 | `plasma.js` | The plasma colormap, 256 RGBA colors. | matplotlib's plasma |
 | `tiff.js` | Opens a TIFF movie from a `File`, and reads frames and rows of frames. | tifffile |
 | `tiff_rows_worker.js` | Reads rows of frames for the compression in a Web Worker. | none |
@@ -132,6 +146,8 @@ version in `../project/`.
 | `merge.js` | The merge of signals. | `_merge.py` |
 | `superpixels.js` | The pure superpixels. | `_superpixels.py` |
 | `arrays.js` | numpy's integer, sorting and statistics functions on typed arrays. | numpy |
+| `kernel_config.js` | The kernel config of the device, its key and its storage in `localStorage`. | `_kernel_config.py` |
+| `tuning.js` | The tuner: the kernel config of the device, measured on generated data, and the hardware values. | `_tuning.py` |
 | `gpu.js` | The device, the buffers, the shaders, the readbacks, GEMM. | helpers of `_hals.py` and `_spmv.py` |
 | `tests/` | The tests of the UI, see "Tests". | none |
 
@@ -141,7 +157,7 @@ The WGSL kernels are in `../project/`, not in this folder. `../build_site.py` bu
 
 The code has three layers:
 
-1. The UI: `index.html`, `main.js`, `colorbar.js`, `rois.js` and `rois_worker.js`.
+1. The UI: `index.html`, `main.js`, `colorbar.js`, `rois.js`, `rois_worker.js` and `tuning_panel.js`.
 2. The computations: `Compressor`, `CompressionBuffers`, `DemixingFrames`, `Demixer` and the modules that they use.
 3. The GPU helpers of `gpu.js`, which run the WGSL kernels of `../project/`.
 
@@ -151,13 +167,16 @@ copy (`THREE.ExternalTexture`).
 
 The data moves in this order:
 
-1. A drop of a file opens it as a `TiffMovie`. The UI shows its frames.
-2. "compress" runs `Compressor.compress`. The result holds U, V and the images on the CPU.
-3. `CompressionBuffers` uploads the compression to the GPU. `DemixingFrames` computes the PMD, AC and residual frames
+1. At the load of the page, `listAdapters` lists the adapters. `tuneAdapters` tunes the kernels of each adapter that
+   has no stored kernel config, on a device of its own, and stores the config. The first drop waits for it, then
+   `setKernelConfig` sets the config of the chosen adapter.
+2. A drop of a file opens it as a `TiffMovie`. The UI shows its frames.
+3. "compress" runs `Compressor.compress`. The result holds U, V and the images on the CPU.
+4. `CompressionBuffers` uploads the compression to the GPU. `DemixingFrames` computes the PMD, AC and residual frames
    from it. `Demixer.create` prepares the demixing.
-4. "demix" runs `Demixer.initializeSignals`, then the async generator `Demixer.demix`. The generator yields after each
+5. "demix" runs `Demixer.initializeSignals`, then the async generator `Demixer.demix`. The generator yields after each
    iteration. The UI updates the frames, the contours and the progress after each yield.
-5. After the last iteration, the generator despeckles the footprints and computes the outputs of the pass.
+6. After the last iteration, the generator despeckles the footprints and computes the outputs of the pass.
 
 Two Web Workers keep the main thread free:
 
@@ -173,6 +192,10 @@ Two Web Workers keep the main thread free:
   same data, see `docs/computation.md`.
 - Add each new WGSL file to the `*_SHADERS` list of its module. `preloadShaders` fetches only the files of these
   lists.
+- A tuned value must give the same results, bit for bit, as the default value. Add a new variant of a kernel to the
+  tuners of both versions (`tuning.js`, `../project/_tuning.py`), with a bit check against the default.
+- After a change of a kernel that the tuner times, or of a list of candidates, increase `TUNING_VERSION` in
+  `kernel_config.js` and `../project/_kernel_config.py`. The stored configs are then tuned again.
 - Avoid readbacks in the UI between two iterations of `demix`. A readback waits for all GPU work that came before it.
 - After each yield of `demix`, read `demixer.signals`. If it is a new object, call `frames.setSignals` with it and
   compute its contours again, as `showSignals` in `main.js` does.
@@ -180,6 +203,10 @@ Two Web Workers keep the main thread free:
   read old values.
 - Test with storage bindings of 1 GiB. Firefox gave 1 GiB on the development machine, and the compression adapts its
   layout to this size.
+- Test with 32 KiB of workgroup memory: `WORKGROUP_KIB=32` in `ui_test.mjs`. A kernel that needs more must stage less
+  data at once on such a device, with the same results, as `gemm_nt.wgsl` does with `tile_k` (`getFittingConstant`).
+- Write large data with `createBuffer`, not with one `queue.writeBuffer`. On some GPUs, Firefox stages the writes and
+  the `MAP_WRITE` buffers in a small memory heap (96 MiB on an RTX 3080) and loses the device when they do not fit.
 - Do not use `SharedArrayBuffer`. The site has no cross-origin isolation headers.
 - Do not put private files into `browser/`. `build_site.py` publishes all files of `browser/`, except `*.md`, `docs/`
   and `tests/`.

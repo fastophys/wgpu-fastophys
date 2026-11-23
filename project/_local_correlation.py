@@ -16,6 +16,7 @@ from ._hals import (
     create_empty_buffer,
     read_buffer,
     dispatch_grid,
+    get_fitting_constant,
     get_subgroup_size,
     next_power_of_two,
     round_up,
@@ -35,7 +36,9 @@ class LocalCorrelationImage(GPUComputation):
     V - q0 q1 from subtract_ring.wgsl in a buffer of the size of V for the call), detrended by a SplineDetrender if
     given, the statistics of each trace (trace_statistics.wgsl) and the correlations with the pixels to the left and
     above (neighbor_correlations.wgsl, the row above from the previous band), then the means (neighbor_average.wgsl).
-    Needs subgroups of at least 32 invocations and at most 32768 frames.
+    trace_statistics.wgsl counts through subgroups of at least 32 invocations, trace_statistics_workgroup.wgsl through
+    workgroup memory on devices without them. At most 32 frames per invocation of a workgroup: 32768 frames with 1024
+    invocations.
 
     Parameters
     ----------
@@ -52,13 +55,15 @@ class LocalCorrelationImage(GPUComputation):
         self._n_groups = n_frame_groups
         height, width = compression.fov_shape
         n_pixels = height * width
-        if compression.n_frames_padded > 4 * 1024 * 8:
+        # 8 vec4s of frames per invocation of a workgroup
+        max_frames = 4 * 8 * device.limits["max-compute-invocations-per-workgroup"]
+        if compression.n_frames_padded > max_frames:
             raise ValueError(
-                f"trace_statistics.wgsl holds at most 32768 frames per trace, got {compression.n_frames_padded}"
+                f"trace_statistics.wgsl holds at most {max_frames} frames per trace on this device, got "
+                f"{compression.n_frames_padded}"
             )
         subgroup_size = get_subgroup_size()
-        if subgroup_size is None or subgroup_size < 32:
-            raise ValueError(f"trace_statistics.wgsl needs subgroups of at least 32 invocations, got {subgroup_size}")
+        self._subgroups = subgroup_size is not None and subgroup_size >= 32
 
         n_band_pixels = compression.cell_size * width
         self._traces = create_empty_buffer(device, 4 * n_band_pixels * compression.n_frames_padded)
@@ -137,7 +142,10 @@ class LocalCorrelationImage(GPUComputation):
             },
         )
         traces.set_uniform(10, bands)
-        statistics = self._shader("trace_statistics")
+        if self._subgroups:
+            statistics = self._shader("trace_statistics")
+        else:
+            statistics = self._shader("trace_statistics_workgroup", reductions=True)
         # invocations per trace, the smallest power of two of at least 64 with at most 8 vec4s of frames each
         wg_size = max(64, next_power_of_two(-(-n4 // 8)))
         set_constants_and_resources(
@@ -155,17 +163,20 @@ class LocalCorrelationImage(GPUComputation):
         noise_term = np.array([np.float32(comp.n_frames) * np.float32(noise) ** 2], dtype=np.float32)
         statistics.set_uniform(2, np.array([n_band_pixels, noise_term.view(np.uint32)[0], 0, 0], dtype=np.uint32))
         correlations = self._shader("neighbor_correlations")
+        constants = {
+            "cell_size": cell_size,
+            "n_cells_x": n_cells_x,
+            "n_cells_y": n_cells_y,
+            "n4": n4,
+            "n_frames": comp.n_frames,
+            "group4": round_up(-(-n4 // self._n_groups), 4),
+            "sign": sign_index,
+        }
+        # the vec4s of frames staged at once, as many as the workgroup memory of the device holds
+        constants["chunk4"] = get_fitting_constant("neighbor_correlations.wgsl", constants, "chunk4", range(8, 0, -1))
         set_constants_and_resources(
             correlations,
-            {
-                "cell_size": cell_size,
-                "n_cells_x": n_cells_x,
-                "n_cells_y": n_cells_y,
-                "n4": n4,
-                "n_frames": comp.n_frames,
-                "group4": round_up(-(-n4 // self._n_groups), 4),
-                "sign": sign_index,
-            },
+            constants,
             {0: self._traces, 1: self._carry_traces, 2: self._stats, 3: self._carry_stats, 4: self._partial},
         )
         correlations.set_uniform(5, bands)

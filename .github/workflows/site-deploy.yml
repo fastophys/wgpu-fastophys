@@ -1,0 +1,41 @@
+name: Deploy site
+
+# the browser version, built with build_site.py, uploaded to the web server on every push to main
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  deploy-site:
+    name: "Build and deploy the site"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # three.js, geotiff.js and ml-matrix, which build_site.py copies from node_modules
+      - name: Install the libraries of the page
+        run: npm ci --omit=dev
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: 3.12
+      - name: Build the site
+        run: python build_site.py site
+
+      # upload the site via SCP
+      - name: Deploy site
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER }}
+          username: ${{ secrets.WEB_USER}}
+          port: ${{ secrets.PORT }}
+          key: ${{ secrets.KEY }}
+          passphrase: ${{ secrets.WEB_PASS }}
+          source: "site/*"
+          # without strip_components it creates the dir site within public_html_fast-ophys on the server
+          strip_components: 1
+          target: /home/${{ secrets.WEB_USER }}/public_html_fast-ophys/
