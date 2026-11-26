@@ -1,0 +1,306 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="820.8pt" height="464.4pt" viewBox="0 0 820.8 464.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 464.4 
+L 820.8 464.4 
+L 820.8 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 34.56 34.56 
+L 375.84 34.56 
+Q 388.8 34.56 388.8 47.52 
+L 388.8 62.64 
+Q 388.8 75.6 375.84 75.6 
+L 34.56 75.6 
+Q 21.6 75.6 21.6 62.64 
+L 21.6 47.52 
+Q 21.6 34.56 34.56 34.56 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 21.6 97.2 
+L 388.8 97.2 
+L 388.8 138.24 
+L 21.6 138.24 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 21.6 159.84 
+L 388.8 159.84 
+L 388.8 200.88 
+L 21.6 200.88 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 34.56 222.48 
+L 375.84 222.48 
+Q 388.8 222.48 388.8 235.44 
+L 388.8 250.56 
+Q 388.8 263.52 375.84 263.52 
+L 34.56 263.52 
+Q 21.6 263.52 21.6 250.56 
+L 21.6 235.44 
+Q 21.6 222.48 34.56 222.48 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 432 34.56 
+L 799.2 34.56 
+L 799.2 75.6 
+L 432 75.6 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 432 97.2 
+L 799.2 97.2 
+L 799.2 138.24 
+L 432 138.24 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_8">
+    <path d="M 432 159.84 
+L 799.2 159.84 
+L 799.2 200.88 
+L 432 200.88 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_9">
+    <path d="M 432 222.48 
+L 799.2 222.48 
+L 799.2 263.52 
+L 432 263.52 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_10">
+    <path d="M 432 285.12 
+L 799.2 285.12 
+L 799.2 326.16 
+L 432 326.16 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_11">
+    <path d="M 432 347.76 
+L 799.2 347.76 
+L 799.2 388.8 
+L 432 388.8 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_12">
+    <path d="M 21.6 436.32 
+L 49.68 436.32 
+L 49.68 453.6 
+L 21.6 453.6 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.4; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_13">
+    <path d="M 252.72 436.32 
+L 280.8 436.32 
+L 280.8 453.6 
+L 252.72 453.6 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_14">
+    <path d="M 362.88 436.32 
+L 373.68 436.32 
+Q 382.32 436.32 382.32 444.96 
+L 382.32 444.96 
+Q 382.32 453.6 373.68 453.6 
+L 362.88 453.6 
+Q 354.24 453.6 354.24 444.96 
+L 354.24 444.96 
+Q 354.24 436.32 362.88 436.32 
+z
+" clip-path="url(#p35e68d88c8)" style="fill: #ffffff; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="line2d_1">
+    <path d="M 388.8 243 
+L 410.4 243 
+L 410.4 55.08 
+" clip-path="url(#p35e68d88c8)" style="fill: none; stroke: #000000; stroke-linecap: square"/>
+   </g>
+   <g id="text_1">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="205.2" y="17.458242" transform="rotate(-0 205.2 17.458242)">RigidMotionCorrector or PiecewiseRigidMotionCorrector</text>
+   </g>
+   <g id="text_2">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(140.465859 52.187178)">the raw movie: frames of 8-bit</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(168.234961 62.389502)">or 16-bit integers</text>
+   </g>
+   <g id="patch_15">
+    <path d="M 205.2 75.6 
+Q 205.2 86.4 205.2 95.9585 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 207.4 90.9585 
+L 205.2 95.9585 
+L 203 90.9585 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_3">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(134.846563 114.827178)">compute_template: the template</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(177.983398 125.029502)">(Section 3.2)</text>
+   </g>
+   <g id="patch_16">
+    <path d="M 205.2 138.24 
+Q 205.2 149.04 205.2 158.5985 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 207.4 153.5985 
+L 205.2 158.5985 
+L 203 153.5985 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_4">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(120.874688 177.467178)">motion_correct: the shifts of the frames</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(117.735664 187.669502)">or of their patches (Sections 3.3 and 3.4)</text>
+   </g>
+   <g id="patch_17">
+    <path d="M 205.2 200.88 
+Q 205.2 211.68 205.2 221.2385 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 207.4 216.2385 
+L 205.2 221.2385 
+L 203 216.2385 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_5">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(142.581563 240.107178)">masknmf's registration array:</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(146.14625 250.309502)">the raw movie and its shifts</text>
+   </g>
+   <g id="text_6">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="615.6" y="17.458242" transform="rotate(-0 615.6 17.458242)">MotionCorrection</text>
+   </g>
+   <g id="text_7">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(545.471016 52.187178)">correct: a motion correction read</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(551.030547 62.389502)">of the raw movie (Section 3.6)</text>
+   </g>
+   <g id="patch_18">
+    <path d="M 615.6 75.6 
+Q 615.6 86.4 615.6 95.9585 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 617.8 90.9585 
+L 615.6 95.9585 
+L 613.4 90.9585 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_8">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(562.25918 114.827178)">raw: the rows of the read</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(571.704805 125.029502)">of a chunk of frames</text>
+   </g>
+   <g id="patch_19">
+    <path d="M 615.6 138.24 
+Q 615.6 149.04 615.6 158.5985 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 617.8 153.5985 
+L 615.6 158.5985 
+L 613.4 153.5985 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_9">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(528.694141 177.467178)">apply_rigid_shifts or apply_pwrigid_shifts</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(588.383398 187.669502)">(Section 3.5)</text>
+   </g>
+   <g id="patch_20">
+    <path d="M 615.6 200.88 
+Q 615.6 211.68 615.6 221.2385 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 617.8 216.2385 
+L 615.6 221.2385 
+L 613.4 216.2385 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_10">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="615.6" y="245.20834" transform="rotate(-0 615.6 245.20834)">rows: the corrected rows in int16</text>
+   </g>
+   <g id="patch_21">
+    <path d="M 615.6 263.52 
+Q 615.6 274.32 615.6 283.8785 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 617.8 278.8785 
+L 615.6 283.8785 
+L 613.4 278.8785 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_11">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="615.6" y="307.84834" transform="rotate(-0 615.6 307.84834)">tile_frames</text>
+   </g>
+   <g id="patch_22">
+    <path d="M 615.6 326.16 
+Q 615.6 336.96 615.6 346.5185 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 617.8 341.5185 
+L 615.6 346.5185 
+L 613.4 341.5185 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_12">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(536.342148 365.387178)">the row groups of the compression in</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(562.560664 375.589502)">tiles (Sections 2.1 and 4)</text>
+   </g>
+   <g id="patch_23">
+    <path d="M 410.4 55.08 
+Q 421.2 55.08 430.7585 55.08 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 425.7585 52.88 
+L 430.7585 55.08 
+L 425.7585 57.28 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_13">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="58.32" y="447.16834" transform="rotate(-0 58.32 447.16834)">a kernel or a method that runs kernels</text>
+   </g>
+   <g id="text_14">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="289.44" y="447.16834" transform="rotate(-0 289.44 447.16834)">a buffer</text>
+   </g>
+   <g id="text_15">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="390.96" y="447.16834" transform="rotate(-0 390.96 447.16834)">data on the CPU</text>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="p35e68d88c8">
+   <rect x="0" y="0" width="820.8" height="464.4"/>
+  </clipPath>
+ </defs>
+</svg>

@@ -39,19 +39,24 @@ def create_buffer(device: wgpu.GPUDevice, data: np.ndarray) -> wgpu.GPUBuffer:
 def check_buffer_size(buffer: wgpu.GPUBuffer | None, nbytes: int) -> wgpu.GPUBuffer:
     """
     buffer if it has at least nbytes, otherwise a new empty buffer: of nbytes if buffer is None, otherwise of
-    1.5 * nbytes so that a buffer whose size changes often is not reallocated every time
+    1.5 * nbytes so that a buffer whose size changes often is not reallocated every time, but not more than a binding
+    holds (a binding takes all of a buffer)
     """
     if buffer is not None and buffer.size >= nbytes:
         return buffer
     device = pygfx.renderers.wgpu.get_shared().device
-    return create_empty_buffer(device, nbytes if buffer is None else 3 * nbytes // 2)
+    binding_bytes = device.limits["max-storage-buffer-binding-size"]
+    return create_empty_buffer(device, nbytes if buffer is None else max(nbytes, min(3 * nbytes // 2, binding_bytes)))
 
 
-def read_buffer(buffer: wgpu.GPUBuffer, dtype, shape) -> np.ndarray:
-    """download a buffer from the GPU"""
+def read_buffer(buffer: wgpu.GPUBuffer, dtype, shape, offset: int = 0) -> np.ndarray:
+    """download the values [shape] of a buffer from the GPU, from the byte offset on (a multiple of 4)"""
     device = pygfx.renderers.wgpu.get_shared().device
     n = int(np.prod(shape))
-    return np.frombuffer(device.queue.read_buffer(buffer), dtype=dtype)[:n].reshape(shape)
+    if n == 0:
+        return np.empty(shape, dtype=dtype)
+    nbytes = round_up(n * np.dtype(dtype).itemsize, 4)
+    return np.frombuffer(device.queue.read_buffer(buffer, offset, nbytes), dtype=dtype)[:n].reshape(shape)
 
 
 def load_shader(
@@ -60,17 +65,21 @@ def load_shader(
     reductions: bool = False,
     label: str | None = None,
     random: bool = False,
+    fft: bool = False,
 ) -> ComputeShader:
     """
     ComputeShader from a wgsl file in this directory, or from the file that the kernel config replaces it with, with the
-    entry point of filename, optionally with the workgroup_sum and workgroup_max helpers and with the standard_normal
-    generator of random.wgsl
+    entry point of filename, optionally with the workgroup_sum and workgroup_max helpers, with the standard_normal
+    generator of random.wgsl and with the FFTs of fft.wgsl. fft.wgsl comes after the kernel, whose declarations it uses:
+    naga 29 panics on an override that a function uses before its declaration.
     """
     wgsl = SHADER_DIR.joinpath(get_kernel_config().shaders.get(filename, filename)).read_text()
     if reductions:
         wgsl = SHADER_DIR.joinpath("reductions.wgsl").read_text() + wgsl
     if random:
         wgsl = SHADER_DIR.joinpath("random.wgsl").read_text() + wgsl
+    if fft:
+        wgsl = wgsl + SHADER_DIR.joinpath("fft.wgsl").read_text()
 
     return ComputeShader(wgsl, entry_point=entry_point or Path(filename).stem, label=label)
 
@@ -1105,14 +1114,20 @@ class GPUComputation:
         self._buffers = {}
 
     def _shader(
-        self, name: str, key=None, reductions: bool = False, random: bool = False, entry_point: str | None = None
+        self,
+        name: str,
+        key=None,
+        reductions: bool = False,
+        random: bool = False,
+        entry_point: str | None = None,
+        fft: bool = False,
     ) -> ComputeShader:
         """one shader object per kernel and key, so that sets of constants that alternate (e.g. for the sketch and
         the rank of the background) do not recreate each other's pipelines; the kernel is the entry point name of
         name.wgsl, or entry_point if given"""
         if (name, entry_point, key) not in self._shaders:
             self._shaders[(name, entry_point, key)] = load_shader(
-                f"{name}.wgsl", entry_point=entry_point, reductions=reductions, random=random
+                f"{name}.wgsl", entry_point=entry_point, reductions=reductions, random=random, fft=fft
             )
         return self._shaders[(name, entry_point, key)]
 

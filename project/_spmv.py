@@ -23,6 +23,7 @@ TYPE_SIZE_AND_ALIGNMENT = {
     "atomic<u32>": (4, 4),
     "atomic<i32>": (4, 4),
     "vec2<f32>": (8, 8),
+    "vec2<u32>": (8, 8),
     "vec4<f32>": (16, 16),
     "vec4<u32>": (16, 16),
 }

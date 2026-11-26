@@ -1176,28 +1176,169 @@ def flow(ax, x: float, top: float, width: float, steps: list[tuple[str, str]], h
 
 
 @figure
-def bicubic_taps():
-    """the 16 pixels of the raw frame that the bicubic interpolation at x - s(x) weights"""
-    fig, ax = new_figure(25, 10.4)
-    left, top, s = 2.0, 1.0, 1.2
-    for r in range(7):
-        for c in range(7):
-            tap = 1 <= r <= 4 and 1 <= c <= 4
-            box(ax, left + c * s, top + r * s, s, s, fill=GRAY if tap else "white", lw=0.6)
-    px, py = left + 2.35 * s, top + 2.6 * s
-    ax.add_patch(Circle((px, py), 0.18, facecolor=BLACK, edgecolor=BLACK))
-    ax.add_patch(Rectangle((left + 2 * s, top + 2 * s), s, s, facecolor="none", edgecolor=BLACK, lw=2.0))
-    callout(ax, "x − s(x)", (px + 0.1, py + 0.1), (left + 7 * s + 3.2, top + 3.3 * s), size=8.5)
-    callout(ax, "the pixel ⌊x − s(x)⌋", (left + 3 * s, top + 2.05 * s), (left + 7 * s + 3.2, top + 0.8 * s), size=8.5)
-    for i, line in enumerate(["The gray pixels are the 4-by-4", "pixels of the raw frame that the",
-                              "bicubic interpolation weights", "with κ(δ₁ − α) κ(δ₂ − β)."]):
-        text(ax, left + 7 * s + 1.0, top + 5.0 * s + 0.75 * i, line, size=8.5, ha="left")
-    save(fig, "bicubic_taps")
+def motion_correction_overview():
+    """the template and the shifts of the raw movie, and the motion correction reads of the compression"""
+    fig, ax = new_figure(38, 21.5)
+    left, right, width = 1.0, 20.0, 17.0
+    text(ax, left + width / 2, 0.7, "RigidMotionCorrector or PiecewiseRigidMotionCorrector", size=9)
+    bottom = flow(ax, left, 1.6, width, [
+        ("the raw movie: frames of 8-bit\nor 16-bit integers", "cpu"),
+        ("compute_template: the template\n(Section 3.2)", "kernel"),
+        ("motion_correct: the shifts of the frames\nor of their patches (Sections 3.3 and 3.4)", "kernel"),
+        ("masknmf's registration array:\nthe raw movie and its shifts", "cpu"),
+    ], height=1.9, gap=1.0)
+    text(ax, right + width / 2, 0.7, "MotionCorrection", size=9)
+    flow(ax, right, 1.6, width, [
+        ("correct: a motion correction read\nof the raw movie (Section 3.6)", "kernel"),
+        ("raw: the rows of the read\nof a chunk of frames", "buffer"),
+        ("apply_rigid_shifts or apply_pwrigid_shifts\n(Section 3.5)", "kernel"),
+        ("rows: the corrected rows in int16", "buffer"),
+        ("tile_frames", "kernel"),
+        ("the row groups of the compression in\ntiles (Sections 2.1 and 4)", "buffer"),
+    ], height=1.9, gap=1.0)
+    # from the registration array to the first step of MotionCorrection
+    y = bottom - 0.95
+    ax.plot([left + width, (left + width + right) / 2, (left + width + right) / 2], [y, y, 2.55], color=BLACK, lw=1.0)
+    arrow(ax, ((left + width + right) / 2, 2.55), (right, 2.55))
+    flow_legend(ax, 1.0, 20.6, {"kernel": "a kernel or a method that runs kernels", "buffer": "a buffer",
+                                "cpu": "data on the CPU"})
+    save(fig, "motion_correction_overview")
+
+
+@figure
+def padded_frame():
+    """a frame of 509 rows of 510 pixels in the FFT window of 512 by 512 pixels"""
+    fig, ax = new_figure(34, 14.6)
+    left, top, frame_w, frame_h, pad = 7.0, 2.2, 13.0, 9.0, 1.3
+    box(ax, left, top, frame_w, frame_h, "the frame:\n509 rows of 510 pixels", size=9)
+    box(ax, left, top + frame_h, frame_w, pad, fill=GRAY, lw=1.0)
+    box(ax, left + frame_w, top, pad, frame_h, fill=GRAY, lw=1.0)
+    box(ax, left + frame_w, top + frame_h, pad, pad, fill=DARK, lw=1.0)
+    bracket(ax, left, left + frame_w + pad, top - 0.5, "512 columns, next_fast_len(510)")
+    vertical_bracket(ax, top, top + frame_h + pad, left - 0.5, "512 rows,\nnext_fast_len(509)")
+    x_text = left + frame_w + pad + 3.0
+    callout(ax, "columns 510 and 511: copies of column 509", (left + frame_w + pad / 2, top + 2.0),
+            (x_text, top + 1.0), size=8.5, ha="left")
+    callout(ax, "rows 509 to 511: copies of row 508", (left + frame_w * 0.4, top + frame_h + pad / 2),
+            (left + 1.0, top + frame_h + pad + 1.4), size=8.5, ha="left")
+    callout(ax, "copies of pixel (508, 509)", (left + frame_w + pad / 2, top + frame_h + pad / 2),
+            (x_text, top + frame_h - 2.0), size=8.5, ha="left")
+    save(fig, "padded_frame")
+
+
+@figure
+def template_iterations():
+    """masknmf's first template and the iterations that compute_template runs on it"""
+    fig, ax = new_figure(40, 25.4)
+    left, width = 3.0, 19.0
+    flow(ax, left, 0.6, width, [
+        ("frames 0 to 499 of the raw movie", "cpu"),
+        ("pixel_median: the median of each pixel", "kernel"),
+        ("template", "buffer"),
+    ], height=1.5, gap=1.0)
+    # one iteration, num_iterations times
+    top = 8.6
+    bottom = top + 5 * 1.9 + 4 * 0.9
+    ax.add_patch(FancyBboxPatch((left - 0.8, top - 0.9), width + 1.6, bottom - top + 1.8,
+                                boxstyle="round,pad=0,rounding_size=0.6", facecolor=LIGHT, edgecolor=BLACK, lw=0.9,
+                                linestyle="--", zorder=0))
+    text(ax, left + width + 1.2, top - 0.4, "num_iterations times", size=8.5, ha="left")
+    flow(ax, left, top, width, [
+        ("10 chunks of 200 frames that\nrandom.sample selects", "cpu"),
+        ("for each chunk: the shifts of its\nframes onto the template (Section 3.3)", "kernel"),
+        ("for each chunk: its frames corrected\n(Section 3.5), chunk_mean: their mean", "kernel"),
+        ("means: the mean of each chunk", "buffer"),
+        ("pixel_median: the median of each\npixel over the 10 means", "kernel"),
+    ], height=1.9, gap=0.9)
+    # the new template replaces the template, outside the box of the iteration
+    x = left - 1.8
+    y = bottom - 0.95
+    ax.plot([left, x, x], [y, y, 5.95], color=BLACK, lw=1.0)
+    arrow(ax, (x, 5.95), (left, 5.95))
+    arrow(ax, (left + width / 2, 6.7), (left + width / 2, top))
+    # the chunks of a movie of 11,796 frames, by their first frames
+    cx, cy, cw, ch = 25.0, 10.0, 2.0, 1.3
+    labels = ["0", "200", "400", "600", "...", "11,400", "11,596"]
+    selected = {1, 3, 5}
+    for i, label in enumerate(labels):
+        box(ax, cx + i * cw, cy, cw, ch, label, fill=GRAY if i in selected else "white", size=7.5)
+    for i, line in enumerate(["The 59 chunks of a movie of 11,796", "frames, by their first frames. The",
+                              "last chunk ends at the last frame.", "Some of the 10 selected chunks are gray."]):
+        text(ax, cx, cy + ch + 0.9 + 0.75 * i, line, size=8.5, ha="left")
+    flow_legend(ax, 1.0, 24.6, {"kernel": "a kernel or a method that runs kernels", "buffer": "a buffer",
+                                "cpu": "data on the CPU"})
+    save(fig, "template_iterations")
+
+
+@figure
+def valid_shifts():
+    """the positions of the cross-correlation of a frame of 512 by 512 pixels that max_shifts (15, 15) allows"""
+    fig, ax = new_figure(36, 15.6)
+    left, top, size, band = 9.0, 2.4, 11.0, 1.6
+    box(ax, left, top, size, size, lw=1.2)
+    for x in (left, left + size - band):
+        for y in (top, top + size - band):
+            box(ax, x, y, band, band, fill=GRAY, lw=1.0)
+    for v in (left + band, left + size - band):
+        ax.plot([v, v], [top, top + size], color=BLACK, lw=0.6, linestyle="--")
+    for h in (top + band, top + size - band):
+        ax.plot([left, left + size], [h, h], color=BLACK, lw=0.6, linestyle="--")
+    text(ax, left + size / 2, top + size / 2, "invalid: −|amax|", size=9)
+    text(ax, left + band / 2, top - 0.5, "0 … 15", size=7.5)
+    text(ax, left + size - band / 2, top - 0.5, "496 … 511", size=7.5)
+    text(ax, left + size / 2, top - 1.5, "columns of the cross-correlation", size=8.5)
+    text(ax, left - 0.3, top + band / 2, "0 … 15", size=7.5, ha="right")
+    text(ax, left - 0.3, top + size - band / 2, "496 … 511", size=7.5, ha="right")
+    text(ax, left - 3.6, top + size / 2, "rows", size=8.5, rotation=90)
+    x_text = left + size + 2.0
+    callout(ax, "valid: rows 0 to 15 and columns 0 to 15", (left + size - band / 2 - 0.3, top + band / 2),
+            (x_text, top + 0.4), size=8.5, ha="left")
+    callout(ax, "valid: rows 496 to 511 and columns 496 to 511",
+            (left + size - band / 2 - 0.3, top + size - band / 2), (x_text, top + size - 0.4), size=8.5, ha="left")
+    for i, line in enumerate(["Position (row, column) is a shift of the template onto",
+                              "the frame: row r is a shift of r rows, or of r − 512",
+                              "rows from row 256 on, and a column likewise. A valid",
+                              "row is at most 15 or at least 496, a valid column",
+                              "likewise. The gray positions have a valid row and a",
+                              "valid column."]):
+        text(ax, x_text, top + 3.0 + 0.75 * i, line, size=8.5, ha="left")
+    save(fig, "valid_shifts")
+
+
+@figure
+def subpixel_grids():
+    """the grids of the three subpixel rounds around the current shift"""
+    fig, ax = new_figure(40, 16.0)
+    panels = [(1.5, 13, "round 1: offsets −0.6 to 0.6,\nstep 0.1", (9, 4)),
+              (14.5, 12, "round 2: offsets −0.06 to\n0.05, step 0.01", (4, 8)),
+              (27.5, 12, "round 3: offsets −0.006 to\n0.005, step 0.001", (7, 5))]
+    for left, n, title, best in panels:
+        top, step = 2.6, 0.75
+        text(ax, left + 5.0, 1.0, title, size=8.5)
+        center = 6
+        for a in range(n):
+            for b in range(n):
+                x, y = left + 0.5 + b * step, top + a * step
+                if (a, b) == best:
+                    ax.add_patch(Circle((x, y), 0.2, facecolor=BLACK, edgecolor=BLACK))
+                elif (a, b) == (center, center):
+                    ax.add_patch(Circle((x, y), 0.22, facecolor="white", edgecolor=BLACK, lw=1.2))
+                else:
+                    ax.add_patch(Circle((x, y), 0.08, facecolor=DARK, edgecolor="none"))
+    for x0, x1 in ((11.0, 14.3), (24.0, 27.3)):
+        arrow(ax, (x0, 6.0), (x1, 6.0))
+    ax.add_patch(Circle((2.0, 13.4), 0.22, facecolor="white", edgecolor=BLACK, lw=1.2))
+    text(ax, 2.6, 13.4, "the center: the current shift", size=8.5, ha="left")
+    ax.add_patch(Circle((15.0, 13.4), 0.2, facecolor=BLACK, edgecolor=BLACK))
+    text(ax, 15.6, 13.4, "the maximum: the center of the next round", size=8.5, ha="left")
+    text(ax, 2.0, 14.6, "Each point is a row offset and a column offset of the grid, added to the current shift.",
+         size=8.5, ha="left")
+    save(fig, "subpixel_grids")
 
 
 @figure
 def fft_line_halves():
-    """the two lines of workgroup memory of apply_rigid_shifts, and the halves that the stages of an FFT alternate"""
+    """the two lines of workgroup memory of a kernel, and the halves that the stages of an FFT alternate"""
     fig, ax = new_figure(30, 9.0)
     left, top, w, h = 5.0, 1.6, 9.0, 1.1
     for k in range(2):
@@ -1217,6 +1358,146 @@ def fft_line_halves():
             arrow(ax, (left + 1.5 * w, yy), (left + w / 2, yy))
         text(ax, left + 2 * w + 0.6, yy, label, size=7.5, ha="left")
     save(fig, "fft_line_halves")
+
+
+@figure
+def real_rows_spectra():
+    """two real rows of 8 values as the real and imaginary parts of one complex row, and the half spectra of the two"""
+    fig, ax = new_figure(40, 15.6)
+    left, w, h = 10.0, 1.9, 1.0
+
+    def row(x, y, labels, fill="white", label="", size=8):
+        for i, value in enumerate(labels):
+            box(ax, x + i * w, y, w, h, value, fill=fill, lw=0.8, size=size)
+        if label:
+            text(ax, x - 0.4, y + h / 2, label, size=8.5, ha="right")
+
+    row(left, 0.8, [f"a{i}".translate(SUBSCRIPTS) for i in range(8)], label="row y")
+    row(left, 2.0, [f"b{i}".translate(SUBSCRIPTS) for i in range(8)], label="row y + 1")
+    arrow(ax, (left + 4 * w, 3.2), (left + 4 * w, 4.4))
+    row(left, 4.4, [f"a{i} + i b{i}".translate(SUBSCRIPTS) for i in range(8)], fill=LIGHT,
+        label="line: one complex row", size=7.5)
+    arrow(ax, (left + 4 * w, 5.6), (left + 4 * w, 6.8))
+    text(ax, left + 4 * w + 0.4, 6.2, "the FFT of the 8 values", size=8, ha="left")
+    row(left, 6.8, [f"U{i}".translate(SUBSCRIPTS) for i in range(8)], fill=LIGHT, label="U")
+    # the two half spectra side by side, both from U
+    a_x, b_x, y = left - 4.0, left + 10.0, 10.6
+    arrow(ax, (left + 2.0 * w, 8.0), (a_x + 2.5 * w, y))
+    arrow(ax, (left + 6.0 * w, 8.0), (b_x + 2.5 * w, y))
+    text(ax, a_x + 2.5 * w - 1.0, 9.2, "(U[k] + conj(U[(8 − k) mod 8])) / 2", size=8, ha="right")
+    text(ax, b_x + 2.5 * w + 1.0, 9.2, "(U[k] − conj(U[(8 − k) mod 8])) / 2i", size=8, ha="left")
+    row(a_x, y, [f"A{i}".translate(SUBSCRIPTS) for i in range(5)], fill=GRAY)
+    row(b_x, y, [f"B{i}".translate(SUBSCRIPTS) for i in range(5)], fill=GRAY)
+    text(ax, a_x + 2.5 * w, y + 1.6, "the FFT of row y, k = 0 to 4", size=8.5)
+    text(ax, b_x + 2.5 * w, y + 1.6, "the FFT of row y + 1, k = 0 to 4", size=8.5)
+    text(ax, left + 4 * w, y + 3.0, "Values 5 to 7 of each FFT are the conjugates of values 3 to 1, so the spectrum "
+         "keeps n_half = 8 / 2 + 1 = 5 values of each row.", size=8.5)
+    save(fig, "real_rows_spectra")
+
+
+@figure
+def correlation_peaks():
+    """the two rows of the cross-correlation of a workgroup of cross_correlation_peaks, and the peaks of a frame"""
+    fig, ax = new_figure(40, 13.2)
+    left, top, w, h, n = 5.0, 1.8, 1.1, 0.8, 10
+    text(ax, left + n * w / 2, top - 0.9, "the cross-correlation of frame t", size=9)
+    for r in range(8):
+        for c in range(n):
+            box(ax, left + c * w, top + r * h, w, h, fill=GRAY if r in (2, 3) else "white", lw=0.5)
+    text(ax, left - 0.3, top + 2.5 * h, "row y", size=7.5, ha="right")
+    text(ax, left - 0.3, top + 3.5 * h, "row y + 1", size=7.5, ha="right")
+    text(ax, left + n * w / 2, top + 8 * h + 0.6, "...", size=9)
+    # the peaks of frame t
+    px, py, pw = 21.0, 3.0, 2.3
+    text(ax, px + 3 * pw, py - 0.8, "peaks of frame t: one vec4 for each row", size=8.5)
+    labels = ["row 0", "row 1", "row y", "row y + 1", "…", "last row"]
+    for i, label in enumerate(labels):
+        box(ax, px + i * pw, py, pw, 1.0, label, fill=GRAY if i in (2, 3) else "white", lw=0.8, size=7.5)
+    arrow(ax, (left + n * w, top + 3 * h), (px + 3 * pw, py + 1.0))
+    text(ax, (left + n * w + px) / 2, top + 3 * h - 0.9, "workgroup (y / 2, t)", size=8.5)
+    for i, line in enumerate(["x: the maximum of the row", "y: the maximum of its valid columns",
+                              "z: the first valid column with that maximum", "w: 0"]):
+        text(ax, px + 1.0, py + 1.8 + 0.7 * i, line, size=8, ha="left")
+    node(ax, px, py + 5.4, 6 * pw, 1.5, "integer_shifts: one workgroup for all frames of the batch", "kernel")
+    arrow(ax, (px + 3 * pw, py + 4.6), (px + 3 * pw, py + 5.4))
+    node(ax, px, py + 7.9, 6 * pw, 1.3, "batch_shifts: the integer shift of each frame", "buffer")
+    arrow(ax, (px + 3 * pw, py + 6.9), (px + 3 * pw, py + 7.9))
+    save(fig, "correlation_peaks")
+
+
+@figure
+def patch_layout():
+    """the patches along a side of 512 pixels with masknmf's defaults, and masknmf's own last patch"""
+    fig, ax = new_figure(40, 9.6)
+    left, scale = 3.0, 34.0 / 512
+    text(ax, left + 256 * scale, 0.7, "the 11 patches of a side of 512 pixels: 54 pixels each", size=8.5)
+    starts = [0, 46, 92, 138, 184, 230, 276, 322, 368, 414, 458]
+    for i, start in enumerate(starts):
+        shown = i in (0, 1, 2, 9, 10)
+        box(ax, left + start * scale, 1.6 + (i % 2) * 1.3, 54 * scale, 1.0, f"patch {i}" if shown else "",
+            fill=GRAY if shown else LIGHT, lw=0.8, size=7)
+    axis_y = 4.6
+    ax.plot([left, left + 512 * scale], [axis_y, axis_y], color=BLACK, lw=1.0)
+    for value in (0, 46, 92, 414, 458, 512):
+        x = left + value * scale
+        ax.plot([x, x], [axis_y - 0.15, axis_y + 0.15], color=BLACK, lw=1.0)
+        text(ax, x, axis_y + 0.6, str(value), size=7.5)
+    # masknmf's last patch
+    y = 6.6
+    box(ax, left + 460 * scale, y, 52 * scale, 1.0, "52 pixels", fill="white", lw=0.8, size=7)
+    callout(ax, "masknmf's last patch starts at 460", (left + 460 * scale, y + 0.5), (left + 330 * scale, y + 0.5),
+            size=8.5, ha="right")
+    save(fig, "patch_layout")
+
+
+@figure
+def band_window():
+    """masknmf's window of a band of 96 rows of a frame of 512 by 512 pixels, with a guard band of 16 rows"""
+    fig, ax = new_figure(40, 13.4)
+    left, top, frame_w, frame_h = 9.0, 1.6, 10.5, 10.5
+    scale = frame_h / 512
+    box(ax, left, top, frame_w, frame_h, lw=1.2)
+    text(ax, left + frame_w / 2, top + 0.6, "the frame, 512 by 512 pixels", size=8.5)
+    band_top, band_h = top + 96 * scale, 96 * scale
+    win_top, win_h = top + 80 * scale, 128 * scale
+    pad = 24 * scale
+    box(ax, left - pad, win_top, frame_w + 2 * pad, win_h, fill=LIGHT, lw=0.0)
+    box(ax, left, band_top, frame_w, band_h, "the band: rows 96 to 191", fill=GRAY, lw=1.0, size=8.5)
+    ax.add_patch(Rectangle((left - pad, win_top), frame_w + 2 * pad, win_h, facecolor="none", edgecolor=BLACK,
+                           lw=1.2, linestyle="--"))
+    vertical_bracket(ax, win_top, band_top, left - pad - 0.6, "16 guard rows", size=8)
+    vertical_bracket(ax, band_top + band_h, win_top + win_h, left - pad - 0.6, "16 guard rows", size=8)
+    x_text = left + frame_w + pad + 1.6
+    callout(ax, "the window: 128 rows from row 80, next_fast_len(96 + 2 × 16)", (left + frame_w + pad, win_top + 0.3),
+            (x_text, win_top - 1.4), size=8.5, ha="left")
+    callout(ax, "24 columns on each side: copies of the\nedge columns, 560 = next_fast_len(512 + 2 × 15)",
+            (left + frame_w + pad / 2, win_top + win_h / 2), (x_text, win_top + win_h / 2 + 1.0), size=8.5,
+            ha="left")
+    for i, line in enumerate(["The guard band of an axis is the ceil of the largest", "shift of the movie plus 12 "
+                              "pixels, here 16 rows", "for a largest row shift of 3.2 pixels, and 15 columns",
+                              "for a largest column shift of 2.1 pixels."]):
+        text(ax, x_text, win_top + win_h + 1.6 + 0.75 * i, line, size=8.5, ha="left")
+    save(fig, "band_window")
+
+
+@figure
+def bicubic_taps():
+    """the 16 pixels of the raw frame that the bicubic interpolation at x - s(x) weights"""
+    fig, ax = new_figure(25, 10.4)
+    left, top, s = 2.0, 1.0, 1.2
+    for r in range(7):
+        for c in range(7):
+            tap = 1 <= r <= 4 and 1 <= c <= 4
+            box(ax, left + c * s, top + r * s, s, s, fill=GRAY if tap else "white", lw=0.6)
+    px, py = left + 2.35 * s, top + 2.6 * s
+    ax.add_patch(Circle((px, py), 0.18, facecolor=BLACK, edgecolor=BLACK))
+    ax.add_patch(Rectangle((left + 2 * s, top + 2 * s), s, s, facecolor="none", edgecolor=BLACK, lw=2.0))
+    callout(ax, "x − s(x)", (px + 0.1, py + 0.1), (left + 7 * s + 3.2, top + 3.3 * s), size=8.5)
+    callout(ax, "the pixel ⌊x − s(x)⌋", (left + 3 * s, top + 2.05 * s), (left + 7 * s + 3.2, top + 0.8 * s), size=8.5)
+    for i, line in enumerate(["The gray pixels are the 4-by-4", "pixels of the raw frame that the",
+                              "bicubic interpolation weights", "with κ(δ₁ − α) κ(δ₂ − β)."]):
+        text(ax, left + 7 * s + 1.0, top + 5.0 * s + 0.75 * i, line, size=8.5, ha="left")
+    save(fig, "bicubic_taps")
 
 
 @figure
@@ -1258,7 +1539,7 @@ def shift_steps():
         ("the FFT of line 0, by the 128 invocations", "kernel"),
         ("the FFTs of the two columns, separated and\nmultiplied by the ramp of s1, in lines 0 and 1", "kernel"),
         ("the inverse FFTs, 64 invocations per line", "kernel"),
-        ("window_rows: columns 2x and 2x + 1 of frame t", "buffer"),
+        ("window_rows: the rows of the band of\ncolumns 2x and 2x + 1 of frame t", "buffer"),
     ])
     text(ax, 25.4, 0.6, "shift_rows, 256 invocations", size=9)
     flow(ax, 18.4, 1.4, 14.0, [
@@ -1267,27 +1548,96 @@ def shift_steps():
         ("the FFTs of the two lines, 128 invocations per line", "kernel"),
         ("times the ramp of s2: the Hermitian part of row 2y\nplus i times that of row 2y + 1, in line 0", "kernel"),
         ("the inverse FFT of line 0, by the 256 invocations", "kernel"),
-        ("out: row 2y from the real parts, row 2y + 1\nfrom the imaginary parts, int16 in tiles", "buffer"),
+        ("rows: row 2y from the real parts and row 2y + 1\nfrom the imaginary parts, in int16", "buffer"),
     ])
     flow_legend(ax, 1.4, 16.8, {"kernel": "a step of the workgroup, in workgroup memory", "buffer": "a buffer"})
     save(fig, "shift_steps")
 
 
 @figure
-def motion_correction_flow():
-    """the chunks of 64 frames from the raw movie to the outputs"""
-    fig, ax = new_figure(24, 17.6)
-    flow(ax, 2.0, 0.6, 15.0, [
-        ("64 raw frames of registration.input_movie", "cpu"),
-        ("raw: two int16 values per u32", "buffer"),
-        ("shift_columns: FFT, ramp of s1, inverse FFT", "kernel"),
-        ("window_rows: complex values", "buffer"),
-        ("shift_rows: FFT, ramp of s2, inverse FFT, real part, int16", "kernel"),
-        ("the outputs: int16 in tiles, one buffer\nfor each group of rows of blocks", "buffer"),
-    ], gap=1.0)
-    text(ax, 9.7, 2.65, "queue.write_buffer", size=8, ha="left", family="monospace")
-    flow_legend(ax, 1.0, 16.6, {"kernel": "a kernel", "buffer": "a buffer", "cpu": "data on the CPU"})
-    save(fig, "motion_correction_flow")
+def batch_parts():
+    """the two passes over the parts of a batch of motion_correct"""
+    fig, ax = new_figure(40, 21.0)
+    left, width = 1.5, 17.0
+    text(ax, left + width / 2, 0.7, "for each part of the batch", size=9)
+    bottom = flow(ax, left, 1.6, width, [
+        ("the raw frames of the part", "cpu"),
+        ("raw: the raw frames, uploaded", "buffer"),
+        ("real_fft_rows and fft_columns", "kernel"),
+        ("spectrum: the half spectra times the\nconjugate half spectrum of the template", "buffer"),
+        ("ifft_columns and cross_correlation_peaks,\nfor 32 frames at a time", "kernel"),
+        ("peaks: the maxima of each row", "buffer"),
+    ], height=1.7, gap=0.9)
+    right = 21.5
+    node(ax, right, 1.6, width, 1.7, "integer_shifts: after the last part", "kernel")
+    # from the peaks to integer_shifts, through the space between the columns
+    gap_x = (left + width + right) / 2
+    ax.plot([left + width, gap_x, gap_x], [bottom - 0.85, bottom - 0.85, 2.45], color=BLACK, lw=1.0)
+    arrow(ax, (gap_x, 2.45), (right, 2.45))
+    text(ax, right + width / 2 + 0.5, 4.3, "for each part of the batch", size=9, ha="left")
+    flow(ax, right, 5.3, width, [
+        ("with more than one part: the raw frames read,\nuploaded and transformed again", "kernel"),
+        ("subpixel_sums and subpixel_step,\nthree rounds", "kernel"),
+        ("the shifts of the frames of the part", "buffer"),
+    ], height=1.7, gap=0.9)
+    arrow(ax, (right + width / 2, 3.3), (right + width / 2, 5.3))
+    flow_legend(ax, 1.0, 20.2, {"kernel": "a kernel or a method that runs kernels", "buffer": "a buffer",
+                                "cpu": "data on the CPU"})
+    save(fig, "batch_parts")
+
+
+@figure
+def motion_correction_reads():
+    """the motion correction reads of the row groups of the compression"""
+    fig, ax = new_figure(40, 17.0)
+    left, top, frame_w, group_h = 8.0, 1.6, 12.0, 2.2
+    for g in range(6):
+        box(ax, left, top + g * group_h, frame_w, group_h, f"row group {g}", fill=GRAY if g < 3 else LIGHT, lw=1.0,
+            size=8.5)
+    text(ax, left + frame_w / 2, top - 1.0, "the rows of a frame", size=8.5)
+    vertical_bracket(ax, top, top + 3 * group_h, left - 0.6, "read 0")
+    vertical_bracket(ax, top + 3 * group_h, top + 6 * group_h, left - 0.6, "read 1")
+    x_text = left + frame_w + 2.0
+    for i, line in enumerate(["A read holds as many consecutive row groups as fit in",
+                              "the GPU memory, with the buffers of a stage of the",
+                              "compression and of the motion correction. It reads",
+                              "the rows of its row groups of all frames from the raw",
+                              "movie, with the guard rows of a rigid window or the",
+                              "rows that a piecewise rigid band samples, and writes",
+                              "the corrected rows into the tiles of its row groups.",
+                              "Then the compression decomposes its row groups,",
+                              "and the next read follows."]):
+        text(ax, x_text, top + 0.6 + 0.75 * i, line, size=8.5, ha="left")
+    ax.add_patch(Rectangle((left - 0.25, top - 0.4), frame_w + 0.5, 3 * group_h + 0.8, facecolor="none",
+                           edgecolor=BLACK, lw=1.0, linestyle="--"))
+    callout(ax, "the band of read 0 with its guard rows", (left + frame_w + 0.25, top + 3 * group_h + 0.4),
+            (x_text, top + 3 * group_h + 3.6), size=8.5, ha="left")
+    save(fig, "motion_correction_reads")
+
+
+@figure
+def estimation_in_read():
+    """the batches of MotionCorrectionWithEstimation and the windows that correct them"""
+    fig, ax = new_figure(40, 12.0)
+    left, top, w, h = 8.0, 2.2, 4.2, 1.4
+    lengths = ["560", "560", "567", "567", "567", "567", "567"]
+    for i, length in enumerate(lengths):
+        label = f"batch {i}" if i < 6 else "…"
+        box(ax, left + i * w, top, w, h, label, fill=GRAY if i < 2 else "white", lw=1.0, size=8.5)
+        text(ax, left + i * w + w / 2, top + h + 0.6, length, size=8.5)
+    text(ax, left - 0.4, top + h + 0.6, "window rows", size=8.5, ha="right")
+    text(ax, left + 3.5 * w, top - 0.8, "the frames of a movie of 512 rows, in batches of 300 frames", size=8.5)
+    callout(ax, "a row shift of 12.5 pixels: a guard band\nof 25 rows, and a window of 567 rows",
+            (left + 2.5 * w, top + h + 1.0), (left + 5.0 * w, top + h + 3.0), size=8.5)
+    for i, line in enumerate([
+        "For each batch, motion_correct estimates the shifts, and MotionCorrection corrects the frames "
+        "from the buffer",
+        "of the estimation, with the window of the largest shifts so far. After the last batch, it reads "
+        "and corrects the",
+        "frames of the gray batches again, with the window of the final largest shifts.",
+    ]):
+        text(ax, left - 5.0, top + h + 5.0 + 0.75 * i, line, size=8.5, ha="left")
+    save(fig, "estimation_in_read")
 
 
 # Compression

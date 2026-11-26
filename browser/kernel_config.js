@@ -5,10 +5,23 @@
 
 // part of the adapter key, changed when a kernel or a list of candidates of the tuner changes, so that the configs of
 // older tunings are not used
-export const TUNING_VERSION = 3;
+export const TUNING_VERSION = 4;
 // the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 // of 221 and 441 frames
 export const DEFAULT_SEGMENT_FRAMES = 1536;
+// the parameters of the kernels of the motion correction (motion_correction.js) that the tuner measures for each FFT
+// length, and their values without tuned values: the invocations of a workgroup of real_fft_rows.wgsl, of fft_columns
+// and ifft_columns of fft_columns.wgsl, of subpixel_sums of subpixel_shifts.wgsl, of shift_rows, shift_rows_forward and
+// shift_rows_inverse of apply_rigid_shifts.wgsl and of patch_peaks of patch_shifts.wgsl, and the chunk of
+// subpixel_shifts.wgsl
+export const MOTION_CORRECTION_DEFAULTS = {
+    realFftRowsWorkgroup: 128,
+    fftColumnsWorkgroup: 256,
+    subpixelSumsWorkgroup: 64,
+    subpixelChunk: 64,
+    shiftRowsWorkgroup: 256,
+    patchPeaksWorkgroup: 64,
+};
 
 /** the length of the fewest equal segments of at most maxFrames frames that cover nFrames frames */
 export function getEqualSegmentFrames(nFrames, maxFrames) {
@@ -29,6 +42,9 @@ export class KernelConfig {
         splineTwoPasses = false,
         // invocations in a workgroup of gram.wgsl at most, null for the device limit, see Gram.supports
         gramMaxInvocations = null,
+        // the tuned values of the parameters of MOTION_CORRECTION_DEFAULTS, [FFT length, value] each, by parameter,
+        // see getMotionCorrectionValue
+        motionCorrection = {},
         // shader files that replace those of project/, by file name, see loadShader
         shaders = {},
         // the hardware values that the tuner measured, see tuning.js
@@ -43,6 +59,7 @@ export class KernelConfig {
         this.subtractTrendTracesPerInvocation = subtractTrendTracesPerInvocation;
         this.splineTwoPasses = splineTwoPasses;
         this.gramMaxInvocations = gramMaxInvocations;
+        this.motionCorrection = motionCorrection;
         this.shaders = shaders;
         this.hardware = hardware;
         this.measurements = measurements;
@@ -78,6 +95,23 @@ export class KernelConfig {
             const dBest = distance(best, target);
             return d < dBest || (d === dBest && length > best) ? length : best;
         });
+    }
+
+    /**
+     * the value of a parameter of MOTION_CORRECTION_DEFAULTS for FFTs of length: the value of the tuned length nearest
+     * to length, by ratio, the longer of two equally near; without tuned values the default
+     */
+    getMotionCorrectionValue(parameter, length) {
+        const tuned = this.motionCorrection[parameter] ?? [];
+        if (tuned.length === 0) {
+            return MOTION_CORRECTION_DEFAULTS[parameter];
+        }
+        const distance = ([tunedLength]) => Math.abs(Math.log(tunedLength / length));
+        return tuned.reduce((best, entry) => {
+            const d = distance(entry);
+            const dBest = distance(best);
+            return d < dBest || (d === dBest && entry[0] > best[0]) ? entry : best;
+        })[1];
     }
 }
 

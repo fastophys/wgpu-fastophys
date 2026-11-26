@@ -13,11 +13,19 @@
                 color: #ddd;
                 font: 14px system-ui, sans-serif;
             }
+            /* the last items go into a second row when the window is too narrow for one row */
             .bar {
                 display: flex;
+                flex-wrap: wrap;
                 gap: 16px;
                 align-items: center;
                 padding: 8px 12px;
+            }
+            /* the controls and the times on one line each, the status wraps */
+            .bar label,
+            .bar button,
+            #times {
+                white-space: nowrap;
             }
             #drop {
                 margin: 12px;
@@ -41,6 +49,10 @@
             }
             #progress {
                 width: 160px;
+            }
+            /* the controls of the motion correction of a raw movie, in the row of the bar */
+            #motion-correction-controls {
+                display: contents;
             }
             /* the colorbars over the canvas of the images, right of each image */
             #images {
@@ -114,7 +126,8 @@
                 "imports": {
                     "three": "../node_modules/three/build/three.webgpu.js",
                     "three/webgpu": "../node_modules/three/build/three.webgpu.js",
-                    "three/tsl": "../node_modules/three/build/three.tsl.js"
+                    "three/tsl": "../node_modules/three/build/three.tsl.js",
+                    "h5wasm": "../node_modules/h5wasm/dist/esm/hdf5_hl.js"
                 }
             }
         </script>
@@ -128,12 +141,31 @@
             </label>
             <!-- the stored parameters of the kernels of each adapter, see tuning_panel.js -->
             <button id="tuning" disabled>tuning</button>
+            <!-- the arrays of an HDF5 file or a zarr folder with several of them, see chooseArray in main.js -->
+            <label id="dataset-controls" hidden>dataset <select id="dataset"></select></label>
+            <!-- for a raw movie only, see motionCorrect and saveMotionCorrection in main.js -->
+            <span id="motion-correction-controls" hidden>
+                <label>
+                    motion correction
+                    <select id="motion-correction">
+                        <option value="rigid">rigid</option>
+                        <option value="piecewise rigid">piecewise rigid</option>
+                    </select>
+                </label>
+                <!-- masknmf's num_iterations of the template, see TEMPLATE_PASSES in main.js -->
+                <label>
+                    template passes
+                    <input id="template-passes" type="number" min="1" step="1" value="3" style="width: 4em" />
+                </label>
+                <button id="motion-correct" disabled>motion correct</button>
+                <button id="save-motion-correction" disabled>save motion correction</button>
+            </span>
             <label>frame rate (Hz) <input id="frame-rate" type="number" min="0" step="any" style="width: 7em" /></label>
             <button id="compress" disabled>compress</button>
             <button id="demix" disabled>demix</button>
             <span id="times"></span>
             <progress id="progress" hidden></progress>
-            <span id="status">choose the device, then drop a motion corrected TIFF movie onto the page</span>
+            <span id="status">choose the device, then drop a raw or a motion corrected TIFF movie onto the page</span>
         </div>
         <div id="no-webgpu" hidden>
             This browser has no WebGPU. Firefox or Chrome are recommended: get the latest version of Firefox or Chrome.
@@ -147,11 +179,13 @@
         <script>
             document.getElementById("no-webgpu").hidden = navigator.gpu !== undefined;
         </script>
-        <div id="drop">drop a motion corrected TIFF movie here</div>
+        <div id="drop">drop a raw or a motion corrected TIFF movie here</div>
         <div id="viewer">
             <div id="images">
                 <canvas id="canvas" hidden></canvas>
             </div>
+            <!-- the shifts of the motion correction of a raw movie -->
+            <canvas id="shifts" hidden></canvas>
             <canvas id="trace" hidden></canvas>
         </div>
         <div class="bar">

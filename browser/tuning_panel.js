@@ -31,6 +31,16 @@ function formatCandidates(candidates, chosen) {
     return line;
 }
 
+// the descriptions of the parameters of the motion correction kernels, by parameter of MOTION_CORRECTION_DEFAULTS
+const MOTION_CORRECTION_PARAMETERS = {
+    realFftRowsWorkgroup: "invocations of a workgroup of real_fft_rows.wgsl",
+    fftColumnsWorkgroup: "invocations of a workgroup of fft_columns and ifft_columns of fft_columns.wgsl",
+    subpixelSumsWorkgroup: "invocations of a workgroup of subpixel_sums of subpixel_shifts.wgsl",
+    subpixelChunk: "chunk of subpixel_shifts.wgsl",
+    shiftRowsWorkgroup: "invocations of a workgroup along the rows of apply_rigid_shifts.wgsl",
+    patchPeaksWorkgroup: "invocations of a workgroup of patch_peaks of patch_shifts.wgsl",
+};
+
 /** bytes in KiB or MiB */
 function formatBytes(bytes) {
     return bytes < 2 ** 20 ? `${bytes / 2 ** 10} KiB` : `${bytes / 2 ** 20} MiB`;
@@ -128,6 +138,16 @@ function getParameterRows(config) {
             measurement.differ.includes(name),
         ]);
         rows.push([`kernel file of ${original}`, chosen, formatCandidates(candidates, chosen)]);
+    }
+
+    for (const { length, parameter, times, differ } of config.measurements.motionCorrection) {
+        const chosen = String(config.motionCorrection[parameter].find(([tunedLength]) => tunedLength === length)[1]);
+        const candidates = Object.entries(times).map(([value, ms]) => [value, ms, differ.includes(Number(value))]);
+        rows.push([
+            `${MOTION_CORRECTION_PARAMETERS[parameter]}, FFT length ${length}`,
+            chosen,
+            formatCandidates(candidates, chosen),
+        ]);
     }
     return rows;
 }

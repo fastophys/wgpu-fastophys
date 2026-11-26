@@ -9,7 +9,7 @@
     <dc:format>image/svg+xml</dc:format>
     <dc:creator>
      <cc:Agent>
-      <dc:title>Matplotlib v3.11.0, https://matplotlib.org/</dc:title>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
      </cc:Agent>
     </dc:creator>
    </cc:Work>
@@ -211,7 +211,8 @@ z
 " style="stroke: #000000; stroke-linecap: round"/>
    </g>
    <g id="text_7">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="181.44" y="297.04834" transform="rotate(-0 181.44 297.04834)">window_rows: columns 2x and 2x + 1 of frame t</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(100.931055 291.947178)">window_rows: the rows of the band of</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(109.709961 302.149502)">columns 2x and 2x + 1 of frame t</text>
    </g>
    <g id="text_8">
     <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="548.64" y="15.298242" transform="rotate(-0 548.64 15.298242)">shift_rows, 256 invocations</text>
@@ -283,8 +284,8 @@ z
 " style="stroke: #000000; stroke-linecap: round"/>
    </g>
    <g id="text_14">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(457.378555 291.947178)">out: row 2y from the real parts, row 2y + 1</text>
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(466.347383 302.149502)">from the imaginary parts, int16 in tiles</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(446.398945 291.947178)">rows: row 2y from the real parts and row 2y + 1</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(476.554687 302.149502)">from the imaginary parts, in int16</text>
    </g>
    <g id="text_15">
     <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="66.96" y="365.08834" transform="rotate(-0 66.96 365.08834)">a step of the workgroup, in workgroup memory</text>

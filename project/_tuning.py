@@ -6,6 +6,7 @@ on the tuning. It also measures hardware values that WebGPU does not give (hardw
 run at the same time, the L2 size and the read bandwidth. select_adapter runs it once per adapter.
 """
 
+import math
 import time
 from collections.abc import Callable
 
@@ -13,6 +14,8 @@ import numpy as np
 import pygfx
 import torch
 import wgpu
+from masknmf.motion_correction import rigid_strategy
+from masknmf.motion_correction.rigid_strategy import RigidRegistrationArray
 
 from ._compression import CompressionBuffers
 from ._detrend import MAX_ENVELOPE_BYTES, SplineDetrender
@@ -23,15 +26,22 @@ from ._hals import (
     create_buffer,
     create_empty_buffer,
     dispatch_grid,
+    get_fitting_constant,
     get_subgroup_size,
     load_shader,
     read_buffer,
     round_up,
     set_constants_and_resources,
 )
-from ._kernel_config import KernelConfig, TunedSegment, set_kernel_config
+from ._kernel_config import MOTION_CORRECTION_DEFAULTS, KernelConfig, TunedSegment, set_kernel_config
 from ._local_correlation import LocalCorrelationImage
-from ._motion_correction import get_tiled_width
+from ._motion_correction import (
+    SINC_MARGIN,
+    MotionCorrection,
+    PiecewiseRigidMotionCorrector,
+    RigidMotionCorrector,
+    get_tiled_width,
+)
 from ._roofline import time_compute_passes
 
 # the grid of maximin.wgsl: the windows in tiles, of the compression, are 40 s, and in rows, of the demixing, 20 s, for
@@ -57,6 +67,21 @@ DETRENDER = {"num_knots": 30, "window": 393, "sigma": 0.3 * 19.6568}
 GRAM_ROWS = (128, 192, 256, 320, 352)
 # the ring term: signals, ring rank, frames
 RING_TERM_SHAPE = (256, 240, FRAMES)
+# the FFT lengths at which the tuner measures the parameters of the motion correction kernels, those of the patches of
+# patch_peaks, and the pixels of the frames of a measurement, as many frames of each length as hold them
+MOTION_CORRECTION_LENGTHS = (64, 128, 256, 512, 1024, 2048)
+PATCH_LENGTHS = (64, 128, 256)
+MOTION_CORRECTION_PIXELS = 2**22
+# the candidates of each parameter of MOTION_CORRECTION_DEFAULTS besides its default, and the labels of the kernels
+# whose times it changes
+MOTION_CORRECTION_CANDIDATES = {
+    "real_fft_rows_workgroup": ((64, 256), ("real_fft_rows",)),
+    "fft_columns_workgroup": ((64, 128, 512), ("fft_columns", "ifft_columns")),
+    "subpixel_sums_workgroup": ((128, 256), ("subpixel_sums",)),
+    "subpixel_chunk": ((32, 128), ("subpixel_sums", "subpixel_step")),
+    "shift_rows_workgroup": ((128, 512), ("shift_rows",)),
+    "patch_peaks_workgroup": ((32, 128), ("patch_peaks",)),
+}
 # timed runs of a candidate after the run that compiles it, their least time is its time
 N_RUNS = 2
 # compute passes of one timing at most
@@ -409,6 +434,220 @@ def tune_shader_variants(timer: GPUTimer, bits: BitCheck) -> tuple[dict, dict]:
     return shaders, measurements
 
 
+def get_recording_class(base: type) -> type:
+    """a subclass of base whose GPU work records into its attribute encoder instead of command encoders of its own"""
+
+    class Recording(base):
+        encoder = None
+
+        def _new_encoder(self) -> wgpu.GPUCommandEncoder:
+            return self.encoder
+
+        def _submit(self, encoder: wgpu.GPUCommandEncoder):
+            pass
+
+    return Recording
+
+
+def fits_device(parameter: str, value: int) -> bool:
+    """whether a value of a parameter of MOTION_CORRECTION_DEFAULTS fits the limits of the device"""
+    if parameter == "subpixel_chunk":
+        try:
+            get_fitting_constant("subpixel_shifts.wgsl", {}, "chunk", [value])
+        except ValueError:
+            return False
+        return True
+    limits = pygfx.renderers.wgpu.get_shared().device.limits
+    return value <= limits["max-compute-invocations-per-workgroup"] and value <= limits["max-compute-workgroup-size-x"]
+
+
+def tune_at_length(
+    timer: GPUTimer,
+    bits: BitCheck,
+    length: int,
+    parameters: tuple[str, ...],
+    run: Callable[[wgpu.GPUCommandEncoder], None],
+    get_outputs: Callable[[], list[tuple[wgpu.GPUBuffer, int]]],
+) -> tuple[dict[str, int], list[dict]]:
+    """
+    the fastest value of each parameter of MOTION_CORRECTION_DEFAULTS in parameters at the FFT length, of the values
+    whose outputs are bitwise equal to those of the defaults: run(encoder) records the kernels on generated data, and
+    get_outputs() gives the buffers that they write, (buffer, words) each. Each candidate changes one parameter from
+    the defaults. A run of the defaults first creates the buffers; then N_ROUNDS rounds time each config once, so that
+    a change of the GPU clocks affects all of them, and the least ms of a config is its ms. Returns the values by
+    parameter and the measurements, {length, parameter, times, differ} each.
+    """
+    # (parameter, value, motion_correction of the KernelConfig) of the defaults, then of each candidate
+    configs = [(None, None, {})]
+    for parameter in parameters:
+        for value in MOTION_CORRECTION_CANDIDATES[parameter][0]:
+            if fits_device(parameter, value):
+                configs.append((parameter, value, {parameter: [[length, value]]}))
+    set_kernel_config(KernelConfig())
+    timer.time(run)
+    references = [(copy_buffer(buffer), n_words) for buffer, n_words in get_outputs()]
+    # the least ms of each config by label, and the configs whose outputs differ from the references
+    config_times = [{} for _ in configs]
+    differ = set()
+    for round_index in range(N_ROUNDS):
+        for i, (_, _, motion_correction) in enumerate(configs):
+            set_kernel_config(KernelConfig(motion_correction=motion_correction))
+            for label, ms in timer.time(run).items():
+                config_times[i][label] = min(config_times[i].get(label, math.inf), ms)
+            if round_index == 0 and i > 0:
+                outputs = zip(get_outputs(), references)
+                if sum(bits.count(buffer, reference, n_words) for (buffer, n_words), (reference, _) in outputs) > 0:
+                    differ.add(i)
+    for buffer, _ in references:
+        buffer.destroy()
+    values, measurements = {}, []
+    for parameter in parameters:
+        labels = MOTION_CORRECTION_CANDIDATES[parameter][1]
+        times = {MOTION_CORRECTION_DEFAULTS[parameter]: sum_labels(config_times[0], labels)}
+        parameter_differ = []
+        for i, (config_parameter, value, _) in enumerate(configs):
+            if config_parameter == parameter:
+                times[value] = sum_labels(config_times[i], labels)
+                if i in differ:
+                    parameter_differ.append(value)
+        values[parameter] = get_fastest(times, parameter_differ)
+        measurements.append({"length": length, "parameter": parameter, "times": times, "differ": parameter_differ})
+    return values, measurements
+
+
+def tune_frame_kernels(timer: GPUTimer, bits: BitCheck, length: int) -> tuple[dict[str, int], list[dict]]:
+    """
+    the parameters of the kernels of the shift estimation of RigidMotionCorrector at the FFT length: the estimation of
+    a batch of generated raw frames of length x length pixels with a generated template, its spectra, peaks and shifts
+    compared
+    """
+    device = pygfx.renderers.wgpu.get_shared().device
+    rng = np.random.default_rng(length)
+    n_frames = max(1, round(MOTION_CORRECTION_PIXELS / length**2))
+    frames = rng.integers(0, 4096, (n_frames, length, length), dtype=np.int16)
+    corrector = get_recording_class(RigidMotionCorrector)(
+        template=rng.random((length, length), dtype=np.float32), batch_size=n_frames
+    )
+    corrector._set_movie_format(frames)
+    device.queue.write_buffer(corrector._buffer("template", 4 * length**2), 0, corrector.template)
+    corrector.encoder = device.create_command_encoder()
+    corrector._encode_template_spectrum(corrector.encoder)
+    device.queue.submit([corrector.encoder.finish()])
+    out = create_empty_buffer(device, 8 * n_frames)
+
+    def run(encoder: wgpu.GPUCommandEncoder):
+        corrector.encoder = encoder
+        corrector._estimate_shifts(lambda first, last: frames[first:last], n_frames, out, 0)
+
+    def get_outputs() -> list[tuple[wgpu.GPUBuffer, int]]:
+        return [
+            (out, 2 * n_frames),
+            (corrector._buffers["spectrum"], 2 * n_frames * length * (length // 2 + 1)),
+            (corrector._buffers["peaks"], 4 * n_frames * length),
+        ]
+
+    parameters = ("real_fft_rows_workgroup", "fft_columns_workgroup", "subpixel_sums_workgroup", "subpixel_chunk")
+    result = tune_at_length(timer, bits, length, parameters, run, get_outputs)
+    out.destroy()
+    corrector.destroy()
+    return result
+
+
+def tune_shift_rows(timer: GPUTimer, bits: BitCheck, length: int) -> tuple[dict[str, int], list[dict]]:
+    """
+    the invocations along the rows of apply_rigid_shifts.wgsl at the FFT length: MotionCorrection of a band of all rows
+    of generated raw frames whose rigid window has length x length pixels, with shifts of 0, its int16 rows compared
+    """
+    device = pygfx.renderers.wgpu.get_shared().device
+    side = length - 2 * SINC_MARGIN
+    n_frames = max(1, round(MOTION_CORRECTION_PIXELS / side**2))
+    movie = np.random.default_rng(length + 2).integers(0, 4096, (n_frames, side, side), dtype=np.int16)
+    strategy = rigid_strategy.RigidMotionCorrector(template=np.zeros((side, side), dtype=np.float32), device="cpu")
+    registration = RigidRegistrationArray(input_movie=movie, shifts=torch.zeros((n_frames, 2)), strategy=strategy)
+    correction = get_recording_class(MotionCorrection)(registration)
+    raw = create_buffer(device, movie)
+    # the frames of one chunk at most, so that the rows hold the outputs of all frames
+    n_chunk = n_frames
+
+    def run(encoder: wgpu.GPUCommandEncoder):
+        nonlocal n_chunk
+        _, chunk_frames, correct_chunk = correction._prepare_band(0, side, slice(0, n_frames), None, None)
+        n_chunk = min(n_frames, chunk_frames)
+        correction.encoder = encoder
+        correct_chunk(raw, 0, 0, n_chunk)
+
+    def get_outputs() -> list[tuple[wgpu.GPUBuffer, int]]:
+        return [(correction._buffers["rows"], n_chunk * side * -(-side // 2))]
+
+    result = tune_at_length(timer, bits, length, ("shift_rows_workgroup",), run, get_outputs)
+    raw.destroy()
+    correction.destroy()
+    return result
+
+
+def tune_patch_peaks(timer: GPUTimer, bits: BitCheck, length: int) -> tuple[dict[str, int], list[dict]]:
+    """
+    the invocations of a workgroup of patch_peaks at the patch length: the patch shifts of
+    PiecewiseRigidMotionCorrector on generated raw frames of 2.5 x length pixels per side, whose patches have length x
+    length pixels, after their rigid shifts, the patch shifts and the peaks compared
+    """
+    device = pygfx.renderers.wgpu.get_shared().device
+    rng = np.random.default_rng(length + 3)
+    side = 5 * length // 2
+    n_frames = max(1, round(MOTION_CORRECTION_PIXELS / side**2))
+    frames = rng.integers(0, 4096, (n_frames, side, side), dtype=np.int16)
+    corrector = get_recording_class(PiecewiseRigidMotionCorrector)(
+        minimum_patch_sizes=(length, length),
+        overlaps=(length // 4, length // 4),
+        template=rng.random((side, side), dtype=np.float32),
+        batch_size=n_frames,
+    )
+    corrector._set_movie_format(frames)
+    n_patches = corrector._patch_windows.n_windows
+    device.queue.write_buffer(corrector._buffer("template", 4 * side**2), 0, corrector.template)
+    # the template spectra and the rigid shifts of the frames, once
+
+    def read(first: int, last: int) -> np.ndarray:
+        return frames[first:last]
+
+    corrector.encoder = device.create_command_encoder()
+    corrector._encode_template_spectrum(corrector.encoder)
+    rigid_shifts = corrector._buffer("rigid_shifts", 8 * n_frames)
+    raw = corrector._estimate_shifts(read, n_frames, rigid_shifts, 0)
+    device.queue.submit([corrector.encoder.finish()])
+    out = create_empty_buffer(device, 8 * n_frames * n_patches)
+
+    def run(encoder: wgpu.GPUCommandEncoder):
+        corrector.encoder = encoder
+        corrector._estimate_patch_shifts(read, raw, n_frames, rigid_shifts, out, 0)
+
+    def get_outputs() -> list[tuple[wgpu.GPUBuffer, int]]:
+        return [(out, 2 * n_frames * n_patches), (corrector._buffers["patch_peaks"], 4 * n_frames * n_patches)]
+
+    result = tune_at_length(timer, bits, length, ("patch_peaks_workgroup",), run, get_outputs)
+    out.destroy()
+    corrector.destroy()
+    return result
+
+
+def tune_motion_correction(timer: GPUTimer, bits: BitCheck) -> tuple[dict[str, list[list[int]]], list[dict]]:
+    """
+    the parameters of MOTION_CORRECTION_DEFAULTS at the FFT lengths of MOTION_CORRECTION_LENGTHS, those of patch_peaks
+    at the patch lengths of PATCH_LENGTHS, [length, value] each by parameter, and their measurements
+    """
+    values = {parameter: [] for parameter in MOTION_CORRECTION_DEFAULTS}
+    measurements = []
+    for length in MOTION_CORRECTION_LENGTHS:
+        tunings = [tune_frame_kernels, tune_shift_rows] + ([tune_patch_peaks] if length in PATCH_LENGTHS else [])
+        for tune in tunings:
+            length_values, length_measurements = tune(timer, bits, length)
+            for parameter, value in length_values.items():
+                values[parameter].append([length, int(value)])
+            measurements.extend(length_measurements)
+    set_kernel_config(KernelConfig())
+    return values, measurements
+
+
 def measure_hardware(timer: GPUTimer) -> dict:
     """
     the subgroup size, and with hardware_probes.wgsl: the workgroups that run at the same time with the largest
@@ -483,6 +722,9 @@ def tune_kernel_config() -> KernelConfig:
     gram_max_invocations, gram = run("gram", lambda: tune_gram(timer, bits))
     ring_term_kernel, ring_term = run("ring_term", lambda: tune_ring_term(timer, bits))
     shaders, shader_measurements = run("shaders", lambda: tune_shader_variants(timer, bits))
+    motion_correction, motion_correction_measurements = run(
+        "motion_correction", lambda: tune_motion_correction(timer, bits)
+    )
     seconds["total"] = round(time.perf_counter() - start, 1)
     set_kernel_config(KernelConfig())
     return KernelConfig(
@@ -491,6 +733,7 @@ def tune_kernel_config() -> KernelConfig:
         spline_two_passes=two_passes,
         gram_max_invocations=gram_max_invocations,
         ring_term_kernel=ring_term_kernel,
+        motion_correction=motion_correction,
         shaders=shaders,
         hardware=hardware,
         measurements={
@@ -500,5 +743,6 @@ def tune_kernel_config() -> KernelConfig:
             "gram": gram,
             "ring_term": ring_term,
             **shader_measurements,
+            "motion_correction": motion_correction_measurements,
         },
     )

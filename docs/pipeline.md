@@ -379,8 +379,8 @@ dispatch, and a check of the size of the workgroup memory.
 
 `encode(encoder, nx, ny, nz, uniform_entry=0)` records the dispatch as one compute pass into a command encoder that the
 caller creates, and `dispatch` now calls `encode` and submits. With `encode`, a whole HALS iteration, a stage of the
-compression or the correction of 64 frames of the movie (Section 3) is recorded into one command encoder and submitted
-once. Figure 9 shows the objects that a `ComputeShader` creates and the compute pass that `encode` records.
+compression or the correction of a chunk of frames of the movie (Section 3.6) is recorded into one command encoder and
+submitted once. Figure 9 shows the objects that a `ComputeShader` creates and the compute pass that `encode` records.
 
 ![The objects of a ComputeShader](figures/compute_shader_objects.svg)
 
@@ -889,7 +889,9 @@ faster for large Gram matrices.
 ### 1.6 WGSL Includes
 
 Several kernels need the same functions, and WGSL can't include a file in another. For this reason, `load_shader`
-prepends the code of `reductions.wgsl` or `random.wgsl` to a kernel when it's asked to (Section 1.3).
+prepends the code of `reductions.wgsl` or `random.wgsl` to a kernel when it's asked to (Section 1.3). With `fft=True`,
+it appends the FFTs of `fft.wgsl` after the kernel (Section 3.3). These functions use the declarations of the kernel,
+and naga panics on an override constant that a function uses before its declaration.
 
 `reductions.wgsl` contains the functions `workgroup_sum` and `workgroup_max`. Each invocation of a workgroup gives one
 value, and the function returns the sum or the largest of the values of the workgroup to every invocation. The values
@@ -1054,9 +1056,9 @@ invocations read adjacent 32 bytes. Figure 25 shows both.
 
 **Figure 25** The two ways in which the compression kernels read a tile.
 
-`shift_rows` and `apply_pwrigid_shifts` write the movie in tiles (Section 3), and `tile_frames.wgsl` writes it in
-float32, one value per 32-bit word, for a movie that isn't motion corrected on the GPU. `untile_movie(values, n_frames,
-width)` turns it back into frames on the CPU.
+`tile_frames.wgsl` writes the movie in tiles. It copies the int16 rows of the motion correction (Section 3.5). For a
+movie that isn't motion corrected on the GPU, it writes float32 frames, one value per 32-bit word.
+`untile_movie(values, n_frames, width)` turns the tiles back into frames on the CPU.
 
 ### 2.2 `CompressionBuffers`: $\mathbf{U}$ Stored per Cell, and $\mathbf{V}$
 
@@ -1302,18 +1304,386 @@ columns of the largest cell, not with its square.
 
 ## 3. Motion Correction
 
-masknmf stores a shift for each frame, or for each patch of each frame with piecewise rigid registration, and applies
-the shifts when the movie is read (`RigidRegistrationArray`, `PiecewiseRigidRegistrationArray`). `MotionCorrection` in
-`_motion_correction.py` applies them to whole frames on the GPU, as masknmf's `__getitem__` does. This section presents
-the math of the two kinds of shifts, the kernels that apply them, and the Python code that runs these kernels.
+masknmf corrects the motion of a raw movie in two steps. First, it computes a template, an image of the field of view,
+and the shift that moves each frame onto the template. Rigid motion correction gives one shift for each frame, and
+piecewise rigid motion correction gives one shift for each patch of each frame. Then masknmf applies the shifts at each
+read of the movie (`RigidRegistrationArray`, `PiecewiseRigidRegistrationArray`). `_motion_correction.py` runs both
+steps on the GPU with masknmf's algorithm, in float32:
 
-### Math
+- `RigidMotionCorrector` and `PiecewiseRigidMotionCorrector` compute the template (`compute_template`) and the shifts
+  (`motion_correct`). `motion_correct` returns masknmf's registration array of the raw movie.
+- `MotionCorrection` applies the shifts of a registration array to the raw movie. For the compression, it writes the
+  corrected movie in int16, in motion correction reads of the raw movie (Section 3.6). For the viewer, it corrects
+  whole frames in float32 (Section 8).
+- When the compression has one motion correction read, `MotionCorrectionWithEstimation` can compute the shifts in that
+  read. Then the compression reads the raw movie once for both steps (Section 3.6).
 
-**Rigid shifts.** masknmf shifts a frame by a fraction of a pixel by multiplying its 2D FFT with a phase ramp. It places
-the frame in a window that is larger by `padding` pixels on each side, with the rows and the columns beyond the frame
-copied from its edge, and it rounds the sides of the window up to lengths whose only prime factors are 2, 3, 5 and 7,
-such as 560 for 512 pixels. With $f$ the frame in its window and $(s_1, s_2)$ its shift in rows and columns, the
-corrected frame $g$ is
+Figure 36 shows the path from the raw movie to the corrected movie in tiles, which the compression reads (Section 2.1).
+This section presents the raw movie on the GPU, the template, the two kinds of shifts, their application, and the
+Python code.
+
+![The path from the raw movie to the corrected movie in tiles](figures/motion_correction_overview.svg)
+
+**Figure 36** The path from the raw movie to the corrected movie in tiles.
+
+### 3.1 The Raw Movie on the GPU
+
+A raw movie has 8-bit or 16-bit integers: `uint8`, `int8`, `uint16` or `int16` (`RAW_FORMATS`). WGSL has no 8-bit or
+16-bit integer type. So `get_raw_bytes(frames)` first converts 8-bit values to int16. Then it gives the GPU two 16-bit
+values in each 32-bit word. The first 16 bits of a word hold the value at an even index. The second 16 bits hold the
+value at the next index. The frames follow each other, and each frame holds its rows one after the other. The following
+code shows how a kernel reads the value at `index`:
+
+```wgsl
+let half = (input[index >> 1u] >> ((index & 1u) * 16u)) & 0xffffu;
+let value = select(f32(half), f32(i32(half << 16u) >> 16u), raw_signed);
+```
+
+As shown, `index >> 1u` is the word of the value. For an odd index, the shift by 16 bits moves the second 16 bits of
+the word to the first 16 bits, and `& 0xffffu` keeps them. For a signed movie (`raw_signed`), the shift to the top of
+the word and the arithmetic shift back restore the sign.
+
+`RawFrameUploader._upload` writes the bytes into the buffer `raw` with `queue.write_buffer`. wgpu keeps a copy of the
+bytes in staging memory until the GPU copies them, at the next submit. So `_upload` waits for the GPU while the writes
+in flight and the new write hold more than `upload_bytes` of staging memory. This limit is 512 MiB for the estimation
+of the shifts (`MAX_PART_BYTES`), and 128 MiB for `MotionCorrection` (`MAX_CORRECTION_BYTES`).
+
+**The lengths of the FFTs.** The FFTs of the motion correction have stages of radix 4, 2, 3, 5 and 7 (Section 3.3).
+So their lengths have no other prime factors. masknmf's `next_fast_len(n)` gives the smallest such length of at least
+`n` values. The estimation of the shifts pads a frame whose height or width has another prime factor to these lengths.
+The rows below the frame are copies of its last row, and the columns to its right are copies of its last column.
+Figure 37 shows a frame of 509 rows of 510 pixels in its window of 512 by 512 pixels.
+
+![A frame of 509 rows of 510 pixels padded to 512 by 512 pixels](figures/padded_frame.svg)
+
+**Figure 37** A frame of 509 rows of 510 pixels padded to 512 by 512 pixels.
+
+The padding isn't stored. `real_fft_rows.wgsl` clamps the row `y` and the column `x` that it reads to the last row and
+column of the frame:
+
+```wgsl
+let index = (t * height + min(y, height - 1u)) * width + min(x, width - 1u);
+```
+
+masknmf computes FFTs of any length and doesn't pad the frames for the estimation. So the shifts of such frames differ
+a little from masknmf's. A test cropped a raw movie of 11,796 frames to 509 × 510 pixels. Its shifts differed from
+masknmf's by 0.011 pixels on average and by 0.05 pixels at most. With the same padded frames, masknmf gave the same
+shifts as the kernels. Frames of 512 by 512 pixels need no padding.
+
+### 3.2 The Template
+
+`compute_template(frames)` computes the template as masknmf's `compute_template` does, in four steps:
+
+1. The first template is the median of each pixel over the first 500 frames (`TEMPLATE_FRAMES`), as
+   `torch.quantile(frames, 0.5, dim=0)` computes it. With the argument `template`, the corrector starts from that
+   template instead.
+2. `get_frame_chunks` splits the movie into chunks of 200 consecutive frames (`num_frames_per_split`). The last chunk
+   ends at the last frame, so it can overlap the chunk before it. `random.Random(seed).sample` selects 10 chunks
+   (`num_splits_per_iteration`), or all chunks of a shorter movie. These are the chunks of masknmf's `random.sample`
+   after `random.seed(seed)`.
+3. For each selected chunk, the corrector estimates the shift of each frame onto the template (Section 3.3). Then it
+   corrects the frames with these shifts (Section 3.5) and computes the mean of the corrected frames.
+4. The new template is the median of each pixel over the 10 means, as `np.median` computes it.
+
+Steps 2 to 4 are one iteration, and `compute_template` runs `num_iterations` of them, 3 by default. Each iteration
+selects its own chunks. Figure 38 shows the steps for a movie of 11,796 frames, which has 59 chunks.
+
+![The first template and the iterations of compute_template](figures/template_iterations.svg)
+
+**Figure 38** The first template and the iterations of `compute_template`.
+
+**The edges of the corrected frames.** In step 3, the corrector shifts the frames padded as in Section 3.1. Then it
+replaces the rows and the columns that the shift moved in from beyond the edge of the frame, as masknmf's
+`interpolate_to_border` does. For a shift of 2.3 rows down, rows 0, 1 and 2 of the corrected frame take the values of
+row 3. For a shift of 2.3 rows up, the last two rows take the values of the third row from the end. The columns change
+in the same way.
+
+**The piecewise rigid template.** `PiecewiseRigidMotionCorrector.compute_template` first computes the template of a
+rigid motion correction, with the defaults of masknmf's `RigidMotionCorrector`: 10 chunks of 200 frames and 3
+iterations. Then it runs `num_iterations` more iterations, 1 by default. In these iterations, step 3 estimates and
+applies the shifts of the patches (Section 3.4). It keeps the edges of the corrected frames, as masknmf's
+`register_frames_pwrigid` does. One `random.Random(seed)` selects the chunks of all iterations.
+
+**`pixel_median`.** `pixel_median.wgsl` computes the median of each pixel over a number of frames. For the first
+template, these are the first 500 raw frames, and for a new template, the float32 means. A workgroup has 256
+invocations and computes 8 pixels (`pixels_per_workgroup`). It performs three steps:
+
+1. The invocations load the values of the 8 pixels in all frames into the workgroup variable `values`, one row of
+   `n_padded` values for each pixel. `n_padded` is the number of frames rounded up to a power of two, and the values
+   beyond the last frame are the largest f32. Adjacent invocations load adjacent pixels of a frame.
+2. The invocations sort the values of each pixel with a bitonic sort. For each block size `k` = 2, 4, ..., `n_padded`,
+   the sort has a step for each distance `k / 2`, `k / 4`, ..., 1. In a step, an invocation compares a value with the
+   value at that distance, and swaps the two values if they're in the wrong order. A barrier follows each step. The
+   largest f32 values go to the end of the row.
+3. Invocation `j` of the first 8 writes the median of pixel `j`. This is the middle value, or for an even number of
+   frames the mean of the two middle values `a <= b`. For the first template, it computes the mean as
+   `torch.quantile` does, `b - (b - a) * 0.5`, and for a new template as `np.median` does, `(a + b) * 0.5`.
+
+For 500 frames, `n_padded` is 512, and `values` holds 8 × 512 values, 16 KiB of workgroup memory.
+`_compute_first_template` uploads the first 500 raw frames in bands of rows whose values fit 512 MiB
+(`MAX_PART_BYTES`), and runs `pixel_median` on each band. 500 frames of 512 by 512 pixels need 250 MiB, so they're one
+band.
+
+**`chunk_mean`.** `chunk_mean.wgsl` computes the mean of the corrected frames of a chunk. `_correct_chunk_mean` corrects
+the frames of a chunk in parts of at most 64 frames (`PART_FRAMES`), whose buffers fit 128 MiB each
+(`MAX_CORRECTION_BYTES`), into float32 tiles (Section 2.1). After each part, `chunk_mean` runs with one invocation for
+each pixel. The invocation adds the values of its pixel in the frames of the part to its sum in the buffer `sums`.
+After the last part, it writes the sum divided by the number of frames of the chunk into `means`. The sum runs in
+float32 in the order of the frames, as `np.mean` computes it. In the rigid iterations, the invocation reads the value
+of a replaced row or column from the row or column that replaces it.
+
+A chunk of 200 frames is one batch of the estimation of the shifts, of 300 frames by default (Section 3.6). If the raw
+frames of the batch fit in one part of the estimation, the correction reads them from its buffer. Then the corrector
+reads each chunk once. This is the case for frames of 512 by 512 pixels.
+
+### 3.3 Rigid Shifts
+
+`motion_correct(movie)` estimates the shift of each frame onto the template as masknmf's `estimate_rigid_shifts` does,
+in batches of `batch_size` frames, 300 by default. The frames of a batch go to the GPU together. Their shifts depend on
+each other through one value, the largest cross-correlation of the batch.
+
+**The cross-correlation.** Let $\hat f$ be the 2D FFT of a padded frame (Section 3.1), and $\hat\tau$ the 2D FFT of the
+padded template. The cross-correlation of the frame with the template is
+
+```math
+\operatorname{cc} = \operatorname{Re}\, \mathcal{F}^{-1}\big(\hat f\, \overline{\hat\tau}\big)
+```
+
+where $\mathcal{F}^{-1}$ is the inverse 2D FFT and the bar is the complex conjugate. Its value at a position (row,
+column) tells how well the template matches the frame after the template moves by that many rows and columns. The
+kernels compute it without the factor of the inverse FFT, one over the number of pixels of the padded frame. This
+factor changes no maximum.
+
+**The integer shift.** A row of the cross-correlation is valid if it is at most `max_shifts[0]`, or if it is one of
+the last `max_shifts[0]` + 1 rows. A column is valid likewise with `max_shifts[1]`. A position is valid if its row and
+its column are valid. The rows and columns at the end are negative shifts. masknmf sets the cross-correlation at the
+invalid positions to −|`amax`|, where `amax` is the largest cross-correlation of all frames of the batch. The integer
+shift of a frame is the first position, in row-major order, of its largest value. So a valid position wins, unless the
+largest valid value is at most −|`amax`|. Figure 39 shows the valid positions of a padded frame of 512 by 512 pixels.
+
+![The valid positions of the cross-correlation of a frame of 512 by 512 pixels](figures/valid_shifts.svg)
+
+**Figure 39** The valid positions of the cross-correlation of a frame of 512 by 512 pixels, with `max_shifts`
+(15, 15).
+
+**The subpixel rounds.** Three rounds refine the integer shift to 0.001 pixels (`subpixel_shift_method`). Each round
+evaluates the cross-correlation at the points of a grid around the current shift $s = (s_1, s_2)$. Then it moves the
+shift to the point with the largest value. Round 1 has 13 × 13 points, with the offsets −0.6, −0.5, ..., 0.6 of a row
+and of a column. Rounds 2 and 3 have 12 × 12 points, with the offsets −0.06 to 0.05 and −0.006 to 0.005. Figure 40
+shows the grids. The inverse DFT gives the cross-correlation at a fractional shift:
+
+```math
+\operatorname{cc}(s) = \operatorname{Re} \sum_{\nu_1, \nu_2} \hat f(\nu_1, \nu_2)\, \overline{\hat\tau(\nu_1, \nu_2)}\,
+e^{2\pi \mathrm{i}\, (\nu_1 s_1 + \nu_2 s_2)}
+```
+
+where $\nu_1$ and $\nu_2$ run over the FFT frequencies of the rows and of the columns (`torch.fft.fftfreq` of the padded
+lengths). $\mathrm{i}$ is the imaginary unit.
+
+![The grids of the three subpixel rounds](figures/subpixel_grids.svg)
+
+**Figure 40** The grids of the three subpixel rounds.
+
+masknmf prefers the center row and the center column of the grid. If the point of the center row in the column of the
+maximum has the same value, masknmf keeps the center row. Then it keeps the center column likewise. After the last
+round, a shift of at least half the padded length
+becomes negative: masknmf subtracts the length. Then it clips the shift to `max_shifts` and changes its sign. So the
+shift of the template onto the frame becomes the shift of the frame onto the template.
+
+**The subpixel rounds in float32.** masknmf computes the rounds in complex128. The kernels compute them in float32, as
+the differences of the cross-correlation to its value at the center $s_0$ of the grid. For the offsets
+$\epsilon = (\epsilon_1, \epsilon_2)$ of a point of the grid, the difference is
+
+```math
+\operatorname{cc}(s_0 + \epsilon) - \operatorname{cc}(s_0) = \operatorname{Re} \sum_{\nu_1, \nu_2} \hat f\,
+\overline{\hat\tau}\, e^{2\pi \mathrm{i}\, (\nu_1 s_{0,1} + \nu_2 s_{0,2})}\, \big(\phi_1 \phi_2 + \phi_1 + \phi_2\big)
+```
+
+with $\phi_1 = e^{2\pi \mathrm{i}\, \nu_1 \epsilon_1} - 1$ and $\phi_2 = e^{2\pi \mathrm{i}\, \nu_2 \epsilon_2} - 1$.
+The differences have the same maximum as the cross-correlation. The term at $\nu_1 = \nu_2 = 0$, the largest term of the
+cross-correlation, drops out, and float32 gives $\phi_1$ and $\phi_2$ with a small relative error. So the float32 sums
+keep the small differences between the points of a grid. The kernels compute the sums in two steps. First, for each
+column frequency $\nu_2$ and each row offset $\epsilon_1$ of the grid, they compute
+
+```math
+\Gamma(\nu_2) = \sum_{\nu_1} \hat f\, \overline{\hat\tau}\, e^{2\pi \mathrm{i}\, \nu_1 s_{0,1}}, \qquad
+\Lambda_{\epsilon_1}(\nu_2) = \sum_{\nu_1} \hat f\, \overline{\hat\tau}\, e^{2\pi \mathrm{i}\, \nu_1 s_{0,1}}\, \phi_1
+```
+
+Then each difference is a sum over the column frequencies:
+
+```math
+\operatorname{cc}(s_0 + \epsilon) - \operatorname{cc}(s_0) = \operatorname{Re} \sum_{\nu_2}
+e^{2\pi \mathrm{i}\, \nu_2 s_{0,2}}\, \Big(\phi_2 \big(\Lambda_{\epsilon_1}(\nu_2) + \Gamma(\nu_2)\big)
++ \Lambda_{\epsilon_1}(\nu_2)\Big)
+```
+
+**Results.** A test used a raw movie of 11,796 frames of 512 by 512 pixels. `RigidMotionCorrector` and masknmf on CUDA
+each computed the template with seed 0, and then the shifts. 99.86% of the shifts on the Radeon 780M and 99.80% on the
+RTX A1000 were equal to masknmf's. The others differed by at most 0.001 pixels, the step of the last round.
+
+**The kernels.** Table 15 lists the kernels of the estimation of the shifts of a batch, in the order in which they run.
+
+**Table 15** The kernels of the estimation of the shifts of a batch
+
+| Kernel | Computes | Workgroups |
+|---|---|---|
+| `real_fft_rows` | The FFTs of the rows of the padded frames, the first half of each | One for each two rows and frame |
+| `fft_columns` | The FFTs of the columns of these half spectra, times the conjugate half spectrum of the template: $\hat f\, \overline{\hat\tau}$ | One for each two columns and frame |
+| `ifft_columns` | The inverse FFTs of the columns, 32 frames at a time | One for each two columns and frame |
+| `cross_correlation_peaks` | The inverse FFTs of the rows, and the maxima of each row | One for each two rows and frame |
+| `integer_shifts` | `amax` and the integer shift of each frame | One |
+| `subpixel_sums` | $\Gamma$ and the values of $\Lambda$ of a round | One for each 64 column frequencies and frame |
+| `subpixel_step` | The differences of a round, their maximum and the new shift | One for each frame |
+
+**`fft.wgsl`.** The kernels of the motion correction share the FFTs of `fft.wgsl`, which `load_shader` appends to them
+(`fft=True`). These are Stockham FFTs in workgroup memory, with stages of radix 4, 2, 3, 5 and 7. Each stage of radix
+r combines r transforms into one transform r times as long. A kernel declares the workgroup variable `line`, with twice
+`max_length` complex values for each line, where `max_length` is its longest transform. A stage reads the values of a
+line from one half of the line, and writes its results into the other half. So the FFT of a line alternates between
+the two halves. Figure 41 shows this. `transform(n, inverse, start, base, lid, n_invocations)` runs the stages of one
+line with `n_invocations` invocations, and returns the start of the half that holds the result. A kernel with two
+lines gives half of its invocations to each line.
+
+![The two lines of workgroup memory of a kernel with two lines](figures/fft_line_halves.svg)
+
+**Figure 41** The two lines of workgroup memory of a kernel with two lines.
+
+**`real_fft_rows`.** Workgroup (y, t) of `real_fft_rows.wgsl` computes the FFTs of rows 2y and 2y + 1 of padded frame
+t, with 128 invocations by default. It loads the two real rows as the real and imaginary parts of one complex row, and
+computes the FFT of that row. Then it separates the FFTs of the two rows. Let U be the FFT of the complex row and n its
+length. The FFT of row 2y is (U[k] + conj(U[n − k])) / 2, and the FFT of row 2y + 1 is (U[k] − conj(U[n − k])) / 2i.
+Figure 42 shows this for rows of 8 values. The FFT of a real row is Hermitian. Its values after the first n / 2 + 1 are
+the conjugates of the values before them, in reverse order. So the kernel writes only the first `n_half` = n / 2 + 1
+values of each FFT into `spectrum`, a buffer of complex values with `padded_height` × `n_half` values for each frame.
+
+![Two real rows as one complex row, and the first halves of their FFTs](figures/real_rows_spectra.svg)
+
+**Figure 42** Two real rows of 8 values as one complex row, and the first halves of their FFTs.
+
+**`fft_columns`.** Workgroup (c, t) of `fft_columns.wgsl` computes the FFTs of columns 2c and 2c + 1 of the half
+spectrum of frame t, in place. Half of its 256 invocations compute each column. With `multiply_template`, it multiplies
+each value by the conjugate of the half spectrum of the template. Then `spectrum` holds $\hat f\, \overline{\hat\tau}$
+at the first `n_half` column frequencies. The two kernels compute the half spectrum of the template too, without
+`multiply_template`, once for each new template. Where the workgroup memory of the device doesn't hold two columns, a
+workgroup computes one column (`lines` 1), with the same results.
+
+**`ifft_columns` and `cross_correlation_peaks`.** The entry point `ifft_columns` of `fft_columns.wgsl` computes the
+inverse FFTs of the columns of 32 frames at a time (`PEAK_FRAMES`) into the buffer `columns`. Then workgroup (y, t) of
+`cross_correlation_peaks.wgsl`, with 128 invocations, computes the inverse FFTs of rows 2y and 2y + 1 of frame t. A row
+of `columns` is Hermitian, so its inverse FFT is real. The workgroup takes the values of the two full rows from their
+first halves. It loads row 2y plus i times row 2y + 1 as one complex row. The real parts of its inverse FFT are row 2y
+of the cross-correlation, and the imaginary parts are row 2y + 1. Then each invocation finds the maxima of its columns,
+and a reduction over the invocations gives three values for each row:
+
+- the maximum of the row
+- the maximum of its valid columns, the lowest f32 for an invalid row
+- the first valid column with that maximum
+
+The workgroup writes them into `peaks`, one vec4 for each row of each frame (Figure 43). The reduction uses `line`
+again, so a padded side of 2,048 pixels fits in 32 KiB of workgroup memory.
+
+![The workgroup of two rows of cross_correlation_peaks, and the peaks of a frame](figures/correlation_peaks.svg)
+
+**Figure 43** The workgroup of two rows of `cross_correlation_peaks`, and the peaks of a frame.
+
+**`integer_shifts`.** One workgroup of 256 invocations computes the integer shifts of all frames of the batch from
+`peaks`. First, the invocations reduce `amax`, the largest maximum of all rows of all frames. Then invocation t walks
+the valid rows of frame t in increasing order. It keeps the largest maximum of the valid columns and its first
+position. If this value is at most −|`amax`|, the first invalid position in row-major order (`first_invalid`) wins
+instead, or the first of the two on a tie. The invocation writes the row and the column of the shift into
+`batch_shifts`.
+
+**`subpixel_sums` and `subpixel_step`.** Each round runs the two entry points of `subpixel_shifts.wgsl`. Workgroup
+(l, t) of `subpixel_sums` computes $\Gamma$ and the values of $\Lambda$ for 64 column frequencies of frame t
+(`wg_sums`), one frequency for each invocation. It loops over the row frequencies in chunks of 64 rows (`chunk`). For
+each chunk, the invocations first compute $e^{2\pi \mathrm{i}\, \nu_1 s_{0,1}}$ and $\phi_1$ of its rows into workgroup
+memory. The spectrum holds only the first `n_half` column frequencies. So the kernel gets the sums of the other columns
+from those of the mirrored columns, as their conjugates. For an even padded height, the row of frequency −1/2 is its
+own mirror, and the kernel computes its terms again. It writes the values of $\Lambda$ and $\Gamma$ of each column into
+`sums`.
+
+One workgroup of `subpixel_step` for each frame computes the differences of the round, one for each of its first
+13 × 13 or 12 × 12 invocations. Each difference is a sum over the column frequencies, with Kahan's compensation.
+Invocation 0 then picks the maximum as masknmf does, and writes the new shift into `batch_shifts`. After the last round,
+it writes the final shift, wrapped, clipped and with the opposite sign, into the shifts of the movie.
+
+The kernels compute the phases of $e^{2\pi \mathrm{i}\, \nu s}$ in turns, with the integer part of the shift modulo
+the length (`exp_frequency`). So float32 keeps them accurate. The points of a grid come from workgroup
+memory, because the NVIDIA compiler simplified `(h + spread[a]) - (h + spread[center])` to
+`spread[a] - spread[center]`. This moved the points by up to half a float32 step of the shift.
+
+### 3.4 Piecewise Rigid Shifts
+
+`PiecewiseRigidMotionCorrector.motion_correct(movie)` estimates the shift of each patch of each frame onto the same
+patch of the template, as masknmf's `_estimate_patchwise_rigid_shifts` does. For each batch, it first estimates the
+rigid shifts of the frames (Section 3.3). Then it computes the cross-correlation of each patch with the patch of the
+template. It searches the integer shift of the patch near the rigid shift of its frame. Three subpixel rounds follow,
+as in Section 3.3. After the rounds, a shift of at least half the patch size becomes negative, and its sign changes.
+masknmf doesn't clip the shifts of the patches.
+
+**The patches.** masknmf's `compute_stride_routine` places the patches on each axis in three steps:
+
+1. The number of patches is (`length` − `overlap`) // (`minimum_patch_size` − `overlap`), for the `length` of the
+   axis, its `minimum_patch_size` (`minimum_patch_sizes`) and its `overlap` (`overlaps`).
+2. Patch i starts at the floor of i (`length` − `overlap`) / `n_patches`.
+3. The size of the patches is `length` minus the start of the last patch.
+
+`get_patch_starts` repeats these steps with two changes. First, it rounds the size up to `next_fast_len`, so that the
+FFTs of a patch have the radices of `fft.wgsl`. A patch that then crosses the end of the axis starts at `length` minus
+the size. Second, it computes the starts in exact integer arithmetic. masknmf's float32 `linspace` gives one pixel
+less for some starts: for 141 of 16,140 sides from 51 to 4,096 pixels with 4 sets of parameters. Figure 44 shows the
+patches of a side of 512 pixels with the defaults, `minimum_patch_sizes` (50, 50) and `overlaps` (5, 5).
+
+![The patches of a side of 512 pixels](figures/patch_layout.svg)
+
+**Figure 44** The patches of a side of 512 pixels, with masknmf's default parameters.
+
+masknmf's patches of this side have 52 pixels, and these patches have 54 pixels. A test used a raw movie of 11,796
+frames of 512 by 512 pixels. On it, masknmf itself gave other patch shifts with 54 × 54 patches than with 52 × 52
+patches. They differed by 0.25 pixels on average, by 0.084 pixels in the median and by 5.3 pixels at most.
+
+**The window of the rigid shift.** The integer shift of a patch must be within `max_deviation_rigid` of the rigid
+shift of its frame. The cross-correlation of a patch has the convention of the template, so the window is around the
+rigid shift with the opposite sign. With $s_1$ the rigid row shift of the frame, masknmf computes the bounds of the
+window of the rows in float32 as $-s_1 \mp$ `max_deviation_rigid[0]` + `patch_height` (`_valid_pixel_identifier`). A
+row r of the cross-correlation of a patch is valid if r or r + `patch_height` is within these bounds, and a column
+likewise. The other positions take the value −|`amax`|, where `amax` is the largest cross-correlation of all patches of
+the batch. The integer shift is the first position of the largest value, as for the frames.
+
+**Results.** A test compared the Python version with masknmf on CUDA, with the same 54 × 54 patches, on the raw movie
+of 11,796 frames. The batches had 100 frames, because masknmf ran out of memory with 300 frames on the RTX A1000. On
+both GPUs, the template differed from masknmf's by 7.7e-4 of its largest value. 87.3% of the patch shifts on the Radeon
+780M and 82.7% on the RTX A1000 were equal to masknmf's. The mean differences were 2.8e-4 and 6.2e-4 pixels. With
+masknmf's final template, 99.94% of the patch shifts were equal. The template of the piecewise rigid iteration is
+sensitive. A small difference of the template can move the maximum of a weak patch to another local maximum. On the
+movie cropped to 405 × 405 pixels, the template differed by 6.6e-6 of its largest value, and
+97.8% of the patch shifts were equal.
+
+**The kernels.** The estimation of the patches uses the kernels of Section 3.3, with one window for each patch
+(`FFTWindows`). `real_fft_rows` reads patch w of frame t from its origin in the buffer `origins`, and writes spectrum
+t × `n_patches` + w. `fft_columns` multiplies the spectrum by the conjugate spectrum of the same patch of the template,
+and `ifft_columns` computes the inverse FFTs of its columns. Then `patch_shifts.wgsl` computes the integer shifts with
+two entry points:
+
+- `patch_peaks` has one workgroup for each patch, with 64 invocations by default. It computes the inverse FFTs of the
+  rows of the patch two at a time, as `cross_correlation_peaks` does. It keeps the maximum of the patch, the largest
+  value in the window, and the first position of that value in row-major order. A reduction over the invocations gives
+  these three values, which the workgroup writes into `patch_peaks`, one vec4 for each patch.
+- `patch_integer_shifts` has one workgroup of 256 invocations for the batch. It reduces `amax` over all patches of the
+  batch, and gives each patch its integer shift, as `integer_shifts` does for a frame.
+
+The subpixel rounds of `subpixel_shifts.wgsl` take each patch of each frame as one frame, with the patch size as the
+padded length.
+
+### 3.5 The Application of the Shifts
+
+`MotionCorrection` applies the shifts of masknmf's registration array to the raw movie, as masknmf's
+`RigidRegistrationArray` and `PiecewiseRigidRegistrationArray` do at a read of the movie. A read gives the rows
+`first_row:last_row` of all frames, `registration[:, first_row:last_row, :]`. These rows are the band of the read.
+
+**Rigid shifts.** masknmf shifts a frame by a fraction of a pixel. It multiplies the 2D FFT of the frame by a phase
+ramp. With $f$ the frame in its window and $s = (s_1, s_2)$ its shift in rows and columns, the corrected frame $g$ is
 
 ```math
 \hat{f} = \mathcal{F}(f), \qquad
@@ -1321,12 +1691,30 @@ corrected frame $g$ is
 g = \operatorname{Re}\, \mathcal{F}^{-1}(\hat{g})
 ```
 
-where $\mathcal{F}$ is the 2D FFT, $\mathrm{i}$ the imaginary unit, $\hat{f}$ and $\hat{g}$ the FFTs of $f$ and $g$,
-and $\nu_1$ and $\nu_2$ the FFT frequencies along the columns and the rows of the window. The ramp is a product of a
-term for the rows and a term for the columns, so the 2D shift is a 1D shift of every column followed by a 1D shift of
-every row.
+where $\mathcal{F}$ is the 2D FFT, and $\hat{f}$ and $\hat{g}$ are the FFTs of $f$ and $g$. $\nu_1$ and $\nu_2$ are the
+FFT frequencies of the rows and of the columns of the window. The ramp is a product of a term for the rows and a term
+for the columns. So the 2D shift is a 1D shift of every column, followed by a 1D shift of every row. `get_phase_ramps`
+computes the ramps of each frame on the CPU in complex128, as masknmf does, and stores them in complex64. The ramps
+include the factor 1 / n of each pair of transforms of length n.
 
-**Piecewise rigid shifts.** The shift $s(x)$ of pixel $x$ is interpolated bilinearly from the shifts of the patches, at
+**The window of a band.** masknmf's `RigidRegistrationArray` shifts a band in a window around it (`_window_bounds`).
+On each axis, the window adds a guard band on each side. The guard band is the ceil of the largest absolute shift of
+the movie on that axis, plus 12 pixels (`sinc_margin`). The length of the window is `next_fast_len` of the band plus
+its two guard bands, and the band is in the middle of the window. The columns of a band are all columns of the frame.
+The rows and the columns of the window beyond the frame are copies of the edge rows and columns of the frame. Figure 45
+shows the window of a band of 96 rows.
+
+![The window of a band of 96 rows of a frame of 512 by 512 pixels](figures/band_window.svg)
+
+**Figure 45** The window of a band of 96 rows of a frame of 512 by 512 pixels.
+
+The phase ramp shifts the window circularly. The guard bands hold the values that a shift moves across the edges of
+the band, so the integer part of a shift is exact. The fractional part is a sinc interpolation over the whole window,
+whose tails the window cuts. So the values of a band differ a little from those of whole frames, most near the edges of
+the band. They depend on the band. A test compressed 1,000 frames of a raw movie of 512 by 512 pixels. One band of all
+rows gave a rank of 3,241, and 5 bands a rank of 3,249.
+
+**Piecewise rigid shifts.** The shift $s(x)$ of pixel $x$ is the bilinear interpolation of the shifts of the patches at
 masknmf's normalized pixel centers. The corrected value of pixel $x$ is the bicubic interpolation of the raw frame $f$
 at $x - s(x)$, as PyTorch's `grid_sample` computes it:
 
@@ -1335,96 +1723,178 @@ g(x) = \sum_{\alpha=-1}^{2} \sum_{\beta=-1}^{2} \kappa(\delta_1 - \alpha)\, \kap
 f\big(\lfloor x - s(x) \rfloor + (\alpha, \beta)\big)
 ```
 
-where $(\delta_1, \delta_2)$ is the fractional part of $x - s(x)$ and $\kappa$ is the cubic convolution kernel of
-`grid_sample`, whose parameter is $-0.75$. Figure 36 shows the 16 pixels that the interpolation weights. Pixels outside
-the frame are replaced by the nearest pixel of its edge.
+where $(\delta_1, \delta_2)$ is the fractional part of $x - s(x)$, and $\kappa$ is the cubic convolution kernel of
+`grid_sample`, with the parameter −0.75. Figure 46 shows the 16 pixels that the interpolation weights. A pixel beyond
+the frame takes the value of the nearest pixel of its edge. The interpolation of a band reads its rows and
+`ceil(largest row shift) + 2` more rows on each side. So the values of a band are those of whole frames.
 
 ![The 16 pixels of the raw frame that the bicubic interpolation weights](figures/bicubic_taps.svg)
 
-**Figure 36** The 16 pixels of the raw frame that the bicubic interpolation of pixel $x$ weights.
+**Figure 46** The 16 pixels of the raw frame that the bicubic interpolation of pixel $x$ weights.
 
-The corrected values are rounded to int16 and written in tiles (Section 2.1). For the viewer, they stay float32 and are
-written one frame at a time, so the tiles of a single frame are the rows of the frame, padded to whole tiles.
+**The output.** For the compression, the kernels subtract `offset` from the corrected values, 32,768 for a uint16
+movie, and round them to int16. They write the rows of the band with two values in each u32 (`int16_rows`).
+`tile_frames.wgsl` copies these values into the tiles of the row groups of the compression (Section 2.1). The int16
+rows have half the bytes of float32 rows. For the template and for the viewer, the kernels write float32 values in
+tiles.
 
-### Kernels
-
-`apply_rigid_shifts.wgsl` has two entry points, `shift_columns` and `shift_rows`, one for each 1D shift. Their FFTs are
-Stockham FFTs in workgroup memory, with stages of radix 4, 2, 3, 5 and 7: each stage of radix r combines r transforms
-into one transform r times as long. A workgroup holds two lines of complex values in the workgroup variable `line`. Each
-line has twice `max_length` values, where `max_length` is the longer side of the window. A stage of an FFT reads the
-values of a line from one half of the line and writes its results into the other half, so the FFT of a line alternates
-between the two halves. Figure 37 shows this.
-
-![The two lines of workgroup memory of apply_rigid_shifts](figures/fft_line_halves.svg)
-
-**Figure 37** The two lines of workgroup memory of `apply_rigid_shifts`.
-
-Workgroup (x, t) of `shift_columns` shifts columns 2x and 2x + 1 of frame t of the chunk, where the chunk is the 64
-frames that `correct` uploads at a time ([Python](#python)). Workgroup (y, t) of `shift_rows` shifts rows 2y and 2y + 1
-of frame t of `window_rows`, the buffer that `shift_columns` writes. Figure 38 shows the pixels of each workgroup.
+**`apply_rigid_shifts`.** `apply_rigid_shifts.wgsl` has two entry points, one for each 1D shift. Workgroup (x, t) of
+`shift_columns` shifts columns 2x and 2x + 1 of frame t of a chunk. Workgroup (y, t) of `shift_rows` shifts rows 2y and
+2y + 1 of frame t of `window_rows`, the buffer that `shift_columns` writes. Figure 47 shows the pixels of each
+workgroup.
 
 ![The pixels that a workgroup of shift_columns and a workgroup of shift_rows shift](figures/shift_workgroups.svg)
 
-**Figure 38** The pixels that a workgroup of `shift_columns` and a workgroup of `shift_rows` shift.
+**Figure 47** The pixels that a workgroup of `shift_columns` and a workgroup of `shift_rows` shift.
 
-A workgroup of `shift_columns` has 128 invocations. It loads its two columns of the window, with the rows beyond the
-frame copied from its edge, as the real and imaginary parts of one complex column, and computes the FFT of that column.
-Then it separates the FFTs of the two columns, multiplies them by the ramp of $s_1$, and computes two inverse FFTs, one
-in each line, with 64 invocations for each line. It writes the rows of the result that belong to the frame into
-`window_rows`, a buffer of complex values with one frame of the chunk in each height × width values.
+A workgroup of `shift_columns` has 128 invocations. It loads its two columns of the window as the real and imaginary
+parts of one complex column. The rows of the window beyond the frame are copies of its edge rows. It computes the FFT
+of that column, and separates the FFTs of the two columns as `real_fft_rows` does (Figure 42). Then it multiplies them
+by the ramp of $s_1$, and computes two inverse FFTs, one in each line, with 64 invocations for each line. It writes the
+rows of the band into `window_rows`, a buffer of complex values with `n_rows` × width values for each frame of the
+chunk.
 
-A workgroup of `shift_rows` has 256 invocations. It computes the FFTs of its two rows of the window, one in each line,
-and multiplies them by the ramp of $s_2$. Only the real part of an inverse FFT is kept, and that real part is the
-inverse FFT of the Hermitian part of the spectrum. For this reason, `shift_rows` packs the Hermitian parts of the two
-rows into one spectrum, and one inverse FFT gives the first row in its real parts and the second row in its imaginary
-parts. It rounds the values to int16 and writes them in tiles (Section 2.1). The columns of the window beyond the frame
-are copies of its edge columns, so `shift_rows` reads the results of the edge columns in their place. Figure 39 shows
-the steps of both entry points.
+A workgroup of `shift_rows` has 256 invocations by default. It loads its two rows of `window_rows` into the two lines,
+with the columns of the window beyond the frame copied from the edge columns. It computes their FFTs, with half of its
+invocations for each line, and multiplies them by the ramp of $s_2$. The kernel keeps only the real part of an inverse
+FFT. That real part is the inverse FFT of the Hermitian part of the spectrum. So `shift_rows` packs the Hermitian parts
+of the two rows into one spectrum. One inverse FFT then gives the first row in its real parts, and the second row in
+its imaginary parts. It writes the values of the columns of the frame as int16 rows, or as float32 tiles. Figure 48
+shows the steps of both entry points.
 
 ![The steps of a workgroup of shift_columns and of a workgroup of shift_rows](figures/shift_steps.svg)
 
-**Figure 39** The steps of a workgroup of `shift_columns` and of a workgroup of `shift_rows`.
+**Figure 48** The steps of a workgroup of `shift_columns` and of a workgroup of `shift_rows`.
 
-`apply_pwrigid_shifts.wgsl` computes two horizontally adjacent pixels per invocation, one 32-bit word of the output
-(Section 2.1), and uses no workgroup memory. It interpolates the shifts of the two pixels from the shifts of the
-patches, samples the 16 pixels of the raw frame around the shifted position of each of them, and writes the two int16
-values as one word.
+Some devices have too little workgroup memory for two lines of the window. There, the same computation runs with one
+line in four entry points: `shift_columns_forward`, `shift_columns_inverse`, `shift_rows_forward` and
+`shift_rows_inverse`. The spectra go through the buffer `spectra` between them, and the results are the same.
 
-### Python
+**`apply_pwrigid_shifts`.** `apply_pwrigid_shifts.wgsl` uses no workgroup memory. With `int16_rows`, each invocation
+computes the two pixels of one u32 of a row of the band, and else one pixel. An invocation interpolates the shift of
+its pixel from the shifts of the patches. Then it samples the 16 pixels of the raw frame around the shifted position.
 
-The following code shows how `MotionCorrection` is used:
+**`tile_frames`.** `tile_frames.wgsl` copies the int16 rows of a chunk into the tiles of a part of a row group, one u32
+of the tiles for each invocation (`int16_values`, `int16_rows`). The columns of a part beyond the frame get 0.
+
+### 3.6 Python
+
+The following code runs the motion correction:
 
 ```python
-registration = masknmf.RigidRegistrationArray.from_hdf5(motion_correction_path, raw_movie)
-correction = MotionCorrection(registration)          # supports_registration(registration) must be True
-correction.correct([(movie, first_row, n_rows)])     # all frames, int16 in tiles (Section 2.1)
+corrector = RigidMotionCorrector(max_shifts=(15, 15))   # or PiecewiseRigidMotionCorrector()
+corrector.compute_template(raw_movie)                   # [n_frames, height, width], 8-bit or 16-bit integers
+registration = corrector.motion_correct(raw_movie)      # a masknmf RigidRegistrationArray
+registration.export("motion_correction.hdf5")           # masknmf's HDF5 file of the motion correction
+compression = Compressor().compress(registration, seed=0)
 ```
 
-As shown, `MotionCorrection(registration)` accepts a rigid or piecewise rigid registration array of an int16 or uint16
-movie of even width, which `supports_registration` checks. For rigid shifts, it computes masknmf's window of a whole
-frame, the phase ramps of all frames and the twiddle factors of the FFTs (`get_twiddles`). It computes the ramps in
-complex128, as masknmf does, includes the normalization of each pair of transforms in them, and stores them in
-complex64. For piecewise rigid shifts, it uploads the shifts of the patches and masknmf's normalized pixel centers.
-Table 15 lists the arguments of `correct`.
+As shown, the corrector computes the template and the shifts, and `motion_correct` returns masknmf's registration
+array of the raw movie. The `Compressor` corrects the movie of a registration array in its motion correction reads
+(Section 4). Table 16 lists the parameters of the two correctors.
 
-**Table 15** Arguments of `MotionCorrection.correct`
+**Table 16** The parameters of `RigidMotionCorrector` and `PiecewiseRigidMotionCorrector`
 
-| Argument | Description |
+| Parameter | Default | Description |
+|---|---|---|
+| `max_shifts` | (15, 15) | `RigidMotionCorrector`: the largest shifts in rows and in columns |
+| `max_rigid_shifts` | (15, 15) | `PiecewiseRigidMotionCorrector`: the largest rigid shifts of the frames |
+| `minimum_patch_sizes` | (50, 50) | The smallest height and width of a patch |
+| `overlaps` | (5, 5) | The rows and the columns that adjacent patches share at least |
+| `max_deviation_rigid` | (2, 2) | The largest difference of the shift of a patch from the rigid shift of its frame |
+| `template` | `None` | The template [height, width], or `None` for `compute_template` to compute it |
+| `batch_size` | 300 | The frames whose shifts are estimated together |
+
+`compute_template(frames, num_splits_per_iteration=10, num_frames_per_split=200, num_iterations, seed=0)` runs the
+steps of Section 3.2, with `num_iterations` 3 for rigid shifts and 1 for piecewise rigid shifts.
+`motion_correct(movie, on_batch=None)` computes the template first if there is none. With `on_batch`, it calls
+`on_batch(raw, start, n, shifts)` for each batch after the GPU work of the batch. `raw` is the buffer of the raw frames
+of the batch, and `shifts` holds their shifts. `get_estimation_bytes(frames)` gives the bytes of the GPU buffers of
+`motion_correct` with `on_batch`, or `None` if the raw frames of a batch don't fit in one part, which `on_batch` needs.
+
+**Batches and parts.** `motion_correct` estimates the shifts of a batch with the buffers of Table 17. Each buffer of a
+part holds at most 512 MiB (`MAX_PART_BYTES`) and fits in one storage buffer binding. `_estimate_shifts` sends a batch
+to the GPU in parts of frames whose raw frames and spectra fit in such a buffer. Figure 49 shows the two passes over
+the parts. With one part, the raw frames and the spectra of the first pass serve the subpixel rounds too. With more
+than one part, the second pass comes after the integer shifts of all frames of the batch. It reads, uploads and
+transforms the frames of each part again. A batch of 300 frames of 512 by 512 pixels is one part.
+
+![The two passes over the parts of a batch](figures/batch_parts.svg)
+
+**Figure 49** The two passes over the parts of a batch.
+
+**Table 17** The buffers of the estimation of the shifts of a batch, and their bytes for 300 frames of 512 by 512 pixels
+
+| Buffer | Holds | Bytes |
+|---|---|---|
+| `template` | The template, float32 | 1.0 MiB |
+| `template_spectrum` | The half spectrum of the padded template | 1.0 MiB |
+| `raw` | The raw frames of a part, two values in each u32 | 150 MiB |
+| `spectrum` | The half spectra of the frames of a part, times the conjugate half spectrum of the template | 301 MiB |
+| `columns` | The inverse FFTs of the columns of 32 frames | 32 MiB |
+| `peaks` | One vec4 for each row of each frame | 2.3 MiB |
+| `batch_shifts` | The shift of each frame of the batch, during the rounds | 2.3 KiB |
+| `frames_subpixel_sums` | $\Gamma$ and the values of $\Lambda$ of each column of each frame of a part | 16 MiB |
+| `shifts` | The shift of each frame of the movie | 8 bytes for each frame |
+
+The staging memory of the uploads holds at most 512 MiB more (Section 3.1). The piecewise rigid estimation adds the
+buffers of the patches. These hold the spectra of the patches of the template and the patch shifts of the frames. They
+also hold the peaks, the shifts and the sums of the patches of a batch. The spectra and the inverse column FFTs of the
+patches use the buffers `spectrum` and `columns` of the rigid estimation, which grow if the patches need more. The
+patches of a batch go to the GPU in parts whose spectra fit in 512 MiB, and whose patches fit in one dispatch.
+
+**`MotionCorrection`.** `MotionCorrection(registration)` takes masknmf's rigid or piecewise rigid registration array of
+a raw movie of 8-bit or 16-bit integers, which `supports_registration` checks. Table 18 lists its members.
+
+**Table 18** The members of `MotionCorrection`
+
+| Member | Description |
 |---|---|
-| `outputs` | A list of outputs. Each output is a buffer and a range of rows: `(buffer, first_row, n_rows)`. |
-| `frames=None` | A slice of the frames to correct, all frames by default |
-| `chunk_frames=64` | The number of raw frames that are read, uploaded and corrected at a time |
-| `float_output=False` | Writes float32 values instead of int16 values |
+| `correct(groups, part_first_cols, part_width)` | One motion correction read. `groups` holds `(first_row, n_rows, parts)` for each row group of the read. A part holds `part_width` columns from its column of `part_first_cols`, int16 values in tiles (Section 2.1). The band of the read is the rows of all its row groups. |
+| `correct_frames(out, frames=None)` | masknmf's corrected whole frames of `frames`, all frames by default, float32 in tiles, into the buffer `out`. `MotionCorrectedFrames` uses it (Section 8). |
+| `offset` | 32,768 for a uint16 movie, else 0. `correct` subtracts it from the values before it rounds them to int16. |
 
-`correct` reads 64 raw frames at a time from `registration.input_movie` and uploads them with `queue.write_buffer`. For
-each chunk, it records `shift_columns` once and `shift_rows` once for each output, or `apply_pwrigid_shifts` once for
-each output, and submits without waiting for the GPU. As a result, the next chunk is read and uploaded while the GPU
-corrects this one. The `Compressor` gives one output for each group of consecutive rows of blocks of the movie
-(Section 4), and `MotionCorrectedFrames` gives one frame in float32 (Section 8). Figure 40 shows the path of a chunk.
+`correct` reads the raw frames of its band in chunks, as `movie[start:stop, first:last]`. The rows `first:last` hold
+the band and the rows that its window or its interpolation reads (Section 3.5). Each buffer of a chunk holds at most
+128 MiB (`MAX_CORRECTION_BYTES`) and fits in one binding. For each chunk, `correct` uploads the raw frames and records
+the shift kernels. Then it records `tile_frames` for each part of each row group, and submits without waiting for the
+GPU. So `correct` reads and uploads the next chunk while the GPU corrects this one.
 
-![The path of a chunk of 64 frames from the raw movie to the outputs](figures/motion_correction_flow.svg)
+**Motion correction reads.** The compression holds the motion corrected movie as int16 values in tiles, in row groups:
+groups of consecutive rows of blocks (Section 4). `get_motion_correction_reads` gives the row groups of each motion
+correction read. A read holds as many consecutive row groups as fit in the GPU memory with the largest of their
+stages, at least one. The compression counts 640 MiB for the motion correction in each stage (`CORRECTION_BYTES`).
+Each of the four buffers of a chunk gets 128 MiB. These are the raw frames, the rows of the window, the spectra with one
+line and the corrected rows. The last 128 MiB are the staging memory of the uploads. One `correct` fills the row groups
+of a read, and then the compression decomposes them. Figure 50 shows the reads of a movie of 6 row groups.
 
-**Figure 40** The path of a chunk of 64 frames from the raw movie to the outputs.
+![The motion correction reads of the row groups of the compression](figures/motion_correction_reads.svg)
+
+**Figure 50** The motion correction reads of the row groups of the compression.
+
+The values of rigid shifts depend on the bands of the reads (Section 3.5). The number of reads depends on the GPU
+memory. So the compression of the same movie on two GPUs can have other bands, with other values near their edges.
+
+**The estimation in the read.** `Compressor.compress(movie, seed, motion_corrector=corrector)` compresses a raw movie
+whose shifts the corrector estimates. If the corrector has no template, `compress` computes it first. If the movie has
+one motion correction read and the buffers of the estimation fit beside it (`get_estimation_bytes`), a
+`MotionCorrectionWithEstimation` estimates the shifts in that read. Else the corrector estimates the shifts first
+(`motion_correct`), and a `MotionCorrection` of the result corrects the reads. In both cases, `compress` returns the
+registration array and the compression.
+
+The first `correct` of a `MotionCorrectionWithEstimation` runs `motion_correct` with `on_batch`. For each batch,
+`on_batch` gets the buffer of the raw frames of the batch, which the estimation uploaded, and corrects these frames
+from that buffer. So the compression reads the raw movie once for both steps. The first read must hold all rows.
+masknmf's rigid window depends on the largest shift of all frames. The estimation knows this shift only after the last
+batch. So each batch uses the window of the largest shifts so far. The values depend on the largest shifts only
+through the lengths of the window, which are `next_fast_len` lengths. After the last batch, `correct` reads and
+corrects again the frames that a window of other lengths corrected (Figure 51). The values are then those of a
+`MotionCorrection` of the registration array. The piecewise rigid values of a band don't depend on the largest shift,
+so `correct` reads no frame twice.
+
+![The batches of the estimation in the read, and the windows that correct them](figures/estimation_in_read.svg)
+
+**Figure 51** The batches of the estimation in the read, and the windows that correct them.
 
 ---
 
@@ -1510,27 +1980,27 @@ workgroup (s, n) computes segment s of the envelope of trace n. Without tuned le
 frames. The Gaussian has 2 `radius` + 1 taps, where `radius` is three times its standard deviation,
 rounded down and at least 1. The rolling windows have 2 `half_window` + 1 frames, where `half_window` is half of
 `window`, rounded down. The rolling minimum and maximum of a segment need the trace from 2 `half_window` + `radius`
-frames before the segment to as many frames after it: the halos of the segment. Figure 41 shows what workgroup (1, n)
+frames before the segment to as many frames after it: the halos of the segment. Figure 52 shows what workgroup (1, n)
 reads and writes.
 
 ![A trace in segments, the halos of segment 1, and the envelope that its workgroup writes](figures/maximin_segments.svg)
 
-**Figure 41** A trace in segments, the halos of segment 1, and the envelope that its workgroup writes.
+**Figure 52** A trace in segments, the halos of segment 1, and the envelope that its workgroup writes.
 
 The workgroup computes each stage in workgroup memory, in two arrays `a` and `b` of at most 8,000 floats, and moves the
-values between them. Figure 42 shows the stages.
+values between them. Figure 53 shows the stages.
 
 ![The stages of a workgroup of maximin](figures/maximin_stages.svg)
 
-**Figure 42** The stages of a workgroup of `maximin`.
+**Figure 53** The stages of a workgroup of `maximin`.
 
 The rolling minimum is computed by doublings. After doubling d, counted from 0, position q of the array holds the
 minimum of the $2^{d+1}$ values from q, and the minimum over a window is the minimum of two such runs of values that
-cover it. Figure 43 shows this for a window of 11 values, which needs three doublings.
+cover it. Figure 54 shows this for a window of 11 values, which needs three doublings.
 
 ![The doublings of the rolling minimum](figures/rolling_min_doublings.svg)
 
-**Figure 43** The doublings of the rolling minimum.
+**Figure 54** The doublings of the rolling minimum.
 
 The doublings run in passes: a pass reads the values from one of the two arrays and writes its results into the other,
 and a `workgroupBarrier` separates it from the next pass. With at least three doublings, the first pass runs doublings
@@ -1550,10 +2020,10 @@ $\Omega^\mathsf{T}$ for all blocks of a batch with `random.wgsl`, one invocation
 of one larger matrix, so the values of a block don't depend on the batch.
 
 **Products with the blocks.** `block_products.wgsl` multiplies all blocks of a batch with small matrices, in one
-dispatch per product. It reads the movie in tiles (Section 2.1) and normalizes each value as it reads it. Table 16 lists
+dispatch per product. It reads the movie in tiles (Section 2.1) and normalizes each value as it reads it. Table 19 lists
 its entry points.
 
-**Table 16** Entry points of `block_products.wgsl`
+**Table 19** Entry points of `block_products.wgsl`
 
 | Entry point | Computes | Invocations |
 |---|---|---|
@@ -1562,11 +2032,11 @@ its entry points.
 | `noise_projection` | The projections of the noise blocks | One for each two frames |
 
 `block_sketch` computes 256 pixels of a block in each workgroup, one per invocation, so a block of 32-by-32 pixels takes
-4 workgroups. Figure 44 shows them.
+4 workgroups. Figure 55 shows them.
 
 ![The 4 workgroups of block_sketch that compute a block](figures/block_sketch_workgroups.svg)
 
-**Figure 44** The 4 workgroups of `block_sketch` that compute a block.
+**Figure 55** The 4 workgroups of `block_sketch` that compute a block.
 
 An invocation loops over the frames in steps of 16. It loads its pixel in the next 16 frames while it multiplies the
 current 16 by the values of $\Omega$ or $D$. These values depend only on the block and the step, so they're the same for
@@ -1577,11 +2047,11 @@ time. For the noise blocks, the values of $X$ are generated with `random.wgsl`.
 `block_projection` computes the projection $P_1$. Workgroup (b, f) computes the frames 256f to 256f + 255 of block b of
 the batch, one per invocation, and an invocation loops over the 32 rows of the block. A row of a block is two tiles, and
 the invocation reads the words of both tiles in its frame, so adjacent invocations read adjacent 32 bytes of the same
-tiles. Figure 45 shows what a workgroup and one of its invocations read.
+tiles. Figure 56 shows what a workgroup and one of its invocations read.
 
 ![The tiles of a block that a workgroup of block_projection reads](figures/block_projection_reads.svg)
 
-**Figure 45** The tiles of a block that a workgroup of `block_projection` reads.
+**Figure 56** The tiles of a block that a workgroup of `block_projection` reads.
 
 The values of $Q$ that a pixel multiplies are the same for the whole workgroup. While an invocation multiplies a row of
 the block, it loads the next one. `noise_projection` computes the projections of the noise blocks. Each invocation
@@ -1621,7 +2091,8 @@ computes two frames, and generates the values of $X$ in registers.
 - `row_roughness.wgsl` computes the sums of the temporal roughness and of the standard deviation of each temporal
   component, one workgroup per component.
 - `tile_frames.wgsl` writes float32 frames in tiles (Section 2.1), for a movie that isn't motion corrected on the GPU.
-  Each invocation writes one value.
+  Each invocation writes one value. For a movie that is motion corrected on the GPU, it copies the int16 rows of the
+  motion correction into the tiles (Section 3.5).
 
 All these kernels of a batch run in one GPU stage, in float32. The spatial roughness and the selection run on the CPU
 in float64, from the spatial components and the sums of `row_roughness`, which `_decompose_blocks` reads back at the end
@@ -1638,15 +2109,17 @@ compression = CompressionBuffers(get_compression(compression_array))
 ```
 
 As shown, `Compressor()` uses the defaults of masknmf's `CompressStrategy`: blocks of 32-by-32 pixels and at most 20
-components per block. `Compressor.compress(dataset, seed)` runs four steps:
+components per block. With `motion_corrector`, `Compressor.compress(dataset, seed, motion_corrector)` takes a raw movie
+and returns the registration array of the corrector with the compression (Section 3.6). `compress` runs four steps:
 
-1. `_decompose_movie` splits the blocks into groups of consecutive rows of blocks (`get_movie_layout`). A group holds
-   as many rows of blocks as fit in 2 GiB (`MAX_ROW_GROUP_BYTES`) and, with the next group and the other buffers of a
-   stage, in the GPU memory that `measure_device_memory` measures, less 512 MiB. Its columns of blocks are in parts of
-   one storage buffer binding each, at most 8. If
-   `dataset` is a registration array that `MotionCorrection` supports, `MotionCorrection.correct` writes the movie of
-   all groups in int16. Otherwise, `_write_tiled_movie` reads float32 frames and writes them with `tile_frames`. Both
-   write the movie in tiles (Section 2.1). For each group, the detrender, if there is one, detrends the rows of the
+1. `_decompose_movie` splits the blocks into row groups: groups of consecutive rows of blocks (`get_movie_layout`). A
+   row group holds as many rows of blocks as fit in 2 GiB (`MAX_ROW_GROUP_BYTES`). Its columns of blocks are in parts
+   of one storage buffer binding each, at most 8. For a float32 movie, two consecutive row groups and the other buffers
+   of a stage must fit in the GPU memory, less 512 MiB. `measure_device_memory` measures the GPU memory.
+   `_write_tiled_movie` reads float32 frames and writes them with `tile_frames`. If `dataset` is a registration array
+   that `MotionCorrection` supports, or with `motion_corrector`, the movie is int16. Then one row group must fit with
+   the buffers of a stage and of the motion correction. `MotionCorrection.correct` writes the row groups of each motion
+   correction read (Section 3.6). Both write the movie in tiles (Section 2.1). For each group, the detrender, if there is one, detrends the rows of the
    group in place (`SplineDetrender.encode`) and keeps the trend coefficients of their pixels. Then `pixel_statistics`
    runs, and then `_decompose_blocks`.
 2. `_get_roughness_statistics` runs `_decompose_blocks` with one component on the 250 noise blocks. Their `BlockData`
@@ -1659,12 +2132,12 @@ components per block. `Compressor.compress(dataset, seed)` runs four steps:
    a detrender.
 
 `_decompose_blocks(key, data, rank, seed, first_block=0)` is a generator. Its `yield` returns the command encoder of the
-GPU stage of the batch and the buffers to read after it, and receives their contents. Figure 46 shows the kernels of
+GPU stage of the batch and the buffers to read after it, and receives their contents. Figure 57 shows the kernels of
 the stage and the work on the CPU after it.
 
 ![The kernels of the GPU stage of a batch of blocks and the work on the CPU after it](figures/compression_stages.svg)
 
-**Figure 46** The kernels of the GPU stage of a batch of blocks and the work on the CPU after it.
+**Figure 57** The kernels of the GPU stage of a batch of blocks and the work on the CPU after it.
 
 `BlockData` holds the inputs of the kernels of a batch: the movie, the pixel statistics, the offsets of the blocks and
 the chunks of 256 pixels of `block_sketch`, in the order of `get_sketch_chunks`. `BlockDecomposition` holds the result
@@ -1708,11 +2181,11 @@ f_t = \max\big(0,\ x_t - K * x_t\big), \qquad
 where $\bar{v}'$ holds the means of the rows of $\mathbf{V}'$. The new mean image is $\mathbf{U}\bar{v}'$, and the noise
 image is 1 at every pixel.
 
-**Kernels.** The global signal filter runs the kernels of Figure 47, with the factorizations on the CPU between them.
+**Kernels.** The global signal filter runs the kernels of Figure 58, with the factorizations on the CPU between them.
 
 ![The kernels of the global signal filter](figures/global_filter_flow.svg)
 
-**Figure 47** The kernels of the global signal filter.
+**Figure 58** The kernels of the global signal filter.
 
 - `normal.wgsl` writes $\Omega^\mathsf{T}$, `gemm_nt.wgsl` computes $\mathbf{V}\Omega$, and `cell_spmm.wgsl`
   (Section 2.4) multiplies it by $\mathbf{U}$, which gives $(\mathbf{U}\mathbf{V}\Omega)^\mathsf{T}$ for the QR
@@ -1728,12 +2201,12 @@ image is 1 at every pixel.
   `row_sums.wgsl` computes the sums of the rows of $\mathbf{V}$, from which $\bar{v}'$ follows, and
   `rows_combination.wgsl` computes $\mathbf{V}''$ from $\mathbf{V}$, the rows of $R$ and a row of ones.
 
-The spatial highpass filter runs in batches of frames: a multiple of 8 frames that fits in 256 MiB. Figure 48 shows its
+The spatial highpass filter runs in batches of frames: a multiple of 8 frames that fits in 256 MiB. Figure 59 shows its
 kernels.
 
 ![The kernels of the spatial highpass filter](figures/highpass_flow.svg)
 
-**Figure 48** The kernels of the spatial highpass filter.
+**Figure 59** The kernels of the spatial highpass filter.
 
 - For a batch, `gather_columns.wgsl` takes the batch's columns of $\mathbf{V}$, `cell_spmm.wgsl` computes the frames
   $\mathbf{U}\mathbf{V}_{:,t}$, and `highpass.wgsl` filters them, one invocation per pixel. $K$ is the outer product of
@@ -1838,17 +2311,17 @@ created, by `CorrelationImages` (Section 6.5): `cell_gram` and `cell_quadratic_f
 **The local correlation image.** `LocalCorrelationImage` in `_local_correlation.py` computes the image one band at a
 time. A band is one row of cells: 16 rows of pixels of the frame. The buffer `traces` holds the residual traces of the
 pixels of one band, one row of `n_frames_padded` values for each pixel, the pixels row by row, so its size grows with
-the width of the frame and not with its height. Figure 49 shows the bands of a frame.
+the width of the frame and not with its height. Figure 60 shows the bands of a frame.
 
 ![The bands of a frame](figures/local_correlation_bands.svg)
 
-**Figure 49** The bands of a frame.
+**Figure 60** The bands of a frame.
 
 For each band, four kernels compute the sums of $\tilde{e}_x(t)\, \tilde{e}_{x'}(t)$ for the pixels of the band, and
-after the last band, `neighbor_average` computes the image. Table 17 lists these kernels in the order in which they run.
+after the last band, `neighbor_average` computes the image. Table 20 lists these kernels in the order in which they run.
 `LocalCorrelationImage` requires subgroups of at least 32 invocations, and at most 32,768 frames.
 
-**Table 17** Kernels of the local correlation image
+**Table 20** Kernels of the local correlation image
 
 | Kernel | Computes | Workgroups |
 |---|---|---|
@@ -1865,20 +2338,20 @@ vec4 of $q_1$ that it reads serves 8 rows. The values of $q_0$ that it reads are
 
 **`residual_traces`.** `residual_traces.wgsl` computes the residual traces of the pixels of a band. Workgroup (f, c) has
 128 invocations and computes frames 32f to 32f + 31 of the 256 pixels of cell c of the band. Invocation `lid` computes
-two pixels of the cell, half a cell apart: pixels `lid` and `lid` + 128 of the cell, numbered row by row. Figure 50
+two pixels of the cell, half a cell apart: pixels `lid` and `lid` + 128 of the cell, numbered row by row. Figure 61
 shows the pixels of each invocation.
 
 ![The pixels of a cell and the invocations of residual_traces that compute them](figures/residual_traces_pixels.svg)
 
-**Figure 50** The pixels of a cell and the invocations of `residual_traces` that compute them.
+**Figure 61** The pixels of a cell and the invocations of `residual_traces` that compute them.
 
 The workgroup first copies the values of $\mathbf{V} - q_0 q_1$ that the cell needs into the workgroup variable
 `v_chunk`: for each column of $\mathbf{U}$ of the cell (Section 2.2), frames 32f to 32f + 31 of its row of
-$\mathbf{V} - q_0 q_1$, as 8 vec4s. Figure 51 shows `v_chunk`.
+$\mathbf{V} - q_0 q_1$, as 8 vec4s. Figure 62 shows `v_chunk`.
 
 ![v_chunk in workgroup memory and the tile columns that invocation 1 reads](figures/residual_traces_v_chunk.svg)
 
-**Figure 51** `v_chunk` in workgroup memory, and the tile columns that invocation 1 of `residual_traces` reads.
+**Figure 62** `v_chunk` in workgroup memory, and the tile columns that invocation 1 of `residual_traces` reads.
 
 After a `workgroupBarrier`, each invocation walks the tile columns of the cell. For each tile column, it reads the
 values of its two pixels and adds their products with the column's 8 vec4s of `v_chunk` to its sums, 8 vec4s for each
@@ -1890,12 +2363,12 @@ of its pixels. Then the invocation subtracts $a_{xi}\, c_i(t)$ for the entries o
 computes one trace and holds it in registers: each invocation holds at most 8 vec4s of frames, its slots. The workgroup
 has `wg_size` invocations, the smallest power of two of at least 64 for which 8 slots per invocation hold the trace, and
 invocation `lid` holds the vec4s `lid`, `lid` + `wg_size`, `lid` + 2 `wg_size`, and so on. An example will make this
-clear. A trace of 4,096 frames is 1,024 vec4s, so the workgroup has 128 invocations, and each holds 8 vec4s. Figure 52
+clear. A trace of 4,096 frames is 1,024 vec4s, so the workgroup has 128 invocations, and each holds 8 vec4s. Figure 63
 shows the slots of the invocations.
 
 ![The slots of the invocations of trace_statistics for a trace of 4,096 frames](figures/trace_statistics_slots.svg)
 
-**Figure 52** The slots of the invocations of `trace_statistics` for a trace of 4,096 frames.
+**Figure 63** The slots of the invocations of `trace_statistics` for a trace of 4,096 frames.
 
 The workgroup holds the values as 32-bit keys whose order is the order of the floats, so that it can compare them as
 integers, and the frames beyond the trace get the largest key. A workgroup performs five steps:
@@ -1915,9 +2388,9 @@ order, counted from 0, and the workgroup finds it without sorting the keys. The 
 determines the bits of the key at position `k` one at a time, from the highest bit down. For each bit, the candidate is
 the bits found so far, with this bit set and the lower bits cleared. Every invocation counts its keys below the
 candidate, and the counts are added over the workgroup. If at most `k` keys are below the candidate, the bit is 1, and
-otherwise it's 0. Table 18 shows the four steps for 8 keys of 4 bits, 3, 9, 4, 12, 7, 1, 10 and 6, and position 3.
+otherwise it's 0. Table 21 shows the four steps for 8 keys of 4 bits, 3, 9, 4, 12, 7, 1, 10 and 6, and position 3.
 
-**Table 18** The steps of `kth_smallest` for position 3 among 8 keys of 4 bits
+**Table 21** The steps of `kth_smallest` for position 3 among 8 keys of 4 bits
 
 | Bit | Candidate | Keys below the candidate | Bit of the result |
 |---|---|---|---|
@@ -1934,33 +2407,33 @@ each later count compares one key per invocation.
 **`neighbor_correlations` and `neighbor_average`.** `neighbor_correlations.wgsl` computes the sums
 $\sum_t \tilde{e}_x(t)\, \tilde{e}_{x'}(t)$ of each pixel $x$ of a band with four of its neighbors $x'$: the pixels to
 its left, above, above left and above right. Every pair of adjacent pixels is one of these four for one of its two
-pixels, so the sum of each pair is computed once. Figure 53 shows the 8 neighbors of a pixel, and where the sum of each
+pixels, so the sum of each pair is computed once. Figure 64 shows the 8 neighbors of a pixel, and where the sum of each
 of them with the pixel is stored.
 
 ![The 8 neighbors of pixel x and where their sums with x are stored](figures/neighbor_pairs.svg)
 
-**Figure 53** The 8 neighbors of pixel $x$ and where their sums with $x$ are stored.
+**Figure 64** The 8 neighbors of pixel $x$ and where their sums with $x$ are stored.
 
 The frames are split into 8 ranges of consecutive frames (`n_frame_groups`). Workgroup (g, c) has 256 invocations, one
 for each pixel of cell c of the band, and sums over range g of the frames. It copies the values of the pixels of the
 cell, of the row above the cell and of the columns to its left and right, a region of 17 by 18 pixels, into the
 workgroup variable `values`, `chunk4` vec4s of frames at a time: 8, which take 39,168 bytes, or 6 on a device with
 32,768 bytes of workgroup memory. The sums are the same for every `chunk4`. As it copies the values, it computes
-$\tilde{e}$ from the statistics of `trace_statistics`. Figure 54 shows the region.
+$\tilde{e}$ from the statistics of `trace_statistics`. Figure 65 shows the region.
 
 ![The region of a workgroup of neighbor_correlations in workgroup memory](figures/neighbor_correlations_region.svg)
 
-**Figure 54** The region of a workgroup of `neighbor_correlations` in workgroup memory.
+**Figure 65** The region of a workgroup of `neighbor_correlations` in workgroup memory.
 
 After a `workgroupBarrier`, each invocation reads the values of its pixel and of its four neighbors, and adds their
 products to its four sums: 4 FMAs on vec4s for each vec4 of frames. At the end, it writes the four sums to `partial`,
 one vec4 for each pixel and range of frames. The row above a band is the last row of the previous band. After each band,
 `copy_buffer_to_buffer` copies the last row of `traces` and of `stats` into `carry_traces` and `carry_stats` for the
-next band (Figure 49).
+next band (Figure 60).
 
 `neighbor_average.wgsl` has one invocation for each pixel. It adds the sums of the 8 ranges of frames in `partial`, and
 divides the total of the 4 sums stored at the pixel and of the 4 sums stored at its neighbors to its right, below, below
-left and below right (Figure 53) by the number of its neighbors inside the frame.
+left and below right (Figure 64) by the number of its neighbors inside the frame.
 
 **Peaks, baseline and pure superpixels.** These kernels finish the initialization:
 
@@ -2005,11 +2478,11 @@ patch_size=(100, 100), detrender=None, sign="unconstrained", carry_background=Fa
    and traces from the fit with `encode_copy`. With `carry_background`, the new signals keep the ring term of the old
    ones.
 
-Figure 55 shows the kernels of these steps.
+Figure 66 shows the kernels of these steps.
 
 ![The kernels of initialize_signals](figures/initialization_flow.svg)
 
-**Figure 55** The kernels of `initialize_signals`.
+**Figure 66** The kernels of `initialize_signals`.
 
 ### Custom Initialization
 
@@ -2084,11 +2557,11 @@ a pass, `demix` performs four steps:
 3. It creates a new `FluctuatingBaseline` (Section 6.2) if the downsampling factor or the ring radius changed.
 4. It calls `_set_signals`, which gives the signals to `HALS` and to `FluctuatingBaseline`.
 
-Then each iteration runs the steps of Figure 56.
+Then each iteration runs the steps of Figure 67.
 
 ![The steps of an iteration of Demixer.demix](figures/demix_iteration.svg)
 
-**Figure 56** The steps of an iteration of `Demixer.demix`.
+**Figure 67** The steps of an iteration of `Demixer.demix`.
 
 As shown, an iteration calls `_update_ring_term`, from iteration `ring_model_start_pt` on, and then `_update_signals`,
 which runs the two HALS updates and deletes the signals whose footprint or trace sums to 0. The temporal update is
@@ -2123,11 +2596,11 @@ bins of 20-by-20 pixels, $M$ is a 625-by-$T$ matrix. An update of the ring model
    $\gamma_x = \langle (\mathcal{R}H)_x, H_x \rangle / \lVert (\mathcal{R}H)_x \rVert^2$, or 0 where the denominator is
    0, and $q_0 = \mathbf{U}_{\mathrm{proj}}^\mathsf{T} \operatorname{diag}(\gamma)\, \mathcal{R}H$.
 
-Figure 57 shows the pixels of the ring of a pixel for the default radius.
+Figure 68 shows the pixels of the ring of a pixel for the default radius.
 
 ![The ring of a pixel for ring_radius 10](figures/ring_pixels.svg)
 
-**Figure 57** The ring of a pixel for `ring_radius` 10.
+**Figure 68** The ring of a pixel for `ring_radius` 10.
 
 The background movie is $\mathbf{U} q_0 q_1$. When $r_q$ isn't known, at the start of a pass whose signals have no ring
 term and after each update of the supports with `min_brightness`, steps 1 and 2 first run with 305 random columns
@@ -2136,14 +2609,14 @@ reaches 99% of the sum of the 300 largest. $\mathbf{U}$ and $\mathbf{V}$ don't c
 `FluctuatingBaseline` computes $\mathrm{ds}(\mathbf{U})\mathbf{V}$ once, when it's created, and each update subtracts
 $\mathrm{ds}(\mathbf{A})\,\mathbf{C}$ from it.
 
-**Kernels.** An update runs the kernels of Figure 58, with the factorizations on the CPU between them. `_svd` runs steps
+**Kernels.** An update runs the kernels of Figure 69, with the factorizations on the CPU between them. `_svd` runs steps
 1 and 2, and with
 $Z = \mathbf{U}_{\mathrm{proj}}^\mathsf{T} (\mathbf{U}\mathbf{V} - \mathbf{A}\mathbf{C}) N^\mathsf{T} W_1$, step 3 is
 $H = \mathbf{U} Z$.
 
 ![The kernels of an update of the ring model](figures/ring_model_flow.svg)
 
-**Figure 58** The kernels of an update of the ring model.
+**Figure 69** The kernels of an update of the ring model.
 
 - `rows_combination.wgsl` (Section 4) computes $\mathrm{ds}(\mathbf{U})\mathbf{V}$ once, and $M$ in each update.
   `a_downsample.wgsl` computes $\mathrm{ds}(\mathbf{A})$, one value for each pair of a bin and a signal, and
@@ -2161,7 +2634,10 @@ $H = \mathbf{U} Z$.
   pixel.
 
 The QR decomposition of $M\Omega$ and the eigendecompositions of the Gram matrices, of size $(r_q + 5)$-by-$(r_q + 5)$,
-run on the CPU in float64.
+run on the CPU in float64. The browser version runs them on the GPU in float32, with `QR` and `BlockJacobiEigh` of
+`linalg.js`, which `_linalg.py` repeats in Python. `qr.wgsl` computes the Q of the QR by block classical Gram-Schmidt
+run twice, with one dispatch for each panel of 8 rows. `jacobi_eigh.wgsl` computes the eigenvalues and the
+eigenvectors by two-sided block Jacobi, in sweeps of rounds of `jacobi_local` and `jacobi_update`.
 
 **The kernel `ring`.** `ring_wgsl(radius)` generates the WGSL of `ring` for the taps of the ring, the offsets of its
 pixels from the center. The generated code adds each tap from a constant offset, since in a loop over the taps, most of
@@ -2169,11 +2645,11 @@ the instructions would load the taps and run the loop. The kernel treats each co
 the image into rectangles of 16 rows and 64 columns of pixels. Workgroup (x, y, j) has 64 invocations, one subgroup on
 the Radeon 780M, and computes the rectangle in column x and row y of the rectangles of image j, one column of 16 pixels
 of the rectangle per invocation. The rings of the rectangle's pixels reach `radius` rows above and below the rectangle
-and `radius` columns to its left and right. Figure 59 shows the pixels that a workgroup reads.
+and `radius` columns to its left and right. Figure 70 shows the pixels that a workgroup reads.
 
 ![The pixels that a workgroup of ring reads, and the two rows in workgroup memory](figures/ring_region.svg)
 
-**Figure 59** The pixels that a workgroup of `ring` reads, and the two rows in workgroup memory.
+**Figure 70** The pixels that a workgroup of `ring` reads, and the two rows in workgroup memory.
 
 The workgroup stages these rows in the workgroup variable `rows` one at a time, alternating between two arrays of one
 row, with the pixels outside the frame stored as 0. After a `workgroupBarrier`, each invocation adds, for each of its 16
@@ -2214,10 +2690,10 @@ a_{xi} \leftarrow \max\Big(0,\ a_{xi} + \big(\mathbf{U}\Delta_i\big)_x
 The signals of a group (Section 2.3) are updated at the same time, each from the values of $\mathbf{A}$ before the
 group, and the groups are updated one after another. $(\mathbf{U}\Delta_i)_x$ needs only the entries of $\Delta_i$ for
 the columns of the blocks that overlap the support of $i$, so `spatial_hals_diff` computes only those entries: a sampled
-dense-dense matrix product (SDDMM). Table 19 lists the kernels that `HALS.spatial_update` records, in the order in which
+dense-dense matrix product (SDDMM). Table 22 lists the kernels that `HALS.spatial_update` records, in the order in which
 they run.
 
-**Table 19** Kernels of `HALS.spatial_update`
+**Table 22** Kernels of `HALS.spatial_update`
 
 | Kernel | Computes | Workgroups |
 |---|---|---|
@@ -2232,21 +2708,21 @@ $i$, and the dot products $c_i \cdot c_j$ for the edges $(i, j)$ of the overlap 
 invocations, and invocation `lid` adds the products of the vec4s `lid`, `lid` + 256, and so on, of the frames. Then
 `workgroup_sum` adds them over the workgroup (Section 1.6). The workgroup reads $c_i$ once for the two sums, and once
 for every 4 neighbors $j > i$ (`upper_ptr`, `upper_edges`), and it writes each product into both edges $(i, j)$ and
-$(j, i)$ (`neighbor_reverse`). Figure 60 shows the vec4s that invocation 0 reads for four neighbors $j_1$ to $j_4$.
+$(j, i)$ (`neighbor_reverse`). Figure 71 shows the vec4s that invocation 0 reads for four neighbors $j_1$ to $j_4$.
 
 ![The vec4s that invocation 0 of temporal_gram reads](figures/temporal_gram_reads.svg)
 
-**Figure 60** The vec4s that invocation 0 of `temporal_gram` reads for $c_i$ and four neighbors.
+**Figure 71** The vec4s that invocation 0 of `temporal_gram` reads for $c_i$ and four neighbors.
 
 **`spatial_hals_diff`.** `spatial_hals_diff.wgsl` computes the entries of the $\Delta_i$. Entry $l$ of $\Delta_i$ is the
 dot product of row $l$ of $\mathbf{V}$ with $c_i$, minus the dot product of row $l$ of $q_0$ with row $i$ of
 $\mathbf{C} q_1^\mathsf{T}$, divided by $c_i \cdot c_i$. `compute_diff_structures` builds the work items of the kernel
 from superblocks. A superblock is a square of 2-by-2 blocks. The blocks start at every cell (Section 2.2), so the
-superblocks partition the grid of the cells where the blocks start. Figure 61 shows the superblocks of 4-by-4 blocks.
+superblocks partition the grid of the cells where the blocks start. Figure 72 shows the superblocks of 4-by-4 blocks.
 
 ![The blocks by the cell where they start, and the superblocks](figures/superblocks.svg)
 
-**Figure 61** The blocks by the cell where they start, and the superblocks.
+**Figure 72** The blocks by the cell where they start, and the superblocks.
 
 A work item is a superblock and up to 32 of the signals that overlap its blocks, and a superblock with more signals has
 several work items. The rows of $\mathbf{V}$ of a work item are the columns of $\mathbf{U}$ of the blocks that overlap
@@ -2263,11 +2739,11 @@ submatrix `lid` % `n_tiles`. When the work item has few submatrices, several inv
 vec4s of each chunk: invocation `lid` is lane `lid` / `n_tiles` of its submatrix, and a submatrix has `n_lanes` =
 min(256 / `n_tiles`, `chunk4`) lanes. The invocations beyond the last lane only stage data. An example will make this
 clear. A work item of two blocks of 20 columns and 8 signals has 40 rows and 20 submatrices, so each submatrix has 8
-lanes. Figure 62 shows its submatrices.
+lanes. Figure 73 shows its submatrices.
 
 ![The 20 submatrices of a work item of 40 rows and 8 signals](figures/diff_submatrices.svg)
 
-**Figure 62** The 20 submatrices of a work item of 40 rows and 8 signals.
+**Figure 73** The 20 submatrices of a work item of 40 rows and 8 signals.
 
 As shown, submatrix 1 holds the rows 4 to 7 and the signals 0 to 3, and the invocations 1, 21, 41, ..., 141 compute it.
 A work item of four blocks of 20 columns and 32 signals has 160 submatrices of one lane each.
@@ -2278,11 +2754,11 @@ rows, `v_rows`, that these loads cover. A row of `v_tile` is the chunk's 8 vec4s
 conflicts. The function `quad_major` sets the order of the rows: first the rows 0, 4, 8 and so on, then the rows 1, 5, 9
 and so on, then the rows 2, 6, 10 and so on, and last the rows 3, 7, 11 and so on, `v_rows` / 4 rows each. In this way,
 the 4 rows of a submatrix are `v_rows` / 4 positions apart, and the invocations of adjacent submatrices read adjacent
-positions. Figure 63 shows the positions of the rows in `v_tile`.
+positions. Figure 74 shows the positions of the rows in `v_tile`.
 
 ![The rows of v_tile in the order of quad_major](figures/v_tile_positions.svg)
 
-**Figure 63** The rows of `v_tile` in the order of `quad_major`.
+**Figure 74** The rows of `v_tile` in the order of `quad_major`.
 
 As shown, lane 0 of submatrix 1 reads vec4 0 of the rows 4 to 7, at the positions 1, 25, 49 and 73. `c_tile` holds the
 32 traces in the same way, and submatrix 1 reads the traces of the signals 0 to 3 at the positions 0, 8, 16 and 24. A
@@ -2310,16 +2786,16 @@ of $\mathbf{A}$ into the buffer `u_diff`, in one dispatch before the groups, bec
 $\mathbf{A}$. Then `spatial_hals` updates the footprints of the signals of a group, one dispatch for each group. In
 both, a workgroup has 64 invocations and computes up to 64 entries of one signal (`compute_spatial_items`), one per
 invocation, so the entries of a large footprint are spread over many workgroups: a footprint of 5,000 pixels takes 79
-workgroups. Figure 64 shows the workgroups of a group of two signals, with footprints of 151 and 41 pixels.
+workgroups. Figure 75 shows the workgroups of a group of two signals, with footprints of 151 and 41 pixels.
 
 ![The workgroups of spatial_hals for footprints of 151 and 41 pixels](figures/spatial_hals_items.svg)
 
-**Figure 64** The workgroups of `spatial_hals` for footprints of 151 and 41 pixels.
+**Figure 75** The workgroups of `spatial_hals` for footprints of 151 and 41 pixels.
 
-Before it computes the entries, the workgroup copies two arrays of its signal $i$ into workgroup memory. Table 20 lists
+Before it computes the entries, the workgroup copies two arrays of its signal $i$ into workgroup memory. Table 23 lists
 them.
 
-**Table 20** Workgroup variables of `spatial_hals.wgsl`
+**Table 23** Workgroup variables of `spatial_hals.wgsl`
 
 | Workgroup variable | Entry point | Holds |
 |---|---|---|
@@ -2333,12 +2809,12 @@ The size of these arrays is a power of two, at least the largest number of pairs
 the work item, at pixel $x$, from the tile of the pixel's cell (Section 2.2). The columns of the cell are the columns of
 its blocks, block after block, and the values of a pair in `diff` follow the columns of its block. For this reason, for
 each block of the cell, the invocation finds the pair of $i$ and the block with a binary search in `signal_blocks`, and
-multiplies the pixel's values in the block's tile columns by the pair's values, in order. Figure 65 shows this for a
+multiplies the pixel's values in the block's tile columns by the pair's values, in order. Figure 76 shows this for a
 pixel of cell (1, 1).
 
 ![A pixel's values in its tile columns and the values of diff that they multiply](figures/spatial_hals_lookup.svg)
 
-**Figure 65** The values of a pixel of cell (1, 1) in its tile columns, and the values of `diff` that they multiply.
+**Figure 76** The values of a pixel of cell (1, 1) in its tile columns, and the values of `diff` that they multiply.
 
 Invocation `lid` of `spatial_hals` updates the same entry. It computes the sum over $j$ from the entries of
 $\mathbf{A}$ at $x$ (`pixel_ptr`, Section 2.3), with the weight 1 for $i$ and the weight in `neighbor_ctc` for the other
@@ -2361,10 +2837,10 @@ c_i(t) \leftarrow \max\Big(0,\ c_i(t) + \frac{\big(a_i^\mathsf{T} \mathbf{U}\mat
 where $j$ runs over $i$ and the signals that overlap it. `temporal_hals` clips at 0 only with `c_nonneg`, the default of
 `Demixer.demix`. $a_i^\mathsf{T} \mathbf{U}$ is nonzero only at the columns of the blocks that overlap the support of
 $i$. Its product with $\mathbf{V}$ is computed in parts, one row of partial sums for each signal and superblock of
-4-by-4 blocks, and `temporal_hals` adds the parts. Table 21 lists the kernels that `HALS.temporal_update` records, in
+4-by-4 blocks, and `temporal_hals` adds the parts. Table 24 lists the kernels that `HALS.temporal_update` records, in
 the order in which they run.
 
-**Table 21** Kernels of `HALS.temporal_update`
+**Table 24** Kernels of `HALS.temporal_update`
 
 | Kernel | Computes | Workgroups |
 |---|---|---|
@@ -2385,11 +2861,11 @@ example, a footprint in the cells (1, 1) and (1, 2) overlaps the six blocks at t
 The workgroup first finds where the block's columns start among the columns of each of its 4 cells, with a binary search
 in `cell_cols`, and keeps these positions in the workgroup variable `cell_starts`. The entries of $a_i$ are sorted by
 pixel, so its pixels in the block are among its entries from the block's first pixel to its last one, which two binary
-searches find. Figure 66 shows these entries.
+searches find. Figure 77 shows these entries.
 
 ![The entries of a_i that a workgroup of temporal_hals_w walks](figures/temporal_hals_w_entries.svg)
 
-**Figure 66** The entries of $a_i$ that a workgroup of `temporal_hals_w` walks.
+**Figure 77** The entries of $a_i$ that a workgroup of `temporal_hals_w` walks.
 
 Each invocation walks these entries in pixel order, and adds $a_{xi}$ times the value of its column at $x$ for the
 entries in the block's columns. It reads four entries per step, so that their loads are in flight together, and finds
@@ -2398,12 +2874,12 @@ the value of its column in the tile of the pixel's cell, at the position in `cel
 The weights of a work item of `temporal_hals_partials` are one slab for each 16 of its signals. A slab holds 16 weights
 for each column of the work item, one for each signal, and its columns are block after block
 (`compute_superblock_structures`). Invocation `lid` writes its value at `w_offsets[pair]` + 16 `lid`, and a weight stays
-0 where its signal doesn't overlap the block of its column. Figure 67 shows the weights that the workgroup of signal 5
+0 where its signal doesn't overlap the block of its column. Figure 78 shows the weights that the workgroup of signal 5
 of a work item and its second block writes.
 
 ![The slabs of weights of a work item and the weights of signal 5](figures/temporal_hals_w_slabs.svg)
 
-**Figure 67** The slabs of weights of a work item, and the weights of signal 5 and its second block.
+**Figure 78** The slabs of weights of a work item, and the weights of signal 5 and its second block.
 
 **`temporal_hals_ring_w` and `temporal_hals_projection`.** `temporal_hals_projection.wgsl` computes the terms that
 depend only on $\mathbf{A}$. It has two entry points, because one kernel for all terms bound 19 storage buffers
@@ -2432,12 +2908,12 @@ computes frames 512x to 512x + 511 of work item n. Invocation `lid` computes two
 `lid` + 1, of all partial rows of the work item, as 32 vec2s in registers. For each column $l$ of the work item, an
 invocation loads its two frames of row $l$ of $\mathbf{V}$ and the 16 weights of the column in each slab, which are the
 same for all invocations, and performs 16 FMAs on vec2s for each slab. In this way, each value of $\mathbf{V}$ is read
-once for each work item, and with the zero weights, all partial rows go through all columns of the work item. Figure 68
+once for each work item, and with the zero weights, all partial rows go through all columns of the work item. Figure 79
 shows what workgroup (1, n) and its invocation 0 read and write.
 
 ![The rows of V and the partial rows of a work item of temporal_hals_partials](figures/temporal_hals_partials_reads.svg)
 
-**Figure 68** The rows of $\mathbf{V}$ and the partial rows of a work item of `temporal_hals_partials`.
+**Figure 79** The rows of $\mathbf{V}$ and the partial rows of a work item of `temporal_hals_partials`.
 
 In workgroup (x, n), x indexes the frames, so that the workgroups of a work item, which read the same rows of
 $\mathbf{V}$, are next to each other in the grid and tend to run at the same time.
@@ -2446,11 +2922,11 @@ $\mathbf{V}$, are next to each other in the grid and tend to run at the same tim
 Workgroup (x, y) has 64 invocations and updates frames 256x to 256x + 255 of signal y of the group, 4 frames per
 invocation. An invocation reads its vec4 of $c_i$, of the traces of the neighbors of $i$, of the partial rows of $i$
 (`signal_partial_ptr`, `signal_partials`) and of the ring term. It writes the new vec4 of $c_i$ in place, and 0 at the
-padding frames. Figure 69 shows what workgroup (1, y) and its invocation 0 read.
+padding frames. Figure 80 shows what workgroup (1, y) and its invocation 0 read.
 
 ![The rows that a workgroup of temporal_hals reads](figures/temporal_hals_reads.svg)
 
-**Figure 69** The rows that a workgroup of `temporal_hals` reads.
+**Figure 80** The rows that a workgroup of `temporal_hals` reads.
 
 The signals of a group don't overlap in $\mathbf{A}$, so the traces of the neighbors don't change during the group.
 
@@ -2474,7 +2950,7 @@ group: for `temporal_hals`, the first signal of the group and its number of sign
 work item of the group and its number of work items. The uniform of `spatial_hals_u_diff` has one row with all work
 items. A compute pipeline is created again only when a workgroup array has to grow past a power of two. `HALS.default_tuning` holds the constants that I tuned for the Radeon 780M.
 
-`Demixer._update_signals` runs the HALS updates and the deletions of Figure 56. It records the spatial update with the
+`Demixer._update_signals` runs the HALS updates and the deletions of Figure 67. It records the spatial update with the
 sums of the footprints, and submits it. `a_spmm_t.wgsl` computes these sums: it multiplies $\mathbf{A}^\mathsf{T}$ by a
 matrix with one row for each pixel, here a vector of ones, one workgroup per signal. While the GPU runs the spatial
 update, it records the temporal update with the sums of the traces (`row_sums`). It then deletes the signals whose
@@ -2593,9 +3069,9 @@ to a copy of the Gram matrices:
 `gemm_nt` computes $\mathbf{V} q_1^\mathsf{T}$, $q_1 q_1^\mathsf{T}$ and $q_0 (q_1 q_1^\mathsf{T})$, two `cell_gram`
 dispatches add the last two terms on the rows of each cell, and `cell_quadratic_form` computes the norms. The expansion
 has $-(\mathbf{V} q_1^\mathsf{T}) q_0^\mathsf{T} - q_0 (\mathbf{V} q_1^\mathsf{T})^\mathsf{T}$ where this formula has
-twice the second term, which gives the same quadratic forms. The merge test and the merge run the kernels of Table 22.
+twice the second term, which gives the same quadratic forms. The merge test and the merge run the kernels of Table 25.
 
-**Table 22** Kernels of the merge test and the merge
+**Table 25** Kernels of the merge test and the merge
 
 | Kernel | Computes | Workgroups |
 |---|---|---|
@@ -2610,11 +3086,11 @@ of $c_i$ and of $\tilde{c}_i$, and the largest absolute value of $c_i$. Workgrou
 $c_i$ in chunks of 1,024 frames, one vec4 of each chunk per invocation. It goes through the trace three times: for the
 sum and the largest absolute value, for the norm, and for $\tilde{c}_i$ and its sum. For each chunk, `workgroup_sum`
 adds the vec4s of the invocations, and invocation 0 stores the sum of the chunk in the workgroup variable `chunk_sums`,
-which a last `workgroup_sum` adds. Figure 70 shows the chunks.
+which a last `workgroup_sum` adds. Figure 81 shows the chunks.
 
 ![The chunks of a trace in standardize and the vec4s that invocation 0 reads](figures/standardize_chunks.svg)
 
-**Figure 70** The chunks of a trace in `standardize`, and the vec4s that invocation 0 reads.
+**Figure 81** The chunks of a trace in `standardize`, and the vec4s that invocation 0 reads.
 
 **`gemm_nt`.** `gemm_nt.wgsl` computes the $r$-by-$k$ matrix $\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}$ into `w`, in 8
 splits of the frames, one dispatch per split, each of which adds its part into `w` (`accumulate_splits`, Section 1.5).
@@ -2625,22 +3101,22 @@ with the rows of $\mathbf{V}\tilde{\mathbf{C}}^\mathsf{T}$ for the cell's column
 rows, for its 64 signals, into the workgroup variable `w_tile`, 16 vec4s for each column. With the 64 signals of the
 workgroup numbered from 0, invocation `lid` computes the signals 16 (`lid` / 64) to 16 (`lid` / 64) + 15 at the 4
 horizontally adjacent pixels of vec4 `lid` % 64 of the tile columns, as in Section 2.4: 64 values in registers.
-Figure 71 shows what invocation 65 reads.
+Figure 82 shows what invocation 65 reads.
 
 ![w_tile in workgroup memory and the tile columns that invocation 65 reads](figures/bitmask_reads.svg)
 
-**Figure 71** `w_tile` in workgroup memory, and the tile columns that invocation 65 of `standard_image_bitmasks` reads.
+**Figure 82** `w_tile` in workgroup memory, and the tile columns that invocation 65 of `standard_image_bitmasks` reads.
 
 From its 64 values, $m_x$, $n_x$ and the sums of the $\tilde{c}_i$, an invocation computes the values of the images and
 sets the bits of those above the threshold with `atomicOr` in the workgroup variable `word_tile`. After a
 `workgroupBarrier`, the workgroup writes the words of its 64 signals into the buffer `bits`. In workgroup (x, c), x
 indexes the signals, so that the workgroups that read the tile of the same cell are next to each other in the grid. The
 bits of a signal are stored cell by cell (Section 2.2): a cell of 256 pixels takes 8 words of 32 bits, and bit b of word
-w is pixel 32w + b of the cell, with the pixels of the cell numbered row by row. Figure 72 shows the bits of a signal.
+w is pixel 32w + b of the cell, with the pixels of the cell numbered row by row. Figure 83 shows the bits of a signal.
 
 ![The words of bits of a signal](figures/bitmask_layout.svg)
 
-**Figure 72** The words of bits of a signal: 8 for each cell, each word two rows of the cell.
+**Figure 83** The words of bits of a signal: 8 for each cell, each word two rows of the cell.
 
 **`bitmask_overlaps`.** `bitmask_overlaps.wgsl` counts $\lvert \mathcal{S}_i \cap \mathcal{S}_j \rvert$ for a pair
 $(i, j)$, or $\lvert \mathcal{S}_i \rvert$ for a pair $(i, i)$, as the number of bits set in both masks. Workgroup e has
@@ -2651,11 +3127,11 @@ $2^{24}$.
 **`rank_1_nmf_fit`.** `rank_1_nmf_fit.wgsl` computes the merged signal of each connected component of the pairs.
 Workgroup g has 256 invocations and computes component g. `SignalMerger.merge` lists on the CPU the union of the pixels
 of the members of each component, and for each union pixel and member, the index of the member's entry in `a_values`, or
-none. Figure 73 shows this for a component of 3 members.
+none. Figure 84 shows this for a component of 3 members.
 
 ![The entries of the members of a component at the union of their pixels](figures/merge_union_entries.svg)
 
-**Figure 73** The entries of the members of a component at the union of their pixels.
+**Figure 84** The entries of the members of a component at the union of their pixels.
 
 The workgroup keeps the dot products of the members, $a_j \cdot a$ and $c_j \cdot c$, in the workgroup variables
 `spatial_dots` and `temporal_dots`, and $a$, its mask and $c$ in memory. Invocation `lid` computes the union pixels
@@ -2671,9 +3147,9 @@ reads back only the values that it wrote. The workgroup performs three steps:
 Steps 2 and 3 run 5 times. `SignalMerger.merge` reads $a$ back: its nonzero values are the footprint of the merged
 signal, and $c$ is its trace.
 
-The residual correlation images, the deletion and the mask expansion run the kernels of Table 23.
+The residual correlation images, the deletion and the mask expansion run the kernels of Table 26.
 
-**Table 23** Kernels of the residual correlation images and the mask expansion
+**Table 26** Kernels of the residual correlation images and the mask expansion
 
 | Kernel | Computes | Workgroups |
 |---|---|---|
@@ -2745,12 +3221,12 @@ $m_x$ and $n_x$ of the standard correlation images when it's created. It has the
 `expand_masks(support_threshold, frame_batch_size)` and `set_background_images(signals)`, and getters for the images and
 the normalizers. `dilate_supports`, `get_candidate_pairs` and `compute_dilated_overlap_graph` run on the CPU.
 `SignalMerger(compression, frame_batch_size).merge(signals, pairs)` finds the connected components with networkx, and
-returns the new signals and the old indices of the preserved signals. Figure 74 shows the methods of an update of the
+returns the new signals and the old indices of the preserved signals. Figure 85 shows the methods of an update of the
 supports and their kernels.
 
 ![The methods of an update of the supports and their kernels](figures/support_update_flow.svg)
 
-**Figure 74** The methods of an update of the supports and their kernels.
+**Figure 85** The methods of an update of the supports and their kernels.
 
 ### 6.6 End of a Pass
 
@@ -2794,11 +3270,11 @@ pipeline.export(path)                                  # masknmf's DemixingResul
 ```
 
 As shown, `demix_filtered` and `demix_unfiltered` are generators, like `Demixer.demix` (Section 6.1), and give the pass
-and the iteration after each iteration. Figure 75 shows the steps of the pipeline.
+and the iteration after each iteration. Figure 86 shows the steps of the pipeline.
 
 ![The steps of the 1p pipeline](figures/onephoton_flow.svg)
 
-**Figure 75** The steps of the 1p pipeline.
+**Figure 86** The steps of the 1p pipeline.
 
 The methods of `OnePhotonPipeline` perform these steps:
 
@@ -2836,11 +3312,11 @@ writes its frame into the texture of a fastplotlib `TextureArray` created with `
 
 **`DemixingFrames`.** `DemixingFrames(compression)` in `_viewer.py` computes frame $t$ of $\mathbf{U}\mathbf{V}$, of
 $\mathbf{A}\mathbf{C}$ and of the residual $\mathbf{U}\mathbf{V} - \mathbf{U} q_0 q_1 - \mathbf{A}\mathbf{C} - b$ into
-three textures. `set_signals` sets the signals, and setting `t` computes a frame with the kernels of Figure 76.
+three textures. `set_signals` sets the signals, and setting `t` computes a frame with the kernels of Figure 87.
 
 ![The kernels of DemixingFrames](figures/demixing_frames_flow.svg)
 
-**Figure 76** The kernels of `DemixingFrames`.
+**Figure 87** The kernels of `DemixingFrames`.
 
 `ring_frame.wgsl` computes $q_0 (q_1)_{:,t}$, one invocation per row of $q_0$. `demixing_frames.wgsl` has one workgroup
 per cell, which copies the values of frame $t$ of $\mathbf{V}$ and of the ring term at the cell's columns of
@@ -2850,8 +3326,8 @@ each of its pixels (`pixel_ptr`, Section 2.3).
 
 **Other viewers.** Three other classes compute frames in the same way:
 
-- `MotionCorrectedFrames(registration)` in `_viewer.py` corrects frame $t$ in float32 with `MotionCorrection.correct`,
-  and `frame_texture.wgsl` copies it into a texture, one invocation per pixel.
+- `MotionCorrectedFrames(registration)` in `_viewer.py` corrects frame $t$ in float32 with
+  `MotionCorrection.correct_frames`, and `frame_texture.wgsl` copies it into a texture, one invocation per pixel.
 - `UVImage(compression)` in `_compression.py` computes frame $t$ of $\mathbf{U}\mathbf{V}$, rescaled with masknmf's
   `noise_variance_image` and `mean_image`, with `uv_frame.wgsl`. Like `demixing_frames`, it has one workgroup per cell
   with the values of $\mathbf{V}$ at the cell's columns in workgroup memory, and 4 pixels per invocation.
@@ -2873,18 +3349,18 @@ same inputs, and the `benchmark_*.py` scripts and `tune_hals.py` measure the ker
 
 ## 9. Kernel Index
 
-Table 24 lists the kernels in `project/`, the entry points of the files whose entry points aren't named after the file,
+Table 27 lists the kernels in `project/`, the entry points of the files whose entry points aren't named after the file,
 the methods that run the kernels, and the sections that describe them.
 
-**Table 24** The kernels, the methods that run them, and the sections that describe them
+**Table 27** The kernels, the methods that run them, and the sections that describe them
 
 | Kernel | Entry points | Called from | Section |
 |---|---|---|---|
 | `a_downsample` | | `FluctuatingBaseline._encode_movie` | 6.2 |
 | `a_spmm_t` | | `Demixer._encode_a_sums`, `FluctuatingBaseline.reassign_background_to_signal` | 6.2, 6.4 |
 | `a_spmv` | | `Demixer._update_superpixels` | 5 |
-| `apply_pwrigid_shifts` | | `MotionCorrection._encode_correction` | 3 |
-| `apply_rigid_shifts` | `shift_columns`, `shift_rows` | `MotionCorrection._encode_correction` | 3 |
+| `apply_pwrigid_shifts` | | `MotionCorrection._prepare_band`, `PiecewiseRigidMotionCorrector._correct_chunk_mean` | 3.2, 3.5 |
+| `apply_rigid_shifts` | `shift_columns`, `shift_rows`, or with one line `shift_columns_forward`, `shift_columns_inverse`, `shift_rows_forward`, `shift_rows_inverse` | `MotionCorrection._prepare_band`, `RigidMotionCorrector._correct_chunk_mean` | 3.2, 3.5 |
 | `assemble_columns` | | `CorrelationImages.update_residual` | 6.5 |
 | `bitmask_overlaps` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `block_pca` | | `Compressor._encode_block_pca` | 4 |
@@ -2896,8 +3372,11 @@ the methods that run the kernels, and the sections that describe them.
 | `cell_spmm` | | `FluctuatingBaseline._encode_cell_spmm`, `CompressionFilters._encode_cell_spmm` | 2.4, 4, 6.2 |
 | `cell_spmm_t`, `col_reduce` | | `FluctuatingBaseline._encode_projection`, `CompressionFilters._encode_projection` | 2.4, 4, 6.2 |
 | `cell_spmm_t_unrolled` | `cell_spmm_t` | In place of `cell_spmm_t` if the kernel config gives it | 1.8 |
+| `chunk_mean` | | `RigidMotionCorrector._correct_chunk_mean`, `PiecewiseRigidMotionCorrector._correct_chunk_mean` | 3.2 |
 | `count_differences` | | `BitCheck` of the tuner | 1.8 |
+| `cross_correlation_peaks` | | `RigidMotionCorrector._encode_peaks` | 3.3 |
 | `demixing_frames`, `ring_frame` | | `DemixingFrames` | 8 |
+| `fft_columns` | `fft_columns`, `ifft_columns` | `RigidMotionCorrector._encode_half_spectra`, `_encode_peaks`, `PiecewiseRigidMotionCorrector._estimate_patch_shifts` | 3.3, 3.4 |
 | `frame_texture` | | `MotionCorrectedFrames` | 8 |
 | `gather_columns` | | `CorrelationImages.set_background_images`, `FluctuatingBaseline.reassign_background_to_signal`, `CompressionFilters.filter_spatial_highpass` | 4, 6.2, 6.6 |
 | `gemm_nn` | | `GEMMNN`, for the ring term of `HALS` | 1.5, 6.4 |
@@ -2905,12 +3384,18 @@ the methods that run the kernels, and the sections that describe them.
 | `gram` | | `Gram`, for the Gram matrices of `FluctuatingBaseline` | 1.5, 6.2 |
 | `hardware_probes` | `read_sweep`, `occupy` | `measure_hardware` of the tuner | 1.8 |
 | `highpass` | `blur_rows`, `highpass` | `CompressionFilters.filter_spatial_highpass` | 4 |
+| `integer_shifts` | | `RigidMotionCorrector._estimate_shifts` | 3.3 |
+| `jacobi_eigh` | `jacobi_init`, `jacobi_local`, `jacobi_update`, `jacobi_sort` | `BlockJacobiEigh` of `_linalg.py`, which no Python code calls; the browser version uses it in `FluctuatingBaseline` | 6.2 |
 | `local_peaks` | | `Demixer._get_superpixels` | 5 |
 | `maximin`, `subtract_trend` | | `SplineDetrender.encode` | 1.8, 4, 5 |
 | `neighbor_average`, `neighbor_correlations`, `residual_traces`, `subtract_ring`, `trace_statistics` | | `LocalCorrelationImage.compute` | 5, 6.6 |
 | `normal` | | `Compressor._encode_normal`, `FluctuatingBaseline._encode_omega`, `CompressionFilters._encode_omega` | 4, 6.2 |
+| `patch_shifts` | `patch_peaks`, `patch_integer_shifts` | `PiecewiseRigidMotionCorrector._estimate_patch_shifts` | 3.4 |
+| `pixel_median` | | `RigidMotionCorrector._encode_median` | 3.2 |
 | `pixel_statistics` | | `Compressor._encode_pixel_statistics` | 4 |
+| `qr` | | `QR` of `_linalg.py`, which no Python code calls; the browser version uses it in `FluctuatingBaseline` | 6.2 |
 | `rank_1_nmf_fit` | | `SignalMerger.merge` | 6.5 |
+| `real_fft_rows` | | `RigidMotionCorrector._encode_half_spectra` | 3.3, 3.4 |
 | `residual_image_values` | `residual_image_values_x`, `residual_image_values` | `CorrelationImages.expand_masks` | 6.5 |
 | `residual_pixels` | `residual_pixels_x`, `residual_pixels` | `CorrelationImages.update_residual` | 6.5 |
 | `residual_support_values` | | `CorrelationImages.update_residual` | 6.5 |
@@ -2925,11 +3410,12 @@ the methods that run the kernels, and the sections that describe them.
 | `spline_coefficients` | `spline_partials`, `spline_sum` | `SplineDetrender.encode` if the kernel config gives two passes | 1.8, 4 |
 | `standard_image_bitmasks` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `standardize` | | `CorrelationImages.get_merge_pairs`, `update_residual` | 6.5 |
+| `subpixel_shifts` | `subpixel_sums`, `subpixel_step` | `RigidMotionCorrector._encode_subpixel` | 3.3, 3.4 |
 | `subtract_trend_rows` | | `SplineDetrender.encode`, for traces in rows if the kernel config gives 4 traces per invocation | 1.8, 4 |
 | `temporal_hals` | | `HALS.temporal_update` | 6.4 |
 | `temporal_hals_partials`, `temporal_hals_w` | | `HALS.temporal_update` | 6.4 |
 | `temporal_hals_projection` | `temporal_hals_ring_w`, `temporal_hals_projection` | `HALS.temporal_update` | 6.4 |
-| `tile_frames` | | `Compressor._write_tiled_movie` | 4 |
+| `tile_frames` | | `Compressor._write_tiled_movie`, `MotionCorrection._prepare_tiles` | 2.1, 3.5, 4 |
 | `trace_products` | | `CorrelationImages.update_residual`, `expand_masks`, `Demixer._select_pure_superpixels` | 5, 6.5 |
 | `trace_statistics_unrolled` | `trace_statistics` | In place of `trace_statistics` if the kernel config gives it | 1.8 |
 | `trace_statistics_workgroup` | | `LocalCorrelationImage.compute` on GPUs without subgroups of 32 or more, and the browser version | 1.8, 5 |
@@ -2938,7 +3424,7 @@ the methods that run the kernels, and the sections that describe them.
 | `uv_frame` | | `UVImage` | 8 |
 | `x_add_y` | | `FluctuatingBaseline.reassign_background_to_signal` | 6.2 |
 | `x_sub_y` | | `GPUComputation._encode_x_sub_y` | Compute Shaders, 6.5 |
-| `reductions`, `random` | included by other kernels | `load_shader(..., reductions=True)`, `random=True` | 1.6 |
+| `reductions`, `random`, `fft` | included by other kernels | `load_shader(..., reductions=True)`, `random=True`, `fft=True` | 1.6, 3.3 |
 | `spmv_csr_scalar`, `spmv_csr_vector` | `spmv_csr` | `SpMVImage`, the starting point | 1.1 |
 | `matvec_coalesced` | `main` | `benchmark_matvec.py`, the starting point | 1.1 |
 | `matvec` | `main` | no script loads it; the starting point | 1.1 |

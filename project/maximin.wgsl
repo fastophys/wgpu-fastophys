@@ -7,11 +7,12 @@
 // after doubling d, position q holds the min (max) of the 2^(d + 1) values from q, and the window from q is covered
 // by the two runs of 2^n_doublings values at q and at q + window - 2^n_doublings. The passes alternate between the
 // arrays a and b. The traces are in rows [n_traces, n_frames_padded], or with tiled in the compressor's tiles (see
-// TILE_WIDTH in _motion_correction.py), the pixels of its rows in row-major order. The envelope is written in rows
-// [n_traces of the call, n_frames_padded], 0 in the frames beyond n_frames.
+// TILE_WIDTH in _motion_correction.py), the pixels of its rows in row-major order: float32 values, or with int16_values
+// (tiled only) int16 values two per u32 (the one of the even index in the low 16 bits) to which offset is added. The
+// envelope is written in rows [n_traces of the call, n_frames_padded], 0 in the frames beyond n_frames.
 
 @group(0) @binding(0)
-var<storage, read> traces: array<f32>;
+var<storage, read> traces: array<u32>;
 // [2 radius + 1]
 @group(0) @binding(1)
 var<storage, read> weights: array<f32>;
@@ -32,6 +33,9 @@ override tiled: bool;
 // pixels of a row of the tiled movie and its tiles
 override width: u32 = 1u;
 override n_tiles: u32 = 1u;
+override int16_values: bool = false;
+// added to the int16 values
+override offset: f32 = 0.0;
 
 const wg_size: u32 = 256u;
 const tile_width: u32 = 16u;
@@ -48,6 +52,17 @@ fn trace_address(trace: u32, t: u32) -> u32 {
         return ((row * n_tiles + col / tile_width) * n_frames + t) * tile_width + col % tile_width;
     }
     return trace * n_frames_padded + t;
+}
+
+// frame t of a trace
+fn trace_value(trace: u32, t: u32) -> f32 {
+    let index = trace_address(trace, t);
+    if (int16_values) {
+        let word = traces[index / 2u];
+        let half = select(word & 0xffffu, word >> 16u, (index & 1u) == 1u);
+        return f32(i32(half << 16u) >> 16u) + offset;
+    }
+    return bitcast<f32>(traces[index]);
 }
 
 // torch's reflect padding, for indices less than n_frames beyond the trace
@@ -199,7 +214,7 @@ fn maximin(
     let x_hi = min(n_frames, t1 + reach);
 
     for (var t = x_lo + lid; t < x_hi; t += wg_size) {
-        a[t - x_lo] = traces[trace_address(source, t)];
+        a[t - x_lo] = trace_value(source, t);
     }
     workgroupBarrier();
 

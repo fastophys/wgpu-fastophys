@@ -1,11 +1,18 @@
 {
+  "scripts": {
+    "vendor": "node build_vendor.mjs"
+  },
   "dependencies": {
     "geotiff": "^3.0.5",
+    "h5wasm": "^0.10.3",
     "live-server": "^1.2.2",
     "ml-matrix": "^6.15.1",
-    "three": "^0.187.0"
+    "numcodecs": "^0.3.2",
+    "three": "^0.187.0",
+    "zarrita": "^0.7.6"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "playwright": "^1.65.1"
   }
 }

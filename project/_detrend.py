@@ -176,10 +176,17 @@ class SplineDetrender(GPUComputation):
             return {"tiled": False}
         return {"tiled": True, "width": tiled_width, "n_tiles": get_tiled_width(tiled_width) // TILE_WIDTH}
 
-    def _set_maximin(self, traces: wgpu.GPUBuffer, tiled_width: int | None, batches: np.ndarray) -> ComputeShader:
+    def _set_maximin(
+        self,
+        traces: wgpu.GPUBuffer,
+        tiled_width: int | None,
+        batches: np.ndarray,
+        int16_values: bool = False,
+        offset: float = 0.0,
+    ) -> ComputeShader:
         """maximin.wgsl for the batches of traces, into the buffer envelope"""
         segment_frames, capacity = self._segments[tiled_width is not None]
-        maximin = self._shader("maximin", tiled_width)
+        maximin = self._shader("maximin", (tiled_width, int16_values))
         set_constants_and_resources(
             maximin,
             {
@@ -190,6 +197,8 @@ class SplineDetrender(GPUComputation):
                 "n_doublings": self.window.bit_length() - 1,
                 "segment_frames": segment_frames,
                 "capacity": capacity,
+                "int16_values": int16_values,
+                "offset": offset,
                 **self._get_layout(tiled_width),
             },
             {0: traces, 1: self._weights, 2: self._buffer("envelope", 4 * int(batches[0, 0]) * self._n_frames_padded)},
@@ -218,14 +227,19 @@ class SplineDetrender(GPUComputation):
         tiled_width: int | None = None,
         coefficients: wgpu.GPUBuffer | None = None,
         coefficients_offset: int = 0,
+        int16_values: bool = False,
+        offset: float = 0.0,
     ):
         """
         Detrends n_traces traces in place, in rows [n_traces, n_frames_padded], or with tiled_width the pixels in
         row-major order of the rows of a movie in tiles (see TILE_WIDTH) of this width, n_traces a multiple of it.
-        Writes masknmf's coeffs transposed, [n_traces, round_up(spline_rank, 4)], to coefficients if given, from its
-        row coefficients_offset on. In batches of traces whose envelope fits in MAX_ENVELOPE_BYTES, whole rows of a
-        tiled movie.
+        float32 traces, or with int16_values (tiled only) int16 values two per u32 to which offset is added: the
+        detrended values replace them, rounded to int16, with no offset. Writes masknmf's coeffs transposed,
+        [n_traces, round_up(spline_rank, 4)], to coefficients if given, from its row coefficients_offset on. In batches
+        of traces whose envelope fits in MAX_ENVELOPE_BYTES, whole rows of a tiled movie.
         """
+        if int16_values and tiled_width is None:
+            raise ValueError("int16 traces must be in tiles, give tiled_width")
         rank4 = self._rank4
         n_frames, n_frames_padded = self._n_frames, self._n_frames_padded
         batch = self._get_batch(n_traces, tiled_width)
@@ -237,7 +251,7 @@ class SplineDetrender(GPUComputation):
 
         envelope = self._buffer("envelope", 4 * batch * n_frames_padded)
         batch_coefficients = self._buffer("coefficients", 4 * batch * rank4)
-        maximin = self._set_maximin(traces, tiled_width, batches)
+        maximin = self._set_maximin(traces, tiled_width, batches, int16_values, offset)
         # the shortest splits of the frames that the GEMM takes, sums of 256 frames or more: the solve matrix's rows
         # change sign, the sums cancel
         if self._coefficients_two_passes:
@@ -262,12 +276,12 @@ class SplineDetrender(GPUComputation):
             g.set_arguments(envelope, self._solve, batch_coefficients, batch, rank4, n_frames_padded)
         constants = {"n_frames": n_frames, "n_frames_padded": n_frames_padded, "n_vec4": rank4 // 4}
         rows = tiled_width is None and self._subtract_rows
-        subtract = self._shader("subtract_trend_rows") if rows else self._shader("subtract_trend", tiled_width)
-        set_constants_and_resources(
-            subtract,
-            constants if rows else {**constants, **layout},
-            {0: traces, 1: batch_coefficients, 2: self._basis4},
-        )
+        if rows:
+            subtract = self._shader("subtract_trend_rows")
+        else:
+            subtract = self._shader("subtract_trend", (tiled_width, int16_values))
+            constants |= {**layout, "int16_values": int16_values, "offset": offset}
+        set_constants_and_resources(subtract, constants, {0: traces, 1: batch_coefficients, 2: self._basis4})
         subtract.set_uniform(3, batches)
 
         n_segments = -(-n_frames // self._segments[tiled_width is not None][0])
@@ -279,11 +293,12 @@ class SplineDetrender(GPUComputation):
                 self._spline_sum.encode(encoder, *dispatch_grid(-(-n_values // 256)), uniform_entry=i)
             else:
                 g.encode(encoder)
-            # workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values
+            # workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values, or of 256 pairs of
+            # int16 values
             if rows:
                 grid = dispatch_grid(-(-n // 16) * -(-n_frames // 64))
             else:
-                grid = dispatch_grid(-(-n_batch_values // 256))
+                grid = dispatch_grid(-(-n_batch_values // (512 if int16_values else 256)))
             subtract.encode(encoder, *grid, uniform_entry=i)
             if coefficients is not None:
                 encoder.copy_buffer_to_buffer(

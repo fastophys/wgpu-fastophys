@@ -1,7 +1,8 @@
 // Helpers of the tests of the browser version: a static web server, a headed Firefox with WebGPU, the drop of a file
-// onto the page, and the count of the checks. Playwright runs the tests, see ../CLAUDE.md.
+// or a folder onto the page, and the count of the checks. Playwright runs the tests, see ../CLAUDE.md.
 
 import { spawn } from "node:child_process";
+import { statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { firefox } from "playwright";
 
@@ -85,19 +86,26 @@ export async function newPage(browser, { bindingGib = 1, workgroupKib = 0, stora
     return page;
 }
 
-/** drops the file at path onto the page, as a user drops it onto the window */
+/**
+ * drops the file or folder at path onto the page, as a user drops it onto the window: the Files of a folder with their
+ * webkitRelativePath, as an input of a folder gives them, since a test cannot give the entry of a folder
+ */
 export async function dropFile(page, path) {
-    await page.evaluate(() => {
+    const folder = statSync(path).isDirectory();
+    await page.evaluate((folder) => {
         const input = document.createElement("input");
         input.type = "file";
         input.id = "test-file";
         input.hidden = true;
+        input.webkitdirectory = folder;
         document.body.append(input);
-    });
+    }, folder);
     await page.setInputFiles("#test-file", path);
     await page.evaluate(() => {
         const dataTransfer = new DataTransfer();
-        dataTransfer.items.add(document.getElementById("test-file").files[0]);
+        for (const file of document.getElementById("test-file").files) {
+            dataTransfer.items.add(file);
+        }
         document.getElementById("test-file").remove();
         document.dispatchEvent(new DragEvent("drop", { dataTransfer, bubbles: true, cancelable: true }));
     });

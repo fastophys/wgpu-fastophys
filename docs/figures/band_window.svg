@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="864pt" height="289.44pt" viewBox="0 0 864 289.44" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 289.44 
+L 864 289.44 
+L 864 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 194.4 34.56 
+L 421.2 34.56 
+L 421.2 261.36 
+L 194.4 261.36 
+z
+" clip-path="url(#pf52ba5298d)" style="fill: #ffffff; stroke: #000000; stroke-width: 1.2; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 183.76875 69.9975 
+L 431.83125 69.9975 
+L 431.83125 126.6975 
+L 183.76875 126.6975 
+z
+" clip-path="url(#pf52ba5298d)" style="fill: #ececec"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 194.4 77.085 
+L 421.2 77.085 
+L 421.2 119.61 
+L 194.4 119.61 
+z
+" clip-path="url(#pf52ba5298d)" style="fill: #c8c8c8; stroke: #000000; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 183.76875 69.9975 
+L 431.83125 69.9975 
+L 431.83125 126.6975 
+L 183.76875 126.6975 
+L 183.76875 69.9975 
+z
+" clip-path="url(#pf52ba5298d)" style="fill: none; stroke-dasharray: 4.44,1.92; stroke-dashoffset: 0; stroke: #000000; stroke-width: 1.2; stroke-linejoin: miter"/>
+   </g>
+   <g id="line2d_1">
+    <path d="M 176.20875 69.9975 
+L 170.80875 69.9975 
+L 170.80875 77.085 
+L 176.20875 77.085 
+" clip-path="url(#pf52ba5298d)" style="fill: none; stroke: #000000; stroke-width: 0.9; stroke-linecap: square"/>
+   </g>
+   <g id="line2d_2">
+    <path d="M 176.20875 119.61 
+L 170.80875 119.61 
+L 170.80875 126.6975 
+L 176.20875 126.6975 
+" clip-path="url(#pf52ba5298d)" style="fill: none; stroke: #000000; stroke-width: 0.9; stroke-linecap: square"/>
+   </g>
+   <g id="text_1">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="307.8" y="49.72834" transform="rotate(-0 307.8 49.72834)">the frame, 512 by 512 pixels</text>
+   </g>
+   <g id="text_2">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="307.8" y="100.55584" transform="rotate(-0 307.8 100.55584)">the band: rows 96 to 191</text>
+   </g>
+   <g id="text_3">
+    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: end" x="164.32875" y="75.619688" transform="rotate(-0 164.32875 75.619688)">16 guard rows</text>
+   </g>
+   <g id="text_4">
+    <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: end" x="164.32875" y="125.232188" transform="rotate(-0 164.32875 125.232188)">16 guard rows</text>
+   </g>
+   <g id="patch_6">
+    <path d="M 567.532161 46.860363 
+Q 499.681706 61.668932 433.044197 76.212771 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 437.595199 77.133521 
+L 433.044197 76.212771 
+L 436.797706 73.479536 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_5">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="466.39125" y="41.96584" transform="rotate(-0 466.39125 41.96584)">the window: 128 rows from row 80, next_fast_len(96 + 2 × 16)</text>
+   </g>
+   <g id="patch_7">
+    <path d="M 486.515026 107.164364 
+Q 456.515326 102.755932 427.743934 98.527999 
+" style="fill: none; stroke: #000000; stroke-linecap: round"/>
+    <path d="M 431.676901 100.996028 
+L 427.743934 98.527999 
+L 432.220652 97.295766 
+z
+" style="stroke: #000000; stroke-linecap: round"/>
+   </g>
+   <g id="text_6">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(466.39125 117.054678)">24 columns on each side: copies of the</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(466.39125 127.257002)">edge columns, 560 = next_fast_len(512 + 2 × 15)</text>
+   </g>
+   <g id="text_7">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="466.39125" y="163.46584" transform="rotate(-0 466.39125 163.46584)">The guard band of an axis is the ceil of the largest</text>
+   </g>
+   <g id="text_8">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="466.39125" y="179.66584" transform="rotate(-0 466.39125 179.66584)">shift of the movie plus 12 pixels, here 16 rows</text>
+   </g>
+   <g id="text_9">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="466.39125" y="195.86584" transform="rotate(-0 466.39125 195.86584)">for a largest row shift of 3.2 pixels, and 15 columns</text>
+   </g>
+   <g id="text_10">
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="466.39125" y="212.06584" transform="rotate(-0 466.39125 212.06584)">for a largest column shift of 2.1 pixels.</text>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="pf52ba5298d">
+   <rect x="0" y="0" width="864" height="289.44"/>
+  </clipPath>
+ </defs>
+</svg>

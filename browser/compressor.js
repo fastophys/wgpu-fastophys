@@ -5,6 +5,7 @@ import {
     GPUComputation,
     MAX_WRITE_BYTES,
     createBuffer,
+    createUploadBuffer,
     dispatchGrid,
     getDevice,
     getFittingConstant,
@@ -16,8 +17,14 @@ import {
     setConstantsAndResources,
 } from "./gpu.js";
 import { getKernelConfig } from "./kernel_config.js";
+import {
+    MAX_CORRECTION_BYTES,
+    MOTION_CORRECTION_SHADERS,
+    MotionCorrection,
+    MotionCorrectionWithEstimation,
+} from "./motion_correction.js";
 
-// the WGSL files of the Compressor, for preloadShaders
+// the WGSL files of the Compressor, with those of its MotionCorrection, for preloadShaders
 export const COMPRESSOR_SHADERS = [
     "block_pca.wgsl",
     "block_products.wgsl",
@@ -31,7 +38,7 @@ export const COMPRESSOR_SHADERS = [
     "row_roughness.wgsl",
     "row_sums.wgsl",
     "rows_combination.wgsl",
-    "tile_frames.wgsl",
+    ...MOTION_CORRECTION_SHADERS,
 ];
 
 // masknmf's num_oversamples of truncated_random_svd and iters of threshold_heuristic
@@ -48,6 +55,9 @@ const MAX_ROW_GROUP_BYTES = 2 * GIGABYTE;
 // buffer of measureDeviceMemory
 const RESERVE_BYTES = GIGABYTE / 2;
 const MIN_MEASURED_BYTES = 64 * 2 ** 20;
+// the GPU memory of MotionCorrection.correct: the buffers of the raw frames, of the rows of the window, of the spectra
+// with one line and of the corrected rows of a chunk, and its uploads, MAX_CORRECTION_BYTES each at most
+const CORRECTION_BYTES = 5 * MAX_CORRECTION_BYTES;
 // the most bytes of a chunk of frames that _writeTiledMovie reads and uploads at once, the bytes of the buffers that it
 // uploads through without a measurement of the adapter (see _decomposeMovie), and the time between the empty submits
 // while it waits for such a buffer
@@ -169,10 +179,11 @@ export function getDecompositionBytes(nBlocks, nPixels, rank, nFramesPadded) {
 /**
  * The row groups of a movie in tiles of valueBytes values and their parts, as [rows of blocks of a row group, columns
  * of blocks of a part, width of a part, bytes]. A row group holds as many consecutive rows of blocks as fit in
- * maxGroupBytes, at least one, and with the next row group and the other buffers of a stage, getStageBytes(blocks, rows,
- * parts, width of a part), in budgetBytes. It has as few parts as fit in one binding of bindingBytes each, at most
- * maxParts, the same number of consecutive columns of blocks in each, the last one at most. The bytes are those of the
- * two row groups and of the other buffers of a stage. As project/_compressor.py's get_movie_layout.
+ * maxGroupBytes, at least one, and residentGroups of them with the other buffers of a stage, getStageBytes(blocks,
+ * rows, parts, width of a part), in budgetBytes: two for a row group and the next one. It has as few parts as fit in
+ * one binding of bindingBytes each, at most maxParts, the same number of consecutive columns of blocks in each, the
+ * last one at most. The bytes are those of the residentGroups row groups and of the other buffers of a stage. As
+ * project/_compressor.py's get_movie_layout.
  */
 export function getMovieLayout(
     rowStarts,
@@ -184,7 +195,8 @@ export function getMovieLayout(
     maxParts,
     maxGroupBytes,
     budgetBytes,
-    getStageBytes
+    getStageBytes,
+    residentGroups = 2
 ) {
     // the rows of the largest row group of nBlockRows rows of blocks
     const getRows = (nBlockRows) => {
@@ -211,8 +223,8 @@ export function getMovieLayout(
         }
         return null;
     };
-    // the bytes of two of the largest row groups of nBlockRows rows of blocks and of the other buffers of a stage, and
-    // of one row group, null if a block does not fit in one binding or a row group in maxParts parts
+    // the bytes of residentGroups of the largest row groups of nBlockRows rows of blocks and of the other buffers of a
+    // stage, and of one row group, null if a block does not fit in one binding or a row group in maxParts parts
     const getLayoutBytes = (nBlockRows) => {
         const nRows = getRows(nBlockRows);
         const parts = getParts(nRows);
@@ -226,7 +238,7 @@ export function getMovieLayout(
         }
         const groupBytes = nParts * valueBytes * nRows * getTiledWidth(partWidth) * nFrames;
         const stageBytes = getStageBytes(nBlockRows * colStarts.length, nRows, nParts, partWidth);
-        return [2 * groupBytes + stageBytes, groupBytes];
+        return [residentGroups * groupBytes + stageBytes, groupBytes];
     };
 
     const smallest = getLayoutBytes(1);
@@ -235,8 +247,8 @@ export function getMovieLayout(
     }
     if (smallest[0] > budgetBytes) {
         throw new Error(
-            `two row groups of one row of blocks and a stage need ${smallest[0]} bytes of GPU memory, ` +
-                `${Math.round(budgetBytes)} are available`
+            `${residentGroups} row group(s) of one row of blocks and a stage need ${smallest[0]} bytes of GPU ` +
+                `memory, ${Math.round(budgetBytes)} are available`
         );
     }
     let nBlockRows = 1;
@@ -248,6 +260,30 @@ export function getMovieLayout(
         nBlockRows++;
     }
     return [nBlockRows, ...getParts(getRows(nBlockRows)), getLayoutBytes(nBlockRows)[0]];
+}
+
+/**
+ * The row groups of each motion correction read, the indices of each: as many consecutive row groups as fit in
+ * budgetBytes with the largest of their stages, groupBytes and stageBytes of each row group, at least one. One
+ * MotionCorrection.correct fills the row groups of a read (see Compressor._decomposeMovie). As
+ * project/_compressor.py's get_motion_correction_reads.
+ */
+export function getMotionCorrectionReads(groupBytes, stageBytes, budgetBytes) {
+    const reads = [];
+    groupBytes.forEach((_, i) => {
+        if (reads.length > 0) {
+            const candidate = [...reads.at(-1), i];
+            const readBytes =
+                candidate.reduce((total, j) => total + groupBytes[j], 0) +
+                Math.max(...candidate.map((j) => stageBytes[j]));
+            if (readBytes <= budgetBytes) {
+                reads[reads.length - 1] = candidate;
+                return;
+            }
+        }
+        reads.push([i]);
+    });
+    return reads;
 }
 
 /**
@@ -417,10 +453,9 @@ export class Compressor extends GPUComputation {
         this._detrender = detrender;
         this._deviceMemoryGb = deviceMemoryGb;
 
-        // the frames of the movie, its width and the shape of its blocks, see _setMovieShape
+        // the frames of the movie and the shape of its blocks, see _setMovieShape
         this._nFrames = null;
         this._nFramesPadded = null;
-        this._frameWidth = null;
         this._blockShape = null;
         // the structure of cell_gram.wgsl for the Gram matrices of blocks of rows, per n_blocks and rows per block
         this._gramStructures = new Map();
@@ -437,14 +472,10 @@ export class Compressor extends GPUComputation {
         this._layout = null;
     }
 
-    /**
-     * the frames of a movie, its width and the shape of its blocks, masknmf's block sizes truncated to the field of
-     * view
-     */
+    /** the frames of a movie and the shape of its blocks, masknmf's block sizes truncated to the field of view */
     _setMovieShape(nFrames, fovShape) {
         this._nFrames = nFrames;
         this._nFramesPadded = roundUp(nFrames, 4);
-        this._frameWidth = fovShape[1];
         this._blockShape = updateBlockSizes(this._blockSizes, fovShape);
     }
 
@@ -454,9 +485,8 @@ export class Compressor extends GPUComputation {
 
     /**
      * The bytes of the GPU buffers of a stage of nBlocks blocks of the movie in nParts parts of nRows rows and partWidth
-     * columns, besides the movie: those of _encodeDecomposition and of the pixel statistics, with a detrender the trend
-     * coefficients and those of its encode, and those of _uploads and of the chunks that wait for them, which hold up
-     * to the rows of a row group when its uploads wait for the stage before (see getMovieLayout)
+     * columns, besides the movie: those of _encodeDecomposition and of the pixel statistics, and with a detrender the
+     * trend coefficients and those of its encode (see getMovieLayout)
      */
     _getStageBytes(nBlocks, nRows, nParts, partWidth) {
         const nPartPixels = nParts * nRows * partWidth;
@@ -466,7 +496,7 @@ export class Compressor extends GPUComputation {
             stageBytes += 4 * nPartPixels * roundUp(this._detrender.splineRank, 4);
             stageBytes += this._detrender.getEncodeBytes(nRows * partWidth, partWidth);
         }
-        return stageBytes + 4 * nRows * this._frameWidth * this._nFrames;
+        return stageBytes;
     }
 
     /** frees the GPU buffers of the compression now, see GPUComputation.destroy */
@@ -490,7 +520,10 @@ export class Compressor extends GPUComputation {
 
     /**
      * the layout of the last compress: the GPU memory measured (availableBytes), the rows of blocks of a row group, its
-     * parts and their width, and the bytes of two row groups and of the other buffers of a stage (see getMovieLayout)
+     * parts and their width, the bytes of the row groups that a stage holds and of its other buffers (see
+     * getMovieLayout), with motionCorrection or motionCorrector the number of motion correction reads (see
+     * getMotionCorrectionReads), else null, and with motionCorrector estimationInRead, whether the shifts were
+     * estimated in the motion correction read (see compress), else null
      */
     getLayout() {
         return { ...this._layout };
@@ -498,16 +531,29 @@ export class Compressor extends GPUComputation {
 
     /**
      * masknmf's pmd_decomposition of a TiffMovie, with the random matrices drawn from seed (see getSeeds). The movie is
-     * read in groups of rows of blocks (see _decomposeMovie). onProgress(step, nSteps, what), if given, is called at the
-     * start of each step: one per row group, then the assembly of U and V.
+     * read in groups of rows of blocks (see _decomposeMovie). A raw movie, a ScanImageTiff or a TiffMovie of integers,
+     * needs motionCorrection or motionCorrector. With motionCorrection, the result of motionCorrect or
+     * loadMotionCorrection, movie is its raw movie, motion corrected on the GPU into int16 values (MotionCorrection).
+     * With motionCorrector, a RigidMotionCorrector or PiecewiseRigidMotionCorrector, movie is a raw movie whose shifts
+     * motionCorrector estimates: first its template if it has none, then the shifts in the motion correction read if
+     * the movie has one read and the buffers of the estimation fit beside it (MotionCorrectionWithEstimation), else
+     * before the reads. onProgress(step, nSteps, what), if given, is called at
+     * the start of each step: one per row group, then the assembly of U and V.
      *
      * Returns the compression as masknmf's CompressionArray holds it: U [n_pixels, rank] in coalesced order (by row,
      * then column) and u_local_projector (spatial_compressed_local_projector) with the same entries, V [rank, n_frames],
      * the mean image and the noise std image (noise_variance_image), and with a detrender spatialTrendBasis
-     * [n_pixels, spline_rank] and temporalTrendBasis [spline_rank, n_frames]
+     * [n_pixels, spline_rank] and temporalTrendBasis [spline_rank, n_frames]; and motionCorrection: the result of
+     * motionCorrect with motionCorrector, the given motionCorrection, or null
      */
-    async compress(movie, seed = 0, { onProgress = null } = {}) {
-        const { nFrames, height, width } = movie;
+    async compress(movie, seed = 0, { onProgress = null, motionCorrection = null, motionCorrector = null } = {}) {
+        if (motionCorrection !== null && motionCorrector !== null) {
+            throw new Error("compress takes motionCorrection or motionCorrector, not both");
+        }
+        const { nFrames, height, width, dtype } = movie;
+        if (dtype !== "float32" && motionCorrection === null && motionCorrector === null) {
+            throw new Error(`the raw movie of ${dtype} values needs motionCorrection or motionCorrector`);
+        }
         if (this._detrender !== null && this._detrender.basis.length / this._detrender.splineRank !== nFrames) {
             throw new Error(
                 `the detrender is for ${this._detrender.basis.length / this._detrender.splineRank} frames, not ${nFrames}`
@@ -522,6 +568,14 @@ export class Compressor extends GPUComputation {
         }
         const rowStarts = getBlockStarts(height, blockHeight);
         const colStarts = getBlockStarts(width, blockWidth);
+        // the template of motionCorrector, with reads of its own; its GPU buffers are freed before the GPU memory of
+        // the compression is measured
+        if (motionCorrector !== null) {
+            if (motionCorrector.template === null) {
+                await motionCorrector.computeTemplate(movie);
+            }
+            motionCorrector.destroy();
+        }
 
         // masknmf's roughness thresholds from the simulated blocks, whose stage is submitted first, so that the GPU runs
         // it while the first rows of the movie are read, and the components kept in each block of the movie, blocks in
@@ -530,14 +584,17 @@ export class Compressor extends GPUComputation {
             percentile(spatialStatistics, this._simConf),
             percentile(temporalStatistics, this._simConf),
         ]);
-        const { components, meanImage, noiseStdImage, trendCoefficients } = await this._decomposeMovie(
+        const decomposition = await this._decomposeMovie(
             movie,
             rowStarts,
             colStarts,
             seed,
             thresholds,
-            onProgress
+            onProgress,
+            motionCorrection,
+            motionCorrector
         );
+        const { components, meanImage, noiseStdImage, trendCoefficients } = decomposition;
         // the GPU work is done
         this.destroy();
         if (onProgress !== null) {
@@ -646,64 +703,136 @@ export class Compressor extends GPUComputation {
             noiseStdImage,
             spatialTrendBasis,
             temporalTrendBasis,
+            motionCorrection: decomposition.motionCorrection,
         };
     }
 
     /**
      * The decompositions of the blocks of movie (see compress), in row groups of consecutive rows of blocks, each in
      * parts of consecutive columns of blocks in one buffer binding each (see getMovieLayout), the rows of each part in
-     * tiles (see TILE_WIDTH): read with movie.getRows in float32, tiled on the GPU (_writeTiledMovie) one row group at a
-     * time, and detrended in place with a detrender, one GPU stage per row group, submitted without waiting for the
-     * stages before. Returns the components that each block keeps, blocks in masknmf's order (see _getKeptComponents),
-     * selected with thresholds, a promise of masknmf's spatial and temporal roughness thresholds, as the results of each
-     * row group arrive, so that only the kept ones are held; the mean and noise std images, and with a detrender the
-     * coefficients of the trend of each pixel [n_pixels, spline_rank]. Reports each row group to onProgress if given,
-     * see compress.
+     * tiles (see TILE_WIDTH): read with movie.getRows in float32, tiled on the GPU (_writeTiledMovie) one row group at
+     * a time; or with motionCorrection or motionCorrector motion corrected on the GPU (MotionCorrection) into int16
+     * values, in motion correction reads of the raw movie (see getMotionCorrectionReads). With a detrender,
+     * detrended in place. One GPU stage per row group, submitted without waiting for the stages before. Returns the
+     * components that each block keeps, blocks in masknmf's order (see _getKeptComponents), selected with thresholds,
+     * a promise of masknmf's spatial and temporal roughness thresholds, as the results of each row group arrive, so
+     * that only the kept ones are held; the mean and noise std images, with a detrender the coefficients of the trend
+     * of each pixel [n_pixels, spline_rank], and motionCorrection as compress returns it.
+     * Reports each row group to onProgress if given, see compress.
      */
-    async _decomposeMovie(movie, rowStarts, colStarts, seed, thresholds, onProgress) {
+    async _decomposeMovie(
+        movie,
+        rowStarts,
+        colStarts,
+        seed,
+        thresholds,
+        onProgress,
+        motionCorrection = null,
+        motionCorrector = null
+    ) {
         const device = getDevice();
         const { nFrames, height, width } = movie;
         const blockHeight = this._blockShape[0];
         // masknmf limits the components of a block to the number of frames
         const maxComponents = Math.min(this._maxComponents, nFrames);
         const [blocksSeed] = getSeeds(seed);
+        // the motion correction, with motionCorrector created once the layout is known
+        const corrected = motionCorrection !== null || motionCorrector !== null;
+        let correction = motionCorrection === null ? null : new MotionCorrection(movie, motionCorrection);
+        const valueBytes = corrected ? 2 : 4;
 
-        // the row groups and their parts, the first column of blocks of each part: in deviceMemoryGb, or in the GPU memory
-        // that the device can allocate less RESERVE_BYTES, measured up to what the largest layout needs
+        // The row groups and their parts, the first column of blocks of each part: in deviceMemoryGb, or in the GPU
+        // memory that the device can allocate less RESERVE_BYTES, measured up to what the largest layout needs. The
+        // float32 path holds a row group and the next one, with the uploads and the chunks of rows that wait for them,
+        // which hold up to the rows of a row group when its uploads wait for the stage before. The motion corrected
+        // path holds the row groups of a motion correction read, at least one, and the buffers of the motion
+        // correction, see getMotionCorrectionReads.
         const bindingBytes = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
+        const residentGroups = corrected ? 1 : 2;
+        const getStageBytes = (nBlocks, nRows, nParts, partWidth) =>
+            this._getStageBytes(nBlocks, nRows, nParts, partWidth) +
+            (corrected ? CORRECTION_BYTES : 4 * nRows * width * nFrames);
         const getLayout = (budgetBytes) =>
             getMovieLayout(
                 rowStarts,
                 colStarts,
                 this._blockShape,
                 nFrames,
-                4,
+                valueBytes,
                 bindingBytes,
                 MAX_MOVIE_PARTS,
                 MAX_ROW_GROUP_BYTES,
                 budgetBytes,
-                (...layout) => this._getStageBytes(...layout)
+                getStageBytes,
+                residentGroups
             );
+        // the rows of blocks and the rows of each row group of a layout, and the bytes of each and of its stage
+        const getRowGroups = (nBlockRows, nBlockCols, partWidth) => {
+            const groups = [];
+            for (let k = 0; k < rowStarts.length; k += nBlockRows) {
+                groups.push(Array.from({ length: Math.min(nBlockRows, rowStarts.length - k) }, (_, i) => k + i));
+            }
+            const ranges = groups.map((rows) => [rowStarts[rows[0]], rowStarts[rows.at(-1)] + blockHeight]);
+            const nParts = Math.ceil(colStarts.length / nBlockCols);
+            const rowBytes = valueBytes * getTiledWidth(partWidth) * nFrames;
+            const groupBytes = ranges.map(([first, last]) => nParts * (last - first) * rowBytes);
+            const stageBytes = groups.map((rows, g) =>
+                getStageBytes(rows.length * colStarts.length, ranges[g][1] - ranges[g][0], nParts, partWidth)
+            );
+            return [groups, ranges, groupBytes, stageBytes];
+        };
         let budgetBytes = this._deviceMemoryGb === null ? Infinity : this._deviceMemoryGb * GIGABYTE;
-        const largestBytes = getLayout(budgetBytes)[3];
+        const largestLayout = getLayout(budgetBytes);
+        // the largest layout, with the motion correction all row groups in one read
+        let largestBytes = largestLayout[3];
+        if (corrected) {
+            const [, , groupBytes, stageBytes] = getRowGroups(...largestLayout.slice(0, 3));
+            largestBytes = groupBytes.reduce((total, bytes) => total + bytes, 0) + Math.max(...stageBytes);
+        }
         const availableBytes = await measureDeviceMemory(device, bindingBytes, largestBytes + RESERVE_BYTES);
         budgetBytes = Math.min(budgetBytes, availableBytes - RESERVE_BYTES);
         const [nBlockRows, nBlockCols, partWidth, layoutBytes] = getLayout(budgetBytes);
+        const [blockRowGroups, rowRanges, groupBytes, stageBytes] = getRowGroups(nBlockRows, nBlockCols, partWidth);
+        // with the motion correction, the row groups of each motion correction read, and the position of each row group
+        // in its read
+        const reads = corrected ? getMotionCorrectionReads(groupBytes, stageBytes, budgetBytes) : null;
+        const readPositions = new Map(reads?.flatMap((readGroups) => readGroups.map((g, k) => [g, k])) ?? []);
         this._layout = {
             availableBytes,
             rowsOfBlocks: nBlockRows,
             parts: Math.ceil(colStarts.length / nBlockCols),
             partWidth,
             bytes: layoutBytes,
+            reads: reads === null ? null : reads.length,
+            estimationInRead: null,
         };
-        const blockRowGroups = [];
-        for (let k = 0; k < rowStarts.length; k += nBlockRows) {
-            blockRowGroups.push(Array.from({ length: Math.min(nBlockRows, rowStarts.length - k) }, (_, i) => k + i));
+        // With motionCorrector, the shifts are estimated in the motion correction read if the movie has one and the
+        // buffers of the estimation fit beside it, measured up to what they need; else first, with the buffers of the
+        // estimation freed before the reads. The layout does not depend on it.
+        let estimated = motionCorrection;
+        if (motionCorrector !== null) {
+            const estimationBytes = reads.length === 1 ? motionCorrector.getEstimationBytes(movie) : null;
+            let inRead = false;
+            if (estimationBytes !== null) {
+                const readBytes = groupBytes.reduce((total, bytes) => total + bytes, 0) + Math.max(...stageBytes);
+                const neededBytes = readBytes + estimationBytes + RESERVE_BYTES;
+                inRead =
+                    (this._deviceMemoryGb === null || readBytes + estimationBytes <= this._deviceMemoryGb * GIGABYTE) &&
+                    (await measureDeviceMemory(device, bindingBytes, neededBytes)) >= neededBytes;
+            }
+            if (inRead) {
+                correction = new MotionCorrectionWithEstimation(movie, motionCorrector);
+            } else {
+                estimated = await motionCorrector.motionCorrect(movie);
+                motionCorrector.destroy();
+                correction = new MotionCorrection(movie, estimated);
+            }
+            this._layout.estimationInRead = inRead;
         }
         const partBlockCols = Array.from({ length: Math.ceil(colStarts.length / nBlockCols) }, (_, p) => p * nBlockCols);
         // the bytes of a row of all frames of a part in tiles, the first column of each part in the field of view and its
         // columns in it
-        const partRowBytes = 4 * getTiledWidth(partWidth) * nFrames;
+        const partRowBytes = valueBytes * getTiledWidth(partWidth) * nFrames;
         const partColumns = partBlockCols.map((j) => [colStarts[j], Math.min(partWidth, width - colStarts[j])]);
 
         const meanImage = new Float32Array(height * width);
@@ -718,18 +847,35 @@ export class Compressor extends GPUComputation {
         }
         // the results of the stage of each group, read back after it
         const groups = [];
-        // the rows of the next row group are read and uploaded into the other of two sets of parts while the GPU works on
-        // the stage of this one, once the stage before, the last one to use that set, has finished. The rows that it
-        // shares with this row group are copied there on the GPU once detrended, so that only its other rows are read and
-        // detrended.
-        const rowRanges = blockRowGroups.map((rows) => [rowStarts[rows[0]], rowStarts[rows.at(-1)] + blockHeight]);
-        const getSharedRows = (g) => (g === 0 ? 0 : Math.max(0, rowRanges[g - 1][1] - rowRanges[g][0]));
+        // In the float32 path, the rows of the next row group are read and uploaded into the other of two sets of parts
+        // while the GPU works on the stage of this one, once the stage before, the last one to use that set, has
+        // finished. The rows that it shares with this row group are copied there on the GPU once detrended, so that
+        // only its other rows are read and detrended. In the motion corrected path, each row group of a motion
+        // correction read has the parts of its position in the read, and the read fills them; a row group detrends all
+        // its rows.
+        const getSharedRows = (g) =>
+            g === 0 || correction !== null ? 0 : Math.max(0, rowRanges[g - 1][1] - rowRanges[g][0]);
         const getMovieParts = (g) =>
             partBlockCols.map((_, p) =>
-                this._buffer(`movie ${g % 2} part ${p}`, (rowRanges[g][1] - rowRanges[g][0]) * partRowBytes)
+                this._buffer(
+                    `movie ${correction === null ? g % 2 : readPositions.get(g)} part ${p}`,
+                    (rowRanges[g][1] - rowRanges[g][0]) * partRowBytes
+                )
             );
-        const writeRows = (g) => {
+        const writeRows = async (g) => {
             const parts = getMovieParts(g);
+            if (correction !== null) {
+                // the motion correction read of the row groups that start with row group g
+                const readGroups = reads.find((groups) => groups[0] === g);
+                if (readGroups !== undefined) {
+                    await correction.correct(
+                        readGroups.map((j) => [rowRanges[j][0], rowRanges[j][1] - rowRanges[j][0], getMovieParts(j)]),
+                        partColumns.map(([firstColumn]) => firstColumn),
+                        partWidth
+                    );
+                }
+                return parts;
+            }
             const sharedRows = getSharedRows(g);
             return this._writeTiledMovie(movie, rowRanges[g][0] + sharedRows, rowRanges[g][1], parts, {
                 bufferRow: sharedRows,
@@ -777,6 +923,9 @@ export class Compressor extends GPUComputation {
                 pixelNoiseStd,
                 frameWidth: partWidth,
                 nRows,
+                int16Values: correction !== null,
+                // the detrended int16 values have no offset
+                offset: correction === null || this._detrender !== null ? 0 : correction.offset,
             };
             // the detrending of the rows that the group does not share with the one before (whose stage detrended those),
             // the rows shared with the next group, the pixel statistics and the decompositions of the group's blocks in
@@ -792,6 +941,8 @@ export class Compressor extends GPUComputation {
                         coefficients,
                         firstTrace: sharedRows * partWidth,
                         coefficientsOffset: p * nRows * partWidth,
+                        int16Values: correction !== null,
+                        offset: correction === null ? 0 : correction.offset,
                     })
                 );
             }
@@ -858,6 +1009,10 @@ export class Compressor extends GPUComputation {
         // the GPU has copied all uploads
         this._uploads.forEach(({ buffer }) => buffer.destroy());
         this._uploads = [];
+        correction?.destroy();
+        if (correction instanceof MotionCorrectionWithEstimation) {
+            estimated = correction.motionCorrection;
+        }
 
         // the statistics and the trend of each row from the row group that detrended it, the first one with the row, each
         // part in its columns of the field of view
@@ -881,7 +1036,7 @@ export class Compressor extends GPUComputation {
             });
             components.push(...groupComponents);
         }
-        return { components, meanImage, noiseStdImage, trendCoefficients };
+        return { components, meanImage, noiseStdImage, trendCoefficients, motionCorrection: estimated };
     }
 
     /**
@@ -1130,8 +1285,8 @@ export class Compressor extends GPUComputation {
             shader,
             {
                 noise: data.noise,
-                int16_values: false,
-                offset: 0,
+                int16_values: data.int16Values ?? false,
+                offset: data.offset ?? 0,
                 block_height: this._blockShape[0],
                 block_width: this._blockShape[1],
                 frame_width: data.frameWidth,
@@ -1139,7 +1294,7 @@ export class Compressor extends GPUComputation {
                 n_frames_padded: this._nFramesPadded,
                 n_columns4: nColumns4,
                 n_parts: data.movie.length,
-                part_words: data.nRows * getTiledWidth(data.frameWidth) * this._nFrames,
+                part_words: (data.nRows * getTiledWidth(data.frameWidth) * this._nFrames) / (data.int16Values ? 2 : 1),
             },
             { ...resources, 3: data.blockOffsets, 4: w }
         );
@@ -1307,8 +1462,8 @@ export class Compressor extends GPUComputation {
                     n_rows: data.nRows,
                     n_frames: this._nFrames,
                     compute_normalizer: this._computeNormalizer,
-                    int16_values: false,
-                    offset: 0,
+                    int16_values: data.int16Values ?? false,
+                    offset: data.offset ?? 0,
                     first_pixel: p * nPartPixels,
                 },
                 { 0: part, 1: data.pixelMean, 2: data.pixelNoiseStd }
@@ -1446,11 +1601,7 @@ export class Compressor extends GPUComputation {
                 }
                 if (this._uploads.length < this._maxUploads) {
                     const created = {
-                        buffer: device.createBuffer({
-                            size: Math.max(chunkBytes, frameBytes),
-                            usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
-                            mappedAtCreation: true,
-                        }),
+                        buffer: createUploadBuffer(Math.max(chunkBytes, frameBytes)),
                         mapped: true,
                         mapping: null,
                     };

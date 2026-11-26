@@ -15,10 +15,23 @@ import yaml
 TUNED_DIR = Path(__file__).parent / "configs" / "tuned"
 # part of the adapter key, changed when a kernel or a list of candidates of the tuner changes, so that the configs of
 # older tunings are not used
-TUNING_VERSION = 3
+TUNING_VERSION = 4
 # the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 # of 221 and 441 frames
 DEFAULT_SEGMENT_FRAMES = 1536
+# the parameters of the kernels of the motion correction (_motion_correction.py) that the tuner measures for each FFT
+# length, and their values without tuned values: the invocations of a workgroup of real_fft_rows.wgsl, of fft_columns
+# and ifft_columns of fft_columns.wgsl, of subpixel_sums of subpixel_shifts.wgsl, of shift_rows, shift_rows_forward and
+# shift_rows_inverse of apply_rigid_shifts.wgsl and of patch_peaks of patch_shifts.wgsl, and the chunk of
+# subpixel_shifts.wgsl
+MOTION_CORRECTION_DEFAULTS = {
+    "real_fft_rows_workgroup": 128,
+    "fft_columns_workgroup": 256,
+    "subpixel_sums_workgroup": 64,
+    "subpixel_chunk": 64,
+    "shift_rows_workgroup": 256,
+    "patch_peaks_workgroup": 64,
+}
 
 
 @dataclass(frozen=True)
@@ -52,6 +65,9 @@ class KernelConfig:
     # the kernel of the ring term of HALS, "gemm_nn" (subgroups of 64 only) or "gemm_nt", None for gemm_nn with
     # subgroups of 64
     ring_term_kernel: str | None = None
+    # the tuned values of the parameters of MOTION_CORRECTION_DEFAULTS, [FFT length, value] each, by parameter, see
+    # get_motion_correction_value
+    motion_correction: dict[str, list[list[int]]] = field(default_factory=dict)
     # shader files that replace those of this directory, by file name, see load_shader
     shaders: dict[str, str] = field(default_factory=dict)
     # the hardware values that the tuner measured, see _tuning.py
@@ -88,6 +104,16 @@ class KernelConfig:
             lengths.append(-(-n_frames // n_segments))
             n_segments += 1
         return min(lengths, key=lambda length: (abs(math.log(length / nearest.segment_frames)), -length))
+
+    def get_motion_correction_value(self, parameter: str, length: int) -> int:
+        """
+        the value of a parameter of MOTION_CORRECTION_DEFAULTS for FFTs of length: the value of the tuned length nearest
+        to length, by ratio, the longer of two equally near; without tuned values the default
+        """
+        tuned = self.motion_correction.get(parameter, [])
+        if not tuned:
+            return MOTION_CORRECTION_DEFAULTS[parameter]
+        return min(tuned, key=lambda entry: (abs(math.log(entry[0] / length)), -entry[0]))[1]
 
 
 def get_adapter_key(adapter: wgpu.GPUAdapter) -> str:

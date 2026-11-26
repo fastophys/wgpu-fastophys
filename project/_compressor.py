@@ -19,10 +19,20 @@ from masknmf.compression.decomposition import (
     filter_by_failures,
     update_block_sizes,
 )
+from masknmf.motion_correction.piecewise_rigid_strategy import PiecewiseRigidRegistrationArray
+from masknmf.motion_correction.rigid_strategy import RigidRegistrationArray
 
 from ._spmv import ComputeShader
 from ._detrend import SplineDetrender
-from ._motion_correction import MotionCorrection, get_tiled_width, supports_registration
+from ._motion_correction import (
+    MAX_CORRECTION_BYTES,
+    MotionCorrection,
+    MotionCorrectionWithEstimation,
+    PiecewiseRigidMotionCorrector,
+    RigidMotionCorrector,
+    get_tiled_width,
+    supports_registration,
+)
 from ._hals import (
     GPUComputation,
     create_buffer,
@@ -47,6 +57,10 @@ MAX_ROW_GROUP_BYTES = 2 * GIGABYTE
 # the GPU memory left free of the movie and the stages, for the readbacks, the uploads and the display, and the smallest
 # buffer of measure_device_memory
 RESERVE_BYTES = GIGABYTE // 2
+# the GPU memory of MotionCorrection.correct: the buffers of the raw frames, of the rows of the window, of the spectra
+# with one line and of the corrected rows of a chunk, and the staging memory of its uploads, MAX_CORRECTION_BYTES each
+# at most
+CORRECTION_BYTES = 5 * MAX_CORRECTION_BYTES
 MIN_MEASURED_BYTES = 64 * 2**20
 
 
@@ -115,14 +129,16 @@ def get_movie_layout(
     max_group_bytes: int,
     budget_bytes: float,
     get_stage_bytes: Callable[[int, int, int, int], int],
+    resident_groups: int = 2,
 ) -> tuple[int, int, int, int]:
     """
     The row groups of a movie in tiles of value_bytes values and their parts, as (rows of blocks of a row group, columns
     of blocks of a part, width of a part, bytes). A row group holds as many consecutive rows of blocks as fit in
-    max_group_bytes, at least one, and with the next row group and the other buffers of a stage,
-    get_stage_bytes(blocks, rows, parts, width of a part), in budget_bytes. It has as few parts as fit in one binding of
-    binding_bytes each, at most max_parts, the same number of consecutive columns of blocks in each, the last one at
-    most. The bytes are those of the two row groups and of the other buffers of a stage.
+    max_group_bytes, at least one, and resident_groups of them with the other buffers of a stage,
+    get_stage_bytes(blocks, rows, parts, width of a part), in budget_bytes: two for a row group and the next one. It has
+    as few parts as fit in one binding of binding_bytes each, at most max_parts, the same number of consecutive columns
+    of blocks in each, the last one at most. The bytes are those of the resident_groups row groups and of the other
+    buffers of a stage.
     """
     block_height, block_width = block_shape
 
@@ -150,8 +166,8 @@ def get_movie_layout(
 
     def get_layout_bytes(n_block_rows: int) -> tuple[int, int] | None:
         """
-        the bytes of two of the largest row groups of n_block_rows rows of blocks and of the other buffers of a stage,
-        and of one row group, None if a block does not fit in one binding or a row group in max_parts parts
+        the bytes of resident_groups of the largest row groups of n_block_rows rows of blocks and of the other buffers
+        of a stage, and of one row group, None if a block does not fit in one binding or a row group in max_parts parts
         """
         n_rows = get_rows(n_block_rows)
         parts = get_parts(n_rows)
@@ -163,14 +179,14 @@ def get_movie_layout(
             return None
         group_bytes = n_parts * value_bytes * n_rows * get_tiled_width(part_width) * n_frames
         stage_bytes = get_stage_bytes(n_block_rows * len(col_starts), n_rows, n_parts, part_width)
-        return 2 * group_bytes + stage_bytes, group_bytes
+        return resident_groups * group_bytes + stage_bytes, group_bytes
 
     smallest = get_layout_bytes(1)
     if smallest is None:
         raise ValueError(f"a row of blocks of all frames needs more than {max_parts} bindings of {binding_bytes} bytes")
     if smallest[0] > budget_bytes:
         raise ValueError(
-            f"two row groups of one row of blocks and a stage need {smallest[0]} bytes of GPU memory, "
+            f"{resident_groups} row group(s) of one row of blocks and a stage need {smallest[0]} bytes of GPU memory, "
             f"{budget_bytes:.0f} are available"
         )
     n_block_rows = 1
@@ -180,6 +196,26 @@ def get_movie_layout(
             break
         n_block_rows += 1
     return n_block_rows, *get_parts(get_rows(n_block_rows)), get_layout_bytes(n_block_rows)[0]
+
+
+def get_motion_correction_reads(
+    group_bytes: list[int], stage_bytes: list[int], budget_bytes: float
+) -> list[list[int]]:
+    """
+    The row groups of each motion correction read, the indices of each: as many consecutive row groups as fit in
+    budget_bytes with the largest of their stages, group_bytes and stage_bytes of each row group, at least one. One
+    MotionCorrection.correct fills the row groups of a read (see Compressor._decompose_movie).
+    """
+    reads = []
+    for i in range(len(group_bytes)):
+        if reads:
+            candidate = reads[-1] + [i]
+            read_bytes = sum(group_bytes[j] for j in candidate) + max(stage_bytes[j] for j in candidate)
+            if read_bytes <= budget_bytes:
+                reads[-1] = candidate
+                continue
+        reads.append([i])
+    return reads
 
 
 def get_spatial_roughness(spatial: np.ndarray, block_shape: tuple[int, int]) -> np.ndarray:
@@ -290,8 +326,8 @@ class Compressor(GPUComputation):
 
     detrender: SplineDetrender, optional
         masknmf's detrender: the traces of the pixels are detrended before the decompositions of the blocks, the trend
-        is the CompressionArray's spatial_trend_basis and temporal_trend_basis, its mean is in the mean image. Not with
-        the int16 values of the GPU motion correction (see compress)
+        is the CompressionArray's spatial_trend_basis and temporal_trend_basis, its mean is in the mean image. With the
+        int16 values of the GPU motion correction (see compress), the detrended values are rounded to int16
 
     device_memory_gb: float, optional
         GPU memory in GB of 2^30 bytes for a row group of the movie, the next one and the other buffers of a stage, as
@@ -361,23 +397,27 @@ class Compressor(GPUComputation):
         self._gram_structures.clear()
         super().destroy()
 
-    def compress(self, dataset, seed: int = 0) -> CompressionArray:
+    def compress(
+        self,
+        dataset,
+        seed: int = 0,
+        motion_corrector: RigidMotionCorrector | PiecewiseRigidMotionCorrector | None = None,
+    ) -> CompressionArray | tuple[RigidRegistrationArray | PiecewiseRigidRegistrationArray, CompressionArray]:
         """
         masknmf's pmd_decomposition of dataset, an array-like of the motion corrected movie [n_frames, height, width],
         with the random matrices drawn from seed (see get_seeds). The movie is read in groups of rows of blocks, or for a
-        masknmf RigidRegistrationArray or PiecewiseRigidRegistrationArray of an int16 or uint16 movie motion corrected
-        on the GPU into int16 values (see _decompose_movie).
+        masknmf RigidRegistrationArray or PiecewiseRigidRegistrationArray of a movie of 8-bit or 16-bit integers motion
+        corrected on the GPU into int16 values (see _decompose_movie). With motion_corrector, dataset is a raw movie of
+        8-bit or 16-bit integers whose shifts motion_corrector estimates: first its template if it has none, then the
+        shifts in the motion correction read if the movie has one read and the buffers of the estimation fit beside it
+        (MotionCorrectionWithEstimation), else before the reads.
 
         Returns masknmf's CompressionArray of U, V, the mean image, the noise std image (noise_variance_image) and
         u_local_projector (spatial_compressed_local_projector), with a detrender also spatial_trend_basis and
-        temporal_trend_basis
+        temporal_trend_basis. With motion_corrector, returns masknmf's registration array of motion_correct and the
+        CompressionArray, as the browser version returns its motionCorrection with the compression.
         """
         n_frames, height, width = dataset.shape
-        if self._detrender is not None and supports_registration(dataset):
-            raise ValueError(
-                "the detrender is not ported for the int16 values of the GPU motion correction, pass the motion "
-                "corrected movie as an array"
-            )
         if self._detrender is not None and self._detrender.basis.shape[0] != n_frames:
             raise ValueError(f"the detrender is for {self._detrender.basis.shape[0]} frames, not {n_frames}")
         check_fov_size((height, width))
@@ -387,13 +427,23 @@ class Compressor(GPUComputation):
             raise ValueError(f"block_products.wgsl reads rows of at most 64 pixels of a block, not {block_width}")
         row_starts = get_block_starts(height, block_height)
         col_starts = get_block_starts(width, block_width)
+        # the template of motion_corrector, with reads of its own; its GPU buffers are freed before the GPU memory of
+        # the compression is measured
+        if motion_corrector is not None:
+            if motion_corrector.template is None:
+                motion_corrector.compute_template(dataset)
+            motion_corrector.destroy()
 
         # the roughness statistics of the simulated blocks and the decompositions of the blocks of the movie, their GPU
         # stages submitted together
         stages = self._run_stages(
-            [self._get_roughness_statistics(seed), self._decompose_movie(dataset, row_starts, col_starts, seed)]
+            [
+                self._get_roughness_statistics(seed),
+                self._decompose_movie(dataset, row_starts, col_starts, seed, motion_corrector),
+            ]
         )
-        (spatial_statistics, temporal_statistics), (blocks, mean_image, noise_std_image, trend_coefficients) = stages
+        (spatial_statistics, temporal_statistics), decomposition = stages
+        blocks, mean_image, noise_std_image, trend_coefficients, registration = decomposition
         # the GPU work is done
         self.destroy()
         thresholds = (
@@ -451,7 +501,7 @@ class Compressor(GPUComputation):
                 "spatial_trend_basis": torch.from_numpy(trend_coefficients),
                 "temporal_trend_basis": torch.from_numpy((basis_t - basis_mean[:, None]).astype(np.float32)),
             }
-        return CompressionArray.from_tensors(
+        compression = CompressionArray.from_tensors(
             (n_frames, height, width),
             u,
             torch.from_numpy(np.concatenate(v)),
@@ -461,22 +511,38 @@ class Compressor(GPUComputation):
             device="cpu",
             **trend,
         )
+        return compression if motion_corrector is None else (registration, compression)
 
     def _decompose_movie(
-        self, dataset, row_starts: list[int], col_starts: list[int], seed: int
+        self,
+        dataset,
+        row_starts: list[int],
+        col_starts: list[int],
+        seed: int,
+        motion_corrector: RigidMotionCorrector | PiecewiseRigidMotionCorrector | None = None,
     ) -> Generator[
-        tuple[wgpu.GPUCommandEncoder, list], list[np.ndarray], tuple[list, np.ndarray, np.ndarray, np.ndarray | None]
+        tuple[wgpu.GPUCommandEncoder, list],
+        list[np.ndarray],
+        tuple[
+            list,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray | None,
+            RigidRegistrationArray | PiecewiseRigidRegistrationArray | None,
+        ],
     ]:
         """
         The decompositions of the blocks of dataset (see compress), in row groups of consecutive rows of blocks, each in
         parts of consecutive columns of blocks in one buffer binding each (see get_movie_layout), the rows of each part
-        in tiles (see TILE_WIDTH). A masknmf RigidRegistrationArray or PiecewiseRigidRegistrationArray of an int16 or
-        uint16 movie of even width is motion corrected on the GPU (MotionCorrection) into int16 values, the rows of all
-        row groups at once, one part each; other datasets are read as dataset[start:stop, first_row:last_row, :] in
-        float32 and tiled on the GPU (_write_tiled_movie), one row group at a time, and detrended in place with a
-        detrender. A generator of GPU stages for _run_stages that returns, per block in masknmf's order, its spatial
-        components, its temporal components [k, n_frames] and their roughness sums, the mean and noise std images, and
-        with a detrender the coefficients of the trend of each pixel [n_pixels, spline_rank].
+        in tiles (see TILE_WIDTH). A masknmf RigidRegistrationArray or PiecewiseRigidRegistrationArray of a movie of
+        8-bit or 16-bit integers, or with motion_corrector a raw movie, is motion corrected on the GPU
+        (MotionCorrection) into int16 values, in motion correction reads of the raw movie (see
+        get_motion_correction_reads); other datasets are read as dataset[start:stop, first_row:last_row, :] in float32
+        and tiled on the GPU (_write_tiled_movie), one row group at a time. With a detrender, each row group is
+        detrended in place. A generator of GPU stages for _run_stages that returns, per block in masknmf's order, its
+        spatial components, its temporal components [k, n_frames] and their roughness sums, the mean and noise std
+        images, with a detrender the coefficients of the trend of each pixel [n_pixels, spline_rank], and with
+        motion_corrector masknmf's registration array of motion_correct, else None.
         """
         device = pygfx.renderers.wgpu.get_shared().device
         n_frames, height, width = dataset.shape
@@ -484,44 +550,92 @@ class Compressor(GPUComputation):
         # masknmf limits the components of a block to the number of frames
         max_components = min(self._max_components, n_frames)
         blocks_seed, _, _ = get_seeds(seed)
-        correction = MotionCorrection(dataset) if supports_registration(dataset) else None
-        value_bytes = 4 if correction is None else 2
+        # the motion correction, with motion_corrector created once the layout is known
+        corrected = motion_corrector is not None or supports_registration(dataset)
+        correction = MotionCorrection(dataset) if motion_corrector is None and corrected else None
+        value_bytes = 2 if corrected else 4
 
-        # the row groups and their parts, the first column of blocks of each part: in device_memory_gb, or in the GPU
-        # memory that the device can allocate less RESERVE_BYTES, measured up to what the largest layout needs. The GPU
-        # motion correction holds all row groups at once, each in one part.
+        # The row groups and their parts, the first column of blocks of each part: in device_memory_gb, or in the GPU
+        # memory that the device can allocate less RESERVE_BYTES, measured up to what the largest layout needs. The
+        # float32 path holds a row group and the next one. The motion corrected path holds the row groups of a motion
+        # correction read, at least one, and the buffers of the motion correction, see get_motion_correction_reads.
         binding_bytes = min(device.limits["max-storage-buffer-binding-size"], device.limits["max-buffer-size"])
-        layout_arguments = (
-            row_starts,
-            col_starts,
-            self._block_shape,
-            n_frames,
-            value_bytes,
-            binding_bytes,
-            MAX_MOVIE_PARTS if correction is None else 1,
-            MAX_ROW_GROUP_BYTES,
-        )
+        resident_groups = 1 if corrected else 2
+
+        def get_stage_bytes(n_blocks: int, n_rows: int, n_parts: int, part_width: int) -> int:
+            """the bytes of a stage (see _get_stage_bytes), with the motion correction those of its buffers too"""
+            stage_bytes = self._get_stage_bytes(n_blocks, n_rows, n_parts, part_width)
+            return stage_bytes + CORRECTION_BYTES if corrected else stage_bytes
+
+        def get_layout(budget: float) -> tuple[int, int, int, int]:
+            """get_movie_layout of the movie in budget bytes"""
+            return get_movie_layout(
+                row_starts,
+                col_starts,
+                self._block_shape,
+                n_frames,
+                value_bytes,
+                binding_bytes,
+                MAX_MOVIE_PARTS,
+                MAX_ROW_GROUP_BYTES,
+                budget,
+                get_stage_bytes,
+                resident_groups,
+            )
+
+        def get_row_groups(n_block_rows: int, n_block_cols: int, part_width: int) -> tuple[list, list, list, list]:
+            """the rows of blocks and the rows of each row group of a layout, and the bytes of each and of its stage"""
+            groups = [
+                list(range(k, min(k + n_block_rows, len(row_starts)))) for k in range(0, len(row_starts), n_block_rows)
+            ]
+            ranges = [(row_starts[rows[0]], row_starts[rows[-1]] + block_height) for rows in groups]
+            n_parts = -(-len(col_starts) // n_block_cols)
+            row_bytes = value_bytes * get_tiled_width(part_width) * n_frames
+            group_bytes = [n_parts * (last - first) * row_bytes for first, last in ranges]
+            stage_bytes = [
+                get_stage_bytes(len(rows) * len(col_starts), last - first, n_parts, part_width)
+                for rows, (first, last) in zip(groups, ranges)
+            ]
+            return groups, ranges, group_bytes, stage_bytes
+
         budget_bytes = math.inf if self._device_memory_gb is None else self._device_memory_gb * GIGABYTE
-        if correction is None:
-            largest_bytes = get_movie_layout(*layout_arguments, budget_bytes, self._get_stage_bytes)[3]
-            available_bytes = measure_device_memory(device, binding_bytes, largest_bytes + RESERVE_BYTES)
-            budget_bytes = min(budget_bytes, available_bytes - RESERVE_BYTES)
-        n_block_rows, n_block_cols, part_width, _ = get_movie_layout(
-            *layout_arguments, budget_bytes, self._get_stage_bytes
-        )
-        block_row_groups = [
-            list(range(k, min(k + n_block_rows, len(row_starts)))) for k in range(0, len(row_starts), n_block_rows)
-        ]
-        row_ranges = [(row_starts[rows[0]], row_starts[rows[-1]] + block_height) for rows in block_row_groups]
+        layout = get_layout(budget_bytes)
+        # the largest layout, with the motion correction all row groups in one read
+        largest_bytes = layout[3]
+        if corrected:
+            _, _, group_bytes, stage_bytes = get_row_groups(*layout[:3])
+            largest_bytes = sum(group_bytes) + max(stage_bytes)
+        available_bytes = measure_device_memory(device, binding_bytes, largest_bytes + RESERVE_BYTES)
+        budget_bytes = min(budget_bytes, available_bytes - RESERVE_BYTES)
+        n_block_rows, n_block_cols, part_width, _ = get_layout(budget_bytes)
+        block_row_groups, row_ranges, group_bytes, stage_bytes = get_row_groups(n_block_rows, n_block_cols, part_width)
         part_block_cols = list(range(0, len(col_starts), n_block_cols))
+        part_first_cols = [col_starts[j] for j in part_block_cols]
         # the bytes of a row of all frames of a part in tiles
         part_row_bytes = value_bytes * get_tiled_width(part_width) * n_frames
-        if correction is not None:
-            movies = [
-                self._buffer(f"movie {i}", (last_row - first_row) * part_row_bytes)
-                for i, (first_row, last_row) in enumerate(row_ranges)
-            ]
-            correction.correct([(movie, first, last - first) for movie, (first, last) in zip(movies, row_ranges)])
+        # with the motion correction, the row groups of each motion correction read and the parts of the row groups of
+        # the current read
+        reads = get_motion_correction_reads(group_bytes, stage_bytes, budget_bytes) if corrected else None
+        read_parts = {}
+        # With motion_corrector, the shifts are estimated in the motion correction read if the movie has one and the
+        # buffers of the estimation fit beside it, measured up to what they need; else first, with the buffers of the
+        # estimation freed before the reads. The layout does not depend on it.
+        registration = None
+        if motion_corrector is not None:
+            estimation_bytes = motion_corrector.get_estimation_bytes(dataset) if len(reads) == 1 else None
+            in_read = False
+            if estimation_bytes is not None:
+                read_bytes = sum(group_bytes) + max(stage_bytes)
+                needed_bytes = read_bytes + estimation_bytes + RESERVE_BYTES
+                in_read = (
+                    self._device_memory_gb is None or read_bytes + estimation_bytes <= self._device_memory_gb * GIGABYTE
+                ) and measure_device_memory(device, binding_bytes, needed_bytes) >= needed_bytes
+            if in_read:
+                correction = MotionCorrectionWithEstimation(dataset, motion_corrector)
+            else:
+                registration = motion_corrector.motion_correct(dataset)
+                motion_corrector.destroy()
+                correction = MotionCorrection(registration)
 
         mean_image = np.zeros((height, width), dtype=np.float32)
         noise_std_image = np.zeros((height, width), dtype=np.float32)
@@ -535,10 +649,24 @@ class Compressor(GPUComputation):
             n_rows = last_row - first_row
             if correction is None:
                 parts = [self._buffer(f"movie part {p}", n_rows * part_row_bytes) for p in range(len(part_block_cols))]
-                part_first_cols = [col_starts[j] for j in part_block_cols]
                 self._write_tiled_movie(dataset, first_row, last_row, parts, part_first_cols, part_width)
             else:
-                parts = [movies[i]]
+                if i not in read_parts:
+                    # the motion correction read of the row groups that start with row group i
+                    read_groups = next(groups for groups in reads if groups[0] == i)
+                    read_parts = {
+                        j: [
+                            self._buffer(f"movie {k} part {p}", (row_ranges[j][1] - row_ranges[j][0]) * part_row_bytes)
+                            for p in range(len(part_block_cols))
+                        ]
+                        for k, j in enumerate(read_groups)
+                    }
+                    correction.correct(
+                        [(row_ranges[j][0], row_ranges[j][1] - row_ranges[j][0], read_parts[j]) for j in read_groups],
+                        part_first_cols,
+                        part_width,
+                    )
+                parts = read_parts[i]
             n_part_pixels = len(parts) * n_rows * part_width
             pixel_mean = self._buffer("pixel_mean", 4 * n_part_pixels)
             pixel_noise_std = self._buffer("pixel_noise_std", 4 * n_part_pixels)
@@ -563,7 +691,8 @@ class Compressor(GPUComputation):
                 part_width,
                 n_rows,
                 correction is not None,
-                0.0 if correction is None else correction.offset,
+                # the detrended int16 values have no offset
+                0.0 if correction is None or self._detrender is not None else correction.offset,
             )
             encoder = self._new_encoder()
             if self._detrender is not None:
@@ -576,6 +705,8 @@ class Compressor(GPUComputation):
                         tiled_width=part_width,
                         coefficients=coefficients,
                         coefficients_offset=p * n_rows * part_width,
+                        int16_values=correction is not None,
+                        offset=0.0 if correction is None else correction.offset,
                     )
             self._encode_pixel_statistics(encoder, data)
             self._submit(encoder)
@@ -602,7 +733,9 @@ class Compressor(GPUComputation):
                 (len(offsets), decomposition.rows_per_block, self._n_frames_padded),
             )
             blocks.extend(zip(decomposition.spatial, temporal[:, :, :n_frames], decomposition.roughness_sums))
-        return blocks, mean_image, noise_std_image, trend_coefficients
+        if isinstance(correction, MotionCorrectionWithEstimation):
+            registration = correction.registration
+        return blocks, mean_image, noise_std_image, trend_coefficients, registration
 
     def _select_components(self, spatial: np.ndarray, sums: np.ndarray, thresholds: tuple[float, float]) -> np.ndarray:
         """

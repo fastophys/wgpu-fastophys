@@ -14,6 +14,52 @@ export function getDevice() {
     return device;
 }
 
+// The GPU buffers and textures of the computations, as WeakRefs, which destroyComputations destroys: the UI frees the
+// GPU memory of a movie at once when it opens another one, since Firefox frees a buffer without references only when
+// it collects it. A WeakRef keeps no resource alive. The WeakRefs of collected resources are dropped when the set
+// reaches pruneSize.
+const computationResources = new Set();
+let pruneSize = 1024;
+
+/** resource, a GPUBuffer or GPUTexture of the computations, kept for destroyComputations */
+function trackResource(resource) {
+    computationResources.add(new WeakRef(resource));
+    if (computationResources.size >= pruneSize) {
+        for (const reference of computationResources) {
+            if (reference.deref() === undefined) {
+                computationResources.delete(reference);
+            }
+        }
+        pruneSize = 2 * computationResources.size + 1024;
+    }
+    return resource;
+}
+
+/**
+ * destroys the GPU buffers and textures of the computations that still exist now: those of createEmptyBuffer,
+ * createBuffer, createUploadBuffer, createTexture and the uniforms of ComputeShader. three.js creates its own.
+ */
+export function destroyComputations() {
+    computationResources.forEach((reference) => reference.deref()?.destroy());
+    computationResources.clear();
+}
+
+/** a texture of the device, which destroyComputations destroys */
+export function createTexture(descriptor) {
+    return trackResource(device.createTexture(descriptor));
+}
+
+/** a MAP_WRITE buffer of nbytes, mapped at its creation, for uploads, which destroyComputations destroys */
+export function createUploadBuffer(nbytes) {
+    return trackResource(
+        device.createBuffer({
+            size: nbytes,
+            usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
+            mappedAtCreation: true,
+        })
+    );
+}
+
 const shaderSources = new Map();
 
 /** fetches the WGSL files of project/ that loadShader takes, so that loadShader is synchronous like the Python one */
@@ -65,10 +111,12 @@ export function dispatchGrid(n, limit = 65535) {
 
 /** zero-initialized storage buffer that can also be read back and copied to, at least 16 bytes so empty arrays can be bound */
 export function createEmptyBuffer(nbytes) {
-    return device.createBuffer({
-        size: Math.max(roundUp(nbytes, 16), 16),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    });
+    return trackResource(
+        device.createBuffer({
+            size: Math.max(roundUp(nbytes, 16), 16),
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        })
+    );
 }
 
 // the most bytes of a write of createBuffer: Firefox stages the writes in a small memory heap on some GPUs (96 MiB on
@@ -81,14 +129,136 @@ export const MAX_WRITE_BYTES = 2 ** 24;
  */
 export function createBuffer(data) {
     const buffer = createEmptyBuffer(data.byteLength);
+    writeBuffer(buffer, data);
+    return buffer;
+}
+
+/**
+ * the data of a typed array (a multiple of 4 bytes) into buffer from the byte offset on, in pieces of at most
+ * MAX_WRITE_BYTES, each submitted at once so that the GPU frees its staging memory
+ */
+export function writeBuffer(buffer, data, offset = 0) {
     const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     for (let start = 0; start < bytes.length; start += MAX_WRITE_BYTES) {
-        device.queue.writeBuffer(buffer, start, bytes, start, Math.min(MAX_WRITE_BYTES, bytes.length - start));
+        device.queue.writeBuffer(buffer, offset + start, bytes, start, Math.min(MAX_WRITE_BYTES, bytes.length - start));
         if (bytes.length > MAX_WRITE_BYTES) {
             device.queue.submit([]);
         }
     }
-    return buffer;
+}
+
+// the bytes of the MAP_WRITE buffers of an UploadPool, the most bytes of them without a measurement of the adapter (see
+// measureUploadBytes in tuning.js), and the time between the empty submits while the pool waits for a buffer
+export const UPLOAD_CHUNK_BYTES = 2 ** 23;
+export const DEFAULT_UPLOAD_BYTES = 2 ** 26;
+const UPLOAD_POLL_MS = 2;
+
+/**
+ * Uploads of large data into GPU buffers through a pool of MAP_WRITE buffers of UPLOAD_CHUNK_BYTES, as the compressor
+ * uploads its movie (_writeTiledMovie in compressor.js): a buffer of the pool is mapped again once the GPU has copied
+ * it, and one is created while none is mapped, up to the most bytes in all. Firefox puts MAP_WRITE buffers and the
+ * staging memory of writes into a small memory heap on some GPUs (96 MiB on an RTX 3080) and loses the device when they
+ * do not fit. The most bytes are the MAP_WRITE memory that the tuner measured on the adapter (uploadBytes of the
+ * hardware values of the kernel config), or DEFAULT_UPLOAD_BYTES, less a write of createBuffer, and at most maxBytes.
+ * MAP_WRITE buffers can take GPU memory: on an RTX A1000, a pool of 2 GiB beside the movie of the compression lost the
+ * device, so MotionCorrection gives a maxBytes that the compression counts, and RigidMotionCorrector one part of a
+ * batch (MAX_PART_BYTES). writeBuffer is slower in Firefox: about
+ * 1.6 GB/s for the raw movie of the motion correction.
+ */
+export class UploadPool {
+    constructor(maxBytes = Infinity) {
+        const configBytes = (getKernelConfig().hardware.uploadBytes ?? DEFAULT_UPLOAD_BYTES) - MAX_WRITE_BYTES;
+        this._maxBuffers = Math.max(1, Math.floor(Math.min(configBytes, maxBytes) / UPLOAD_CHUNK_BYTES));
+        // { buffer, mapped, mapping } of each buffer of the pool
+        this._buffers = [];
+    }
+
+    /** the most bytes of the buffers of the pool */
+    get maxBytes() {
+        return this._maxBuffers * UPLOAD_CHUNK_BYTES;
+    }
+
+    /**
+     * the bytes of data into destination from the byte offset on, a copy and a submit per buffer of the pool, so that
+     * the copies come before the GPU work that the caller submits after it. data is a typed array of a multiple of 4
+     * bytes, or a list of typed arrays whose bytes one after the other have a multiple of 4: they go into the buffers
+     * of the pool with no copy into one array.
+     */
+    async write(destination, data, offset = 0) {
+        const pieces = (ArrayBuffer.isView(data) ? [data] : data).map(
+            (piece) => new Uint8Array(piece.buffer, piece.byteOffset, piece.byteLength)
+        );
+        const nTotal = pieces.reduce((total, piece) => total + piece.length, 0);
+        // the next piece to copy and its next byte
+        let index = 0;
+        let within = 0;
+        for (let start = 0; start < nTotal; start += UPLOAD_CHUNK_BYTES) {
+            const nBytes = Math.min(UPLOAD_CHUNK_BYTES, nTotal - start);
+            const entry = await this._getBuffer();
+            entry.mapped = false;
+            const mapped = new Uint8Array(entry.buffer.getMappedRange(0, nBytes));
+            for (let filled = 0; filled < nBytes; ) {
+                const n = Math.min(pieces[index].length - within, nBytes - filled);
+                mapped.set(pieces[index].subarray(within, within + n), filled);
+                filled += n;
+                within += n;
+                if (within === pieces[index].length) {
+                    index++;
+                    within = 0;
+                }
+            }
+            entry.buffer.unmap();
+            const encoder = device.createCommandEncoder();
+            encoder.copyBufferToBuffer(entry.buffer, 0, destination, offset + start, nBytes);
+            device.queue.submit([encoder.finish()]);
+            entry.mapping = entry.buffer.mapAsync(GPUMapMode.WRITE).then(
+                () => {
+                    entry.mapped = true;
+                    entry.mapping = null;
+                },
+                () => {
+                    entry.mapping = null;
+                }
+            );
+        }
+    }
+
+    /**
+     * a mapped buffer of the pool: one that is mapped, a new one while there are fewer than the most, or else the
+     * first one that the GPU frees. Firefox resolves a mapAsync when it polls the device, which an empty submit makes
+     * it do.
+     */
+    async _getBuffer() {
+        for (;;) {
+            const free = this._buffers.find((entry) => entry.mapped);
+            if (free !== undefined) {
+                return free;
+            }
+            if (this._buffers.length < this._maxBuffers) {
+                const created = { buffer: createUploadBuffer(UPLOAD_CHUNK_BYTES), mapped: true, mapping: null };
+                this._buffers.push(created);
+                return created;
+            }
+            const mappings = this._buffers.map((entry) => entry.mapping).filter((mapping) => mapping !== null);
+            if (mappings.length === 0) {
+                throw new Error("no upload buffer is waiting to be mapped again");
+            }
+            let mapped = false;
+            Promise.race(mappings).then(() => {
+                mapped = true;
+            });
+            while (!mapped) {
+                device.queue.submit([]);
+                await new Promise((resolve) => setTimeout(resolve, UPLOAD_POLL_MS));
+            }
+        }
+    }
+
+    /** frees the buffers of the pool now */
+    destroy() {
+        this._buffers.forEach((entry) => entry.buffer.destroy());
+        this._buffers = [];
+    }
 }
 
 /**
@@ -186,16 +356,23 @@ export async function readBuffers(reads, { poll = true } = {}) {
 
 /**
  * ComputeShader from a wgsl file of project/, or from the file that the kernel config replaces it with, with the entry
- * point of filename, optionally with the workgroup_sum and workgroup_max helpers of reductions.wgsl and with the
- * standard_normal generator of random.wgsl
+ * point of filename, optionally with the workgroup_sum and workgroup_max helpers of reductions.wgsl, with the
+ * standard_normal generator of random.wgsl and with the FFTs of fft.wgsl. fft.wgsl comes after the kernel, whose
+ * declarations it uses: naga 29 panics on an override that a function uses before its declaration.
  */
-export function loadShader(filename, { entryPoint = null, reductions = false, label = null, random = false } = {}) {
+export function loadShader(
+    filename,
+    { entryPoint = null, reductions = false, label = null, random = false, fft = false } = {}
+) {
     let wgsl = getShaderSource(getKernelConfig().shaders[filename] ?? filename);
     if (reductions) {
         wgsl = getShaderSource("reductions.wgsl") + wgsl;
     }
     if (random) {
         wgsl = getShaderSource("random.wgsl") + wgsl;
+    }
+    if (fft) {
+        wgsl = wgsl + getShaderSource("fft.wgsl");
     }
     return new ComputeShader(wgsl, { entryPoint: entryPoint ?? filename.replace(/\.wgsl$/, ""), label });
 }
@@ -234,6 +411,7 @@ const TYPE_SIZE_AND_ALIGNMENT = {
     "atomic<u32>": [4, 4],
     "atomic<i32>": [4, 4],
     "vec2<f32>": [8, 8],
+    "vec2<u32>": [8, 8],
     "vec4<f32>": [16, 16],
     "vec4<u32>": [16, 16],
 };
@@ -381,7 +559,8 @@ export class ComputeShader {
         const layout = this._uniformRows.get(index);
         let buffer;
         if (!old || layout.nRows !== nRows || layout.stride !== stride || layout.rowSize !== rowSize) {
-            buffer = device.createBuffer({ size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+            const usage = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
+            buffer = trackResource(device.createBuffer({ size, usage }));
             this._resources.set(index, { resource: buffer, clear: false, kind: "uniform" });
             this._uniformRows.set(index, { nRows, stride, rowSize });
             this._bindGroups = null;
@@ -679,10 +858,10 @@ export class GPUComputation {
      * rank of the background) do not recreate each other's pipelines; the kernel is the entry point name of name.wgsl,
      * or entryPoint if given
      */
-    _shader(name, key = null, { reductions = false, random = false, entryPoint = null } = {}) {
+    _shader(name, key = null, { reductions = false, random = false, entryPoint = null, fft = false } = {}) {
         const id = `${name}|${entryPoint}|${key}`;
         if (!this._shaders.has(id)) {
-            this._shaders.set(id, loadShader(`${name}.wgsl`, { entryPoint, reductions, random }));
+            this._shaders.set(id, loadShader(`${name}.wgsl`, { entryPoint, reductions, random, fft }));
         }
         return this._shaders.get(id);
     }

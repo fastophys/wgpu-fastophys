@@ -240,9 +240,9 @@ export class SplineDetrender extends GPUComputation {
     }
 
     /** maximin.wgsl for the batches of traces, into the buffer envelope */
-    _setMaximin(traces, tiledWidth, batches) {
+    _setMaximin(traces, tiledWidth, batches, int16Values = false, offset = 0) {
         const [segmentFrames, capacity] = this._segments.get(tiledWidth !== null);
-        const maximin = this._shader("maximin", tiledWidth);
+        const maximin = this._shader("maximin", `${tiledWidth} ${int16Values}`);
         setConstantsAndResources(
             maximin,
             {
@@ -253,6 +253,8 @@ export class SplineDetrender extends GPUComputation {
                 n_doublings: 31 - Math.clz32(this.window),
                 segment_frames: segmentFrames,
                 capacity,
+                int16_values: int16Values,
+                offset,
                 ...SplineDetrender._getLayout(tiledWidth),
             },
             { 0: traces, 1: this._weights, 2: this._buffer("envelope", 4 * batches[0][0] * this._nFramesPadded) }
@@ -274,17 +276,29 @@ export class SplineDetrender extends GPUComputation {
 
     /**
      * Detrends nTraces traces in place, in rows [nTraces, n_frames_padded], or with tiledWidth the pixels in row-major
-     * order of the rows of a movie in tiles (see TILE_WIDTH) of this width, nTraces a multiple of it. Writes masknmf's
-     * coeffs transposed, [nTraces, roundUp(splineRank, 4)], to coefficients if given, from its row coefficientsOffset
-     * on. In batches of traces whose envelope fits in MAX_ENVELOPE_BYTES, whole rows of a tiled movie. Only the traces
-     * firstTrace:nTraces (firstTrace a multiple of tiledWidth), the others and their coefficients left as they are.
+     * order of the rows of a movie in tiles (see TILE_WIDTH) of this width, nTraces a multiple of it. float32 traces,
+     * or with int16Values (tiled only) int16 values two per u32 to which offset is added: the detrended values replace
+     * them, rounded to int16, with no offset. Writes masknmf's coeffs transposed, [nTraces, roundUp(splineRank, 4)], to
+     * coefficients if given, from its row coefficientsOffset on. In batches of traces whose envelope fits in
+     * MAX_ENVELOPE_BYTES, whole rows of a tiled movie. Only the traces firstTrace:nTraces (firstTrace a multiple of
+     * tiledWidth), the others and their coefficients left as they are.
      */
     encode(
         encoder,
         traces,
         nTraces,
-        { tiledWidth = null, coefficients = null, coefficientsOffset = 0, firstTrace = 0 } = {}
+        {
+            tiledWidth = null,
+            coefficients = null,
+            coefficientsOffset = 0,
+            firstTrace = 0,
+            int16Values = false,
+            offset = 0,
+        } = {}
     ) {
+        if (int16Values && tiledWidth === null) {
+            throw new Error("int16 traces must be in tiles, give tiledWidth");
+        }
         const rank4 = this._rank4;
         const nFrames = this._nFrames;
         const nFramesPadded = this._nFramesPadded;
@@ -298,7 +312,7 @@ export class SplineDetrender extends GPUComputation {
 
         const envelope = this._buffer("envelope", 4 * batch * nFramesPadded);
         const batchCoefficients = this._buffer("coefficients", 4 * batch * rank4);
-        const maximin = this._setMaximin(traces, tiledWidth, batches);
+        const maximin = this._setMaximin(traces, tiledWidth, batches, int16Values, offset);
         // the shortest splits of the frames that the GEMM takes, sums of 256 frames or more: the solve matrix's rows
         // change sign, the sums cancel
         let gemm = null;
@@ -329,12 +343,14 @@ export class SplineDetrender extends GPUComputation {
         }
         const constants = { n_frames: nFrames, n_frames_padded: nFramesPadded, n_vec4: rank4 / 4 };
         const rows = tiledWidth === null && this._subtractRows;
-        const subtract = rows ? this._shader("subtract_trend_rows") : this._shader("subtract_trend", tiledWidth);
-        setConstantsAndResources(subtract, rows ? constants : { ...constants, ...layout }, {
-            0: traces,
-            1: batchCoefficients,
-            2: this._basis4,
-        });
+        const subtract = rows
+            ? this._shader("subtract_trend_rows")
+            : this._shader("subtract_trend", `${tiledWidth} ${int16Values}`);
+        setConstantsAndResources(
+            subtract,
+            rows ? constants : { ...constants, ...layout, int16_values: int16Values, offset },
+            { 0: traces, 1: batchCoefficients, 2: this._basis4 }
+        );
         subtract.setUniform(3, batches);
 
         const nSegments = Math.ceil(nFrames / this.getSegmentFrames(tiledWidth !== null));
@@ -347,8 +363,11 @@ export class SplineDetrender extends GPUComputation {
             } else {
                 gemm.encode(encoder);
             }
-            // workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values
-            const nGroups = rows ? Math.ceil(n / 16) * Math.ceil(nFrames / 64) : Math.ceil(nBatchValues / 256);
+            // workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values, or of 256 pairs of
+            // int16 values
+            const nGroups = rows
+                ? Math.ceil(n / 16) * Math.ceil(nFrames / 64)
+                : Math.ceil(nBatchValues / (int16Values ? 512 : 256));
             subtract.encode(encoder, ...dispatchGrid(nGroups), 1, i);
             if (coefficients !== null) {
                 encoder.copyBufferToBuffer(

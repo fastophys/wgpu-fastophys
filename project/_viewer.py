@@ -247,7 +247,7 @@ class MotionCorrectedFrames:
         """frame t into the texture"""
         device = pygfx.renderers.wgpu.get_shared().device
         height, width = self._fov_shape
-        self._correction.correct([(self._frame, 0, height)], slice(self._t, self._t + 1), float_output=True)
+        self._correction.correct_frames(self._frame, slice(self._t, self._t + 1))
         encoder = device.create_command_encoder()
         self._frame_texture.encode(encoder, -(-width // 16), -(-height // 16))
         device.queue.submit([encoder.finish()])

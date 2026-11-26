@@ -41,6 +41,18 @@ const unwanted = files.filter((file) => file.endsWith(".md") || /^browser\/(docs
 check("the site holds no documentation and no tests", unwanted.length === 0, unwanted.slice(0, 3).join(", "));
 const withoutIndex = folders.filter((folder) => !existsSync(join(site, folder, "index.html")));
 check("every folder holds an index.html", withoutIndex.length === 0, withoutIndex.join(", "));
+// the files of the readers of HDF5 files and zarr folders, which the page loads only in its workers
+const readers = [
+    "browser/hdf5_worker.js",
+    "browser/zarr_worker.js",
+    "browser/vendor/zarrita.js",
+    "browser/vendor/zarrita.LICENSE",
+    "browser/vendor/zarrita-storage.LICENSE",
+    "browser/vendor/numcodecs.LICENSE",
+    "node_modules/h5wasm/dist/esm/hdf5_hl.js",
+];
+const missing = readers.filter((file) => !files.includes(file));
+check("the site holds the readers of HDF5 files and zarr folders", missing.length === 0, missing.join(", "));
 
 const server = await serve(site);
 const browser = await launchFirefox();

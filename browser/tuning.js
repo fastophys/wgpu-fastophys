@@ -13,23 +13,32 @@ import {
     createEmptyBuffer,
     dispatchGrid,
     getDevice,
+    getFittingConstant,
     getTiledWidth,
     loadShader,
     pollUntil,
     readBuffer,
     roundUp,
     setConstantsAndResources,
+    writeBuffer,
 } from "./gpu.js";
 import { CompressionBuffers } from "./compression.js";
 import { DETRENDER_SHADERS, MAX_ENVELOPE_BYTES, SplineDetrender } from "./detrender.js";
-import { KernelConfig, setKernelConfig } from "./kernel_config.js";
+import { KernelConfig, MOTION_CORRECTION_DEFAULTS, setKernelConfig } from "./kernel_config.js";
 import { LOCAL_CORRELATION_SHADERS, LocalCorrelationImage } from "./local_correlation.js";
+import {
+    MOTION_CORRECTION_SHADERS,
+    MotionCorrection,
+    PiecewiseRigidMotionCorrector,
+    RigidMotionCorrector,
+} from "./motion_correction.js";
 
 // the WGSL files of the tuner, for preloadShaders
 export const TUNING_SHADERS = [
     ...new Set([
         ...DETRENDER_SHADERS,
         ...LOCAL_CORRELATION_SHADERS,
+        ...MOTION_CORRECTION_SHADERS,
         "cell_spmm_t.wgsl",
         "cell_spmm_t_unrolled.wgsl",
         "count_differences.wgsl",
@@ -60,12 +69,29 @@ const TILED_WIDTH = 512;
 const FRAMES = 12000;
 const DETRENDER = { numKnots: 30, window: 393, sigma: 0.3 * 19.6568 };
 const GRAM_ROWS = [128, 192, 256, 320, 352];
+// the FFT lengths at which the tuner measures the parameters of the motion correction kernels, those of the patches of
+// patch_peaks, and the pixels of the frames of a measurement, as many frames of each length as hold them
+const MOTION_CORRECTION_LENGTHS = [64, 128, 256, 512, 1024, 2048];
+const PATCH_LENGTHS = [64, 128, 256];
+const MOTION_CORRECTION_PIXELS = 2 ** 22;
+// the candidates of each parameter of MOTION_CORRECTION_DEFAULTS besides its default, and the labels of the kernels
+// whose times it changes
+const MOTION_CORRECTION_CANDIDATES = {
+    realFftRowsWorkgroup: [[64, 256], ["real_fft_rows"]],
+    fftColumnsWorkgroup: [[64, 128, 512], ["fft_columns", "ifft_columns"]],
+    subpixelSumsWorkgroup: [[128, 256], ["subpixel_sums"]],
+    subpixelChunk: [[32, 128], ["subpixel_sums", "subpixel_step"]],
+    shiftRowsWorkgroup: [[128, 512], ["shift_rows"]],
+    patchPeaksWorkgroup: [[32, 128], ["patch_peaks"]],
+};
+// masknmf's sinc_margin, the rows and columns of the rigid window beyond those of the frame with shifts of 0
+const SINC_MARGIN = 12;
 // timed runs of a candidate after the run that compiles it, their least time is its time
 const N_RUNS = 2;
 // compute passes of one timing at most
 const MAX_PASSES = 512;
 // the parts of tuneKernelConfig, for onProgress
-const N_PARTS = 5;
+const N_PARTS = 6;
 // measureUploadBytes: the bytes of a MAP_WRITE buffer of the uploads of the compression (compressor.js) and of a round
 // of them, and the most bytes, those of a row group of its movie
 const UPLOAD_BUFFER_BYTES = 2 ** 23;
@@ -122,19 +148,19 @@ class GPUTimer {
         }
     }
 
-    /** ms of the compute passes that encode records, summed by label */
+    /** ms of the compute passes that encode records, summed by label; encode can return a promise */
     async time(encode) {
         const device = getDevice();
         const encoder = device.createCommandEncoder();
         if (!this.timestamps) {
-            encode(encoder);
+            await encode(encoder);
             const start = performance.now();
             device.queue.submit([encoder.finish()]);
             await pollUntil(device.queue.onSubmittedWorkDone());
             return { "": performance.now() - start };
         }
         const timed = new TimedEncoder(encoder, this._querySet);
-        encode(timed);
+        await encode(timed);
         const n = timed.labels.length;
         encoder.resolveQuerySet(this._querySet, 0, 2 * n, this._resolved, 0);
         device.queue.submit([encoder.finish()]);
@@ -516,6 +542,235 @@ async function tuneShaderVariants(timer, bits) {
     return [shaders, measurements];
 }
 
+/** a subclass of Base whose GPU work records into its member encoder instead of command encoders of its own */
+function getRecordingClass(Base) {
+    return class extends Base {
+        constructor(...args) {
+            super(...args);
+            this.encoder = null;
+        }
+
+        _newEncoder() {
+            return this.encoder;
+        }
+
+        _submit() {}
+    };
+}
+
+/** n values of a linear congruential generator from seed, in [0, 1) as float32 or, with int16, in [0, 4096) */
+function generateUniform(n, seed, { int16 = false } = {}) {
+    const values = int16 ? new Int16Array(n) : new Float32Array(n);
+    let x = seed >>> 0;
+    for (let i = 0; i < n; i++) {
+        x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+        values[i] = int16 ? x >>> 20 : x / 2 ** 32;
+    }
+    return values;
+}
+
+/** whether a value of a parameter of MOTION_CORRECTION_DEFAULTS fits the limits of the device */
+function fitsDevice(parameter, value) {
+    if (parameter === "subpixelChunk") {
+        try {
+            getFittingConstant("subpixel_shifts.wgsl", {}, "chunk", [value]);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+    const { limits } = getDevice();
+    return value <= limits.maxComputeInvocationsPerWorkgroup && value <= limits.maxComputeWorkgroupSizeX;
+}
+
+/**
+ * the fastest value of each parameter of MOTION_CORRECTION_DEFAULTS in parameters at the FFT length, of the values
+ * whose outputs are bitwise equal to those of the defaults: run(encoder) records the kernels on generated data, and
+ * getOutputs() gives the buffers that they write, [buffer, words] each. Each candidate changes one parameter from the
+ * defaults. A run of the defaults first creates the buffers; then N_ROUNDS rounds time each config once, so that a
+ * change of the GPU clocks affects all of them, and the least ms of a config is its ms. Returns the values by
+ * parameter and the measurements, { length, parameter, times, differ } each.
+ */
+async function tuneAtLength(timer, bits, length, parameters, run, getOutputs) {
+    // [parameter, value, motionCorrection of the KernelConfig] of the defaults, then of each candidate
+    const configs = [[null, null, {}]];
+    for (const parameter of parameters) {
+        for (const value of MOTION_CORRECTION_CANDIDATES[parameter][0]) {
+            if (fitsDevice(parameter, value)) {
+                configs.push([parameter, value, { [parameter]: [[length, value]] }]);
+            }
+        }
+    }
+    setKernelConfig(new KernelConfig());
+    await timer.time(run);
+    const references = getOutputs().map(([buffer, nWords]) => [copyBuffer(buffer), nWords]);
+    // the least ms of each config by label, and the configs whose outputs differ from the references
+    const configTimes = configs.map(() => ({}));
+    const differ = new Set();
+    for (let round = 0; round < N_ROUNDS; round++) {
+        for (const [i, [, , motionCorrection]] of configs.entries()) {
+            setKernelConfig(new KernelConfig({ motionCorrection }));
+            for (const [label, ms] of Object.entries(await timer.time(run))) {
+                configTimes[i][label] = Math.min(configTimes[i][label] ?? Infinity, ms);
+            }
+            if (round === 0 && i > 0) {
+                let count = 0;
+                for (const [j, [buffer, nWords]] of getOutputs().entries()) {
+                    count += await bits.count(buffer, references[j][0], nWords);
+                }
+                if (count > 0) {
+                    differ.add(i);
+                }
+            }
+        }
+    }
+    references.forEach(([buffer]) => buffer.destroy());
+    const values = {};
+    const measurements = [];
+    for (const parameter of parameters) {
+        const labels = MOTION_CORRECTION_CANDIDATES[parameter][1];
+        const times = new Map([[MOTION_CORRECTION_DEFAULTS[parameter], sumLabels(configTimes[0], labels)]]);
+        const parameterDiffer = [];
+        configs.forEach(([configParameter, value], i) => {
+            if (configParameter === parameter) {
+                times.set(value, sumLabels(configTimes[i], labels));
+                if (differ.has(i)) {
+                    parameterDiffer.push(value);
+                }
+            }
+        });
+        values[parameter] = getFastest(times, parameterDiffer);
+        measurements.push({ length, parameter, times: Object.fromEntries(times), differ: parameterDiffer });
+    }
+    return [values, measurements];
+}
+
+/**
+ * the parameters of the kernels of the shift estimation of RigidMotionCorrector at the FFT length: the estimation of a
+ * batch of generated raw frames of length x length pixels with a generated template, its spectra, peaks and shifts
+ * compared
+ */
+async function tuneFrameKernels(timer, bits, length) {
+    const nFrames = Math.max(1, Math.round(MOTION_CORRECTION_PIXELS / length ** 2));
+    const movie = { nFrames, height: length, width: length, dtype: "int16" };
+    const corrector = new (getRecordingClass(RigidMotionCorrector))({
+        template: generateUniform(length ** 2, length),
+        batchSize: nFrames,
+    });
+    corrector._setMovieFormat(movie);
+    writeBuffer(corrector._buffer("template", 4 * length ** 2), corrector.template);
+    const device = getDevice();
+    corrector.encoder = device.createCommandEncoder();
+    corrector._encodeTemplateSpectrum(corrector.encoder);
+    device.queue.submit([corrector.encoder.finish()]);
+    const frames = generateUniform(nFrames * length ** 2, length + 1, { int16: true });
+    const out = createEmptyBuffer(8 * nFrames);
+    const run = async (encoder) => {
+        corrector.encoder = encoder;
+        const read = async (first, last) => frames.subarray(first * length ** 2, last * length ** 2);
+        await corrector._estimateShifts(read, nFrames, out, 0);
+    };
+    const nHalf = length / 2 + 1;
+    const getOutputs = () => [
+        [out, 2 * nFrames],
+        [corrector._buffers.get("spectrum"), 2 * nFrames * length * nHalf],
+        [corrector._buffers.get("peaks"), 4 * nFrames * length],
+    ];
+    const parameters = ["realFftRowsWorkgroup", "fftColumnsWorkgroup", "subpixelSumsWorkgroup", "subpixelChunk"];
+    const result = await tuneAtLength(timer, bits, length, parameters, run, getOutputs);
+    out.destroy();
+    corrector.destroy();
+    return result;
+}
+
+/**
+ * the invocations along the rows of apply_rigid_shifts.wgsl at the FFT length: MotionCorrection of a band of all rows
+ * of generated raw frames whose rigid window has length x length pixels, with shifts of 0, its int16 rows compared
+ */
+async function tuneShiftRows(timer, bits, length) {
+    const side = length - 2 * SINC_MARGIN;
+    const nFrames = Math.max(1, Math.round(MOTION_CORRECTION_PIXELS / side ** 2));
+    const movie = { nFrames, height: side, width: side, dtype: "int16" };
+    const correction = new (getRecordingClass(MotionCorrection))(movie, { shifts: new Float32Array(2 * nFrames) });
+    const raw = createBuffer(generateUniform(nFrames * side ** 2, length + 2, { int16: true }));
+    // the frames of one chunk at most, so that the rows hold the outputs of all frames
+    let nChunk = nFrames;
+    const run = (encoder) => {
+        const band = correction._prepareBand(0, side, [0, nFrames], null, null);
+        nChunk = Math.min(nFrames, band.chunkFrames);
+        correction.encoder = encoder;
+        band.correctChunk(raw, 0, 0, nChunk);
+    };
+    const getOutputs = () => [[correction._buffers.get("rows"), nChunk * side * Math.ceil(side / 2)]];
+    const result = await tuneAtLength(timer, bits, length, ["shiftRowsWorkgroup"], run, getOutputs);
+    raw.destroy();
+    correction.destroy();
+    return result;
+}
+
+/**
+ * the invocations of a workgroup of patch_peaks at the patch length: the patch shifts of PiecewiseRigidMotionCorrector
+ * on generated raw frames of 2.5 x length pixels per side, whose patches have length x length pixels, after their rigid
+ * shifts, the patch shifts and the peaks compared
+ */
+async function tunePatchPeaks(timer, bits, length) {
+    const side = (5 * length) / 2;
+    const nFrames = Math.max(1, Math.round(MOTION_CORRECTION_PIXELS / side ** 2));
+    const movie = { nFrames, height: side, width: side, dtype: "int16" };
+    const corrector = new (getRecordingClass(PiecewiseRigidMotionCorrector))({
+        minimumPatchSizes: [length, length],
+        overlaps: [length / 4, length / 4],
+        template: generateUniform(side ** 2, length + 3),
+        batchSize: nFrames,
+    });
+    corrector._setMovieFormat(movie);
+    const nPatches = corrector._patchWindows.nWindows;
+    writeBuffer(corrector._buffer("template", 4 * side ** 2), corrector.template);
+    // the template spectra and the rigid shifts of the frames, once
+    const device = getDevice();
+    corrector.encoder = device.createCommandEncoder();
+    corrector._encodeTemplateSpectrum(corrector.encoder);
+    const frames = generateUniform(nFrames * side ** 2, length + 4, { int16: true });
+    const read = async (first, last) => frames.subarray(first * side ** 2, last * side ** 2);
+    const rigidShifts = corrector._buffer("rigid_shifts", 8 * nFrames);
+    const raw = await corrector._estimateShifts(read, nFrames, rigidShifts, 0);
+    device.queue.submit([corrector.encoder.finish()]);
+    const out = createEmptyBuffer(8 * nFrames * nPatches);
+    const run = async (encoder) => {
+        corrector.encoder = encoder;
+        await corrector._estimatePatchShifts(read, raw, nFrames, rigidShifts, out, 0);
+    };
+    const getOutputs = () => [
+        [out, 2 * nFrames * nPatches],
+        [corrector._buffers.get("patch_peaks"), 4 * nFrames * nPatches],
+    ];
+    const result = await tuneAtLength(timer, bits, length, ["patchPeaksWorkgroup"], run, getOutputs);
+    out.destroy();
+    corrector.destroy();
+    return result;
+}
+
+/**
+ * the parameters of MOTION_CORRECTION_DEFAULTS at the FFT lengths of MOTION_CORRECTION_LENGTHS, those of patch_peaks at
+ * the patch lengths of PATCH_LENGTHS, [length, value] each by parameter, and their measurements
+ */
+async function tuneMotionCorrection(timer, bits) {
+    const values = Object.fromEntries(Object.keys(MOTION_CORRECTION_DEFAULTS).map((parameter) => [parameter, []]));
+    const measurements = [];
+    for (const length of MOTION_CORRECTION_LENGTHS) {
+        const tunings = [tuneFrameKernels, tuneShiftRows, ...(PATCH_LENGTHS.includes(length) ? [tunePatchPeaks] : [])];
+        for (const tune of tunings) {
+            const [lengthValues, lengthMeasurements] = await tune(timer, bits, length);
+            for (const [parameter, value] of Object.entries(lengthValues)) {
+                values[parameter].push([length, value]);
+            }
+            measurements.push(...lengthMeasurements);
+        }
+    }
+    setKernelConfig(new KernelConfig());
+    return [values, measurements];
+}
+
 /**
  * with hardware_probes.wgsl: the workgroups that run at the same time with the largest workgroup memory, one or two per
  * compute unit, the L2 size as the power of two at or above it, the size read before the largest drop of the read
@@ -598,7 +853,9 @@ async function pollDevice(device, promise) {
  * the bytes of MAP_WRITE buffers of 8 MiB, which the compression uploads its movie through, that a device of adapter
  * allocates, in rounds of 64 MiB up to 2 GiB: those before the first round with an error or the loss of the device.
  * Firefox puts these buffers into a small memory heap on some GPUs, 96 MiB on an RTX 3080, and loses the device when
- * they do not fit, so the measurement has a device of its own
+ * they do not fit, so the measurement has a device of its own. It destroys each buffer before its device: Firefox frees
+ * a buffer without references only when it collects it, and on an RTX 3080 a device requested right after the
+ * measurement then failed with an OperationError, "Not enough memory left."
  */
 export async function measureUploadBytes(adapter) {
     const device = await adapter.requestDevice();
@@ -607,11 +864,12 @@ export async function measureUploadBytes(adapter) {
         lost = true;
     });
     let total = 0;
+    const buffers = [];
     while (total < MAX_UPLOAD_BYTES && !lost) {
         device.pushErrorScope("out-of-memory");
         const usage = GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC;
         for (let bytes = 0; bytes < UPLOAD_ROUND_BYTES; bytes += UPLOAD_BUFFER_BYTES) {
-            device.createBuffer({ size: UPLOAD_BUFFER_BYTES, usage });
+            buffers.push(device.createBuffer({ size: UPLOAD_BUFFER_BYTES, usage }));
         }
         const error = await device.popErrorScope();
         // the device notices at a submit that it lacks the memory
@@ -621,7 +879,8 @@ export async function measureUploadBytes(adapter) {
         }
         total += UPLOAD_ROUND_BYTES;
     }
-    // frees the buffers
+    // frees the buffers now
+    buffers.forEach((buffer) => buffer.destroy());
     device.destroy();
     return total;
 }
@@ -657,6 +916,11 @@ export async function tuneKernelConfig(onProgress = () => {}) {
     const [shaders, shaderMeasurements] = await run("shaders", "the shader variants", () =>
         tuneShaderVariants(timer, bits)
     );
+    const [motionCorrection, motionCorrectionMeasurements] = await run(
+        "motionCorrection",
+        "the kernels of the motion correction",
+        () => tuneMotionCorrection(timer, bits)
+    );
     seconds.total = Math.round((performance.now() - start) / 100) / 10;
     setKernelConfig(new KernelConfig());
     return new KernelConfig({
@@ -664,8 +928,16 @@ export async function tuneKernelConfig(onProgress = () => {}) {
         subtractTrendTracesPerInvocation: tracesPerInvocation,
         splineTwoPasses: twoPasses,
         gramMaxInvocations,
+        motionCorrection,
         shaders,
         hardware,
-        measurements: { seconds, maximin, detrender, gram, ...shaderMeasurements },
+        measurements: {
+            seconds,
+            maximin,
+            detrender,
+            gram,
+            ...shaderMeasurements,
+            motionCorrection: motionCorrectionMeasurements,
+        },
     });
 }
