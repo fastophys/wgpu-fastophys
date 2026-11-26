@@ -241,11 +241,11 @@ img.figure { display: block; max-width: 100%; height: auto; margin: 1.5em auto 0
 </ul></nav>
 <main>
 <h1 id="optimizations-of-the-demixing">Optimizations of the Demixing</h1>
-<p>This document compares the demixing of the WGSL pipeline, <code>Demixer</code> in <code>project/_demixer.py</code> and the classes that it
-runs, with masknmf's PyTorch demixing, <code>DemixingState.demix</code> in <code>masknmf/demixing/signal_demixer.py</code>, and explains where
-the kernels save time. Section 1 presents the largest gains. Sections 2, 3 and 4 explain how the kernels use registers
-and local memory, how they use workgroup memory, and how they fuse steps that masknmf runs as separate operations.
-Section 5 lists what is left. <code>docs/pipeline.md</code> describes every kernel of the demixing.</p>
+<p>This document compares the demixing of the WGSL pipeline, <code>Demixer</code> in <code>python/w_uphoria/demix/_demixer.py</code> and the
+classes that it runs, with masknmf's PyTorch demixing, <code>DemixingState.demix</code> in <code>masknmf/demixing/signal_demixer.py</code>,
+and explains where the kernels save time. Section 1 presents the largest gains. Sections 2, 3 and 4 explain how the
+kernels use registers and local memory, how they use workgroup memory, and how they fuse steps that masknmf runs as
+separate operations. Section 5 lists what is left. <code>docs/pipeline.md</code> describes every kernel of the demixing.</p>
 <p>The numbers in this document come from three sources:</p>
 <ul>
 <li>the times of the kernels were measured on the Radeon 780M, and those of masknmf on the 8-core Ryzen 7 PRO 7840HS</li>
@@ -1062,7 +1062,7 @@ buffers that Chrome gives</li>
 </ul>
 <p>The times in this document come from the report, and some kernels changed after its measurements: <code>cell_quadratic_form</code>,
 <code>trace_statistics</code>, <code>standard_image_bitmasks</code>, <code>temporal_hals_partials</code>, <code>temporal_hals</code>, and the update of the
-background in <code>_background.py</code>.</p>
+background in <code>python/w_uphoria/demix/_background.py</code>.</p>
 
 </main>
 </div>

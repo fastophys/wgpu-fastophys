@@ -1,6 +1,6 @@
 """
 Draws the figures of docs/pipeline.md, docs/optimizations_compression.md and docs/optimizations_demixing.md, and those
-of the memory of the gemm_nt examples (project/gemm_nt_naive.wgsl, gemm_nt_workgroup.wgsl and
+of the memory of the gemm_nt examples (kernels/gemm_nt_naive.wgsl, gemm_nt_workgroup.wgsl and
 gemm_nt_workgroup_register.wgsl), into docs/figures/*.svg in the style of The WebGPU Sourcebook: workgroups as boxes
 with a bar of workgroup memory and circles for invocations, matrices as grids of elements between two vertical bars,
 all in black and shades of gray except the colors of the memory in the figures of the gemm_nt examples.

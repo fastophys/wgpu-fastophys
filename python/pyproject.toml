@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "w-uphoria"
+version = "0.1.0"
+description = "masknmf's motion correction, compression and demixing of calcium imaging movies on the GPU with WebGPU"
+dependencies = [
+    "fastplotlib",
+    "masknmf",
+    "networkx",
+    "numpy",
+    "pygfx",
+    "pyyaml",
+    "scipy",
+    "torch",
+    "wgpu",
+]
+
+[tool.setuptools.packages.find]
+include = ["w_uphoria*"]

@@ -1,10 +1,10 @@
 # Optimizations of the Compression
 
-This document compares the compression of the WGSL pipeline, `Compressor` in `project/_compressor.py`, with masknmf's
-PyTorch compression, `compression_routine` in `masknmf/compression/decomposition.py`, and explains where the kernels
-save time. Section 1 presents the largest gains. Sections 2, 3 and 4 explain how the kernels use registers and local
-memory, how they use workgroup memory, and how they fuse steps that masknmf runs as separate operations. Section 5 lists
-the data that still goes through memory. `docs/pipeline.md` describes every kernel of the compression.
+This document compares the compression of the WGSL pipeline, `Compressor` in `python/w_uphoria/compress/_compressor.py`,
+with masknmf's PyTorch compression, `compression_routine` in `masknmf/compression/decomposition.py`, and explains where
+the kernels save time. Section 1 presents the largest gains. Sections 2, 3 and 4 explain how the kernels use registers
+and local memory, how they use workgroup memory, and how they fuse steps that masknmf runs as separate operations.
+Section 5 lists the data that still goes through memory. `docs/pipeline.md` describes every kernel of the compression.
 
 The numbers in this document come from three sources:
 

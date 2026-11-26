@@ -16,15 +16,16 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-      # three.js, geotiff.js and ml-matrix, which build_site.py copies from node_modules
+      # three.js, geotiff.js, ml-matrix and h5wasm, which build_site.py copies from js/node_modules
       - name: Install the libraries of the page
+        working-directory: js
         run: npm ci --omit=dev
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: 3.12
       - name: Build the site
-        run: python build_site.py site
+        run: python js/build_site.py site
 
       # upload the site via SCP
       - name: Deploy site

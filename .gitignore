@@ -218,4 +218,10 @@ __marimo__/
 .streamlit/secrets.toml
 
 # the kernel configs that the tuner writes for the adapters of this machine
-project/configs/tuned/
+python/configs/tuned/
+
+# the npm packages of the browser version
+js/node_modules/
+
+# the movies and the other data of the scripts and the tests
+/data/
