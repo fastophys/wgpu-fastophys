@@ -463,18 +463,18 @@ export class Demixer extends GPUComputation {
 
     /**
      * A pass of masknmf's demix from signals (SignalBuffers), with its parameters: an async generator that yields each
-     * iteration after it. b of signals is set to 0, as masknmf's static baseline is in its loop. With
-     * reassignBackground, the background is reassigned to the signals before the ring update of the last iteration
-     * (FluctuatingBaseline.reassignBackgroundToSignal), if the ring model runs and the signals have a ring term. The
-     * random matrices of the ring model are drawn on the GPU from seed. The pass starts from the ring term of signals
-     * and its rank with carryBackground, as masknmf's SignalDemixer.demix, otherwise without a ring term. Every
-     * updateFrequency iterations the supports are updated (_updateSupports), without merges after the reassignment.
-     * With maxSpeckleSize, the footprints are despeckled after the last iteration (_despeckle), then the ring term, if
-     * the ring model runs, and c are updated once more, c unconstrained, and the signals whose trace is identically
-     * zero are deleted. After the last iteration the generator computes the outputs of the pass: the residual and
-     * background-to-signal correlation images and the global residual correlation image, its traces detrended by
-     * detrender if given. Not ported: denoise, which is a no-op in masknmf, and the refit of dilated supports after the
-     * last iteration.
+     * iteration after it. b of signals is set to 0, as masknmf's static baseline is in its loop. The temporal update of
+     * the last iteration is unconstrained. The random matrices of the ring model are drawn on the GPU from seed. The
+     * pass starts from the ring term of signals and its rank with carryBackground, as masknmf's SignalDemixer.demix,
+     * otherwise without a ring term. Every updateFrequency iterations the supports are updated (_updateSupports). With
+     * maxSpeckleSize, the footprints are despeckled after the last iteration (_despeckle), then the ring term, if the
+     * ring model runs, and c are updated once more, c unconstrained, and the signals whose trace is identically zero
+     * are deleted. Then with reassignBackground, if the signals have a ring term, the part of it that the Laplacian
+     * attributes to the signals moves into c, unconstrained (FluctuatingBaseline.reassignBackgroundToSignal), and out
+     * of the ring term (FluctuatingBaseline.applyReassignmentBackgroundTerm). After the last iteration the generator
+     * computes the outputs of the pass: the residual and background-to-signal correlation images and the global
+     * residual correlation image, its traces detrended by detrender if given. Not ported: denoise, which is a no-op in
+     * masknmf, and the refit of dilated supports after the last iteration.
      */
     async *demix(
         signals,
@@ -541,7 +541,6 @@ export class Demixer extends GPUComputation {
         let nextSeed = seed;
 
         let backgroundEnabled = false;
-        let backgroundReassigned = false;
         // whether W and the uv norms of the last support update are those of the current c and ring term
         let supportsCurrent = false;
         for (let iteration = 0; iteration < maxiter; iteration++) {
@@ -549,14 +548,10 @@ export class Demixer extends GPUComputation {
                 backgroundEnabled = true;
             }
             if (backgroundEnabled) {
-                if (reassignBackground && iteration === maxiter - 1 && this._signals.ringRank > 0) {
-                    await this._background.reassignBackgroundToSignal(Math.max(1, Math.floor(ringRadius / 2)), cNonneg);
-                    backgroundReassigned = true;
-                }
                 await this._updateRingTerm(nextSeed);
                 nextSeed += 2;
             }
-            await this._updateSignals(cNonneg);
+            await this._updateSignals(cNonneg && iteration < maxiter - 1);
             supportsCurrent = false;
             if (updateFrequency && (iteration + 1) % updateFrequency === 0) {
                 await this._updateSupports(
@@ -564,8 +559,7 @@ export class Demixer extends GPUComputation {
                     mergeOverlapThreshold,
                     supportThresholds[iteration],
                     deletionThreshold,
-                    minBrightnessList[iteration],
-                    !backgroundReassigned
+                    minBrightnessList[iteration]
                 );
                 supportsCurrent = true;
             }
@@ -584,6 +578,13 @@ export class Demixer extends GPUComputation {
             this._hals.temporalUpdate(false, encoder);
             this._submit(encoder);
             await this._deleteZeroTraces();
+            supportsCurrent = false;
+        }
+
+        if (reassignBackground && this._signals.ringRank > 0) {
+            const offset = Math.max(1, Math.floor(ringRadius / 2));
+            const xQ1 = await this._background.reassignBackgroundToSignal(offset, false);
+            this._background.applyReassignmentBackgroundTerm(xQ1);
             supportsCurrent = false;
         }
 
@@ -661,26 +662,14 @@ export class Demixer extends GPUComputation {
     }
 
     /**
-     * masknmf's merge_signals, if merge, and support_update_routine. The ring term is the one of this iteration for
-     * both of its residual correlation images, merges and deletions keep it.
+     * masknmf's merge_signals and support_update_routine. The ring term is the one of this iteration for both of its
+     * residual correlation images, merges and deletions keep it.
      */
-    async _updateSupports(
-        mergeThreshold,
-        mergeOverlapThreshold,
-        supportThreshold,
-        deletionThreshold,
-        minBrightness,
-        merge
-    ) {
+    async _updateSupports(mergeThreshold, mergeOverlapThreshold, supportThreshold, deletionThreshold, minBrightness) {
         const correlation = this._correlation;
         correlation.setUvNorms(this._signals);
-        // without a merge test no W of getMergePairs to reuse, W of all signals
-        let signals = this._signals;
-        let preserved = new Uint32Array(0);
-        if (merge) {
-            const pairs = await correlation.getMergePairs(this._signals, mergeThreshold, mergeOverlapThreshold);
-            [signals, preserved] = await this._merger.merge(this._signals, pairs);
-        }
+        const pairs = await correlation.getMergePairs(this._signals, mergeThreshold, mergeOverlapThreshold);
+        let [signals, preserved] = await this._merger.merge(this._signals, pairs);
         correlation.updateResidual(signals, preserved);
         const keep = await correlation.getSignalsToKeep(deletionThreshold, minBrightness);
         // masknmf estimates the background rank again after a deletion test with minBrightness
@@ -734,7 +723,8 @@ export class Demixer extends GPUComputation {
 
     /**
      * masknmf's spatial and temporal updates, each followed by the deletion of the signals whose a or c is 0. The
-     * temporal update is recorded while the spatial one runs, and again after a deletion.
+     * temporal update is recorded while the spatial one runs, and again after a deletion. A trace that can be negative
+     * can sum to 0: after an unconstrained temporal update, the test is that of _deleteZeroTraces.
      */
     async _updateSignals(cNonneg) {
         let encoder = this._newEncoder();
@@ -750,7 +740,11 @@ export class Demixer extends GPUComputation {
             cSums = this._encodeCSums(encoder);
         }
         this._submit(encoder);
-        await this._deleteZeroSignals(cSums);
+        if (cNonneg) {
+            await this._deleteZeroSignals(cSums);
+        } else {
+            await this._deleteZeroTraces();
+        }
     }
 
     /** masknmf's a^T 1 of the signals, see a_spmm_t.wgsl */

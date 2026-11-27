@@ -1050,10 +1050,11 @@ let value = f32(i32(half << 16u) >> 16u) + offset;
 As shown, `word & 0xffffu` keeps the first 16 bits of the word and `word >> 16u` the second 16 bits, and `select` picks
 the first for an even index and the second for an odd index.
 
-The compression kernels read the movie in two ways, and both read the memory in order. `pixel_statistics` and
-`block_sketch` have one invocation for each pixel, which loops over the frames, so the 16 invocations of a tile read the
-32 bytes of the tile in one frame at a time. `block_projection` has one invocation for each frame, so adjacent
-invocations read adjacent 32 bytes. Figure 25 shows both.
+The compression kernels read the movie in two ways, and both read the memory in order. An invocation of
+`pixel_statistics` loops over the frames of one pixel, and an invocation of `block_sketch` over the frames of two
+pixels, so the 16 invocations of a tile read the 32 bytes of the tile in one frame at a time. An invocation of
+`block_projection` loops over the pixels of a block in two frames, so adjacent invocations read adjacent 32 bytes.
+Figure 25 shows both.
 
 ![The two ways in which the compression kernels read a tile](figures/movie_tile_reads.svg)
 
@@ -1933,7 +1934,11 @@ one row for each pixel of the block. masknmf decomposes each block into at most 
 25 random columns:
 
 1. The sketch $S_1 = X\Omega$, where $\Omega$ is a $T$-by-25 matrix of standard normal values, 20 columns and 5 more
-   (`N_OVERSAMPLES`), and $Q$ from the QR decomposition of $S_1$.
+   (`N_OVERSAMPLES`), and $Q$ from the QR decomposition of $S_1$. Then 4 power iterations (`N_POWER_ITERATIONS`,
+   masknmf's `num_power_iters` of `truncated_random_svd`): $Z$ from the QR decomposition of $X^\mathsf{T} Q$, a
+   $T$-by-25 matrix, and $Q$ from the QR decomposition of $X Z$. With each iteration, the span of $Q$ approaches the
+   span of the left singular vectors of the 25 largest singular values of $X$ (Halko, Martinsson and Tropp,
+   Algorithm 4.4). Each iteration costs two more products with the block.
 2. The projection $P_1 = Q^\mathsf{T} X$, a 25-by-$T$ matrix, and its SVD, computed from the Gram matrix
    $P_1 P_1^\mathsf{T}$.
 3. The temporal basis $D$. masknmf projects $P_1$ onto its left singular vectors of the 20 largest singular values,
@@ -2030,42 +2035,54 @@ its entry points.
 
 | Entry point | Computes | Invocations |
 |---|---|---|
-| `block_sketch` | The sketches $S_1 = X\Omega$ and $S_2 = X D^\mathsf{T}$, one row for each pixel of a block | One for each pixel |
-| `block_projection` | The projection $P_1 = Q^\mathsf{T} X$, one row for each column of $Q$ and one column for each frame | One for each frame |
+| `block_sketch` | The sketches $S_1 = X\Omega$, $X Z$ of the power iterations and $S_2 = X D^\mathsf{T}$, one row for each pixel of a block | One for each two pixels |
+| `block_projection` | The projection $Q^\mathsf{T} X$, one row for each column of $Q$ and one column for each frame: $(X^\mathsf{T} Q)^\mathsf{T}$ in the power iterations, then $P_1$ | One for each two frames |
 | `noise_projection` | The projections of the noise blocks | One for each two frames |
 
-`block_sketch` computes 256 pixels of a block in each workgroup, one per invocation, so a block of 32-by-32 pixels takes
-4 workgroups. Figure 55 shows them.
+`block_sketch` computes 512 pixels of a block in each workgroup, two per invocation: invocation i computes pixels i and
+i + 256 of the 512. A block of 32-by-32 pixels takes 2 workgroups. Figure 55 shows them.
 
-![The 4 workgroups of block_sketch that compute a block](figures/block_sketch_workgroups.svg)
+![The 2 workgroups of block_sketch that compute a block](figures/block_sketch_workgroups.svg)
 
-**Figure 55** The 4 workgroups of `block_sketch` that compute a block.
+**Figure 55** The 2 workgroups of `block_sketch` that compute a block, and the two pixels of invocation 0.
 
-An invocation loops over the frames in steps of 16. It loads its pixel in the next 16 frames while it multiplies the
-current 16 by the values of $\Omega$ or $D$. These values depend only on the block and the step, so they're the same for
-the whole workgroup, and the GPU reads them with scalar loads. `get_sketch_chunks` orders the workgroups by the rows of
-the frame that their pixels lie in, so that the workgroups that read the same rows of the movie run at about the same
-time. For the noise blocks, the values of $X$ are generated with `random.wgsl`.
+An invocation loops over the frames in steps of 16. It loads its two pixels in the next 16 frames while it multiplies
+the current 16 by the values of $\Omega$ or $D$. These values depend only on the block and the step, so they're the same
+for the whole workgroup, and the GPU reads them with scalar loads. The invocation multiplies each value that it loads
+with both of its pixels. `get_sketch_chunks` orders the workgroups by the rows of the frame that their pixels lie in, so
+that the workgroups that read the same rows of the movie run at about the same time. For the noise blocks, the values
+of $X$ are generated with `random.wgsl`.
 
-`block_projection` computes the projection $P_1$. Workgroup (b, f) computes the frames 256f to 256f + 255 of block b of
-the batch, one per invocation, and an invocation loops over the 32 rows of the block. A row of a block is two tiles, and
-the invocation reads the words of both tiles in its frame, so adjacent invocations read adjacent 32 bytes of the same
-tiles. Figure 56 shows what a workgroup and one of its invocations read.
+`block_projection` computes the projection $P_1$. Workgroup (b, f) computes the frames 512f to 512f + 511 of block b of
+the batch, two per invocation: invocation i computes the frames 512f + i and 512f + 256 + i. An invocation loops over
+the 32 rows of the block. A row of a block is two tiles, and the invocation reads the words of both tiles in its two
+frames, so adjacent invocations read adjacent 32 bytes of the same tiles. Figure 56 shows what a workgroup and one of
+its invocations read.
 
 ![The tiles of a block that a workgroup of block_projection reads](figures/block_projection_reads.svg)
 
 **Figure 56** The tiles of a block that a workgroup of `block_projection` reads.
 
-The values of $Q$ that a pixel multiplies are the same for the whole workgroup. While an invocation multiplies a row of
-the block, it loads the next one. `noise_projection` computes the projections of the noise blocks. Each invocation
-computes two frames, and generates the values of $X$ in registers.
+The values of $Q$ that a pixel multiplies are the same for the whole workgroup, and an invocation multiplies each value
+that it loads with the pixel in both of its frames. While an invocation multiplies a row of the block, it loads the next
+one. `noise_projection` computes the projections of the noise blocks. Each invocation computes two frames, and
+generates the values of $X$ in registers.
 
 **Factorizations, Gram matrices and rows.** These kernels finish the decomposition of the blocks:
 
-- `block_qr.wgsl` computes $Q$ of the QR decomposition of each sketch $S_1$, by classical Gram-Schmidt run twice for
-  each column, so that $Q$ is orthonormal to float32 precision. masknmf's QR decomposition (Householder) gives the same
-  $Q$ up to the signs of its columns. One workgroup computes one block. Each invocation holds 4 rows of the block in
-  registers, and the products of a column with the columns before it are summed over the workgroup at once.
+- `block_qr.wgsl` computes $Q$ of the QR decompositions with Householder reflections, as LAPACK's `sgeqr2` and
+  `sorg2r`, which masknmf's `torch.linalg.qr` runs. Step $j$ reflects column $j$ onto a multiple of the unit vector
+  $e_j$, and $Q$ is the product of the 25 reflections applied to the first 25 columns of the identity, from the last
+  reflection to the first. $Q$ is orthonormal to float32 precision, also for a block of rank less than 25. Its entry
+  point `block_qr` computes $Q$ of each sketch $S_1$ and $X Z$, one workgroup per block. Each invocation holds 4 rows
+  of the block in registers, 8 `vec4` per row, and the products of a column with all columns are summed over the
+  workgroup at once. The other entry points compute $Z$ from $X^\mathsf{T} Q$, which has one row per frame, by a tree
+  of QR decompositions (TSQR): the frames in leaves of at most 1,024 rows, then the $R$ factors of up to
+  $\lfloor 1024 / 25 \rfloor = 40$ children stacked in each parent, up to one root. `tsqr_leaves` replaces each leaf by
+  its $Q$, and `tsqr_nodes` replaces the $R$ factors of the children of each parent by the blocks of 25 rows of the $Q$
+  of their stack. `tsqr_apply_nodes` and `tsqr_apply_leaves` then multiply each block by the block of its parent, from
+  the root down: $X^\mathsf{T} Q$ is the product of the $Q$ of the leaves, the $Q$ of the parents and the $R$ of the
+  root. For 3,000 frames, the 3 leaves of a block have one parent, the root.
 - `cell_gram.wgsl` computes the Gram matrices $P_1 P_1^\mathsf{T}$ of all blocks of a batch (Section 2.4).
   `_encode_block_gram` gives the rows of $P_1$ of each block to it as if they were the columns of a cell. The 25 rows,
   padded to 28, have 28 submatrices of 4-by-4 values on and above the diagonal, so one workgroup computes the Gram
@@ -2135,15 +2152,16 @@ and returns the registration array of the corrector with the compression (Sectio
    a detrender.
 
 `_decompose_blocks(key, data, rank, seed, first_block=0)` is a generator. Its `yield` returns the command encoder of the
-GPU stage of the batch and the buffers to read after it, and receives their contents. Figure 57 shows the kernels of
-the stage and the work on the CPU after it.
+GPU stage of the batch and the buffers to read after it, and receives their contents. The power iterations run in the
+same stage: `_encode_tsqr` encodes the kernels of the TSQR of each iteration, for the levels of the tree that
+`get_tsqr_levels` gives. Figure 57 shows the kernels of the stage and the work on the CPU after it.
 
 ![The kernels of the GPU stage of a batch of blocks and the work on the CPU after it](figures/compression_stages.svg)
 
 **Figure 57** The kernels of the GPU stage of a batch of blocks and the work on the CPU after it.
 
 `BlockData` holds the inputs of the kernels of a batch: the movie, the pixel statistics, the offsets of the blocks and
-the chunks of 256 pixels of `block_sketch`, in the order of `get_sketch_chunks`. `BlockDecomposition` holds the result
+the chunks of 512 pixels of `block_sketch`, in the order of `get_sketch_chunks`. `BlockDecomposition` holds the result
 of a batch. `_get_block_csr` builds the sparse matrices of `rows_combination`, and `get_spatial_roughness` and
 `get_temporal_roughness` compute masknmf's roughness statistics.
 
@@ -2568,12 +2586,19 @@ Then each iteration runs the steps of Figure 67.
 
 As shown, an iteration calls `_update_ring_term`, from iteration `ring_model_start_pt` on, and then `_update_signals`,
 which runs the two HALS updates and deletes the signals whose footprint or trace sums to 0. The temporal update is
-recorded while the spatial update runs, and recorded again if signals were deleted. Every `update_frequency` iterations,
-the iteration ends with `_update_supports`. With `reassign_background`, the last iteration first moves the part of the
+recorded while the spatial update runs, and recorded again if signals were deleted. The temporal update of the last
+iteration is unconstrained, as masknmf's: a trace can then be negative and sum to 0, so `_update_signals` deletes only
+the signals whose trace is 0 in every frame (`_delete_zero_traces`). Every `update_frequency` iterations, the iteration
+ends with `_update_supports`. Each change of the supports gives new `SignalBuffers`, which `_set_signals` gives to
+`HALS` and `FluctuatingBaseline`.
+
+After the last iteration, `demix` runs masknmf's end of the loop. It removes the zeros and the small detached islands
+of each footprint (`_despeckle`, masknmf's `despeckle_spatial`), then updates the ring term, if the ring model runs, and
+the traces once more, unconstrained. Then, with `reassign_background` and a ring term, it moves the part of the
 background that a Laplacian of the footprints attributes to the signals into their traces
-(`FluctuatingBaseline.reassign_background_to_signal`, Section 6.2), when the ring model runs and the signals have a ring
-term, and its update of the supports doesn't merge signals. Each change of the supports gives new `SignalBuffers`, which
-`_set_signals` gives to `HALS` and `FluctuatingBaseline`.
+(`FluctuatingBaseline.reassign_background_to_signal`) and out of the ring term
+(`FluctuatingBaseline.apply_reassignment_background_term`, Section 6.2). Last, it computes the outputs of the pass
+(Section 6.6).
 
 ### 6.2 The Ring Model of the Background
 
@@ -2673,7 +2698,16 @@ the Laplacian of `apply_laplacian`, it adds $X q_1$ to $\mathbf{C}$, with
 $X = (\mathbf{A}^\mathsf{T} L \mathbf{A})^{-1} \mathbf{A}^\mathsf{T} L \mathbf{U} q_0$, and clips the sum at 0 with
 `c_nonneg`. $\mathbf{A}^\mathsf{T} L$, $\mathbf{A}^\mathsf{T} L \mathbf{A}$ and $X$ are computed in float64 on the CPU,
 and $(\mathbf{U} q_0)^\mathsf{T}$ and $\mathbf{A}^\mathsf{T} L \mathbf{U} q_0$ on the GPU with `gather_columns`,
-`cell_spmm` and `a_spmm_t`. A GEMM computes $X q_1$, and `x_add_y.wgsl` adds it to $\mathbf{C}$.
+`cell_spmm` and `a_spmm_t`. A GEMM computes $X q_1$, and `x_add_y.wgsl` adds it to $\mathbf{C}$. It returns the buffer
+of $X q_1$, masknmf's `c_diff` transposed.
+
+`apply_reassignment_background_term(x_q1)` computes masknmf's `apply_reassignment_background_term`: the part of the
+background that the reassignment moved into the traces leaves the ring term,
+$q_0 \leftarrow q_0 - \mathbf{U}_{\mathrm{proj}}^\mathsf{T} \mathbf{A}\, (X q_1) q_1^\mathsf{T}$. It runs on the GPU: a
+GEMM computes $C' = (X q_1) q_1^\mathsf{T}$, `cell_spmm` with $\mathbf{U}$ times 0 computes
+$(0 - \mathbf{A} C')^\mathsf{T}$, `cell_spmm_t` and `col_reduce` compute
+$\mathbf{U}_{\mathrm{proj}}^\mathsf{T} (0 - \mathbf{A} C')$, and `x_add_y` adds it to $q_0$. masknmf computes
+$(\mathbf{U}_{\mathrm{proj}}^\mathsf{T} \mathbf{A})\, C'$, the same values up to float32 rounding.
 
 ### 6.3 HALS Spatial Update
 
@@ -2958,7 +2992,8 @@ sums of the footprints, and submits it. `a_spmm_t.wgsl` computes these sums: it 
 matrix with one row for each pixel, here a vector of ones, one workgroup per signal. While the GPU runs the spatial
 update, it records the temporal update with the sums of the traces (`row_sums`). It then deletes the signals whose
 footprint sums to 0 with `SignalBuffers.index_select`, and if it deleted any, it records the temporal update again for
-the remaining signals. It submits the temporal update and deletes the signals whose trace sums to 0.
+the remaining signals. It submits the temporal update and deletes the signals whose trace sums to 0, or after the
+unconstrained update of the last iteration, whose trace is 0 in every frame.
 
 ### 6.5 Support Updates
 
@@ -2970,12 +3005,8 @@ kernels and their Python code. The code of `_update_supports` is given as follow
 ```python
 correlation = self._correlation
 correlation.set_uv_norms(self._signals)
-if merge:
-    pairs = correlation.get_merge_pairs(self._signals, merge_threshold, merge_overlap_threshold)
-    signals, preserved = self._merger.merge(self._signals, pairs)
-else:
-    # no W of get_merge_pairs to reuse, W of all signals
-    signals, preserved = self._signals, np.zeros(0, dtype=np.int64)
+pairs = correlation.get_merge_pairs(self._signals, merge_threshold, merge_overlap_threshold)
+signals, preserved = self._merger.merge(self._signals, pairs)
 correlation.update_residual(signals, preserved)
 keep = correlation.get_signals_to_keep(deletion_threshold, min_brightness)
 # masknmf estimates the background rank again after a deletion test with min_brightness
@@ -2988,8 +3019,7 @@ self._set_signals(correlation.expand_masks(support_threshold, self._frame_batch_
 ```
 
 As shown, an update of the supports merges signals, deletes signals and expands the supports of the remaining ones.
-`merge` is false after `reassign_background` (Section 6.1), and `preserved` holds the old indices of the signals that
-the merge didn't change.
+`preserved` holds the old indices of the signals that the merge didn't change.
 
 **Math.** The updates rely on two kinds of correlation images: the standard correlation images, of
 $\mathbf{U}\mathbf{V}$, and the residual correlation images, of the residual of the signals.
@@ -3370,7 +3400,7 @@ the methods that run the kernels, and the sections that describe them.
 | `bitmask_overlaps` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `block_pca` | | `Compressor._encode_block_pca` | 4 |
 | `block_products` | `block_sketch`, `block_projection`, `noise_projection` | `Compressor._encode_block_products` | 4 |
-| `block_qr` | | `Compressor._encode_block_qr` | 4 |
+| `block_qr` | `block_qr`, `tsqr_leaves`, `tsqr_nodes`, `tsqr_apply_nodes`, `tsqr_apply_leaves` | `Compressor._encode_block_qr`, `Compressor._encode_tsqr` | 4 |
 | `block_svd` | | `Compressor._encode_block_svd` | 1.3, 4 |
 | `cell_gram` | | `Compressor._encode_block_gram`, `CorrelationImages._encode_cell_gram` | 2.4, 4, 5, 6.5, 6.6 |
 | `cell_quadratic_form` | | `CorrelationImages._encode_quadratic_form` | 2.4, 5, 6.5, 6.6 |
@@ -3383,7 +3413,7 @@ the methods that run the kernels, and the sections that describe them.
 | `demixing_frames`, `ring_frame` | | `DemixingFrames` | 8 |
 | `fft_columns` | `fft_columns`, `ifft_columns` | `RigidMotionCorrector._encode_half_spectra`, `_encode_peaks`, `PiecewiseRigidMotionCorrector._estimate_patch_shifts` | 3.3, 3.4 |
 | `frame_texture` | | `MotionCorrectedFrames` | 8 |
-| `gather_columns` | | `CorrelationImages.set_background_images`, `FluctuatingBaseline.reassign_background_to_signal`, `CompressionFilters.filter_spatial_highpass` | 4, 6.2, 6.6 |
+| `gather_columns` | | `CorrelationImages.set_background_images`, `FluctuatingBaseline.reassign_background_to_signal`, `FluctuatingBaseline.apply_reassignment_background_term`, `CompressionFilters.filter_spatial_highpass` | 4, 6.2, 6.6 |
 | `gemm_nn` | | `GEMMNN`, for the ring term of `HALS` | 1.5, 6.4 |
 | `gemm_nt` | `gemm_nt`, `gemm_nt_reduce` | `GEMM`, and `Gram` for `gemm_nt_reduce` | Compute Shaders, 1.5 |
 | `gram` | | `Gram`, for the Gram matrices of `FluctuatingBaseline` | 1.5, 6.2 |
@@ -3427,7 +3457,7 @@ the methods that run the kernels, and the sections that describe them.
 | `trace_statistics_workgroup_unrolled` | `trace_statistics_workgroup` | In place of `trace_statistics_workgroup` if the kernel config gives it | 1.8 |
 | `transpose` | | `GPUComputation._encode_transpose` | 4, 6.2 |
 | `uv_frame` | | `UVImage` | 8 |
-| `x_add_y` | | `FluctuatingBaseline.reassign_background_to_signal` | 6.2 |
+| `x_add_y` | | `FluctuatingBaseline.reassign_background_to_signal`, `FluctuatingBaseline.apply_reassignment_background_term` | 6.2 |
 | `x_sub_y` | | `GPUComputation._encode_x_sub_y` | Compute Shaders, 6.5 |
 | `reductions`, `random`, `fft` | included by other kernels | `load_shader(..., reductions=True)`, `random=True`, `fft=True` | 1.6, 3.3 |
 | `spmv_csr_scalar`, `spmv_csr_vector` | `spmv_csr` | `SpMVImage`, the starting point | 1.1 |

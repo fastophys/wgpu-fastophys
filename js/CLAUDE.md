@@ -130,7 +130,7 @@ them. `ui_test.mjs` does not compare the results with the Python version.
 | Address | HTTPS or `localhost`. Browsers give WebGPU only to secure pages. |
 | Browser storage | `localStorage` holds the kernel configs. Without it, the page tunes the kernels at each visit. |
 | Reloads | Firefox frees the GPU memory of a page only when it collects the objects of the page, some time after a reload. On a GPU with a small MAP_WRITE heap, such as the RTX 3080 (about 96 MiB), fast reloads can lose the device. On the RTX 3080, it occurred after five pages that only opened a movie, or after two pages with "motion correct". A wait of one minute between reloads prevents it. A drop of a new movie needs no reload: it frees the GPU memory of the movie before at once. |
-| Workgroup memory | At least 32 KiB, which many GPUs give. `block_qr.wgsl` needs 32,768 bytes. |
+| Workgroup memory | At least 32 KiB, which many GPUs give. `jacobi_eigh.wgsl` needs 32,768 bytes. |
 | Storage buffers of a kernel | At least 16 (`maxStorageBuffersPerShaderStage`). Chrome gives 16, Firefox 64. |
 | Movie file | TIFF, little-endian, uncompressed, one float32 sample per pixel, the frames one after another (`TiffMovie` in `tiff.js`). ImageJ writes the IFD of the first page only into a file of more than 4 GiB. `TiffMovie` reads such files. |
 | Raw movie file | A TIFF file as a movie file, but with 8-bit or 16-bit integers, little-endian or big-endian. Or a ScanImage BigTIFF file: little-endian, uncompressed, 8-bit or 16-bit integers, one plane and one scan field. The pages must have a constant stride (`ScanImageTiff` in `scanimage_tiff.js`). The UI reads the first saved channel. |

@@ -8,7 +8,10 @@ max(1, ring_radius // 2), and c_nonneg False and True.
 c after the reassignment is compared to masknmf's and to the same formulas in float64 from the same inputs, with the
 Laplacian built as a sparse matrix D - adjacency: c + ((a^T L a)^-1 a^T L U q0 q1)^T, clipped at 0 with c_nonneg. The
 error of each signal is its contribution ||a_i|| max |c_i - c64_i|, relative to the max contribution of the change of c
-in float64. The WGSL errors must be at most 2x masknmf's, and the frames beyond n_frames must stay 0.
+in float64. Then q0 after FluctuatingBaseline.apply_reassignment_background_term is compared to masknmf's
+DemixingState.apply_reassignment_background_term and to q0 - P^T a (c_diff^T q1^T) in float64, P U's local projector
+and c_diff the change of c: the max error relative to the max of the change of q0 in float64. The WGSL errors must be at
+most 2x masknmf's, and the frames beyond n_frames and the columns of q0 beyond the ring rank must stay 0.
 """
 
 import types
@@ -109,31 +112,44 @@ def contribution_error(c_after: np.ndarray, reference: np.ndarray, scale: float)
     return float((norms * np.abs(c_after.astype(np.float64) - reference).max(axis=0)).max() / scale)
 
 
+projector = compression["u_local_projector"].coalesce()
+p64 = sp.csr_matrix(
+    (projector.values().numpy().astype(np.float64), projector.indices().numpy()), shape=(n_pixels, rank)
+)
 results = []
 for ring_rank in (40, 9):
     device.queue.write_buffer(signals.buffers["temporal_demixed"], 0, c_padded)
     background.update(ring_rank)
     q0, q1 = signals.get_factorized_ring_term()
+    q0_padded = read_buffer(signals.buffers["ring_left"], np.float32, (rank, signals.ring_rank_padded)).copy()
     x64 = np.linalg.solve(atla64, atl64 @ (u64 @ q0.astype(np.float64)))
     change64 = (x64 @ q1.astype(np.float64)).T
     scale = (norms * np.abs(change64).max(axis=0)).max()
+    q0_change64 = -(p64.T @ (a64 @ (change64.T @ q1.T.astype(np.float64))))
+    q0_64 = q0.astype(np.float64) + q0_change64
+    q0_scale = np.abs(q0_change64).max()
 
     for c_nonneg in (False, True):
         device.queue.write_buffer(signals.buffers["temporal_demixed"], 0, c_padded)
-        background.reassign_background_to_signal(laplacian_offset, c_nonneg)
+        device.queue.write_buffer(signals.buffers["ring_left"], 0, q0_padded)
+        x_q1 = background.reassign_background_to_signal(laplacian_offset, c_nonneg)
         c_wgsl = read_buffer(signals.buffers["temporal_demixed"], np.float32, (n_signals, n_frames_padded))
+        background.apply_reassignment_background_term(x_q1)
+        q0_wgsl = read_buffer(signals.buffers["ring_left"], np.float32, (rank, signals.ring_rank_padded))
 
-        # masknmf's method on the attributes it reads
+        # masknmf's methods on the attributes they read
         state = types.SimpleNamespace(
             fov_height=height,
             fov_width=width,
             factorized_ring_term=(torch.from_numpy(q0), torch.from_numpy(q1)),
             a=a_wgsl.to_sparse_csr(),
             spatial_compressed=u.to_sparse_csr(),
+            spatial_compressed_local_projector=projector.t().to_sparse_csr(),
             frame_batch_size=frame_batch_size,
             c=torch.from_numpy(c.copy()),
         )
-        DemixingState.reassign_background_to_signal(state, laplacian_offset, c_nonneg=c_nonneg)
+        _, c_diff = DemixingState.reassign_background_to_signal(state, laplacian_offset, c_nonneg=c_nonneg)
+        q0_torch, _ = DemixingState.apply_reassignment_background_term(state, c_diff)
 
         c64 = c.astype(np.float64) + change64
         if c_nonneg:
@@ -146,15 +162,22 @@ for ring_rank in (40, 9):
                 "change_scale": scale,
                 "wgsl": contribution_error(c_wgsl[:, :n_frames].T, c64, scale),
                 "torch_float32": contribution_error(state.c.numpy(), c64, scale),
-                "padding_zero": not c_wgsl[:, n_frames:].any(),
+                "q0_change_scale": q0_scale,
+                "q0 wgsl": np.abs(q0_wgsl[:, :ring_rank] - q0_64).max() / q0_scale,
+                "q0 torch_float32": np.abs(q0_torch.numpy() - q0_64).max() / q0_scale,
+                "padding_zero": not c_wgsl[:, n_frames:].any() and not q0_wgsl[:, ring_rank:].any(),
             }
         )
         print(results[-1])
 
 df = pd.DataFrame(results)
-print("errors of c relative to the max contribution of the change of c in float64")
+print("errors of c relative to the max contribution of the change of c in float64, and of q0 to its change")
 print(df.to_string(index=False, float_format="%.2e"))
 
-if not ((df["wgsl"] <= 2 * df["torch_float32"]).all() and df["padding_zero"].all()):
+if not (
+    (df["wgsl"] <= 2 * df["torch_float32"]).all()
+    and (df["q0 wgsl"] <= 2 * df["q0 torch_float32"]).all()
+    and df["padding_zero"].all()
+):
     raise AssertionError("the WGSL reassignment of the background differs from masknmf's")
 print("passed")

@@ -42,9 +42,12 @@ from ..motion_correct._correctors import (
     RigidMotionCorrector,
 )
 
-# masknmf's num_oversamples of truncated_random_svd and iters of threshold_heuristic
+# masknmf's num_oversamples and num_power_iters of truncated_random_svd and iters of threshold_heuristic
 N_OVERSAMPLES = 5
+N_POWER_ITERATIONS = 4
 N_SIMULATIONS = 250
+# the rows of a matrix of block_qr.wgsl, 4 per invocation of its workgroups of 256
+QR_MAX_ROWS = 1024
 # the bindings of the parts of a row group that block_products.wgsl reads
 MAX_MOVIE_PARTS = 8
 # masknmf's GB of device_memory_gb
@@ -106,13 +109,36 @@ def measure_device_memory(device: wgpu.GPUDevice, buffer_bytes: int, max_bytes: 
     return total
 
 
+def get_tsqr_levels(n_frames: int, n_columns: int) -> list[int]:
+    """
+    The entries per block of each level of the tree of block_qr.wgsl's TSQR of B^T [n_frames, n_columns]: the leaves of
+    at most QR_MAX_ROWS frames, then the parents of QR_MAX_ROWS // n_columns children each, up to the root
+    """
+    fan_in = QR_MAX_ROWS // n_columns
+    levels = [-(-n_frames // QR_MAX_ROWS)]
+    while levels[-1] > 1:
+        levels.append(-(-levels[-1] // fan_in))
+    return levels
+
+
 def get_decomposition_bytes(n_blocks: int, n_pixels: int, rank: int, n_frames_padded: int) -> int:
     """the bytes of the GPU buffers of Compressor._decompose_blocks for n_blocks blocks of n_pixels pixels and rank"""
-    kp = 4 * -(-(rank + N_OVERSAMPLES) // 4)
+    n_sketch = rank + N_OVERSAMPLES
+    kp = 4 * -(-n_sketch // 4)
     rp = 4 * -(-rank // 4)
     # omega, b, tb and temporal over the frames, z, w_q, s and spatial over the pixels, then gram_b, sums_b, values_tb,
-    # values_temporal, roughness, rows_tb and n_components; and the row of ones of b
-    per_block = (2 * kp + 2 * rp) * (n_frames_padded + n_pixels) + kp * kp + kp + rp * (kp + 1) + rp * rp + 4 * rp + 2
+    # values_temporal, roughness, rows_tb, n_components and the R of the leaves and nodes of the TSQR; and the row of
+    # ones of b
+    per_block = (
+        (2 * kp + 2 * rp) * (n_frames_padded + n_pixels)
+        + kp * kp
+        + kp
+        + rp * (kp + 1)
+        + rp * rp
+        + 4 * rp
+        + 2
+        + n_sketch * kp * sum(get_tsqr_levels(n_frames_padded, n_sketch))
+    )
     return 4 * (n_blocks * per_block + n_frames_padded)
 
 
@@ -245,13 +271,13 @@ def get_sketch_chunks(
     block_offsets: np.ndarray, frame_width: int, block_shape: tuple[int, int], noise: bool
 ) -> np.ndarray:
     """
-    The chunks of 256 pixels of the blocks of block_products.wgsl's block_sketch, one per workgroup: the block and the
-    first pixel in it, [n_chunks, 2] uint32. Ordered by the row of their first pixel in the movie and then by column,
-    block_offsets the offset of each block's first pixel in a frame, so that the workgroups that read the same pixels
-    run together; with noise in the order of the blocks.
+    The chunks of 512 pixels of the blocks of block_products.wgsl's block_sketch, one per workgroup of 256 invocations
+    with two pixels each: the block and the first pixel in it, [n_chunks, 2] uint32. Ordered by the row of their first
+    pixel in the movie and then by column, block_offsets the offset of each block's first pixel in a frame, so that the
+    workgroups that read the same pixels run together; with noise in the order of the blocks.
     """
     n_pixels = block_shape[0] * block_shape[1]
-    first_pixels = np.arange(0, n_pixels, 256)
+    first_pixels = np.arange(0, n_pixels, 512)
     blocks = np.repeat(np.arange(len(block_offsets)), len(first_pixels))
     pixels = np.tile(first_pixels, len(block_offsets))
     if not noise:
@@ -786,10 +812,10 @@ class Compressor(GPUComputation):
         """
         masknmf's blockwise_decomposition (singlepass, without averaging, weighting and denoisers) of the blocks of
         data, with the random matrices of its truncated_random_svd drawn from seed, those of the blocks first_block:
-        of a larger batch, on the GPU in float32 in one stage: the sketch and its QR (block_qr.wgsl), B = Q^T Y and its
-        Gram matrices, through which the SVD of B and the PCA of its temporal projection with masknmf's float32 cutoff
-        give the temporal basis tb (block_pca.wgsl), and the spatial basis S = Y tb^T, whose SVD gives the spatial
-        components and the temporal components (block_svd.wgsl).
+        of a larger batch, on the GPU in float32 in one stage: the sketch and its QR (block_qr.wgsl) with masknmf's
+        N_POWER_ITERATIONS power iterations, B = Q^T Y and its Gram matrices, through which the SVD of B and the PCA of
+        its temporal projection with masknmf's float32 cutoff give the temporal basis tb (block_pca.wgsl), and the
+        spatial basis S = Y tb^T, whose SVD gives the spatial components and the temporal components (block_svd.wgsl).
 
         A generator of GPU stages for _run_stages: each step records the commands of a stage, yields them with the
         buffers to read after them, as (buffer, dtype, shape), and is sent their contents.
@@ -815,15 +841,23 @@ class Compressor(GPUComputation):
         w_q = self._buffer(f"w_q {key}", 4 * n * n_pixels * kp)
         self._encode_block_qr(encoder, key, z, w_q, n, n_sketch, k4)
 
-        # B = Q^T Y, its Gram matrices and the sums of its rows; the row after the blocks of b is ones, for the PCA's
-        # offsets in rows_combination
+        # masknmf's power iterations: Omega replaced by the Q of the QR of B^T = Y^T Q (the TSQR of block_qr.wgsl), then
+        # Q by the Q of the QR of Y times it; b holds B, the row after its blocks is ones, for the PCA's offsets in
+        # rows_combination
         b = self._buffer(f"b {key}", 4 * (n * kp + 1) * n_frames_padded)
         ones = np.zeros(n_frames_padded, dtype=np.float32)
         ones[:n_frames] = 1.0
         device.queue.write_buffer(b, 4 * n * kp * n_frames_padded, ones)
+        encoder.clear_buffer(b, 0, 4 * n * kp * n_frames_padded)
+        for _ in range(N_POWER_ITERATIONS):
+            self._encode_block_products(encoder, "block_projection", key, data, w_q, k4, b)
+            self._encode_tsqr(encoder, key, b, n, n_sketch, k4)
+            self._encode_block_products(encoder, "block_sketch", key, data, b, k4, z)
+            self._encode_block_qr(encoder, key, z, w_q, n, n_sketch, k4)
+
+        # B = Q^T Y, its Gram matrices and the sums of its rows
         gram_b = self._buffer(f"gram_b {key}", 4 * n * kp * kp)
         sums_b = self._buffer(f"sums_b {key}", 4 * n * kp)
-        encoder.clear_buffer(b, 0, 4 * n * kp * n_frames_padded)
         self._encode_block_products(encoder, "block_projection", key, data, w_q, k4, b)
         self._encode_block_gram(encoder, f"b {key}", b, n, kp, gram_b)
         self._encode_row_sums(encoder, f"b {key}", b, n_frames_padded, 0, n_frames, sums_b, n * kp)
@@ -915,10 +949,10 @@ class Compressor(GPUComputation):
         movie.update({7 + p: part for p, part in enumerate(parts[1:], start=1)})
         if entry_point == "block_sketch":
             resources = {**movie, 5: out, 7: data.chunks}
-            grid = (data.n_blocks * -(-self._n_pixels // 256), 1)
+            grid = (data.n_blocks * -(-self._n_pixels // 512), 1)
         elif entry_point == "block_projection":
             resources = {**movie, 6: out}
-            grid = (data.n_blocks, -(-self._n_frames // 256))
+            grid = (data.n_blocks, -(-self._n_frames // 512))
         else:
             resources = {6: out}
             grid = (-(-self._n_frames // 512), data.n_blocks)
@@ -1081,6 +1115,60 @@ class Compressor(GPUComputation):
             shader, {"n_pixels": self._n_pixels, "n_columns": n_columns, "n_columns4": n_columns4}, {0: z, 1: q}
         )
         shader.encode(encoder, *dispatch_grid(n_blocks))
+
+    def _encode_tsqr(
+        self,
+        encoder: wgpu.GPUCommandEncoder,
+        key: str,
+        b: wgpu.GPUBuffer,
+        n_blocks: int,
+        n_columns: int,
+        n_columns4: int,
+    ):
+        """
+        The first n_columns rows of each block of b [n_blocks 4 n_columns4, n_frames_padded], B^T [n_frames, n_columns]
+        transposed, replaced by the Q of the reduced QR of B^T, by a tree of QR decompositions (get_tsqr_levels), see
+        block_qr.wgsl
+        """
+        levels = get_tsqr_levels(self._n_frames, n_columns)
+        # the vec4s of an entry of a level of r, then the first vec4 of each level
+        entry = n_columns * n_columns4
+        offsets = [n_blocks * entry * sum(levels[:i]) for i in range(len(levels) + 1)]
+        r = self._buffer(f"r {key}", 16 * offsets[-1])
+        columns = {"n_columns": n_columns, "n_columns4": n_columns4, "n_blocks": n_blocks}
+        leaves = {"n_frames": self._n_frames, "n_frames_padded": self._n_frames_padded, "n_leaves": levels[0]}
+        fan_in = QR_MAX_ROWS // n_columns
+
+        shader = self._shader("block_qr", key, entry_point="tsqr_leaves")
+        set_constants_and_resources(shader, {**columns, **leaves}, {2: b, 3: r})
+        shader.encode(encoder, *dispatch_grid(n_blocks * levels[0]))
+        for i in range(1, len(levels)):
+            shader = self._shader("block_qr", (key, i), entry_point="tsqr_nodes")
+            nodes = {
+                "n_children": levels[i - 1],
+                "n_parents": levels[i],
+                "children_offset": offsets[i - 1],
+                "parents_offset": offsets[i],
+                "fan_in": fan_in,
+            }
+            set_constants_and_resources(shader, {**columns, **nodes}, {3: r})
+            shader.encode(encoder, *dispatch_grid(n_blocks * levels[i]))
+        # the blocks of the Q of the parents from the level below the root down, then the leaves
+        for i in range(len(levels) - 3, -1, -1):
+            shader = self._shader("block_qr", (key, i), entry_point="tsqr_apply_nodes")
+            nodes = {
+                "n_children": levels[i],
+                "n_parents": levels[i + 1],
+                "children_offset": offsets[i],
+                "parents_offset": offsets[i + 1],
+                "fan_in": fan_in,
+            }
+            set_constants_and_resources(shader, {**columns, **nodes}, {3: r})
+            shader.encode(encoder, *dispatch_grid(-(-n_blocks * levels[i] * n_columns // 256)))
+        if len(levels) > 1:
+            shader = self._shader("block_qr", key, entry_point="tsqr_apply_leaves")
+            set_constants_and_resources(shader, {**columns, **leaves}, {2: b, 3: r})
+            shader.encode(encoder, *dispatch_grid(n_blocks * levels[0]))
 
     def _encode_block_pca(
         self,

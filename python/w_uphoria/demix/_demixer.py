@@ -460,16 +460,16 @@ class Demixer(GPUComputation):
         A pass of masknmf's demix from signals, with its parameters: a generator that yields each iteration after it
         and computes the outputs of the pass after the last one, the residual and background-to-signal correlation
         images and the global residual correlation image, its traces detrended by detrender if given. b of signals is
-        set to 0, as masknmf's static baseline is in its loop. With reassign_background, the background is reassigned
-        to the signals before the ring update of the last iteration
-        (``FluctuatingBaseline.reassign_background_to_signal``), if the ring model runs and the signals have a ring
-        term, and the support updates after it do not merge. The random matrices of the ring model are drawn on the GPU
-        from seed. The pass starts from the ring term of signals and its rank with carry_background, as masknmf's
-        SignalDemixer.demix, otherwise without a ring term. With max_speckle_size, the footprints are despeckled after
-        the last iteration (``_despeckle``), then the ring term, if the ring model runs, and c are updated once more, c
-        unconstrained, and the signals whose trace is identically zero are deleted. Not ported: denoise, which is a
-        no-op in masknmf, and the refit of dilated supports after the last iteration (final_refit_radius,
-        final_refit_iters).
+        set to 0, as masknmf's static baseline is in its loop. The temporal update of the last iteration is
+        unconstrained. The random matrices of the ring model are drawn on the GPU from seed. The pass starts from the
+        ring term of signals and its rank with carry_background, as masknmf's SignalDemixer.demix, otherwise without a
+        ring term. With max_speckle_size, the footprints are despeckled after the last iteration (``_despeckle``), then
+        the ring term, if the ring model runs, and c are updated once more, c unconstrained, and the signals whose
+        trace is identically zero are deleted. Then with reassign_background, if the signals have a ring term, the part
+        of it that the Laplacian attributes to the signals moves into c, unconstrained
+        (``FluctuatingBaseline.reassign_background_to_signal``), and out of the ring term
+        (``FluctuatingBaseline.apply_reassignment_background_term``). Not ported: denoise, which is a no-op in masknmf,
+        and the refit of dilated supports after the last iteration (final_refit_radius, final_refit_iters).
         """
         comp = self._compression
         if not carry_background and signals.ring_rank > 0:
@@ -505,18 +505,14 @@ class Demixer(GPUComputation):
         seeds = itertools.count(seed, 2)
 
         background_enabled = False
-        background_reassigned = False
         # whether W and the uv norms of the last support update are those of the current c and ring term
         supports_current = False
         for iteration in range(maxiter):
             if ring_model_start_pt is not None and iteration >= ring_model_start_pt:
                 background_enabled = True
             if background_enabled:
-                if reassign_background and iteration == maxiter - 1 and self._signals.ring_rank > 0:
-                    self._background.reassign_background_to_signal(max(1, ring_radius // 2), c_nonneg)
-                    background_reassigned = True
                 self._update_ring_term(next(seeds))
-            self._update_signals(c_nonneg)
+            self._update_signals(c_nonneg and iteration < maxiter - 1)
             supports_current = False
             if update_frequency and (iteration + 1) % update_frequency == 0:
                 self._update_supports(
@@ -525,7 +521,6 @@ class Demixer(GPUComputation):
                     support_threshold[iteration],
                     deletion_threshold,
                     min_brightness_list[iteration],
-                    merge=not background_reassigned,
                 )
                 supports_current = True
             yield iteration
@@ -540,6 +535,11 @@ class Demixer(GPUComputation):
             self._hals.temporal_update(False, encoder)
             self._submit(encoder)
             self._delete_zero_traces()
+            supports_current = False
+
+        if reassign_background and self._signals.ring_rank > 0:
+            x_q1 = self._background.reassign_background_to_signal(max(1, ring_radius // 2), False)
+            self._background.apply_reassignment_background_term(x_q1)
             supports_current = False
 
         # the outputs of the pass, with W for the last c and the uv norms for the last ring term: those of the support
@@ -575,7 +575,8 @@ class Demixer(GPUComputation):
     def _update_signals(self, c_nonneg: bool):
         """
         masknmf's spatial and temporal updates, each followed by the deletion of the signals whose a or c is 0. The
-        temporal update is recorded while the spatial one runs, and again after a deletion.
+        temporal update is recorded while the spatial one runs, and again after a deletion. A trace that can be
+        negative can sum to 0: after an unconstrained temporal update, the test is that of ``_delete_zero_traces``.
         """
         encoder = self._new_encoder()
         self._hals.spatial_update(encoder)
@@ -589,7 +590,10 @@ class Demixer(GPUComputation):
             self._hals.temporal_update(c_nonneg, encoder)
             c_sums = self._encode_c_sums(encoder)
         self._submit(encoder)
-        self._delete_zero_signals(c_sums)
+        if c_nonneg:
+            self._delete_zero_signals(c_sums)
+        else:
+            self._delete_zero_traces()
 
     def _encode_a_sums(self, encoder: wgpu.GPUCommandEncoder) -> wgpu.GPUBuffer:
         """masknmf's a^T 1 of the signals, see a_spmm_t.wgsl"""
@@ -654,20 +658,15 @@ class Demixer(GPUComputation):
         support_threshold: float,
         deletion_threshold: float,
         min_brightness: float | None,
-        merge: bool,
     ):
         """
-        masknmf's merge_signals, if merge, and support_update_routine. The ring term is the one of this iteration for
-        both of its residual correlation images, merges and deletions keep it.
+        masknmf's merge_signals and support_update_routine. The ring term is the one of this iteration for both of its
+        residual correlation images, merges and deletions keep it.
         """
         correlation = self._correlation
         correlation.set_uv_norms(self._signals)
-        if merge:
-            pairs = correlation.get_merge_pairs(self._signals, merge_threshold, merge_overlap_threshold)
-            signals, preserved = self._merger.merge(self._signals, pairs)
-        else:
-            # no W of get_merge_pairs to reuse, W of all signals
-            signals, preserved = self._signals, np.zeros(0, dtype=np.int64)
+        pairs = correlation.get_merge_pairs(self._signals, merge_threshold, merge_overlap_threshold)
+        signals, preserved = self._merger.merge(self._signals, pairs)
         correlation.update_residual(signals, preserved)
         keep = correlation.get_signals_to_keep(deletion_threshold, min_brightness)
         # masknmf estimates the background rank again after a deletion test with min_brightness

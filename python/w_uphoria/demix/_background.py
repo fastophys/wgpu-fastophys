@@ -536,13 +536,15 @@ class FluctuatingBaseline(GPUComputation):
         self._signals.set_ring_term_buffers(q0, q1, q1_t, r)
         return r
 
-    def reassign_background_to_signal(self, laplacian_offset: int, c_nonneg: bool = True):
+    def reassign_background_to_signal(self, laplacian_offset: int, c_nonneg: bool = True) -> wgpu.GPUBuffer:
         """
         masknmf's reassign_background_to_signal for the signals of ``set_signals`` and their ring term: the part of the
         background U q0 q1 that the Laplacian L of ``apply_laplacian`` attributes to the signals is moved into c,
         c += (X q1)^T with X = (a^T L a)^-1 a^T L U q0, clipped at 0 if c_nonneg. a^T L and a^T L a are computed in
         float64 on the CPU, (U q0)^T and a^T L U q0 on the GPU, X in float64 on the CPU (masknmf solves in float32),
         and c on the GPU.
+
+        Returns X q1 [n_signals, n_frames_padded], masknmf's c_diff transposed.
         """
         device = pygfx.renderers.wgpu.get_shared().device
         comp = self._compression
@@ -606,4 +608,50 @@ class FluctuatingBaseline(GPUComputation):
         set_constants_and_resources(shader, {"nonneg": c_nonneg}, {0: b["temporal_demixed"], 1: x_q1})
         shader.set_uniform(2, np.array([n * n_frames_padded, 0, 0, 0], dtype=np.uint32))
         shader.encode(encoder, *dispatch_grid(-(-n * n_frames_padded // 256)))
+        self._submit(encoder)
+        return x_q1
+
+    def apply_reassignment_background_term(self, x_q1: wgpu.GPUBuffer):
+        """
+        masknmf's apply_reassignment_background_term after ``reassign_background_to_signal``, whose X q1 [n_signals,
+        n_frames_padded] is x_q1: the part of the background that it moved into c leaves the ring term,
+        q0 -= P^T a (X q1) q1^T with P U's local projector. On the GPU, P^T (a C) with C = (X q1) q1^T, where masknmf
+        computes (P^T a) C.
+        """
+        device = pygfx.renderers.wgpu.get_shared().device
+        comp = self._compression
+        signals = self._signals
+        b = signals.buffers
+        n = signals.n_signals
+        r = signals.ring_rank
+        rrp = signals.ring_rank_padded
+        r8 = round_up(r, 8)
+        n_pixels = comp.fov_shape[0] * comp.fov_shape[1]
+
+        # C [n_signals, rrp], then in r8 columns for cell_spmm
+        encoder = self._new_encoder()
+        c = self._buffer("reassign_c", 4 * n * rrp)
+        g = self._gemm("reassign_c")
+        g.set_arguments(x_q1, b["ring_right"], c, n, rrp, comp.n_frames_padded)
+        g.encode(encoder)
+        c_padded = self._buffer("reassign_c_padded", 4 * n * r8)
+        shader = self._shader("gather_columns", "reassign_c")
+        set_constants_and_resources(
+            shader,
+            {"n_rows": n, "x_stride": rrp, "n_columns": r, "n_out_cols": r8},
+            {0: c, 1: create_buffer(device, np.arange(r, dtype=np.uint32)), 2: c_padded},
+        )
+        shader.encode(encoder, -(-r8 // 256), *dispatch_grid(n))
+        # (0 - a C)^T [r8, n_pixels] in the buffer of X^T of update, then q0 += P^T (0 - a C)
+        zeros = self._buffer("reassign_zeros", 4 * comp.rank * r8)
+        encoder.clear_buffer(zeros)
+        a_c_t = self._buffer("x_t", 4 * r8 * n_pixels)
+        self._encode_cell_spmm(encoder, zeros, c_padded, a_c_t, r8, with_signals=True)
+        q0_change = self._buffer("reassign_q0_change", 4 * comp.rank * rrp)
+        projector = comp.spatial_compressed_local_projector
+        self._encode_projection(encoder, projector, a_c_t, self._ones, r8, r, rrp, q0_change, "reassign_q0_change")
+        shader = self._shader("x_add_y", "reassign_q0")
+        set_constants_and_resources(shader, {"nonneg": False}, {0: b["ring_left"], 1: q0_change})
+        shader.set_uniform(2, np.array([comp.rank * rrp, 0, 0, 0], dtype=np.uint32))
+        shader.encode(encoder, *dispatch_grid(-(-comp.rank * rrp // 256)))
         self._submit(encoder)

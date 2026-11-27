@@ -491,16 +491,19 @@ if it finds no peak or no pure superpixel.
 An async generator: one pass of masknmf's demixing loop from `signals`. It yields the index of each iteration, from 0
 to `maxiter - 1`, after the iteration. Each iteration does these steps:
 
-1. If the ring model runs, it updates the ring term. With `reassignBackground`, the last iteration first moves the part
-   of the background that belongs to the signals into their traces.
+1. If the ring model runs, it updates the ring term.
 2. A spatial HALS update. Then the demixer deletes the signals whose footprint sums to 0.
-3. A temporal HALS update. Then the demixer deletes the signals whose trace sums to 0.
+3. A temporal HALS update. Then the demixer deletes the signals whose trace sums to 0. In the last iteration, the update
+   is unconstrained, as in masknmf, and the demixer deletes the signals whose trace is 0 in every frame.
 4. Every `updateFrequency` iterations, a support update: the merge test and the merges, the residual correlation
-   images, the deletion test, and the mask expansion. After the reassignment, the support update does no merges.
+   images, the deletion test, and the mask expansion.
 
 After the last iteration, the generator despeckles the footprints. It updates the ring term and the traces once more
-and deletes the signals with a trace of 0. Then it computes the outputs of the pass: the residual correlation images,
-the background correlation images and the global residual correlation image. The generator then ends without a value.
+and deletes the signals with a trace of 0. With `reassignBackground` and a ring term, it then moves the part of the
+background that belongs to the signals into their traces, unconstrained, and out of the ring term
+(`reassignBackgroundToSignal` and `applyReassignmentBackgroundTerm` of `FluctuatingBaseline`). Then it computes the
+outputs of the pass: the residual correlation images, the background correlation images and the global residual
+correlation image. The generator then ends without a value.
 
 | Option | Default | Value in `main.js` | Meaning |
 |---|---|---|---|
@@ -515,7 +518,7 @@ the background correlation images and the global residual correlation image. The
 | `mergeOverlapThreshold` | 0.4 | 0.6 | The overlap that the merge test needs. |
 | `updateFrequency` | 4 | 4 | The iterations between two support updates. |
 | `cNonneg` | `true` | `true` | Keep the traces nonnegative. |
-| `reassignBackground` | `false` | `true` | Move background into the traces in the last iteration. |
+| `reassignBackground` | `false` | `true` | Move background into the traces after the last iteration. |
 | `detrender` | `null` | The demixing detrender | Detrends the traces of the global residual correlation image. |
 | `sign` | `"unconstrained"` | `"positive"` | As in `initializeSignals`. |
 | `seed` | 0 | 0 | The seed of the random matrices of the ring model. |
@@ -779,9 +782,9 @@ Measured on a Radeon 780M in Firefox, with a movie of 11,796 frames of 512 x 512
 
 | Step | Time |
 |---|---|
-| Compression | 11.7 to 12.0 s in the test container. The Firefox of the same laptop outside the container took 16.5 to 17.8 s, most of it to read the file. |
-| From the demix click to "demixed" | 14.5 s |
-| 40 iterations | About 7.3 s |
+| Compression | 18.7 to 19.5 s in the test container, 13.6 to 14.1 s of it to read the file. The version before masknmf's 4 power iterations of each block, which take 8 more products with the block on the GPU (see `../../docs/pipeline.md`), took 12.8 to 13.5 s in the same runs. |
+| From the demix click to "demixed" | 15.0 to 15.7 s: about 4 s for the initialization and the first iteration, and 4 s for the end of the pass |
+| 40 iterations | About 7.2 s |
 | Local correlation image with the detrender | 2.8 s of GPU time, 4.8 s on an RTX A1000. A pass computes it twice: in the initialization and in the outputs. |
 | Motion correction | The raw movie: 11,796 frames of 512 x 512 int16 pixels, a file of 6.2 GB. The template took 7.2 s and the shifts 8.0 s on the Radeon 780M. The RTX A1000 took 4.9 s and 6.4 s, the RTX 3080 5.0 s and 8.4 s. The read of the file takes most of this time: Firefox read it at 1.2 GB/s in the test container. The Python version takes 3.9 s and 4.3 s on the Radeon 780M. A movie of 1,000 frames of 2,048 x 2,048 pixels took 75 s and 12 s on the Radeon 780M. The RTX A1000 took 44 s and 8.4 s, the RTX 3080 31 s and 5.8 s. The piecewise rigid motion correction of the raw movie took 8.6 s and 12.2 s on the Radeon 780M. The RTX A1000 took 6.5 s and 10.3 s. The Python version takes 5.5 s and 11.3 s on the Radeon 780M. For 1,000 frames of 2,048 x 2,048 pixels, the piecewise rigid motion correction took 96 s and 29 s on the Radeon 780M. The RTX A1000 took 67 s and 26 s. |
 

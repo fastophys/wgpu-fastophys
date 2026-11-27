@@ -16,8 +16,9 @@
 // The columns j are padded to n_columns4 vec4s: w of block_sketch is [n_blocks, 4 n_columns4, n_frames4] vec4s over the
 // frames and its out [n_blocks, n_pixels, n_columns4] vec4s, w of the projections [n_blocks, n_pixels, n_columns4]
 // vec4s and their out [n_blocks, 4 n_columns4, n_frames_padded]. w only depends on the block and the loop counters, so
-// its values are the same for a whole workgroup. The sums are blocked: over 64 frames, 16 of them and in total, over a
-// row of the block and in total.
+// its values are the same for a whole workgroup. Each invocation computes two pixels (block_sketch) or two frames (the
+// projections) and loads each value of w once for both. The sums are blocked: over 64 frames, 16 of them and in total,
+// over a row of the block and in total.
 
 // float32 values, or with int16_values int16 values two per u32 (the one of the even index in the low 16 bits) to which
 // offset is added
@@ -38,7 +39,7 @@ var<storage, read> w: array<vec4<f32>>;
 var<storage, read_write> out_sketch: array<vec4<f32>>;
 @group(0) @binding(6)
 var<storage, read_write> out_projection: array<f32>;
-// block_sketch: the block and the first pixel in it of the wg_size pixels of each workgroup
+// block_sketch: the block and the first pixel in it of the 2 wg_size pixels of each workgroup
 @group(0) @binding(7)
 var<storage, read> chunks: array<vec2<u32>>;
 // the parts of the movie after the first, see movie_word
@@ -93,6 +94,16 @@ struct Columns {
 
 fn add_columns(x: Columns, y: Columns) -> Columns {
     return Columns(x.c0 + y.c0, x.c1 + y.c1, x.c2 + y.c2, x.c3 + y.c3, x.c4 + y.c4, x.c5 + y.c5, x.c6 + y.c6);
+}
+
+// the columns of the two pixels or the two frames of an invocation
+struct ColumnsPair {
+    first: Columns,
+    second: Columns,
+}
+
+fn add_columns_pair(x: ColumnsPair, y: ColumnsPair) -> ColumnsPair {
+    return ColumnsPair(add_columns(x.first, y.first), add_columns(x.second, y.second));
 }
 
 // the index in movie of the word of pixel (row, col) of frame t
@@ -209,40 +220,82 @@ fn add_frames4(x: vec4<f32>, y: vec4<f32>, w0: vec4<f32>, w1: vec4<f32>, w2: vec
     return fma(vec4<f32>(y.w), vec4<f32>(w0.w, w1.w, w2.w, w3.w), s);
 }
 
-// 4 columns plus their products with 16 frames: index the vec4 of w of the first frame of the first column
-fn add_frames16(x: vec4<f32>, y: Frames, index: u32) -> vec4<f32> {
+// 4 columns of the two pixels of an invocation
+struct Vec4Pair {
+    first: vec4<f32>,
+    second: vec4<f32>,
+}
+
+// 4 columns of two pixels, x0 and x1, plus their products with 16 frames of each, y0 and y1, each vec4 of w loaded
+// once for both: index the vec4 of w of the first frame of the first column
+fn add_frames16(x0: vec4<f32>, x1: vec4<f32>, y0: Frames, y1: Frames, index: u32) -> Vec4Pair {
     let i1 = index + n_frames4;
     let i2 = index + 2u * n_frames4;
     let i3 = index + 3u * n_frames4;
-    var s = add_frames4(x, y.f0, w[index], w[i1], w[i2], w[i3]);
-    s = add_frames4(s, y.f1, w[index + 1u], w[i1 + 1u], w[i2 + 1u], w[i3 + 1u]);
-    s = add_frames4(s, y.f2, w[index + 2u], w[i1 + 2u], w[i2 + 2u], w[i3 + 2u]);
-    return add_frames4(s, y.f3, w[index + 3u], w[i1 + 3u], w[i2 + 3u], w[i3 + 3u]);
+    var w0 = w[index];
+    var w1 = w[i1];
+    var w2 = w[i2];
+    var w3 = w[i3];
+    var s0 = add_frames4(x0, y0.f0, w0, w1, w2, w3);
+    var s1 = add_frames4(x1, y1.f0, w0, w1, w2, w3);
+    w0 = w[index + 1u];
+    w1 = w[i1 + 1u];
+    w2 = w[i2 + 1u];
+    w3 = w[i3 + 1u];
+    s0 = add_frames4(s0, y0.f1, w0, w1, w2, w3);
+    s1 = add_frames4(s1, y1.f1, w0, w1, w2, w3);
+    w0 = w[index + 2u];
+    w1 = w[i1 + 2u];
+    w2 = w[i2 + 2u];
+    w3 = w[i3 + 2u];
+    s0 = add_frames4(s0, y0.f2, w0, w1, w2, w3);
+    s1 = add_frames4(s1, y1.f2, w0, w1, w2, w3);
+    w0 = w[index + 3u];
+    w1 = w[i1 + 3u];
+    w2 = w[i2 + 3u];
+    w3 = w[i3 + 3u];
+    s0 = add_frames4(s0, y0.f3, w0, w1, w2, w3);
+    s1 = add_frames4(s1, y1.f3, w0, w1, w2, w3);
+    return Vec4Pair(s0, s1);
 }
 
-// the columns of a pixel of block b plus their products with the 16 frames from 4 t4
-fn add_step(x: Columns, y: Frames, b: u32, t4: u32) -> Columns {
+// the columns of two pixels of block b plus their products with the 16 frames from 4 t4 of each, y0 and y1
+fn add_step(x: ColumnsPair, y0: Frames, y1: Frames, b: u32, t4: u32) -> ColumnsPair {
     let index = b * 4u * n_columns4 * n_frames4 + t4;
     let column4 = 4u * n_frames4;
     var z = x;
-    z.c0 = add_frames16(x.c0, y, index);
+    var sums = add_frames16(x.first.c0, x.second.c0, y0, y1, index);
+    z.first.c0 = sums.first;
+    z.second.c0 = sums.second;
     if (n_columns4 > 1u) {
-        z.c1 = add_frames16(x.c1, y, index + column4);
+        sums = add_frames16(x.first.c1, x.second.c1, y0, y1, index + column4);
+        z.first.c1 = sums.first;
+        z.second.c1 = sums.second;
     }
     if (n_columns4 > 2u) {
-        z.c2 = add_frames16(x.c2, y, index + 2u * column4);
+        sums = add_frames16(x.first.c2, x.second.c2, y0, y1, index + 2u * column4);
+        z.first.c2 = sums.first;
+        z.second.c2 = sums.second;
     }
     if (n_columns4 > 3u) {
-        z.c3 = add_frames16(x.c3, y, index + 3u * column4);
+        sums = add_frames16(x.first.c3, x.second.c3, y0, y1, index + 3u * column4);
+        z.first.c3 = sums.first;
+        z.second.c3 = sums.second;
     }
     if (n_columns4 > 4u) {
-        z.c4 = add_frames16(x.c4, y, index + 4u * column4);
+        sums = add_frames16(x.first.c4, x.second.c4, y0, y1, index + 4u * column4);
+        z.first.c4 = sums.first;
+        z.second.c4 = sums.second;
     }
     if (n_columns4 > 5u) {
-        z.c5 = add_frames16(x.c5, y, index + 5u * column4);
+        sums = add_frames16(x.first.c5, x.second.c5, y0, y1, index + 5u * column4);
+        z.first.c5 = sums.first;
+        z.second.c5 = sums.second;
     }
     if (n_columns4 > 6u) {
-        z.c6 = add_frames16(x.c6, y, index + 6u * column4);
+        sums = add_frames16(x.first.c6, x.second.c6, y0, y1, index + 6u * column4);
+        z.first.c6 = sums.first;
+        z.second.c6 = sums.second;
     }
     return z;
 }
@@ -269,79 +322,126 @@ fn store_sketch(x: Columns, index: u32) {
     }
 }
 
-// one invocation per pixel of the chunks of wg_size pixels of the blocks, workgroup x the chunks. The frames in steps
-// of 16, the words of the next step loaded during the products of a step.
+// one invocation per two pixels p0 and p0 + wg_size of the chunks of 2 wg_size pixels of the blocks, workgroup x the
+// chunks. The frames in steps of 16, the words of the next step loaded during the products of a step.
 @compute @workgroup_size(wg_size)
 fn block_sketch(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
     let chunk = chunks[wid.x];
     let b = chunk.x;
-    let p = chunk.y + lid;
-    if (p >= n_pixels) {
+    let p0 = chunk.y + lid;
+    if (p0 >= n_pixels) {
         return;
     }
+    // the second pixel, or the first one again if the second one is beyond the block; then its sums are not stored
+    let has_p1 = p0 + wg_size < n_pixels;
+    let p1 = select(p0, p0 + wg_size, has_p1);
     let offset = block_offsets[b];
-    let pixel = offset + (p / block_width) * frame_width + p % block_width;
-    let col = pixel % frame_width;
-    var mean = 0.0;
-    var noise_std = 1.0;
-    var index = 0u;
-    var next: Words;
+    let pixel0 = offset + (p0 / block_width) * frame_width + p0 % block_width;
+    let pixel1 = offset + (p1 / block_width) * frame_width + p1 % block_width;
+    let col0 = pixel0 % frame_width;
+    let col1 = pixel1 % frame_width;
+    var mean0 = 0.0;
+    var noise_std0 = 1.0;
+    var mean1 = 0.0;
+    var noise_std1 = 1.0;
+    var index0 = 0u;
+    var index1 = 0u;
+    var next0: Words;
+    var next1: Words;
     if (!noise) {
-        mean = pixel_mean[pixel];
-        noise_std = pixel_noise_std[pixel];
-        index = word_index(0u, pixel / frame_width, col);
-        next = load_words(index, 0u);
+        mean0 = pixel_mean[pixel0];
+        noise_std0 = pixel_noise_std[pixel0];
+        mean1 = pixel_mean[pixel1];
+        noise_std1 = pixel_noise_std[pixel1];
+        index0 = word_index(0u, pixel0 / frame_width, col0);
+        index1 = word_index(0u, pixel1 / frame_width, col1);
+        next0 = load_words(index0, 0u);
+        next1 = load_words(index1, 0u);
     }
 
-    var total: Columns;
-    var sum16: Columns;
-    var sum: Columns;
+    var total: ColumnsPair;
+    var sum16: ColumnsPair;
+    var sum: ColumnsPair;
     let n_steps = (n_frames_padded + 15u) / 16u;
     for (var s = 0u; s < n_steps; s++) {
         let t = 16u * s;
-        var y: Frames;
+        var y0: Frames;
+        var y1: Frames;
         if (noise) {
-            y = noise_frames(offset, p, t);
+            y0 = noise_frames(offset, p0, t);
+            y1 = noise_frames(offset, p1, t);
         } else {
-            let words = next;
-            next = load_words(index, t + 16u);
-            y = movie_frames(words, col, mean, noise_std, t);
+            let words0 = next0;
+            let words1 = next1;
+            next0 = load_words(index0, t + 16u);
+            next1 = load_words(index1, t + 16u);
+            y0 = movie_frames(words0, col0, mean0, noise_std0, t);
+            y1 = movie_frames(words1, col1, mean1, noise_std1, t);
         }
-        sum = add_step(sum, y, b, 4u * s);
+        sum = add_step(sum, y0, y1, b, 4u * s);
         if (s % 4u == 3u) {
-            sum16 = add_columns(sum16, sum);
-            sum = Columns();
+            sum16 = add_columns_pair(sum16, sum);
+            sum = ColumnsPair();
             if (s % 64u == 63u) {
-                total = add_columns(total, sum16);
-                sum16 = Columns();
+                total = add_columns_pair(total, sum16);
+                sum16 = ColumnsPair();
             }
         }
     }
-    store_sketch(add_columns(total, add_columns(sum16, sum)), (b * n_pixels + p) * n_columns4);
+    store_sketch(add_columns(total.first, add_columns(sum16.first, sum.first)), (b * n_pixels + p0) * n_columns4);
+    if (has_p1) {
+        let sums1 = add_columns(total.second, add_columns(sum16.second, sum.second));
+        store_sketch(sums1, (b * n_pixels + p1) * n_columns4);
+    }
 }
 
-// x + y w[index:index + n_columns4]
-fn add_pixel(x: Columns, y: f32, index: u32) -> Columns {
-    let y4 = vec4<f32>(y);
-    var z = x;
-    z.c0 = fma(y4, w[index], x.c0);
+// the row of w of a pixel, the vec4s w[index:index + n_columns4]
+fn load_w_row(index: u32) -> Columns {
+    var w_row: Columns;
+    w_row.c0 = w[index];
     if (n_columns4 > 1u) {
-        z.c1 = fma(y4, w[index + 1u], x.c1);
+        w_row.c1 = w[index + 1u];
     }
     if (n_columns4 > 2u) {
-        z.c2 = fma(y4, w[index + 2u], x.c2);
+        w_row.c2 = w[index + 2u];
     }
     if (n_columns4 > 3u) {
-        z.c3 = fma(y4, w[index + 3u], x.c3);
+        w_row.c3 = w[index + 3u];
     }
     if (n_columns4 > 4u) {
-        z.c4 = fma(y4, w[index + 4u], x.c4);
+        w_row.c4 = w[index + 4u];
     }
     if (n_columns4 > 5u) {
-        z.c5 = fma(y4, w[index + 5u], x.c5);
+        w_row.c5 = w[index + 5u];
     }
     if (n_columns4 > 6u) {
-        z.c6 = fma(y4, w[index + 6u], x.c6);
+        w_row.c6 = w[index + 6u];
+    }
+    return w_row;
+}
+
+// x + y w_row
+fn add_pixel(x: Columns, y: f32, w_row: Columns) -> Columns {
+    let y4 = vec4<f32>(y);
+    var z = x;
+    z.c0 = fma(y4, w_row.c0, x.c0);
+    if (n_columns4 > 1u) {
+        z.c1 = fma(y4, w_row.c1, x.c1);
+    }
+    if (n_columns4 > 2u) {
+        z.c2 = fma(y4, w_row.c2, x.c2);
+    }
+    if (n_columns4 > 3u) {
+        z.c3 = fma(y4, w_row.c3, x.c3);
+    }
+    if (n_columns4 > 4u) {
+        z.c4 = fma(y4, w_row.c4, x.c4);
+    }
+    if (n_columns4 > 5u) {
+        z.c5 = fma(y4, w_row.c5, x.c5);
+    }
+    if (n_columns4 > 6u) {
+        z.c6 = fma(y4, w_row.c6, x.c6);
     }
     return z;
 }
@@ -440,34 +540,55 @@ fn row_word(x: RowWords, k: u32) -> u32 {
     }
 }
 
-// x plus pixel j0 + k of a row of the block if it is in the block: words the words of the pixels j0:j0 + 32 of the
-// row (load_row_pixels), pixel the index of pixel j0 in a frame of movie, index the vec4 of w of pixel j0
-fn add_row_pixel(x: Columns, words: RowWords, j0: u32, k: u32, pixel: u32, index: u32) -> Columns {
+// x plus pixel j0 + k of a row of the block in two frames if it is in the block: words0 and words1 the words of the
+// pixels j0:j0 + 32 of the row in each frame (load_row_pixels), pixel the index of pixel j0 in a frame of movie, index
+// the vec4 of w of pixel j0. The row of w, the mean and the noise std of the pixel are loaded once for both frames.
+fn add_row_pixel(
+    x: ColumnsPair,
+    words0: RowWords,
+    words1: RowWords,
+    j0: u32,
+    k: u32,
+    pixel: u32,
+    index: u32,
+) -> ColumnsPair {
     if (block_width > j0 + k) {
         let p = pixel + k;
-        let y = (word_value(row_word(words, k / pixels_per_word), k) - pixel_mean[p]) / pixel_noise_std[p];
-        return add_pixel(x, y, index + k * n_columns4);
+        let mean = pixel_mean[p];
+        let noise_std = pixel_noise_std[p];
+        let w_row = load_w_row(index + k * n_columns4);
+        let y0 = (word_value(row_word(words0, k / pixels_per_word), k) - mean) / noise_std;
+        let y1 = (word_value(row_word(words1, k / pixels_per_word), k) - mean) / noise_std;
+        return ColumnsPair(add_pixel(x.first, y0, w_row), add_pixel(x.second, y1, w_row));
     }
     return x;
 }
 
-fn add_row_pixels4(x: Columns, words: RowWords, j0: u32, k: u32, pixel: u32, index: u32) -> Columns {
-    var z = add_row_pixel(x, words, j0, k, pixel, index);
-    z = add_row_pixel(z, words, j0, k + 1u, pixel, index);
-    z = add_row_pixel(z, words, j0, k + 2u, pixel, index);
-    return add_row_pixel(z, words, j0, k + 3u, pixel, index);
+fn add_row_pixels4(
+    x: ColumnsPair,
+    words0: RowWords,
+    words1: RowWords,
+    j0: u32,
+    k: u32,
+    pixel: u32,
+    index: u32,
+) -> ColumnsPair {
+    var z = add_row_pixel(x, words0, words1, j0, k, pixel, index);
+    z = add_row_pixel(z, words0, words1, j0, k + 1u, pixel, index);
+    z = add_row_pixel(z, words0, words1, j0, k + 2u, pixel, index);
+    return add_row_pixel(z, words0, words1, j0, k + 3u, pixel, index);
 }
 
-// x plus the pixels j0:j0 + 32 of a row of the block that are in the block, in order, see add_row_pixel
-fn add_row(x: Columns, words: RowWords, j0: u32, pixel: u32, index: u32) -> Columns {
-    var z = add_row_pixels4(x, words, j0, 0u, pixel, index);
-    z = add_row_pixels4(z, words, j0, 4u, pixel, index);
-    z = add_row_pixels4(z, words, j0, 8u, pixel, index);
-    z = add_row_pixels4(z, words, j0, 12u, pixel, index);
-    z = add_row_pixels4(z, words, j0, 16u, pixel, index);
-    z = add_row_pixels4(z, words, j0, 20u, pixel, index);
-    z = add_row_pixels4(z, words, j0, 24u, pixel, index);
-    return add_row_pixels4(z, words, j0, 28u, pixel, index);
+// x plus the pixels j0:j0 + 32 of a row of the block that are in the block, in order, in two frames, see add_row_pixel
+fn add_row(x: ColumnsPair, words0: RowWords, words1: RowWords, j0: u32, pixel: u32, index: u32) -> ColumnsPair {
+    var z = add_row_pixels4(x, words0, words1, j0, 0u, pixel, index);
+    z = add_row_pixels4(z, words0, words1, j0, 4u, pixel, index);
+    z = add_row_pixels4(z, words0, words1, j0, 8u, pixel, index);
+    z = add_row_pixels4(z, words0, words1, j0, 12u, pixel, index);
+    z = add_row_pixels4(z, words0, words1, j0, 16u, pixel, index);
+    z = add_row_pixels4(z, words0, words1, j0, 20u, pixel, index);
+    z = add_row_pixels4(z, words0, words1, j0, 24u, pixel, index);
+    return add_row_pixels4(z, words0, words1, j0, 28u, pixel, index);
 }
 
 fn store_projection(x: vec4<f32>, b: u32, j4: u32, t: u32) {
@@ -478,61 +599,79 @@ fn store_projection(x: vec4<f32>, b: u32, j4: u32, t: u32) {
     out_projection[(row + 3u) * n_frames_padded + t] = x.w;
 }
 
-// one invocation per frame, workgroup x the blocks, workgroup y the chunks of wg_size frames; each invocation loads the
-// words of its frame of each row of the block (at most 64 pixels wide), the next row's during the products of a row
+// the columns x of frame t of block b
+fn store_projection_columns(x: Columns, b: u32, t: u32) {
+    store_projection(x.c0, b, 0u, t);
+    if (n_columns4 > 1u) {
+        store_projection(x.c1, b, 1u, t);
+    }
+    if (n_columns4 > 2u) {
+        store_projection(x.c2, b, 2u, t);
+    }
+    if (n_columns4 > 3u) {
+        store_projection(x.c3, b, 3u, t);
+    }
+    if (n_columns4 > 4u) {
+        store_projection(x.c4, b, 4u, t);
+    }
+    if (n_columns4 > 5u) {
+        store_projection(x.c5, b, 5u, t);
+    }
+    if (n_columns4 > 6u) {
+        store_projection(x.c6, b, 6u, t);
+    }
+}
+
+// one invocation per two frames t0 and t0 + wg_size, workgroup x the blocks, workgroup y the chunks of 2 wg_size
+// frames; each invocation loads the words of its frames of each row of the block (at most 64 pixels wide), the next
+// row's during the products of a row
 @compute @workgroup_size(wg_size)
 fn block_projection(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
     let b = wid.x;
-    let t = wid.y * wg_size + lid;
+    let t0 = wid.y * 2u * wg_size + lid;
+    let t1 = t0 + wg_size;
     let offset = block_offsets[b];
     let first_row = offset / frame_width;
     let col = offset % frame_width;
     // frames beyond the movie read its last frame, their sums are not stored
-    let t_load = min(t, n_frames - 1u);
+    let t0_load = min(t0, n_frames - 1u);
+    let t1_load = min(t1, n_frames - 1u);
 
-    var total: Columns;
-    var next = load_row_pixels(t_load, first_row, col);
-    var next_right: RowWords;
+    var total: ColumnsPair;
+    var next0 = load_row_pixels(t0_load, first_row, col);
+    var next1 = load_row_pixels(t1_load, first_row, col);
+    var next_right0: RowWords;
+    var next_right1: RowWords;
     if (block_width > 32u) {
-        next_right = load_row_pixels(t_load, first_row, col + 32u);
+        next_right0 = load_row_pixels(t0_load, first_row, col + 32u);
+        next_right1 = load_row_pixels(t1_load, first_row, col + 32u);
     }
     for (var row = 0u; row < block_height; row++) {
-        let words = next;
-        let words_right = next_right;
+        let words0 = next0;
+        let words1 = next1;
+        let words_right0 = next_right0;
+        let words_right1 = next_right1;
         let next_row = first_row + min(row + 1u, block_height - 1u);
-        next = load_row_pixels(t_load, next_row, col);
+        next0 = load_row_pixels(t0_load, next_row, col);
+        next1 = load_row_pixels(t1_load, next_row, col);
         if (block_width > 32u) {
-            next_right = load_row_pixels(t_load, next_row, col + 32u);
+            next_right0 = load_row_pixels(t0_load, next_row, col + 32u);
+            next_right1 = load_row_pixels(t1_load, next_row, col + 32u);
         }
         let pixel = offset + row * frame_width;
         let index = (b * n_pixels + row * block_width) * n_columns4;
-        var row_sum = add_row(Columns(), words, 0u, pixel, index);
+        var row_sum = add_row(ColumnsPair(), words0, words1, 0u, pixel, index);
         if (block_width > 32u) {
-            row_sum = add_row(row_sum, words_right, 32u, pixel + 32u, index + 32u * n_columns4);
+            row_sum = add_row(row_sum, words_right0, words_right1, 32u, pixel + 32u, index + 32u * n_columns4);
         }
-        total = add_columns(total, row_sum);
+        total = add_columns_pair(total, row_sum);
     }
 
-    if (t < n_frames) {
-        store_projection(total.c0, b, 0u, t);
-        if (n_columns4 > 1u) {
-            store_projection(total.c1, b, 1u, t);
-        }
-        if (n_columns4 > 2u) {
-            store_projection(total.c2, b, 2u, t);
-        }
-        if (n_columns4 > 3u) {
-            store_projection(total.c3, b, 3u, t);
-        }
-        if (n_columns4 > 4u) {
-            store_projection(total.c4, b, 4u, t);
-        }
-        if (n_columns4 > 5u) {
-            store_projection(total.c5, b, 5u, t);
-        }
-        if (n_columns4 > 6u) {
-            store_projection(total.c6, b, 6u, t);
-        }
+    if (t0 < n_frames) {
+        store_projection_columns(total.first, b, t0);
+    }
+    if (t1 < n_frames) {
+        store_projection_columns(total.second, b, t1);
     }
 }
 

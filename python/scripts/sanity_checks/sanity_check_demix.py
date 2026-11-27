@@ -1,17 +1,19 @@
 """
-Compare the WGSL demixing loop (Demixer.demix) against masknmf's DemixingState.demix: a pass with masknmf's defaults
-except 24 iterations and reassign_background, so that the last iteration reassigns the background and has a support
-update without merges, from the signals of sanity_check_merge.py and one more signal of one pixel, the most active one
-outside their footprints, whose trace is minus the pixel's trace in U V, so that the first spatial update sets its
-footprint to 0 and deletes it. On the compression results cut to their first 2000 frames, with masknmf on CUDA if
-torch has a GPU, and a frame_batch_size of 500 for both (masknmf's default of 5000 needs more than the 6 GB of the
-A1000 here, the results do not depend on it for these signals). In lockstep: before each iteration masknmf's state is
-set to the WGSL one (a, c and its blocks, the ring term and the background rank), then masknmf's loop body runs on it
-with the random matrices of the WGSL ring model (drawn on the CPU for both), so that both start each iteration from
-the same inputs.
+Compare the WGSL demixing pass (Demixer.demix) against masknmf's DemixingState.demix: a pass with masknmf's defaults
+except 24 iterations, so that the last iteration has a support update, and reassign_background, from the signals of
+sanity_check_merge.py and one more signal of one pixel, the most active one outside their footprints, whose trace is
+minus the pixel's trace in U V, so that the first spatial update sets its footprint to 0 and deletes it. On the
+compression results cut to their first 2000 frames, with masknmf on CUDA if torch has a GPU, and a frame_batch_size of
+500 for both (masknmf's default of 5000 needs more than the 6 GB of the A1000 here, the results do not depend on it for
+these signals). In lockstep: before each iteration masknmf's state is set to the WGSL one (a, c and its blocks, the
+ring term and the background rank), then masknmf's loop body runs on it with the random matrices of the WGSL ring model
+(drawn on the CPU for both), so that both start each iteration from the same inputs. So does the end of the loop:
+masknmf's despeckle_spatial, the refit after it and the reassignment of the background, with masknmf's least-squares
+solve in float64, as the WGSL one (in float32, masknmf's solve differs by 1.7e-2 between the CPU and CUDA).
 
-Asserted: the defaults of demix are masknmf's. After each iteration: the numbers of signals, the groups and the
-background rank are masknmf's, and the supports of a, except at entries that a float64 settlement explains. After a
+Asserted: the defaults of demix are masknmf's. After each iteration and the end of the loop: the numbers of signals,
+the groups and the background rank are masknmf's, and the supports of a, except at entries that a float64 settlement
+explains after a support update. After a
 support update, an entry of a in only one of the two is a threshold decision of the mask expansion: value minus
 threshold at the dilated entries of its signal is computed from the WGSL buffers, by masknmf on the same signals and
 in float64 from the residual traces, and the WGSL error at the entry must be within 2x masknmf's max error over the
@@ -28,10 +30,12 @@ frames without masknmf, the random matrices drawn on the GPU, is timed.
 """
 
 import contextlib
+import gc
 import inspect
 import io
 import os
 import time
+import types
 from unittest import mock
 
 import numpy as np
@@ -107,8 +111,8 @@ wgsl_defaults = {
 shared_defaults = sorted(set(masknmf_defaults) & set(wgsl_defaults))
 same_defaults = all(masknmf_defaults[name] == wgsl_defaults[name] for name in shared_defaults)
 print(f"defaults of demix identical to masknmf's: {same_defaults} ({', '.join(shared_defaults)})")
-# masknmf's default maxiter rounded down to a multiple of update_frequency, so that the last iteration, which
-# reassigns the background, has a support update
+# masknmf's default maxiter rounded down to a multiple of update_frequency, so that the last iteration, whose temporal
+# update is unconstrained, has a support update
 update_frequency = masknmf_defaults["update_frequency"]
 maxiter = masknmf_defaults["maxiter"] // update_frequency * update_frequency
 
@@ -426,7 +430,7 @@ init = InitializationResults(
 quiet = contextlib.redirect_stdout(io.StringIO())
 with quiet:
     state = DemixingState(pmd, init, frame_batch_size=frame_batch_size, device=masknmf_device)
-    # the start of masknmf's demix, lines 3735-3748
+    # the start of masknmf's demix, lines 3611-3624
     state.detrender = None
     state.precompute_quantities()
     state.W = RingModel(state.shape[0], state.shape[1], masknmf_defaults["ring_radius"], state.device)
@@ -434,40 +438,58 @@ with quiet:
     state.initialize_standard_correlation_image()
     state.compute_residual_correlation_image()
 
-# its schedules, lines 3750-3778, for a support_threshold of one value
+# its schedules, lines 3626-3653, for a support_threshold of one value
 support_threshold = [masknmf_defaults["support_threshold"]] * maxiter
 min_brightness = masknmf_defaults["min_brightness"]
 min_brightness_list = [None] * maxiter if min_brightness is None else np.linspace(0, min_brightness, maxiter)
 background_enabled = False
-background_reassigned = False
 
 
 def masknmf_iteration(iteration: int):
-    """masknmf's loop body, lines 3781-3823, with reassign_background"""
-    global background_enabled, background_reassigned
+    """masknmf's loop body, lines 3656-3695"""
+    global background_enabled
     d = masknmf_defaults
     state.static_baseline_update()
     if d["ring_model_start_pt"] is not None and iteration >= d["ring_model_start_pt"]:
         background_enabled = True
     if background_enabled:
-        if state.factorized_ring_term is not None and iteration == maxiter - 1:
-            state.reassign_background_to_signal(max(1, d["ring_radius"] // 2), c_nonneg=d["c_nonneg"])
-            background_reassigned = True
         state.fluctuating_baseline_update(downsampling_factor=d["background_downsampling_factor"])
     state.spatial_update(plot_en=False)
     state.static_baseline_update()
-    state.temporal_update(denoise=False, plot_en=False, c_nonneg=d["c_nonneg"])
+    state.temporal_update(denoise=False, plot_en=False, c_nonneg=d["c_nonneg"] if iteration < maxiter - 1 else False)
     if d["update_frequency"] and ((iteration + 1) % d["update_frequency"] == 0):
         state.standard_correlation_image.temporal_demixed = state.c
-        if not background_reassigned:
-            original_shape = state.a.shape[1]
-            state.merge_signals(d["merge_threshold"], d["merge_overlap_threshold"], False)
-            if state.a.shape[1] < original_shape:
-                state.update_hals_scheduler()
+        original_shape = state.a.shape[1]
+        state.merge_signals(d["merge_threshold"], d["merge_overlap_threshold"], False)
+        if state.a.shape[1] < original_shape:
+            state.update_hals_scheduler()
         state.support_update_routine(
             support_threshold[iteration], d["deletion_threshold"], min_brightness=min_brightness_list[iteration]
         )
         state.update_hals_scheduler()
+
+
+lstsq = torch.linalg.lstsq
+
+
+def lstsq64(a: torch.Tensor, b: torch.Tensor, **kwargs):
+    """torch.linalg.lstsq in float64, its solution in the dtype of a"""
+    return types.SimpleNamespace(solution=lstsq(a.double(), b.double(), **kwargs).solution.to(a.dtype))
+
+
+def masknmf_end_of_loop():
+    """the end of masknmf's loop, lines 3707-3720: despeckle_spatial and the refit after it, then reassign_background"""
+    d = masknmf_defaults
+    if d["max_speckle_size"]:
+        state.despeckle_spatial(d["max_speckle_size"], d["speckle_connectivity"], d["speckle_rel_threshold"])
+        state.static_baseline_update()
+        if background_enabled:
+            state.fluctuating_baseline_update(downsampling_factor=d["background_downsampling_factor"])
+        state.static_baseline_update()
+        state.temporal_update(denoise=False, plot_en=False, c_nonneg=False)
+    if state.factorized_ring_term is not None:
+        _, c_diff = state.reassign_background_to_signal(max(1, d["ring_radius"] // 2), c_nonneg=False)
+        state.factorized_ring_term = state.apply_reassignment_background_term(c_diff)
 
 
 # the lockstep pass
@@ -506,9 +528,27 @@ for iteration in range(maxiter):
         results[-1].update({"differing_entries": np.nan, "settled": False})
     print(f"{time.perf_counter() - start:.0f} s: {results[-1]}")
 
+# the end of the loop from the state after the last iteration, its supports compared without a settlement; torch's
+# cached memory on the GPU freed first, on the A1000 the end of the pass needs it
+before = get_state(demixer)
+if masknmf_device == "cuda":
+    torch.cuda.empty_cache()
+if next(passes, None) is not None:
+    raise AssertionError("demix yielded more than maxiter iterations")
+set_state(state, before)
+with quiet, mock.patch("torch.randn", shared_randn), mock.patch("torch.linalg.lstsq", lstsq64):
+    masknmf_end_of_loop()
+if omegas:
+    raise AssertionError(f"masknmf drew {len(omegas)} random matrices fewer than the WGSL ring model")
+final = get_state(demixer)
+results.append(compare(state, final, "end"))
+results[-1].update({"differing_entries": np.nan, "settled": results[-1]["same_supports"]})
+print(f"{time.perf_counter() - start:.0f} s: {results[-1]}")
+
 table = pd.DataFrame(results)
 print(
-    "WGSL demixing loop compared to masknmf's loop body from the same state: a, c (by contribution) and the ring term"
+    "WGSL demixing loop compared to masknmf's loop body and the end of its loop from the same state: a, c (by "
+    "contribution) and the ring term"
 )
 print("relative to their max")
 print(table.to_string(index=False, float_format="%.2e"))
@@ -522,10 +562,7 @@ loop_passed = (
     and one_pixel_deleted
 )
 
-# the end of the pass, masknmf's lines 3825-3850 on the same final state
-final = get_state(demixer)
-if next(passes, None) is not None:
-    raise AssertionError("demix yielded more than maxiter iterations")
+# the outputs of the pass, masknmf's lines 3723-3745 on the same final state
 set_state(state, final)
 with quiet:
     state.standard_correlation_image.temporal_demixed = state.c
@@ -618,7 +655,7 @@ print(f"end of the pass: supports of the residual images identical: {same_suppor
 print("differences from masknmf's outputs on the same final state, relative to their max")
 print(outputs.to_string(index=False, float_format="%.2e"))
 
-# the deletion of a signal whose trace is 0, at the end of masknmf's temporal_update, lines 3423-3439
+# the deletion of a signal whose trace is 0, at the end of masknmf's temporal_update, lines 3236-3255
 deleted_signal = 0
 device.queue.write_buffer(
     demixer.signals.buffers["temporal_demixed"],
@@ -630,7 +667,7 @@ encoder = demixer._new_encoder()
 sums = demixer._encode_c_sums(encoder)
 demixer._submit(encoder)
 deleted = demixer._delete_zero_signals(sums)
-temp = torch.squeeze(torch.sum(state.c, dim=0) == 0).long()
+temp = torch.squeeze(torch.all(state.c == 0, dim=0)).long()
 with quiet:
     if torch.sum(temp):
         state.a, state.c, state.standard_correlation_image, state.mask_ab = delete_comp(
@@ -654,9 +691,13 @@ zero_c = {
 }
 print(f"deletion of a signal with c = 0 identical to masknmf's: {zero_c}")
 
-# a timed pass on all frames, the random matrices drawn on the GPU
+# a timed pass on all frames, the random matrices drawn on the GPU; torch's memory on the GPU freed first, on the A1000
+# it shares the 6 GB with the pass
 FluctuatingBaseline._encode_omega = encode_omega
-del demixer, signals, gpu_compression, state, pmd
+del demixer, signals, gpu_compression, state, pmd, init, residual, background_images, image_masknmf, q0, q1
+gc.collect()
+if masknmf_device == "cuda":
+    torch.cuda.empty_cache()
 compression = load_compression(dmr_path)
 gpu_compression = CompressionBuffers(dmr_path)
 a, c, _ = make_signals(compression, gpu_compression)

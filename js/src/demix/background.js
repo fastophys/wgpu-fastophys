@@ -773,7 +773,8 @@ export class FluctuatingBaseline extends GPUComputation {
      * background U q0 q1 that the Laplacian L of applyLaplacian attributes to the signals is moved into c,
      * c += (X q1)^T with X = (a^T L a)^-1 a^T L U q0, clipped at 0 if cNonneg. a^T L and a^T L a are computed in
      * float64 on the CPU, (U q0)^T and a^T L U q0 on the GPU, X in float64 on the CPU by solveLeastSquaresByGroups
-     * (masknmf solves in float32), and c on the GPU.
+     * (masknmf solves in float32), and c on the GPU. Returns X q1 [n_signals, n_frames_padded], masknmf's c_diff
+     * transposed.
      */
     async reassignBackgroundToSignal(laplacianOffset, cNonneg = true) {
         const comp = this._compression;
@@ -857,6 +858,53 @@ export class FluctuatingBaseline extends GPUComputation {
         setConstantsAndResources(shader, { nonneg: cNonneg }, { 0: b.temporalDemixed, 1: xQ1 });
         shader.setUniform(2, new Uint32Array([n * nfp, 0, 0, 0]));
         shader.encode(encoder, ...dispatchGrid(Math.ceil((n * nfp) / 256)));
+        this._submit(encoder);
+        return xQ1;
+    }
+
+    /**
+     * masknmf's apply_reassignment_background_term after reassignBackgroundToSignal, whose X q1 [n_signals,
+     * n_frames_padded] is xQ1: the part of the background that it moved into c leaves the ring term,
+     * q0 -= P^T a (X q1) q1^T with P U's local projector. On the GPU, P^T (a C) with C = (X q1) q1^T, where masknmf
+     * computes (P^T a) C.
+     */
+    applyReassignmentBackgroundTerm(xQ1) {
+        const comp = this._compression;
+        const signals = this._signals;
+        const b = signals.buffers;
+        const n = signals.nSignals;
+        const r = signals.ringRank;
+        const rrp = signals.ringRankPadded;
+        const r8 = roundUp(r, 8);
+        const [height, width] = comp.fovShape;
+        const nPixels = height * width;
+
+        // C [n_signals, rrp], then in r8 columns for cell_spmm
+        const encoder = this._newEncoder();
+        const c = this._buffer("reassign_c", 4 * n * rrp);
+        const g = this._gemm("reassign_c");
+        g.setArguments(xQ1, b.ringRight, c, n, rrp, comp.nFramesPadded);
+        g.encode(encoder);
+        const cPadded = this._buffer("reassign_c_padded", 4 * n * r8);
+        let shader = this._shader("gather_columns", "reassign_c");
+        setConstantsAndResources(
+            shader,
+            { n_rows: n, x_stride: rrp, n_columns: r, n_out_cols: r8 },
+            { 0: c, 1: createBuffer(Uint32Array.from({ length: r }, (_, i) => i)), 2: cPadded }
+        );
+        shader.encode(encoder, Math.ceil(r8 / 256), ...dispatchGrid(n));
+        // (0 - a C)^T [r8, n_pixels] in the buffer of X^T of update, then q0 += P^T (0 - a C)
+        const zeros = this._buffer("reassign_zeros", 4 * comp.rank * r8);
+        encoder.clearBuffer(zeros);
+        const aCT = this._buffer("x_t", 4 * r8 * nPixels);
+        this._encodeCellSpmm(encoder, zeros, cPadded, aCT, r8, true);
+        const q0Change = this._buffer("reassign_q0_change", 4 * comp.rank * rrp);
+        const projector = comp.spatialCompressedLocalProjector;
+        this._encodeProjection(encoder, projector, aCT, this._ones, r8, r, rrp, q0Change, "reassign_q0_change");
+        shader = this._shader("x_add_y", "reassign_q0");
+        setConstantsAndResources(shader, { nonneg: false }, { 0: b.ringLeft, 1: q0Change });
+        shader.setUniform(2, new Uint32Array([comp.rank * rrp, 0, 0, 0]));
+        shader.encode(encoder, ...dispatchGrid(Math.ceil((comp.rank * rrp) / 256)));
         this._submit(encoder);
     }
 }

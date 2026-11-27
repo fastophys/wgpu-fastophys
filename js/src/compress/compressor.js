@@ -42,9 +42,12 @@ export const COMPRESSOR_SHADERS = [
     ...MOTION_CORRECTION_SHADERS,
 ];
 
-// masknmf's num_oversamples of truncated_random_svd and iters of threshold_heuristic
+// masknmf's num_oversamples and num_power_iters of truncated_random_svd and iters of threshold_heuristic
 const N_OVERSAMPLES = 5;
+const N_POWER_ITERATIONS = 4;
 const N_SIMULATIONS = 250;
+// the rows of a matrix of block_qr.wgsl, 4 per invocation of its workgroups of 256
+const QR_MAX_ROWS = 1024;
 // the bindings of the parts of a row group that block_products.wgsl reads
 const MAX_MOVIE_PARTS = 8;
 // masknmf's GB of device_memory_gb
@@ -168,13 +171,38 @@ export async function measureDeviceMemory(device, bufferBytes, maxBytes) {
     return total;
 }
 
+/**
+ * The entries per block of each level of the tree of block_qr.wgsl's TSQR of B^T [nFrames, nColumns]: the leaves of at
+ * most QR_MAX_ROWS frames, then the parents of QR_MAX_ROWS / nColumns children each, up to the root. As
+ * get_tsqr_levels of python/w_uphoria/compress/_compressor.py.
+ */
+export function getTsqrLevels(nFrames, nColumns) {
+    const fanIn = Math.floor(QR_MAX_ROWS / nColumns);
+    const levels = [Math.ceil(nFrames / QR_MAX_ROWS)];
+    while (levels.at(-1) > 1) {
+        levels.push(Math.ceil(levels.at(-1) / fanIn));
+    }
+    return levels;
+}
+
 /** the bytes of the GPU buffers of Compressor._encodeDecomposition for nBlocks blocks of nPixels pixels and rank */
 export function getDecompositionBytes(nBlocks, nPixels, rank, nFramesPadded) {
-    const kp = 4 * Math.ceil((rank + N_OVERSAMPLES) / 4);
+    const nSketch = rank + N_OVERSAMPLES;
+    const kp = 4 * Math.ceil(nSketch / 4);
     const rp = 4 * Math.ceil(rank / 4);
+    const nEntries = getTsqrLevels(nFramesPadded, nSketch).reduce((sum, count) => sum + count, 0);
     // omega, b, tb and temporal over the frames, z, w_q, s and spatial over the pixels, then gram_b, sums_b, values_tb,
-    // values_temporal, roughness, rows_tb and n_components; and the row of ones of b
-    const perBlock = (2 * kp + 2 * rp) * (nFramesPadded + nPixels) + kp * kp + kp + rp * (kp + 1) + rp * rp + 4 * rp + 2;
+    // values_temporal, roughness, rows_tb, n_components and the R of the leaves and nodes of the TSQR; and the row of
+    // ones of b
+    const perBlock =
+        (2 * kp + 2 * rp) * (nFramesPadded + nPixels) +
+        kp * kp +
+        kp +
+        rp * (kp + 1) +
+        rp * rp +
+        4 * rp +
+        2 +
+        nSketch * kp * nEntries;
     return 4 * (nBlocks * perBlock + nFramesPadded);
 }
 
@@ -337,15 +365,15 @@ export function getTemporalRoughness(sums, n, nFrames) {
 }
 
 /**
- * The chunks of 256 pixels of the blocks of block_products.wgsl's block_sketch, one per workgroup: the block and the
- * first pixel in it, [n_chunks, 2] uint32. Ordered by the row of their first pixel in the movie and then by column,
- * blockOffsets the offset of each block's first pixel in a frame, so that the workgroups that read the same pixels
- * run together; with noise in the order of the blocks.
+ * The chunks of 512 pixels of the blocks of block_products.wgsl's block_sketch, one per workgroup of 256 invocations
+ * with two pixels each: the block and the first pixel in it, [n_chunks, 2] uint32. Ordered by the row of their first
+ * pixel in the movie and then by column, blockOffsets the offset of each block's first pixel in a frame, so that the
+ * workgroups that read the same pixels run together; with noise in the order of the blocks.
  */
 export function getSketchChunks(blockOffsets, frameWidth, [blockHeight, blockWidth], noise) {
     const chunks = [];
     for (let block = 0; block < blockOffsets.length; block++) {
-        for (let pixel = 0; pixel < blockHeight * blockWidth; pixel += 256) {
+        for (let pixel = 0; pixel < blockHeight * blockWidth; pixel += 512) {
             chunks.push([block, pixel]);
         }
     }
@@ -1150,10 +1178,10 @@ export class Compressor extends GPUComputation {
     /**
      * masknmf's blockwise_decomposition (singlepass, without averaging, weighting and denoisers) of the blocks of
      * data, with the random matrices of its truncated_random_svd drawn from seed, those of the blocks firstBlock:
-     * of a larger batch, on the GPU in float32 in one stage: the sketch and its QR (block_qr.wgsl), B = Q^T Y and its
-     * Gram matrices, through which the SVD of B and the PCA of its temporal projection with masknmf's float32 cutoff
-     * give the temporal basis tb (block_pca.wgsl), and the spatial basis S = Y tb^T, whose SVD gives the spatial
-     * components and the temporal components (block_svd.wgsl).
+     * of a larger batch, on the GPU in float32 in one stage: the sketch and its QR (block_qr.wgsl) with masknmf's
+     * N_POWER_ITERATIONS power iterations, B = Q^T Y and its Gram matrices, through which the SVD of B and the PCA of
+     * its temporal projection with masknmf's float32 cutoff give the temporal basis tb (block_pca.wgsl), and the
+     * spatial basis S = Y tb^T, whose SVD gives the spatial components and the temporal components (block_svd.wgsl).
      *
      * Records the commands into encoder, so that the caller reads the results with others of its own in one round, a
      * round trip to the GPU taking about 100 ms in Firefox. Returns the buffer temporal, the temporal components as
@@ -1189,15 +1217,24 @@ export class Compressor extends GPUComputation {
         const wQ = this._buffer(`w_q ${key}`, 4 * n * nPixels * kp);
         this._encodeBlockQr(encoder, key, z, wQ, n, nSketch, k4);
 
-        // B = Q^T Y, its Gram matrices and the sums of its rows; the row after the blocks of b is ones, for the PCA's
-        // offsets in rows_combination
+        // masknmf's power iterations: Omega replaced by the Q of the QR of B^T = Y^T Q (the TSQR of block_qr.wgsl), then
+        // Q by the Q of the QR of Y times it; b holds B, the row after its blocks is ones, for the PCA's offsets in
+        // rows_combination
         const b = this._buffer(`b ${key}`, 4 * (n * kp + 1) * nFramesPadded);
         const ones = new Float32Array(nFramesPadded);
         ones.fill(1, 0, nFrames);
         device.queue.writeBuffer(b, 4 * n * kp * nFramesPadded, ones);
+        encoder.clearBuffer(b, 0, 4 * n * kp * nFramesPadded);
+        for (let i = 0; i < N_POWER_ITERATIONS; i++) {
+            this._encodeBlockProducts(encoder, "block_projection", key, data, wQ, k4, b);
+            this._encodeTsqr(encoder, key, b, n, nSketch, k4);
+            this._encodeBlockProducts(encoder, "block_sketch", key, data, b, k4, z);
+            this._encodeBlockQr(encoder, key, z, wQ, n, nSketch, k4);
+        }
+
+        // B = Q^T Y, its Gram matrices and the sums of its rows
         const gramB = this._buffer(`gram_b ${key}`, 4 * n * kp * kp);
         const sumsB = this._buffer(`sums_b ${key}`, 4 * n * kp);
-        encoder.clearBuffer(b, 0, 4 * n * kp * nFramesPadded);
         this._encodeBlockProducts(encoder, "block_projection", key, data, wQ, k4, b);
         this._encodeBlockGram(encoder, `b ${key}`, b, n, kp, gramB);
         this._encodeRowSums(encoder, `b ${key}`, b, nFramesPadded, 0, nFrames, sumsB, n * kp);
@@ -1275,10 +1312,10 @@ export class Compressor extends GPUComputation {
         let grid;
         if (entryPoint === "block_sketch") {
             resources = { ...movie, 5: out, 7: data.chunks };
-            grid = [data.nBlocks * Math.ceil(this._nPixels / 256), 1];
+            grid = [data.nBlocks * Math.ceil(this._nPixels / 512), 1];
         } else if (entryPoint === "block_projection") {
             resources = { ...movie, 6: out };
-            grid = [data.nBlocks, Math.ceil(this._nFrames / 256)];
+            grid = [data.nBlocks, Math.ceil(this._nFrames / 512)];
         } else {
             resources = { 6: out };
             grid = [Math.ceil(this._nFrames / 512), data.nBlocks];
@@ -1402,6 +1439,59 @@ export class Compressor extends GPUComputation {
             { 0: z, 1: q }
         );
         shader.encode(encoder, ...dispatchGrid(nBlocks));
+    }
+
+    /**
+     * The first nColumns rows of each block of b [nBlocks 4 nColumns4, n_frames_padded], B^T [n_frames, nColumns]
+     * transposed, replaced by the Q of the reduced QR of B^T, by a tree of QR decompositions (getTsqrLevels), see
+     * block_qr.wgsl
+     */
+    _encodeTsqr(encoder, key, b, nBlocks, nColumns, nColumns4) {
+        const levels = getTsqrLevels(this._nFrames, nColumns);
+        // the vec4s of an entry of a level of r, then the first vec4 of each level
+        const entry = nColumns * nColumns4;
+        const offsets = [0];
+        for (const count of levels) {
+            offsets.push(offsets.at(-1) + nBlocks * entry * count);
+        }
+        const r = this._buffer(`r ${key}`, 16 * offsets.at(-1));
+        const columns = { n_columns: nColumns, n_columns4: nColumns4, n_blocks: nBlocks };
+        const leaves = { n_frames: this._nFrames, n_frames_padded: this._nFramesPadded, n_leaves: levels[0] };
+        const fanIn = Math.floor(QR_MAX_ROWS / nColumns);
+
+        let shader = this._shader("block_qr", key, { entryPoint: "tsqr_leaves" });
+        setConstantsAndResources(shader, { ...columns, ...leaves }, { 2: b, 3: r });
+        shader.encode(encoder, ...dispatchGrid(nBlocks * levels[0]));
+        for (let i = 1; i < levels.length; i++) {
+            shader = this._shader("block_qr", `${key} ${i}`, { entryPoint: "tsqr_nodes" });
+            const nodes = {
+                n_children: levels[i - 1],
+                n_parents: levels[i],
+                children_offset: offsets[i - 1],
+                parents_offset: offsets[i],
+                fan_in: fanIn,
+            };
+            setConstantsAndResources(shader, { ...columns, ...nodes }, { 3: r });
+            shader.encode(encoder, ...dispatchGrid(nBlocks * levels[i]));
+        }
+        // the blocks of the Q of the parents from the level below the root down, then the leaves
+        for (let i = levels.length - 3; i >= 0; i--) {
+            shader = this._shader("block_qr", `${key} ${i}`, { entryPoint: "tsqr_apply_nodes" });
+            const nodes = {
+                n_children: levels[i],
+                n_parents: levels[i + 1],
+                children_offset: offsets[i],
+                parents_offset: offsets[i + 1],
+                fan_in: fanIn,
+            };
+            setConstantsAndResources(shader, { ...columns, ...nodes }, { 3: r });
+            shader.encode(encoder, ...dispatchGrid(Math.ceil((nBlocks * levels[i] * nColumns) / 256)));
+        }
+        if (levels.length > 1) {
+            shader = this._shader("block_qr", key, { entryPoint: "tsqr_apply_leaves" });
+            setConstantsAndResources(shader, { ...columns, ...leaves }, { 2: b, 3: r });
+            shader.encode(encoder, ...dispatchGrid(nBlocks * levels[0]));
+        }
     }
 
     /**

@@ -9,7 +9,7 @@
     <dc:format>image/svg+xml</dc:format>
     <dc:creator>
      <cc:Agent>
-      <dc:title>Matplotlib v3.11.0, https://matplotlib.org/</dc:title>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
      </cc:Agent>
     </dc:creator>
    </cc:Work>
@@ -131,7 +131,8 @@ z
 " style="stroke: #000000; stroke-linecap: round"/>
    </g>
    <g id="text_4">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="259.2" y="207.40834" transform="rotate(-0 259.2 207.40834)">HALS.temporal_update: the traces (Section 6.4)</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(156.118242 202.307178)">HALS.temporal_update: the traces (Section 6.4),</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(186.892227 212.509502)">unconstrained in the last iteration</text>
    </g>
    <g id="patch_12">
     <path d="M 259.2 222.48 
@@ -144,7 +145,8 @@ z
 " style="stroke: #000000; stroke-linecap: round"/>
    </g>
    <g id="text_5">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="259.2" y="265.72834" transform="rotate(-0 259.2 265.72834)">the deletion of the signals whose trace sums to 0</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(152.811875 260.627178)">the deletion of the signals whose trace sums to 0,</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(182.609688 270.829502)">in the last iteration whose trace is 0</text>
    </g>
    <g id="patch_13">
     <path d="M 259.2 280.8 
@@ -171,7 +173,8 @@ z
 " style="stroke: #000000; stroke-linecap: round"/>
    </g>
    <g id="text_7">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="259.2" y="382.36834" transform="rotate(-0 259.2 382.36834)">after the last iteration: the outputs of the pass (Section 6.6)</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(128.959414 377.267178)">after the last iteration: despeckle and refit, the reassignment</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif" transform="translate(111.043008 387.469502)">of the background (Section 6.2), the outputs of the pass (Section 6.6)</text>
    </g>
    <g id="patch_15">
     <path d="M 529.2 30.24 
