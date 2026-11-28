@@ -2,6 +2,15 @@
 // 2 radius + 1 taps, its rolling min over windows of 2 half_window + 1 frames, and the rolling max of that, each
 // stage with torch's reflect padding of its input (index -q is q, index n_frames - 1 + q is n_frames - 1 - q).
 //
+// With line_edges, masknmf's edge_mode "line" (_maximin_line): the trace is padded once by padding = 2 half_window +
+// radius frames on each side, by point reflection about a0 and a1, the values at the first and the last frame of
+// least squares lines through the first and the last n_anchor frames (_point_reflect_pad): frame -q is 2 a0 - x[q],
+// frame n_frames - 1 + q is 2 a1 - x[n_frames - 1 - q]. a0 and a1 are the sums of these frames times anchor, the
+// intercept weights of the line. The stages then use no more padding: the smoothed trace has n_frames + 4 half_window
+// frames, the rolling min n_frames + 2 half_window, the rolling max n_frames. The kernel computes the stages on the
+// extended trace of n_extended = n_frames + 2 padding frames, frame padding its first frame, where they never reach
+// beyond it; with padding 0 it is the trace itself.
+//
 // One workgroup per segment of segment_frames frames of a trace, the frames of the segment and its halo of
 // 2 half_window + radius frames on each side in workgroup memory. The rolling min and max are computed by doubling:
 // after doubling d, position q holds the min (max) of the 2^(d + 1) values from q, and the window from q is covered
@@ -21,6 +30,9 @@ var<storage, read_write> envelope: array<f32>;
 // x: traces of the call, y: its first trace; a uniform since it changes with the calls
 @group(0) @binding(3)
 var<uniform> sizes: vec4<u32>;
+// [n_anchor], the intercept weights of the lines of line_edges
+@group(0) @binding(4)
+var<storage, read> anchor: array<f32>;
 
 override n_frames: u32;
 override n_frames_padded: u32;
@@ -36,6 +48,11 @@ override n_tiles: u32 = 1u;
 override int16_values: bool = false;
 // added to the int16 values
 override offset: f32 = 0.0;
+// masknmf's edge_mode "line": the frames of the pad on each side, 2 half_window + radius, and of the lines
+override line_edges: bool = false;
+override padding: u32 = 0u;
+override n_anchor: u32 = 1u;
+override n_extended: u32 = n_frames + 2u * padding;
 
 const wg_size: u32 = 256u;
 const tile_width: u32 = 16u;
@@ -44,6 +61,8 @@ override capacity: u32;
 
 var<workgroup> a: array<f32, capacity>;
 var<workgroup> b: array<f32, capacity>;
+// a0 and a1 of line_edges
+var<workgroup> lines: vec2<f32>;
 
 fn trace_address(trace: u32, t: u32) -> u32 {
     if (tiled) {
@@ -65,9 +84,21 @@ fn trace_value(trace: u32, t: u32) -> f32 {
     return bitcast<f32>(traces[index]);
 }
 
-// torch's reflect padding, for indices less than n_frames beyond the trace
+// frame e of the extended trace: frame e - padding of the trace, or its point reflection beyond the trace
+fn extended_value(trace: u32, e: u32) -> f32 {
+    if (e < padding) {
+        return 2.0 * lines.x - trace_value(trace, padding - e);
+    }
+    let t = e - padding;
+    if (t >= n_frames) {
+        return 2.0 * lines.y - trace_value(trace, 2u * (n_frames - 1u) - t);
+    }
+    return trace_value(trace, t);
+}
+
+// torch's reflect padding, for indices less than n_extended beyond the extended trace
 fn reflect(q: i32) -> u32 {
-    let last = i32(n_frames) - 1;
+    let last = i32(n_extended) - 1;
     return u32(last - abs(last - abs(q)));
 }
 
@@ -202,19 +233,33 @@ fn maximin(
     // the offset of the second run of 2^n_doublings values of a window
     let second_run = window - (1u << n_doublings);
 
-    // the frames of the segment, and those of the rolling min, the smoothed trace and the trace that it needs
-    let t0 = wid.x * segment_frames;
-    let t1 = min(n_frames, t0 + segment_frames);
+    // the frames of the segment in the extended trace, and those of the rolling min, the smoothed trace and the trace
+    // that it needs
+    let t0 = wid.x * segment_frames + padding;
+    let t1 = min(n_frames, wid.x * segment_frames + segment_frames) + padding;
     let m_lo = select(0u, t0 - half_window, t0 >= half_window);
-    let m_hi = min(n_frames, t1 + half_window);
+    let m_hi = min(n_extended, t1 + half_window);
     let s_lo = select(0u, t0 - 2u * half_window, t0 >= 2u * half_window);
-    let s_hi = min(n_frames, t1 + 2u * half_window);
+    let s_hi = min(n_extended, t1 + 2u * half_window);
     let reach = 2u * half_window + radius;
     let x_lo = select(0u, t0 - reach, t0 >= reach);
-    let x_hi = min(n_frames, t1 + reach);
+    let x_hi = min(n_extended, t1 + reach);
 
+    // a0 and a1 of the lines, by one invocation, the frames in order
+    if (line_edges) {
+        if (lid == 0u && (x_lo < padding || x_hi > padding + n_frames)) {
+            var a0 = 0.0;
+            var a1 = 0.0;
+            for (var s = 0u; s < n_anchor; s++) {
+                a0 = fma(anchor[s], trace_value(source, s), a0);
+                a1 = fma(anchor[s], trace_value(source, n_frames - 1u - s), a1);
+            }
+            lines = vec2<f32>(a0, a1);
+        }
+        workgroupBarrier();
+    }
     for (var t = x_lo + lid; t < x_hi; t += wg_size) {
-        a[t - x_lo] = trace_value(source, t);
+        a[t - x_lo] = extended_value(source, t);
     }
     workgroupBarrier();
 
@@ -224,7 +269,7 @@ fn maximin(
     // frames before and after the blocks one per invocation, from the last invocation on, which has the fewest blocks.
     // Each frame with the same fma either way
     let j_lo = (max(radius, s_lo) - s_lo + 4u) / 5u;
-    let blocks_end = min(s_hi, max(n_frames, radius) - radius);
+    let blocks_end = min(s_hi, max(n_extended, radius) - radius);
     let j_hi = max(j_lo, (max(blocks_end, s_lo) - s_lo) / 5u);
     for (var j = j_lo + lid; j < j_hi; j += wg_size) {
         let start = s_lo + 5u * j - radius - x_lo;
@@ -303,12 +348,12 @@ fn maximin(
     for (var t = t0 + lid; t < t1; t += wg_size) {
         let k = t - t0;
         if (max_in_b) {
-            envelope[row + t] = max(b[k], b[k + second_run]);
+            envelope[row + t - padding] = max(b[k], b[k + second_run]);
         } else {
-            envelope[row + t] = max(a[k], a[k + second_run]);
+            envelope[row + t - padding] = max(a[k], a[k + second_run]);
         }
     }
-    if (t1 == n_frames) {
+    if (t1 == n_frames + padding) {
         for (var t = n_frames + lid; t < n_frames_padded; t += wg_size) {
             envelope[row + t] = 0.0;
         }

@@ -1,0 +1,966 @@
+/*
+ * The dark theme of the page: its colors and sizes as custom properties, the layout of the top bar, the panel of the
+ * steps and the main area, the controls of the forms (form.js), the cards of the steps (steps.js) and the start dialog
+ * (start_dialog.js). main.js draws the images and the plots on BACKGROUND, the value of --background.
+ */
+
+:root {
+    color-scheme: dark;
+    /* the page, the panels, the cards and the inputs */
+    --background: #0e1014;
+    --panel: #14171d;
+    --card: #1a1e26;
+    --input: #10131a;
+    --hover: #232833;
+    --border: #262c37;
+    --border-strong: #353c4a;
+    --text: #e4e8ef;
+    --text-muted: #8a94a6;
+    --accent: #6aa5ff;
+    --accent-strong: #3d84ff;
+    --accent-soft: rgba(106, 165, 255, 0.14);
+    --success: #45c08f;
+    --success-soft: rgba(69, 192, 143, 0.13);
+    --warning: #e6b45e;
+    --warning-soft: rgba(230, 180, 94, 0.13);
+    --danger: #f2777a;
+    --radius: 10px;
+    --radius-small: 6px;
+}
+
+[hidden] {
+    display: none !important;
+}
+
+html,
+body {
+    height: 100%;
+}
+
+body {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--background);
+    color: var(--text);
+    font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+canvas {
+    display: block;
+}
+
+:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+/* the top bar: the name of the page, the movie, the status, the device and the tuning */
+.topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    min-height: 48px;
+    box-sizing: border-box;
+    padding: 8px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+}
+
+.brand {
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+#movie-info {
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+#status {
+    flex: 1;
+    min-width: 200px;
+    color: var(--text-muted);
+}
+
+.topbar-end {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    white-space: nowrap;
+}
+
+/* the panel of the steps at the left, the images and the plots at the right */
+.workspace {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+}
+
+#steps {
+    width: 360px;
+    flex: none;
+    box-sizing: border-box;
+    overflow-y: auto;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+}
+
+#main {
+    flex: 1;
+    min-width: 0;
+    overflow: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+#drop {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1.5px dashed var(--border-strong);
+    border-radius: var(--radius);
+    color: var(--text-muted);
+    text-align: center;
+}
+
+#drop.over {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--text);
+}
+
+.drop-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+#viewer {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+}
+
+/* the colorbars over the canvas of the images, right of each image */
+#images {
+    position: relative;
+}
+
+.colorbar {
+    position: absolute;
+    top: 0;
+    height: 100%;
+}
+
+.colorbar-input {
+    position: absolute;
+    box-sizing: border-box;
+    height: 15px;
+    padding: 0 2px;
+    font: 13px system-ui, sans-serif;
+    color: var(--text);
+    background: var(--input);
+    border: 1px solid var(--accent);
+    border-radius: 0;
+}
+
+/* the frame index above the slider, both as wide as the viewer */
+.frame-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    align-self: stretch;
+}
+
+#slider {
+    width: 100%;
+    margin: 0;
+    accent-color: var(--accent);
+}
+
+/* the title of each image above it, placed as the images (placeImages) */
+#image-titles {
+    position: relative;
+    height: 18px;
+}
+
+.image-title {
+    position: absolute;
+    top: 0;
+    overflow: hidden;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    text-align: center;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#frame {
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+/* the polygon of a drag with the lasso over the images (main.js), in CSS pixels of #images */
+#lasso-path {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+    pointer-events: none;
+}
+
+#lasso-path polygon {
+    fill: rgba(255, 255, 255, 0.12);
+    stroke: #ffffff;
+    stroke-width: 1;
+    stroke-dasharray: 4 3;
+}
+
+#lasso-path[hidden] {
+    display: none;
+}
+
+/* the cursor over the images of the compression with the lasso switch (layoutTab) */
+#images.lasso canvas {
+    cursor: crosshair;
+}
+
+/* the tabs of the steps at the top of the viewer, and the switch of the template at their right */
+.viewer-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    align-self: stretch;
+    border-bottom: 1px solid var(--border);
+}
+
+.tabs {
+    flex: 1;
+    display: flex;
+    gap: 2px;
+}
+
+.tabs button {
+    padding: 7px 14px;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    background: none;
+    color: var(--text-muted);
+}
+
+.tabs button:hover:not(:disabled) {
+    color: var(--text);
+}
+
+.tabs button[aria-selected="true"] {
+    color: var(--text);
+    border-bottom-color: var(--accent);
+}
+
+.tabs button:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+/* the row of the options of the view of the active tab, below the tabs and above the images: it keeps its height in
+   every tab, so that the images keep their size */
+.view-options {
+    display: flex;
+    align-items: center;
+    align-self: stretch;
+    min-height: 30px;
+}
+
+.tab-options {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+}
+
+.tab-option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-muted);
+}
+
+.tab-option input[type="range"] {
+    width: 90px;
+}
+
+.tab-value {
+    min-width: 3.2em;
+    font-variant-numeric: tabular-nums;
+}
+
+/* the plots of line_plots.js, as wide as the viewer: at most 3 subplots of SUBPLOT_HEIGHT, more in a scroll */
+.plots {
+    align-self: stretch;
+    max-height: 330px;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    border-radius: var(--radius-small);
+}
+
+.line-plots {
+    position: relative;
+}
+
+.line-plot-labels {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+}
+
+.line-plot-label {
+    position: absolute;
+    left: 0;
+    right: 0;
+    box-sizing: border-box;
+    padding: 6px 12px;
+    display: flex;
+    gap: 14px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    border-top: 1px solid var(--border);
+}
+
+.line-plot-label:first-child {
+    border-top: none;
+}
+
+.line-plot-title {
+    color: var(--text-muted);
+}
+
+.line-plot-label.highlighted .line-plot-title {
+    color: var(--text);
+}
+
+/* the name of a series with a key: the pointer over it highlights the series (onHover of line_plots.js) */
+.line-plot-value[data-key] {
+    pointer-events: auto;
+}
+
+.line-plot-value.highlighted {
+    font-weight: 600;
+}
+
+/* the legend of a subplot at its top right (line_plots.js): an entry for each series, a line in its color and its name.
+   The pointer over an entry highlights the series, and the other entries dim. */
+.line-plot-legend {
+    position: absolute;
+    top: 6px;
+    right: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    max-height: calc(100% - 14px);
+    overflow-y: auto;
+    padding: 4px;
+    background: rgba(14, 16, 20, 0.88);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-small);
+    pointer-events: auto;
+}
+
+.line-plot-legend.below-range {
+    top: 24px;
+}
+
+.line-plot-legend-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 8px 2px 6px;
+    border-radius: 3px;
+    color: var(--text);
+}
+
+.line-plot-legend-item.highlighted {
+    background: var(--hover);
+}
+
+.line-plot-legend:has(.highlighted) .line-plot-legend-item:not(.highlighted) {
+    opacity: 0.5;
+}
+
+.line-plot-swatch {
+    flex: none;
+    width: 18px;
+    height: 3px;
+    border-radius: 1px;
+}
+
+.line-plot-high,
+.line-plot-low {
+    position: absolute;
+    right: 12px;
+    color: var(--text-muted);
+}
+
+.line-plot-high {
+    top: 6px;
+}
+
+.line-plot-low {
+    bottom: 6px;
+}
+
+/* the colormap menu of a colorbar (colormap_menu.js), at the pointer */
+.colormap-menu {
+    position: fixed;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px;
+    background: var(--card);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-small);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.colormap-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 10px 4px 6px;
+    border: none;
+    background: none;
+    text-align: left;
+}
+
+.colormap-item:hover {
+    background: var(--hover);
+}
+
+.colormap-item[aria-checked="true"] {
+    color: var(--accent);
+}
+
+.colormap-strip {
+    width: 96px;
+    height: 12px;
+    border-radius: 3px;
+}
+
+/* buttons, inputs and menus */
+button {
+    font: inherit;
+    color: var(--text);
+    background: var(--card);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-small);
+    padding: 5px 12px;
+    cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+    background: var(--hover);
+}
+
+button:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+button.primary {
+    background: var(--accent-strong);
+    border-color: var(--accent-strong);
+    color: #fff;
+    font-weight: 600;
+}
+
+button.primary:hover:not(:disabled) {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+
+button.quiet {
+    background: none;
+    border-color: transparent;
+    color: var(--text-muted);
+    padding: 4px 8px;
+}
+
+button.quiet:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--hover);
+}
+
+input,
+select {
+    font: inherit;
+    color: var(--text);
+    background: var(--input);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-small);
+    padding: 4px 8px;
+}
+
+input:disabled,
+select:disabled {
+    opacity: 0.5;
+}
+
+input[type="number"] {
+    width: 4.5em;
+    appearance: textfield;
+    -moz-appearance: textfield;
+    font-variant-numeric: tabular-nums;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+
+input[type="range"] {
+    padding: 0;
+    border: none;
+    background: none;
+    accent-color: var(--accent);
+}
+
+progress {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 100%;
+    height: 4px;
+    border: none;
+    border-radius: 2px;
+    background: var(--hover);
+}
+
+progress::-moz-progress-bar {
+    background: var(--accent);
+    border-radius: 2px;
+}
+
+progress::-webkit-progress-bar {
+    background: var(--hover);
+    border-radius: 2px;
+}
+
+progress::-webkit-progress-value {
+    background: var(--accent);
+    border-radius: 2px;
+}
+
+/* the fields of a form: the label at the left, the control at the right, the error below both */
+.field {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    column-gap: 10px;
+    row-gap: 3px;
+}
+
+.field-label {
+    color: var(--text-muted);
+    cursor: help;
+}
+
+.field-control {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    justify-self: end;
+}
+
+.field-error {
+    grid-column: 1 / -1;
+    font-size: 11.5px;
+    color: var(--danger);
+}
+
+.field.invalid input[type="number"] {
+    border-color: var(--danger);
+}
+
+.unit {
+    color: var(--text-muted);
+}
+
+/* a whole number with a minus and a plus button */
+.stepper {
+    display: inline-flex;
+}
+
+.stepper input {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+    text-align: center;
+    width: 3.6em;
+}
+
+.stepper button {
+    padding: 2px 8px;
+    background: var(--input);
+}
+
+.stepper button:first-child {
+    border-radius: var(--radius-small) 0 0 var(--radius-small);
+}
+
+.stepper button:last-child {
+    border-radius: 0 var(--radius-small) var(--radius-small) 0;
+}
+
+/* two numbers, rows and columns, with the link that keeps them equal */
+.pair-times {
+    color: var(--text-muted);
+}
+
+.link {
+    padding: 2px 6px;
+    font-size: 12px;
+    color: var(--text-muted);
+    background: none;
+    border-color: transparent;
+}
+
+.link[aria-pressed="true"] {
+    color: var(--accent);
+}
+
+/* a fraction: a slider and its number */
+.fraction {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.fraction input[type="range"] {
+    width: 92px;
+}
+
+/* a toggle switch */
+.switch {
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    width: 30px;
+    height: 17px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    border-radius: 999px;
+    background: var(--border-strong);
+    cursor: pointer;
+    transition: background 0.15s;
+}
+
+.switch::before {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: var(--text);
+    transition: transform 0.15s;
+}
+
+.switch:checked {
+    background: var(--accent-strong);
+}
+
+.switch:checked::before {
+    transform: translateX(13px);
+}
+
+/* a choice among a few values */
+.segmented {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    background: var(--input);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-small);
+}
+
+.segmented button {
+    padding: 3px 8px;
+    border: none;
+    border-radius: 4px;
+    background: none;
+    color: var(--text-muted);
+}
+
+.segmented button[aria-pressed="true"] {
+    background: var(--hover);
+    color: var(--text);
+}
+
+/* the card of a step */
+.step {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+
+.step-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+}
+
+.step-number {
+    width: 22px;
+    height: 22px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--hover);
+    color: var(--text-muted);
+}
+
+.step[data-status="running"] .step-number {
+    background: var(--accent-strong);
+    color: #fff;
+}
+
+.step[data-status="done"] .step-number {
+    background: var(--success);
+    color: var(--background);
+}
+
+.step-title {
+    flex: 1;
+    font-weight: 600;
+}
+
+.chip {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    white-space: nowrap;
+    background: var(--hover);
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.step[data-status="running"] .chip {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.step[data-status="done"] .chip {
+    background: var(--success-soft);
+    color: var(--success);
+}
+
+.step[data-status="out of date"] .chip {
+    background: var(--warning-soft);
+    color: var(--warning);
+}
+
+.step-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 2px 12px 12px;
+}
+
+.advanced > summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.advanced[open] > summary {
+    margin-bottom: 10px;
+}
+
+/* the basic and the advanced fields of a card */
+.fields {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.step-message {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.step-message.error {
+    color: var(--danger);
+}
+
+.step-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+/* the dialogs: the start of the pipeline, the first visit and the tuning panel */
+dialog {
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+
+dialog::backdrop {
+    background: rgba(5, 7, 10, 0.6);
+}
+
+#start-dialog,
+#first-visit {
+    width: min(560px, 92vw);
+    padding: 0;
+}
+
+#first-visit p {
+    margin: 0;
+    line-height: 1.45;
+}
+
+.dialog-title {
+    padding: 18px 20px 4px;
+    font-size: 16px;
+    font-weight: 600;
+}
+
+.dialog-body {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 10px 20px;
+}
+
+.dialog-footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 10px 20px 18px;
+}
+
+.movie-summary {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 4px 14px;
+    font-variant-numeric: tabular-nums;
+}
+
+.movie-summary dt {
+    color: var(--text-muted);
+}
+
+.movie-summary dd {
+    margin: 0;
+}
+
+.choices {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+}
+
+.choice {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 12px;
+    text-align: left;
+    border-radius: var(--radius);
+}
+
+.choice[aria-pressed="true"] {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+}
+
+.choice-title {
+    font-weight: 600;
+}
+
+.choice-text {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.dialog-note {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+#no-webgpu {
+    margin: 12px 16px 0;
+    padding: 10px 14px;
+    border: 1px solid var(--danger);
+    border-radius: var(--radius-small);
+}
+
+#no-webgpu a {
+    color: var(--accent);
+}
+
+/* the progress of the tuning of the kernels at the first visit, at the bottom right */
+#tuning-overlay {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    width: 360px;
+    padding: 12px 14px;
+    background: var(--panel);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+#tuning-step {
+    margin: 6px 0 8px;
+    color: var(--text-muted);
+}
+
+#tuning-panel {
+    max-width: min(1100px, 90vw);
+    max-height: 85vh;
+}
+
+#tuning-panel .tuning-buttons {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+#tuning-panel table {
+    margin-bottom: 12px;
+    border-collapse: collapse;
+    font-size: 12.5px;
+}
+
+#tuning-panel th,
+#tuning-panel td {
+    padding: 2px 8px;
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid var(--border);
+}

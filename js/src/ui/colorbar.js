@@ -57,6 +57,12 @@ export class Colorbar {
         canvas.addEventListener("dblclick", (event) => this._edit(event));
     }
 
+    /** the colormap of the bar, RGBA bytes [256, 4], drawn at once */
+    setColormap(colormap) {
+        this._colormap = colormap;
+        this.draw();
+    }
+
     /** the lower contrast limit, at least the bottom of the axis */
     get vmin() {
         return Math.max(this._vmin, this._axis()[0]);

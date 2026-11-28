@@ -66,6 +66,8 @@ override n_rows: u32;
 override raw_first_row: u32 = 0u;
 override raw_rows: u32 = height;
 override raw_unsigned: bool;
+// raw holds float32 frames instead of 16-bit integers: the highpassed reference frames of highpass_frames.wgsl
+override raw_float: bool = false;
 // out row by row in int16 values, else in tiles of float32 values
 override int16_rows: bool = false;
 // subtracted from the values before they are rounded to int16, 32768 for uint16 movies
@@ -90,6 +92,9 @@ var<workgroup> line: array<vec2<f32>, 2u * lines * max_length>;
 // pixel (y, x) of frame t of the chunk, y a row of the frame in raw
 fn raw_value(t: u32, y: u32, x: u32) -> f32 {
     let index = (t * raw_rows + y - raw_first_row) * width + x;
+    if (raw_float) {
+        return bitcast<f32>(raw[index]);
+    }
     let word = raw[index / 2u];
     let half = select(word & 0xffffu, word >> 16u, (index & 1u) == 1u);
     if (raw_unsigned) {

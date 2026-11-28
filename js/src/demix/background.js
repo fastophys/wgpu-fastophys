@@ -32,9 +32,9 @@ export const BACKGROUND_SHADERS = [
     ...LINALG_SHADERS,
     "a_downsample.wgsl",
     "a_spmm_t.wgsl",
-    "cell_spmm.wgsl",
-    "cell_spmm_t.wgsl",
-    "cell_spmm_t_unrolled.wgsl",
+    "cell_spmm_bounds.wgsl",
+    "cell_spmm_t_bounds.wgsl",
+    "cell_spmm_t_unrolled_bounds.wgsl",
     "col_reduce.wgsl",
     "gather_columns.wgsl",
     "gemm_nt.wgsl",
@@ -72,7 +72,7 @@ export const RING_TILE_HEIGHT = 16;
 /**
  * WGSL of masknmf's ring model with unit weights and support (RingModel.forward) for the taps of ringTaps(radius):
  * wx[j, p] is the sum of x[j] over the ring of pixels around p, zero outside the field of view, for x and wx
- * [n_j, height * width], a row-major image per row.
+ * [n_j, image_stride], a row-major image of height * width pixels at the start of each row.
  *
  * One workgroup, a single wave, per tile of 64 columns and RING_TILE_HEIGHT rows of image j = workgroup z, each
  * invocation the pixels of one column. The rows of x that the rings of the tile cross, the tile's columns and radius
@@ -133,13 +133,14 @@ var<storage, read_write> wx: array<f32>;
 
 override height: u32;
 override width: u32;
+override image_stride: u32;
 
 // two buffers of one staged row
 var<workgroup> rows: array<f32, ${2 * span}>;
 
 @compute @workgroup_size(64)
 fn ring(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l: u32) {
-    let image = wid.z * height * width;
+    let image = wid.z * image_stride;
     let x0 = wid.x * 64u;
     let y0 = wid.y * ${RING_TILE_HEIGHT}u;
     let col = x0 + l;
@@ -554,7 +555,6 @@ export class FluctuatingBaseline extends GPUComputation {
         const comp = this._compression;
         const signals = this._signals;
         const nfp = comp.nFramesPadded;
-        const [height, width] = comp.fovShape;
         const k8 = roundUp(k, 8);
         // the columns of numpy's reduced QR of Y [n_bins, k]
         const kUsed = Math.min(k, this._nBins);
@@ -611,25 +611,30 @@ export class FluctuatingBaseline extends GPUComputation {
         g = this._gemm("psi");
         g.setArguments(signals.buffers.temporalDemixed, vBkgd, psi, signals.nSignals, k8, nfp);
         g.encode(encoder);
-        const leftT = this._buffer("left_t", 4 * k8 * height * width);
+        const leftT = this._buffer("left_t", 4 * k8 * comp.nPixelsPadded);
         this._encodeCellSpmm(encoder, phi, psi, leftT, k8, true);
-        const [leftValues] = this._encodeGramEig(encoder, "left", leftT, k8, height * width, kUsed);
+        const [leftValues] = this._encodeGramEig(encoder, "left", leftT, k8, comp.nPixelsPadded, kUsed);
         this._submit(encoder);
         return Float64Array.from(await readBuffer(leftValues, Float32Array, kUsed));
     }
 
-    /** out [nJ, n_pixels] = (U phi - a psi)^T, the a term only if withSignals */
+    /**
+     * out [nJ, n_pixels_padded] = (U phi - a psi)^T, the a term only if withSignals, the values past the pixels left as
+     * they are
+     */
     _encodeCellSpmm(encoder, phi, psi, out, nJ, withSignals) {
         const comp = this._compression;
         const tiles = comp.spatialCompressed;
         const s = this._signals.buffers;
-        const shader = this._shader("cell_spmm", `${nJ}|${withSignals}`);
+        const shader = this._shader("cell_spmm_bounds", `${nJ}|${withSignals}`);
         setConstantsAndResources(
             shader,
             {
                 cell_size: comp.cellSize,
                 n_cells_x: comp.nCells[1],
-                n_cells_y: comp.nCells[0],
+                height: comp.fovShape[0],
+                width: comp.fovShape[1],
+                n_pixels: comp.nPixelsPadded,
                 max_cell_cols: comp.maxCellCols,
                 n_j: nJ,
                 with_signals: withSignals,
@@ -647,23 +652,25 @@ export class FluctuatingBaseline extends GPUComputation {
                 9: out,
             }
         );
-        shader.encode(encoder, nJ / 8, comp.nCells[0] * comp.nCells[1]);
+        shader.encode(encoder, nJ / 8, comp.nCells[1], comp.nCells[0]);
     }
 
     /**
-     * out [rank, outStride] = T^T (scale * x^T) in columns :nOut, 0 in the others, x is [nJ, n_pixels] and T U or its
-     * local projector, whose cell tiles are tiles
+     * out [rank, outStride] = T^T (scale * x^T) in columns :nOut, 0 in the others, x is [nJ, n_pixels_padded], scale
+     * [n_pixels] and T U or its local projector, whose cell tiles are tiles
      */
     _encodeProjection(encoder, tiles, x, scale, nJ, nOut, outStride, out, name) {
         const comp = this._compression;
         const partial = this._buffer(`${name}_partial`, 4 * this._nTileCols * nJ);
-        let shader = this._shader("cell_spmm_t", nJ);
+        let shader = this._shader("cell_spmm_t_bounds", nJ);
+        const [height, width] = comp.fovShape;
+        const nPixels = comp.nPixelsPadded;
         setConstantsAndResources(
             shader,
-            { cell_size: comp.cellSize, n_cells_x: comp.nCells[1], n_cells_y: comp.nCells[0], n_j: nJ },
+            { cell_size: comp.cellSize, n_cells_x: comp.nCells[1], height, width, n_pixels: nPixels, n_j: nJ },
             { 0: tiles.cellColPtr, 1: tiles.tiles, 2: x, 3: scale, 4: partial }
         );
-        shader.encode(encoder, Math.ceil(nJ / 64), comp.nCells[0] * comp.nCells[1]);
+        shader.encode(encoder, Math.ceil(nJ / 64), comp.nCells[1], comp.nCells[0]);
         shader = this._shader("col_reduce", `${nJ}|${nOut}|${outStride}`);
         setConstantsAndResources(
             shader,
@@ -683,7 +690,8 @@ export class FluctuatingBaseline extends GPUComputation {
     async update(backgroundRank, seed = 0) {
         const comp = this._compression;
         const [height, width] = comp.fovShape;
-        const nPixels = height * width;
+        // the length of the rows of pixels, 0 past the pixels
+        const nPixels = comp.nPixelsPadded;
         const nfp = comp.nFramesPadded;
 
         let encoder = this._newEncoder();
@@ -750,7 +758,7 @@ export class FluctuatingBaseline extends GPUComputation {
         this._encodeCellSpmm(encoder, z, z, xT, r8, false);
         const wxT = this._buffer("wx_t", 4 * r8 * nPixels);
         const weights = this._buffer("weights", 4 * nPixels);
-        setConstantsAndResources(this._ring, { height, width }, { 0: xT, 1: wxT });
+        setConstantsAndResources(this._ring, { height, width, image_stride: nPixels }, { 0: xT, 1: wxT });
         this._ring.encode(encoder, Math.ceil(width / 64), Math.ceil(height / RING_TILE_HEIGHT), r8);
         const shader = this._shader("ring_weights", r8);
         setConstantsAndResources(shader, { n_pixels: nPixels, n_j: r8 }, { 0: xT, 1: wxT, 2: weights });
@@ -786,8 +794,8 @@ export class FluctuatingBaseline extends GPUComputation {
         const rrp = signals.ringRankPadded;
         const r8 = roundUp(r, 8);
         const nfp = comp.nFramesPadded;
-        const [height, width] = comp.fovShape;
-        const nPixels = height * width;
+        // the length of the rows of pixels
+        const nPixels = comp.nPixelsPadded;
 
         // a^T L and a^T L a, its sums in the order of scipy's product
         const aValues = Float64Array.from(await readBuffer(b.aValues, Float32Array, s.aPixels.length));
@@ -876,8 +884,8 @@ export class FluctuatingBaseline extends GPUComputation {
         const r = signals.ringRank;
         const rrp = signals.ringRankPadded;
         const r8 = roundUp(r, 8);
-        const [height, width] = comp.fovShape;
-        const nPixels = height * width;
+        // the length of the rows of pixels
+        const nPixels = comp.nPixelsPadded;
 
         // C [n_signals, rrp], then in r8 columns for cell_spmm
         const encoder = this._newEncoder();

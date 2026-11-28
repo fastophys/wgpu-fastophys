@@ -17,7 +17,10 @@ pixel of their support): the number of components, and the block's reconstructio
 U V; the mean and noise std images. With the 1p pipeline's detrender of the compression at 11 frames per second
 (spline_detrender: a window of 40 s, a knot every 25 s, sigma 0.3 s), seed 0: a Compressor with a SplineDetrender,
 masknmf's CompressStrategy with a MaximinSplineDetrend, compared as above and by the trend bases, relative to their
-max.
+max. With a pixel weighting, seed 0, a Compressor and masknmf's CompressStrategy with its pixel_weighting, compared as
+above: masknmf's shift mask (construct_moco_template) of shifts from -2.6 to 3.2 rows and from -4.1 to 1.4 columns,
+which sets 0 on 4 and 3 rows and on 2 and 5 columns at the edges; a Gaussian, 1 at the center and 0.2 far from it; and
+0 on the 36 x 36 pixels at the top left, which hold the first block, which masknmf leaves empty.
 
 Asserted: the statistics of each simulated block within 1e-4 of masknmf's float64 ones, relative, and the thresholds
 within 1e-4 of threshold_heuristic's; all of masknmf's draws used; the same number of components in each block, the
@@ -47,6 +50,7 @@ from masknmf.compression.decomposition import (
     threshold_heuristic,
 )
 from masknmf.compression.preprocessing import MaximinSplineDetrend
+from masknmf.motion_correction.moco_preprocessing import construct_moco_template
 
 from w_uphoria.core import select_adapter, SplineDetrender
 from w_uphoria.core._gpu import (
@@ -89,6 +93,18 @@ detrender_parameters = {
     "sigma": max(2.0, 0.3 * frame_rate),
 }
 detrending_compressor = Compressor(detrender=SplineDetrender(n_frames, **detrender_parameters))
+
+# the pixel weightings: masknmf's shift mask, the Gaussian and 0 on the first block
+pixel_rows, pixel_cols = np.mgrid[:height, :width]
+zero_corner = np.ones((height, width), dtype=np.float32)
+zero_corner[:36, :36] = 0
+distances = (pixel_rows - height / 2) ** 2 + (pixel_cols - width / 2) ** 2
+weightings = {
+    "shift mask": construct_moco_template(np.array([[-2.6, 1.4], [3.2, -4.1]]), (height, width)).astype(np.float32),
+    "Gaussian": (0.2 + 0.8 * np.exp(-distances / (2 * 15**2))).astype(np.float32),
+    "zero corner": zero_corner,
+}
+weighted_compressors = {name: Compressor(pixel_weighting=weighting) for name, weighting in weightings.items()}
 
 # the device first, the shaders use it; the buffers of the check outside the Compressor, whose compress frees its own
 device = pygfx.renderers.wgpu.get_shared().device
@@ -164,6 +180,8 @@ with mock.patch.object(torch, "randn", lambda *args, **kwargs: next(draws)), qui
         [block_height, block_width, n_frames], 1, 1, None, None, torch.float32, percentile_threshold=sim_conf,
         device=masknmf_device,
     )
+# the draws hold 2 GB of noise on masknmf's device, which the compressions below need
+del draws
 thresholds = (np.percentile(spatial, sim_conf), np.percentile(temporal, sim_conf))
 threshold_differences = {
     "spatial statistics": float(np.max(np.abs(spatial - statistics[:, 0]) / statistics[:, 0])),
@@ -183,9 +201,14 @@ def get_block_columns(u: torch.Tensor) -> dict[tuple[int, int], np.ndarray]:
     return {(r, c): np.flatnonzero(first == r * width + c) for r, c in itertools.product(row_starts, col_starts)}
 
 
-def compare_compression(seed: int, detrend: bool = False) -> dict:
-    """the Compressor's compression and masknmf's with its draws, with the detrender if detrend"""
+def compare_compression(seed: int, detrend: bool = False, weighting: str | None = None) -> dict:
+    """
+    the Compressor's compression and masknmf's with its draws, with the detrender if detrend, with the pixel weighting
+    weightings[weighting] if weighting
+    """
     used = detrending_compressor if detrend else compressor
+    if weighting is not None:
+        used = weighted_compressors[weighting]
     start = time.perf_counter()
     pmd = used.compress(movie, seed)
     seconds = time.perf_counter() - start
@@ -204,9 +227,12 @@ def compare_compression(seed: int, detrend: bool = False) -> dict:
         return value
 
     detrender = MaximinSplineDetrend(n_frames, **detrender_parameters) if detrend else None
+    pixel_weighting = None if weighting is None else weightings[weighting]
     start = time.perf_counter()
     with mock.patch.object(torch, "randn", randn), quiet, contextlib.redirect_stderr(io.StringIO()):
-        pmd_masknmf = masknmf.CompressStrategy(device=masknmf_device, detrender=detrender).compress(movie)
+        pmd_masknmf = masknmf.CompressStrategy(
+            device=masknmf_device, detrender=detrender, pixel_weighting=pixel_weighting
+        ).compress(movie)
     seconds_masknmf = time.perf_counter() - start
 
     projector, projector_masknmf = (
@@ -221,6 +247,8 @@ def compare_compression(seed: int, detrend: bool = False) -> dict:
     for (r, c), cols in columns.items():
         cols_masknmf = columns_masknmf[(r, c)]
         same_components &= cols.size == cols_masknmf.size
+        if cols_masknmf.size == 0:
+            continue
         pixels = (np.arange(r, r + block_height)[:, None] * width + np.arange(c, c + block_width)).ravel()
         reconstruction = projector[pixels][:, cols] @ v[cols]
         reconstruction_masknmf = projector_masknmf[pixels][:, cols_masknmf] @ v_masknmf[cols_masknmf]
@@ -243,6 +271,7 @@ def compare_compression(seed: int, detrend: bool = False) -> dict:
     return {
         "seed": seed,
         "detrended": detrend,
+        "weighting": weighting,
         "seconds": seconds,
         "seconds masknmf": seconds_masknmf,
         "rank": pmd.compression_rank,
@@ -259,9 +288,13 @@ def compare_compression(seed: int, detrend: bool = False) -> dict:
 
 
 # a first compression compiles the pipelines
-compressor.compress(movie, 0)
-detrending_compressor.compress(movie, 0)
-table = pd.DataFrame([compare_compression(seed) for seed in (0, 1)] + [compare_compression(0, detrend=True)])
+for used in (compressor, detrending_compressor, *weighted_compressors.values()):
+    used.compress(movie, 0)
+table = pd.DataFrame(
+    [compare_compression(seed) for seed in (0, 1)]
+    + [compare_compression(0, detrend=True)]
+    + [compare_compression(0, weighting=name) for name in weightings]
+)
 print("compression compared to masknmf's with the same draws, differences relative")
 print(table.to_string(index=False, float_format="%.2e"))
 

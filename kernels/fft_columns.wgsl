@@ -8,6 +8,11 @@
 //     ifft_columns: the inverse FFTs, without the factor 1 / height, of the columns of the frames frames.y:frames.y +
 //                   frames.x of spectrum into out [frames.x, height, n_half]
 //
+// With masknmf's pixel weighting w of the motion correction (weighted), template_spectrum holds the spectra of the
+// windows of w^2 template, then those of w^2, [2, n_windows, height, n_half], and squared_spectrum the spectra of the
+// squared frames after their own fft_columns: the fft_l2_objective is then 2 conj(fft2(w^2 template)) fft2(frames) -
+// conj(fft2(w^2)) fft2(frames^2).
+//
 // lines is 2, or 1 where the workgroup memory of the device does not hold two columns: the same results, as each
 // column has the same butterflies.
 
@@ -23,10 +28,14 @@ var<storage, read_write> out: array<vec2<f32>>;
 // x: frames, y: the first frame of spectrum (ifft_columns)
 @group(0) @binding(4)
 var<uniform> frames: vec4<u32>;
+// the spectra of the squared frames, [n_frames, height, n_half], see weighted
+@group(0) @binding(5)
+var<storage, read> squared_spectrum: array<vec2<f32>>;
 
 override height: u32;
 override n_half: u32;
 override multiply_template: bool;
+override weighted: bool = false;
 // the windows of the template, see real_fft_rows.wgsl
 override n_windows: u32 = 1u;
 // the columns of a workgroup, 1 or 2
@@ -63,12 +72,18 @@ fn fft_columns(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_inde
         let kk = e % lines;
         let column = first_column + kk;
         if (column < n_half) {
+            let index = (t * height + y) * n_half + column;
             var value = line[2u * max_length * kk + result + y];
             if (multiply_template) {
-                let w = template_spectrum[((t % n_windows) * height + y) * n_half + column];
+                let window = ((t % n_windows) * height + y) * n_half + column;
+                let w = template_spectrum[window];
                 value = complex_mul(value, vec2<f32>(w.x, -w.y));
+                if (weighted) {
+                    let w2 = template_spectrum[window + n_windows * height * n_half];
+                    value = 2.0 * value - complex_mul(squared_spectrum[index], vec2<f32>(w2.x, -w2.y));
+                }
             }
-            spectrum[(t * height + y) * n_half + column] = value;
+            spectrum[index] = value;
         }
     }
 }

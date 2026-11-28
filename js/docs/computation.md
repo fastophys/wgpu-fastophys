@@ -17,7 +17,7 @@ This file describes the objects that the UI uses, their data, the GPU helpers, t
 | `ScanImageTiff` | `scanimage_tiff.js` | `await ScanImageTiff.open(file, { channel })` | The `File` of a raw movie, the shape, the dtype, the places of the pages, ScanImage's metadata. | The page |
 | `RigidMotionCorrector` | `motion_correction.js` | `new RigidMotionCorrector(options)` | The template, and the shaders and buffers of the motion correction. | Until `destroy()` |
 | `PiecewiseRigidMotionCorrector` | `motion_correction.js` | `new PiecewiseRigidMotionCorrector(options)` | The template, the patches, and the shaders and buffers of the piecewise rigid motion correction. | Until `destroy()` |
-| `MotionCorrection` | `motion_correction.js` | `compress` with `motionCorrection`, `MotionCorrectedFrames`, or `new MotionCorrection(movie, motionCorrection)` | The shifts of a raw movie, and the shaders and buffers that make its motion corrected frames. | Until `destroy()`. `compress` destroys its object at its end. |
+| `MotionCorrection` | `motion_correction.js` | `compress` with `motionCorrection`, `MotionCorrectedFrames`, `RegionTraces.getMovieTrace`, or `new MotionCorrection(movie, motionCorrection)` | The shifts of a raw movie, and the shaders and buffers that make its motion corrected frames. | Until `destroy()`. `compress` and `getMovieTrace` destroy their objects at their end. |
 | `MotionCorrectionWithEstimation` | `motion_correction.js` | `compress` with `motionCorrector` | A `MotionCorrection` whose shifts a motion corrector estimates in its first motion correction read. | As `MotionCorrection` |
 | `SplineDetrender` | `detrender.js` | `new SplineDetrender(nFrames, options)` | The Gaussian weights, the B-spline basis, the solve matrix. | Until `destroy()` |
 | `Compressor` | `compressor.js` | `new Compressor(options)` | The shaders and buffers of the compression. | `compress` frees its buffers at its end. |
@@ -25,6 +25,8 @@ This file describes the objects that the UI uses, their data, the GPU helpers, t
 | `CompressionBuffers` | `compression.js` | `new CompressionBuffers(compression)` | U in cell tiles, V and the images on the GPU. | The page |
 | `DemixingFrames` | `demix/frames.js` | `new DemixingFrames(compressionBuffers)` | The PMD, AC and residual textures. | The page |
 | `MotionCorrectedFrames` | `motion_correct/frames.js` | `new MotionCorrectedFrames(movie, motionCorrection)` | A `MotionCorrection` of a raw movie and the texture of its motion corrected frame. | The page |
+| `RegionTraces` | `region_traces.js` | `new RegionTraces(compression, compressionBuffers)` | The entries of U of each pixel, and the shaders and buffers of the traces of a region and of the lines of the signal plots. | The page |
+| `RollingFrames` | `motion_correct/frames.js` | `new RollingFrames(movie, motionCorrection, window)` | The caches of the raw and the motion corrected frames of a rolling mean, and a `MotionCorrection`. | Until `destroy()` |
 | `Demixer` | `demixer.js` | `await Demixer.create(compressionBuffers, compression, options)` | The correlation images, the ring model, HALS, the current signals. | The page |
 | `SignalBuffers` | `hals.js` | The `Demixer` | The footprints, traces, static baseline, ring term and index structures. | Until JavaScript collects the object |
 
@@ -44,7 +46,7 @@ movie.
 | `frameRate` | The frame rate from ImageJ's `finterval`, or `null`. |
 | `async getFrame(t)` | Frame t as a `Float32Array` `[height * width]`, row-major, from one `File.slice`. |
 | `async readRowsPerFrame(start, stop, firstRow, lastRow)` | The rows `firstRow:lastRow` of each frame `start:stop`, as a list of typed arrays of `dtype`, `[lastRow - firstRow, width]` each, row-major: one `File.slice` per frame, all in parallel, as `ScanImageTiff.readRowsPerFrame`. It swaps the two bytes of each value of a big-endian file of 16-bit integers. The motion correction reads a raw movie with this function. |
-| `getRows(start, stop, firstRow, lastRow)` | A promise of the rows `firstRow:lastRow` of the float32 frames `start:stop`, one `Float32Array` per frame. `tiff_rows_worker.js` reads them. |
+| `getRows(start, stop, firstRow, lastRow)` | A promise of the rows `firstRow:lastRow` of the frames `start:stop` in float32, one `Float32Array` per frame. `tiff_rows_worker.js` reads them, and converts the integers of a raw movie to float32 after it swaps the bytes of a big-endian file. The compression reads a movie with this function. |
 | `destroy()` | Stops the worker of `getRows`. |
 
 ## `Hdf5Movie` and `ZarrMovie`: `array_movie.js`
@@ -60,7 +62,7 @@ them as TIFF movies.
 | `static async open(file, path)`, `static async open(name, files, path)` | The movie of the array at `path`. |
 | `nFrames`, `height`, `width`, `dtype`, `frameRate` | As `TiffMovie`. `frameRate` is `null`: HDF5 and zarr give none. |
 | `file`, `path` | `{ name }`, the name of the file or folder, and the path of the array in it. |
-| `async getFrame(t)`, `async readRowsPerFrame(...)`, `getRows(...)` | As `TiffMovie`. A read splits its frames into consecutive parts, about one per worker. Each part is one request to a worker, which transfers the values back in one buffer. The arrays of a part are views of that buffer. |
+| `async getFrame(t)`, `async readRowsPerFrame(...)`, `getRows(...)` | As `TiffMovie`. A read splits its frames into consecutive parts, about one per worker. Each part is one request to a worker, which transfers the values back in one buffer. The arrays of a part are views of that buffer. `getRows` converts the integers of a raw movie to float32 on the main thread. |
 | `destroy()` | Stops the workers. Their open requests fail. |
 
 h5wasm in a worker mounts the dropped `File` with WORKERFS, so it reads only the bytes of a read. zarrita reads the
@@ -102,6 +104,7 @@ The raw movie of a ScanImage BigTIFF file, for the motion correction. It repeats
 | `async readFrames(start, stop)` | The frames `start:stop` as a typed array of `dtype`, `[stop - start, height, width]`, row-major: `readRows` of all rows. |
 | `async readRows(start, stop, firstRow, lastRow)` | The rows `firstRow:lastRow` of the frames `start:stop` as a typed array of `dtype`, `[stop - start, lastRow - firstRow, width]`, row-major: the arrays of `readRowsPerFrame`, copied into one array. |
 | `async readRowsPerFrame(start, stop, firstRow, lastRow)` | The rows `firstRow:lastRow` of each frame `start:stop`, as a list of typed arrays of `dtype`, `[lastRow - firstRow, width]` each, row-major. For all rows, it reads the IFD and the data of each page with one `File.slice`. Else it reads the rows and the IFD of each page with one `File.slice` each. It reads all pages in parallel and checks each IFD. In Firefox, one slice of many pages read at about 0.9 GB/s, and one slice per page in parallel at about 1.4 GB/s. Each array is a view of the bytes of its slice, or a copy if the offset of the rows in the slice is not a multiple of the bytes of a value. The motion correction reads the raw movie with this function and uploads the arrays with no copy into one array. |
+| `async getRows(start, stop, firstRow, lastRow)` | The arrays of `readRowsPerFrame`, converted to float32 on the main thread, as `TiffMovie.getRows`: for the compression without a motion correction. |
 
 The file must have this format:
 
@@ -252,7 +255,9 @@ rigid motion correction.
 |---|---|
 | `async correct(groups, partFirstColumns, partWidth)` | Reads the raw movie once, and writes the motion corrected rows of all frames of each row group into its parts. `groups` holds `[firstRow, nRows, parts]` for each row group. A part holds `partWidth` columns from its column of `partFirstColumns`, as int16 values in tiles, two in each u32. |
 | `async correctFrames(out, frames = null)` | The motion corrected whole frames `[start, stop)` of `frames`, all frames by default, float32 in tiles, into the buffer `out`. |
-| `offset` | 32,768 for a uint16 raw movie, else 0. `correct` subtracts it from the values before it rounds them to int16. |
+| `async correctRawFrame(rawFrame, t, out)` | The motion corrected whole frame t into the buffer `out`, float32 in tiles as `correctFrames` gives one frame, from `rawFrame`, its raw values as `readRowsPerFrame` gives them, which the caller read already. `RollingFrames` corrects its cached frames with it. |
+| `async correctRows(firstRow, lastRow, encodeRows)` | Reads the raw movie once, only the rows that the band `firstRow:lastRow` needs, and corrects the rows of the band in chunks of frames, as int16 values, two in each u32. `encodeRows(encoder, rows, start, stop)` encodes the work on the rows of the frames `start:stop` of each chunk, see `RegionTraces`. |
+| `offset` | 32,768 for a uint16 raw movie, else 0. `correct` and `correctRows` subtract it from the values before they round them to int16. |
 | `destroy()` | Frees the buffers. |
 
 `correct` gives the rows of a band, the rows of its row groups, as masknmf's registration arrays give
@@ -319,13 +324,14 @@ read, the time of the shifts and the compression with rigid shifts fell by 36% o
 
 `new Compressor(options)` takes masknmf's parameters of `CompressStrategy`:
 
-| Option | Default | Value in `main.js` | Meaning |
+| Option | Default | Default of the card | Meaning |
 |---|---|---|---|
-| `blockSizes` | `[32, 32]` | `[32, 32]` | Height and width of a block. The blocks overlap by half. |
-| `maxComponents` | 20 | 20 | The largest number of components of a block. |
+| `blockSizes` | `[32, 32]` | `[32, 32]` | Height and width of a block. The blocks overlap by half. Even sizes, at most 64 columns, and at most 1,024 pixels (`QR_MAX_ROWS`). |
+| `maxComponents` | 20 | 20 | The largest number of components of a block, at most 23 (`MAX_COMPONENTS`): `block_products.wgsl` takes at most 28 columns, the components and the 5 oversamples of the sketch. `compress` checks it. |
 | `simConf` | 5 | 5 | The percentile of the roughness of blocks of simulated noise that sets the thresholds. |
 | `maxConsecutiveFailures` | 1 | 1 | The rank selection of a block stops after this number of rejected components. |
 | `computeNormalizer` | `true` | `true` | Divide each pixel by its noise. |
+| `pixelWeighting` | `null` | With shifts: masknmf's shift mask of them | masknmf's `pixel_weighting`, `[height * width]` row-major: the weight of each pixel in the spatial basis of each block. The final projection uses the pixels without weights. With `motionCorrector`, `compress` multiplies it by the shift mask of the shifts that it estimates. |
 | `detrender` | `null` | The compression detrender | A `SplineDetrender` that subtracts the trend of each pixel first. |
 | `deviceMemoryGb` | `null` | `null` | The GPU memory for the movie and a stage. With `null`, `compress` measures the memory and keeps 0.5 GiB free. |
 
@@ -348,8 +354,9 @@ With `motionCorrection`, the result of `motionCorrect` or `loadMotionCorrection`
 `ScanImageTiff` or a `TiffMovie` of integers. `compress` then makes the motion corrected movie on the GPU with
 `MotionCorrection`. The movie on the GPU holds int16 values: the motion corrected values, rounded, less `offset`. They
 take half the GPU memory of float32 values. With one motion correction read, the results are equal, bit for bit, to
-those of the rounded whole frames as a float32 movie. A raw movie without `motionCorrection` or `motionCorrector` stops
-`compress` with an error.
+those of the rounded whole frames as a float32 movie. A raw movie without `motionCorrection` or `motionCorrector` is
+compressed as it is: `getRows` gives its values in float32, as the Python version reads them. On the small raw test
+movie, the results were equal, bit for bit, to those of a float32 copy of it, on the Radeon 780M and the RTX A1000.
 
 With `motionCorrector`, a `RigidMotionCorrector` or a `PiecewiseRigidMotionCorrector`, `movie` is a raw movie whose
 shifts `compress` estimates. First it computes the template of `motionCorrector` if it has none, with reads of its
@@ -358,6 +365,12 @@ estimation (`getEstimationBytes`) fit beside it, the read of the raw movie also 
 (`MotionCorrectionWithEstimation`). For this, `compress` measures the GPU memory a second time, up to what the read and
 the estimation need. Else `compress` runs `motionCorrect` first, and frees its buffers before the reads. The layout of
 the compression does not depend on this choice.
+
+masknmf's pipelines weight the compression after their motion correction with the shift mask of the shifts
+(`construct_moco_template`, `constructMocoTemplate` in `motion_correction.js`): 0 on the rows and the columns at the
+edges of the frame into which the shifts move pixels from outside the frame, 1 on the other pixels. `main.js` gives it
+as `pixelWeighting` with `motionCorrection`. With `motionCorrector`, `compress` makes it from the estimated shifts after
+the first motion correction read, before the first decompositions.
 
 `compress` does these steps:
 
@@ -424,12 +437,23 @@ encodes the envelopes alone, for the tuner.
 | Field | Content |
 |---|---|
 | `fovShape`, `nFrames`, `nFramesPadded`, `rank` | The shape. `nFramesPadded` is the smallest multiple of 4 that is at least `nFrames`. |
-| `cellSize`, `nCells` | The cells: squares of `cellSize` pixels that tile the field of view. |
-| `spatialCompressed` | U as one dense tile per cell: `{ cellColPtr, cellCols, tiles }`. |
+| `cellSize`, `nCells` | The cells: squares of 16 x 16 pixels (`CELL_SIZE`) from the top left pixel, `nCells` = `[ceil(height / 16), ceil(width / 16)]`. The last row and column of cells extend past the field of view. |
+| `spatialCompressed` | U as one dense tile per cell: `{ cellColPtr, cellCols, tiles }`. The columns of a cell are the columns of all blocks that touch it. A tile column is 0 outside its block and outside the field of view. |
 | `spatialCompressedLocalProjector` | The local projector in the same tiles. |
-| `maxCellCols` | The largest number of columns of U in a cell. |
+| `maxCellCols` | The largest number of columns of U in a cell. A cell at the edge of the field of view can touch more blocks than a cell inside it, up to 9 blocks of 32 x 32 pixels. |
+| `maxBlockCells` | The largest number of cells that a block touches. |
+| `nPixelsPadded` | `height * width` rounded up to a multiple of 4: the length of the rows of pixels that `gemm_nt.wgsl` reads as vec4s, in the ring model. The values past the pixels are 0. |
 | `temporalCompressed` | V `[rank, nFramesPadded]`. |
 | `meanImage`, `noiseVarianceImage` | The mean image and the noise image. `noiseVarianceImage` is masknmf's name for the noise std image. |
+
+The Python version's cells have the side of the gcd of the block starts, the block sizes and the field of view, so that
+every cell lies in the same blocks. Its kernels need a side that is a multiple of 4, which many fields of view do not
+give. The browser version's cells have 16 x 16 pixels on any field of view. Its kernels of the cells are browser-only
+copies of the Python kernels, the `*_bounds.wgsl` kernels: the same sums, the pixels outside the field of view skipped,
+and 2D grids of cells. `cell_gram_bounds.wgsl` and `standard_image_bitmasks_bounds.wgsl` stage the columns of a cell
+in parts that fit the workgroup memory, for the cells at the edge. On a field of view whose Python cells have 16 x 16
+pixels, such as the raw test movie, the cells and the results are those of the Python version, bit for bit. On other
+fields of view, the sums over the pixels of a cell differ, and the results differ by rounding.
 
 ## `DemixingFrames`: `demix/frames.js`
 
@@ -461,6 +485,90 @@ Frame t of a raw movie with masknmf's motion correction, for the UI. It repeats 
 
 The values are masknmf's motion corrected values in float32, not rounded to int16. Do not call `computeFrame` again
 before the last call ends: the calls share the buffers of the `MotionCorrection`.
+
+## `RollingFrames`: `motion_correct/frames.js`
+
+The rolling mean of the tab of the motion correction: the mean of the frames t - (w - 1) / 2 to t + (w - 1) / 2 of a
+raw movie and of its motion corrected frames, clipped to the frames of the movie, for an odd window w. The Python
+version has no such class.
+
+| Member | Description |
+|---|---|
+| `new RollingFrames(movie, motionCorrection, window)` | The caches of `window` slots: the raw frames as float32 values, `window` x height x width, and with `motionCorrection` (the result of `motionCorrect` or `loadMotionCorrection`) the motion corrected frames, `window` x height x `getTiledWidth(width)`, with a `MotionCorrection`. Without `motionCorrection`, the raw frames only. |
+| `window`, `motionCorrection` | The values of the constructor. |
+| `async show(t, rawTexture, correctedTexture)` | The means of the window of frame t into the two `r32float` textures, which need `STORAGE_BINDING`. |
+| `destroy()` | Frees the caches and the `MotionCorrection`. |
+
+Frame f has the slot f mod `window`, so the frames of a window always have different slots, and a window that moves
+by one frame changes one slot. `show` reads the frames of the window that no slot holds, in runs of consecutive frames
+(`readRowsPerFrame`). Each frame goes into its slot as float32 values, and `MotionCorrection.correctRawFrame` corrects
+it from the same values into one corrected frame, which a copy puts into its slot. Then `frame_mean_texture` of
+`frame_texture.wgsl` writes the mean of the slots of the window into each texture, one invocation per pixel, with the
+slots in a storage buffer.
+
+A check against references on small_movie.tif, on the Radeon 780M, with a window of 5 frames (scratch
+`rolling_probe.mjs`): the means at frame 1000, at frame 1001 after a move of one frame, and at frames 0 and 1999 with
+clipped windows of 3 frames differ from the mean of the frames of `getFrame` and of `MotionCorrectedFrames` by at most
+0.0013, for values up to 12,000, with rigid and with piecewise rigid shifts.
+
+## `RegionTraces`: `region_traces.js`
+
+The traces of a region of the field of view for the compression tab of the UI: the mean over the pixels of the region
+in each frame, before and after the compression. A region is the indices of its pixels, sorted. The Python version has
+no such class. `new RegionTraces(compression, compressionBuffers)` takes the compression result and its
+`CompressionBuffers`.
+
+| Member | Description |
+|---|---|
+| `getCompressedTrace(pixels)` | The trace of the compressed movie in the units of the movie: `{ buffer, getValue }`. `buffer` holds one value per frame on the GPU until the next call; `getValue(t)` gives the value at frame t from V on the CPU. |
+| `async getMovieTrace(movie, motionCorrection, pixels, onProgress)` | The trace of the movie that the compression read, a `Float32Array`. `onProgress(nDone, nFrames)` runs after each read. |
+| `writeScaledTraces(traces, signals, scales, out, row)` | For the signal plots: row `row + i` of `out` is row `signals[i]` of `traces` (the traces of the signals, `temporalDemixed`) times `scales[i]`. |
+| `writeCompressedMeans(regions, out, row)` | For the signal plots: row `row + i` of `out` is the mean of U V without rescaling over `regions[i]`, masknmf's `compression_array_roi_averages`. |
+
+All three traces of the GPU come from `weighted_rows`, one dispatch per trace, each with its terms (a row of the matrix
+and its weight), its first term and the first value of its trace in a uniform row. `writeScaledTraces` gives each trace
+one term, a row of `temporalDemixed`. `writeCompressedMeans` gives each trace the weights of the columns of U with
+entries in its region: the mean of U over the region, without the noise std image, the mean image and the trend.
+
+The compressed movie in the units of the movie is masknmf's `CompressionArray` with `rescale` and its trend: U V times
+the noise std image, plus the mean image, plus the spatial trend basis times the temporal trend basis. Its mean over
+the set $\mathcal{P}$ of the n pixels of a region at frame t is
+
+```math
+\frac{1}{n} \sum_{i \in \mathcal{P}} \Big( \sigma_i \sum_{j=1}^{r} U_{ij} V_{jt} + \mu_i + \sum_m S_{im} \Theta_{mt} \Big)
+= \sum_{j=1}^{r} w_j V_{jt} + \bar\mu + \sum_m \bar S_m \Theta_{mt}, \qquad w_j = \frac{1}{n} \sum_{i \in \mathcal{P}} \sigma_i U_{ij}
+```
+
+with $\sigma$ the noise std image, $\mu$ the mean image, $S$ the spatial trend basis, $\Theta$ the temporal trend basis,
+r the rank, and $\bar\mu$, $\bar S_m$ the means over $\mathcal{P}$. `getCompressedTrace` computes the weights $w_j$ of
+the columns of U with entries in $\mathcal{P}$, $\bar\mu$ and $\bar S_m$ on the CPU. `weighted_rows` of
+`region_traces.wgsl` computes the sum over j for each frame, one invocation per frame, plus the mean and the trend of
+each frame from the CPU.
+
+`getMovieTrace` reads the rows `[firstRow, lastRow)` of the region, from its first to its last row:
+
+- Without `motionCorrection`: the rows of the file (`readRowsPerFrame`), in reads of at most 64 MiB as float32 values,
+  and the mean of each frame on the CPU. These are the values that the compression read: a float32 movie, or a raw
+  movie as it is.
+- With `motionCorrection`, for a raw movie: a `MotionCorrection` corrects the rows of the region (`correctRows`) from
+  the rows of the raw frames that they need, as `correct` corrects a row group of the compression. `region_means` of
+  `region_traces.wgsl` takes the mean of each frame of each chunk, one invocation per frame, from the int16 values plus
+  `offset`, summed as i32 in blocks of at most 32,768 pixels. One readback at the end gives the trace.
+
+A check against references on small_movie.tif, on the Radeon 780M and the RTX A1000 (scratch `region_probe.mjs`):
+
+| Trace | Reference | Largest difference |
+|---|---|---|
+| Before the compression, from the file | The mean of the frames of `getFrame` | 5e-5 |
+| Before the compression, piecewise rigid shifts | The mean of the whole frames of `correctFrames`, rounded to int16 | 1e-4 |
+| Before the compression, rigid shifts, a band of all rows | As above | 0 |
+| Before the compression, rigid shifts, smaller bands | As above | 5 for one pixel, 0.06 for 96 pixels in 8 rows, 1.2 for 40 pixels in 40 rows near the edge; values near 1,000 |
+| After the compression, the GPU trace | `getValue` | 2e-7 relative |
+| After the compression, `getValue` | The formula above in float64 from the COO entries of U | 6e-5 |
+
+The rigid values of a band come from masknmf's window of the band, see `MotionCorrection`. So a region of a few rows
+differs from the whole motion corrected frames that the image shows, as masknmf's registration array differs for the
+same rows.
 
 ## `Demixer`: `demixer.js`
 
@@ -640,7 +748,7 @@ for bit, as the default value.
 | `splineTwoPasses` | `false`: the GEMM | `false`, or `true`: `spline_coefficients.wgsl` | `SplineDetrender` |
 | `gramMaxInvocations` | `null`: the device limit | The workgroup sizes of `gram.wgsl` for 128, 192, 256, 320 and 352 rows | `Gram.supports` |
 | `motionCorrection` | `{}`: the values of `MOTION_CORRECTION_DEFAULTS` | The workgroup sizes and the chunk of the motion correction kernels for each FFT length, see "The parameters of the motion correction" | The motion correction, when it encodes its kernels (`getMotionCorrectionValue`) |
-| `shaders` | `{}` | `cell_spmm_t_unrolled.wgsl` for `cell_spmm_t.wgsl`, `trace_statistics_workgroup_unrolled.wgsl` for `trace_statistics_workgroup.wgsl` | `loadShader` |
+| `shaders` | `{}` | `cell_spmm_t_unrolled_bounds.wgsl` for `cell_spmm_t_bounds.wgsl`, `trace_statistics_workgroup_unrolled.wgsl` for `trace_statistics_workgroup.wgsl` | `loadShader` |
 
 The tuner measures the segment length of `maximin.wgsl` on a grid: traces in tiles, as the compression has them, with
 windows of 40 s, and traces in rows, as the demixing has them, with windows of 20 s. Each layout has the windows of
@@ -723,17 +831,23 @@ tuner keeps the fastest candidate whose bits are equal.
 The config also holds what the tuner measured: `hardware`, the hardware values, and `measurements`, the seconds of
 each part and the times of each candidate, with the candidates whose bits differ. The "tuning" panel shows them.
 
-After the tuning, `main.js` calls `measureUploadBytes(adapter)`. It measures how many bytes of `MAP_WRITE` buffers of
-8 MiB a device allocates, in rounds of 64 MiB up to 2 GiB, and stops at the first round with an error or a lost device.
-Firefox loses the device when these buffers do not fit, so the measurement uses a device of its own. The value is
-`hardware.uploadBytes`: 64 MiB on an RTX 3080, 2 GiB on the Radeon 780M and the RTX A1000. The compression uploads its
-movie through at most this memory, less 16 MiB for the writes of `createBuffer`.
+After the tuning, `main.js` calls `measureUploadBytes(powerPreference)`. It measures how many bytes of `MAP_WRITE`
+buffers of 8 MiB a device allocates, in rounds of 64 MiB up to 2 GiB, and stops at the first round with an error or a
+lost device. Firefox loses the device when these buffers do not fit, so the measurement uses a device of its own. The
+value is `hardware.uploadBytes`: 64 MiB on an RTX 3080, 2 GiB on the Radeon 780M and the RTX A1000. The compression
+uploads its movie through at most this memory, less 16 MiB for the writes of `createBuffer`. Without WebGPU in workers,
+the value is not measured, and the uploads use 64 MiB (`DEFAULT_UPLOAD_BYTES`).
 
-`measureUploadBytes` destroys each of its buffers before its device, because Firefox frees a buffer without references
-only when it collects it. Before this change, on the RTX 3080, a device requested right after the measurement failed
-with "OperationError: Not enough memory left.", and a device requested 0.3 s later did not. `main.js` requests its
-device right after the tuning when a movie was dropped during the first tuning. With the buffers destroyed, a new
-device and the 48 MiB of the `UploadPool` of the motion correction were created at once.
+The measurement runs in a module worker, `upload_bytes_worker.js`, which `measureUploadBytes` terminates after it.
+In a page, Firefox keeps the GPU memory of a destroyed device until it collects the objects of the page. On the RTX
+3080, 33 MiB of the small `MAP_WRITE` heap stayed after the measurement in the page, with or without a lost device.
+`nvidia-smi` showed them in BAR1. The first motion correction after the tuning then started with 47 MiB of BAR1 and
+reached 115 MiB, and lost the device in 3 of 6 runs of `ui_test.mjs` with the raw 512 x 512 dataset. After a
+terminated worker, BAR1 went back to 1 MiB at once. With the measurement in the worker, BAR1 was 10 MiB after the
+tuning, the motion correction started at 15 MiB and reached 83 MiB, and 6 of 6 runs passed. The measured values did
+not change. The worker also destroys each of its buffers before its device:
+before this, on the RTX 3080, a device requested right after the measurement failed with "OperationError: Not enough
+memory left.", and a device requested 0.3 s later did not.
 
 The Python version tunes the same parameters, and also the kernel of the ring term of HALS, `gemm_nn.wgsl` or
 `gemm_nt.wgsl`, with subgroups of 64. The browser version has no subgroups and uses `gemm_nt.wgsl`.
@@ -767,6 +881,18 @@ versions, on the Radeon 780M, the RTX A1000 and the RTX 3080. The cases were rig
 frames, rigid shifts on the first 500 rows of 4,000 frames (whose window grows during the read), and rigid shifts with
 several reads. The shifts, U, V and the images were equal, bit for bit, and equal to those of the Python version.
 
+The compression with a pixel weighting ran in both versions on the small raw test movie, as float32 with the three
+pixel weightings of `sanity_check_compression.py`, and as a raw movie with a `RigidMotionCorrector`, whose shift mask
+weights the pixels. On the Radeon 780M, the RTX A1000 and the RTX 3080, U, the local projector, V, the images and the
+shifts were equal, bit for bit.
+
+The cells of 16 x 16 pixels ran on crops of 1,000 frames of the raw test movie, on the Radeon 780M, the RTX A1000 and
+the RTX 3080: the compression, the superpixel initialization and a pass of 10 iterations. On 256 x 256 pixels, the
+local correlation image, the footprints and the traces were equal, bit for bit, to those of the code before them. On
+250 x 243 pixels, whose cells the code before could not make, the local correlation image differed from masknmf's by
+6.4e-4 at most, and by 1.2e-5 at most at its last row and column. On 256 x 256 pixels, it differed from masknmf's by
+1.0e-3 at most.
+
 The tests that compared the two versions are not in the repository. To test a change of a computation, run the same
 step in the Python version (`../../python/w_uphoria/`) on the same data and compare the arrays. After a change of the
 compression, compare the line that `logChecksums` writes to the console with the Python `Compressor`: the rank and the
@@ -774,7 +900,8 @@ sums.
 
 The folder `tests/` holds the tests of the UI, see `CLAUDE.md`. `ui_test.mjs` runs the compression and a pass, but it
 does not compare their results with the Python version. With a raw movie, it compares the shifts canvas in three
-cases. The cases are "motion correct", the drop of the saved HDF5 file, and "compress" without "motion correct".
+cases. The cases are the run of the motion correction, the drop of the saved HDF5 file, and the compression without a
+run of the motion correction.
 
 ## Performance
 
@@ -783,7 +910,7 @@ Measured on a Radeon 780M in Firefox, with a movie of 11,796 frames of 512 x 512
 | Step | Time |
 |---|---|
 | Compression | 18.7 to 19.5 s in the test container, 13.6 to 14.1 s of it to read the file. The version before masknmf's 4 power iterations of each block, which take 8 more products with the block on the GPU (see `../../docs/pipeline.md`), took 12.8 to 13.5 s in the same runs. |
-| From the demix click to "demixed" | 15.0 to 15.7 s: about 4 s for the initialization and the first iteration, and 4 s for the end of the pass |
+| From the start of the initialization to "demixed", measured as one step before the cards | 15.0 to 15.7 s: about 4 s for the initialization and the first iteration, and 4 s for the end of the pass |
 | 40 iterations | About 7.2 s |
 | Local correlation image with the detrender | 2.8 s of GPU time, 4.8 s on an RTX A1000. A pass computes it twice: in the initialization and in the outputs. |
 | Motion correction | The raw movie: 11,796 frames of 512 x 512 int16 pixels, a file of 6.2 GB. The template took 7.2 s and the shifts 8.0 s on the Radeon 780M. The RTX A1000 took 4.9 s and 6.4 s, the RTX 3080 5.0 s and 8.4 s. The read of the file takes most of this time: Firefox read it at 1.2 GB/s in the test container. The Python version takes 3.9 s and 4.3 s on the Radeon 780M. A movie of 1,000 frames of 2,048 x 2,048 pixels took 75 s and 12 s on the Radeon 780M. The RTX A1000 took 44 s and 8.4 s, the RTX 3080 31 s and 5.8 s. The piecewise rigid motion correction of the raw movie took 8.6 s and 12.2 s on the Radeon 780M. The RTX A1000 took 6.5 s and 10.3 s. The Python version takes 5.5 s and 11.3 s on the Radeon 780M. For 1,000 frames of 2,048 x 2,048 pixels, the piecewise rigid motion correction took 96 s and 29 s on the Radeon 780M. The RTX A1000 took 67 s and 26 s. |

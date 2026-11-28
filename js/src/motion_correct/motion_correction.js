@@ -17,6 +17,7 @@ import {
     setConstantsAndResources,
     writeBuffer,
 } from "../core/gpu.js";
+import { pairwiseSum } from "../core/arrays.js";
 import { getKernelConfig } from "../core/kernel_config.js";
 
 // the WGSL files of RigidMotionCorrector, PiecewiseRigidMotionCorrector and MotionCorrection, for preloadShaders
@@ -33,6 +34,7 @@ export const MOTION_CORRECTION_SHADERS = [
     "patch_shifts.wgsl",
     "apply_pwrigid_shifts.wgsl",
     "tile_frames.wgsl",
+    "highpass_frames.wgsl",
 ];
 
 // [bits, signed] of the values of the raw movies on the GPU, by the dtype of ScanImageTiff: 8-bit values are uploaded
@@ -345,6 +347,129 @@ export function nextFastLen(n) {
     }
 }
 
+/** the float64 of the raw bits (a BigInt) */
+function fromRaw(bits) {
+    const view = new DataView(new ArrayBuffer(8));
+    view.setBigUint64(0, bits);
+    return view.getFloat64(0);
+}
+
+/** x rounded to the nearest integer, ties to even (cvRound and f64_roundToInt of softfloat, round_near_even) */
+function roundHalfEven(x) {
+    const floor = Math.floor(x);
+    const fraction = x - floor;
+    return fraction > 0.5 || (fraction === 0.5 && floor % 2 !== 0) ? floor + 1 : floor;
+}
+
+// OpenCV's softdouble exp (f64_exp of modules/core/src/softfloat.cpp, Apache 2.0 License): 2^(i / 64) for i < 64, the
+// polynomial of 2^(f / 64) over its constant term EXPPOLY_32F_A0, and 64 / ln(2)
+const EXP_TABLE = [
+    0x3ff0000000000000n, 0x3ff02c9a3e778061n, 0x3ff059b0d3158574n, 0x3ff0874518759bc8n, 0x3ff0b5586cf9890fn,
+    0x3ff0e3ec32d3d1a2n, 0x3ff11301d0125b51n, 0x3ff1429aaea92de0n, 0x3ff172b83c7d517bn, 0x3ff1a35beb6fcb75n,
+    0x3ff1d4873168b9aan, 0x3ff2063b88628cd6n, 0x3ff2387a6e756238n, 0x3ff26b4565e27cddn, 0x3ff29e9df51fdee1n,
+    0x3ff2d285a6e4030bn, 0x3ff306fe0a31b715n, 0x3ff33c08b26416ffn, 0x3ff371a7373aa9cbn, 0x3ff3a7db34e59ff7n,
+    0x3ff3dea64c123422n, 0x3ff4160a21f72e2an, 0x3ff44e086061892dn, 0x3ff486a2b5c13cd0n, 0x3ff4bfdad5362a27n,
+    0x3ff4f9b2769d2ca7n, 0x3ff5342b569d4f82n, 0x3ff56f4736b527dan, 0x3ff5ab07dd485429n, 0x3ff5e76f15ad2148n,
+    0x3ff6247eb03a5585n, 0x3ff6623882552225n, 0x3ff6a09e667f3bcdn, 0x3ff6dfb23c651a2fn, 0x3ff71f75e8ec5f74n,
+    0x3ff75feb564267c9n, 0x3ff7a11473eb0187n, 0x3ff7e2f336cf4e62n, 0x3ff82589994cce13n, 0x3ff868d99b4492edn,
+    0x3ff8ace5422aa0dbn, 0x3ff8f1ae99157736n, 0x3ff93737b0cdc5e5n, 0x3ff97d829fde4e50n, 0x3ff9c49182a3f090n,
+    0x3ffa0c667b5de565n, 0x3ffa5503b23e255dn, 0x3ffa9e6b5579fdbfn, 0x3ffae89f995ad3adn, 0x3ffb33a2b84f15fbn,
+    0x3ffb7f76f2fb5e47n, 0x3ffbcc1e904bc1d2n, 0x3ffc199bdd85529cn, 0x3ffc67f12e57d14bn, 0x3ffcb720dcef9069n,
+    0x3ffd072d4a07897cn, 0x3ffd5818dcfba487n, 0x3ffda9e603db3285n, 0x3ffdfc97337b9b5fn, 0x3ffe502ee78b3ff6n,
+    0x3ffea4afa2a490dan, 0x3ffefa1bee615a27n, 0x3fff50765b6e4540n, 0x3fffa7c1819e90d8n,
+].map(fromRaw);
+const EXP_POLY_A0 = fromRaw(0x3f83ce0f3e46f431n);
+const EXP_POLY = [
+    0x3f55e7aa1566c2a4n, 0x3f83b2a72b4f3cd3n, 0x3fac6b08d81fec75n, 0x3fcebfbdff82a45an, 0x3fe62e42fefa39f1n,
+].map((bits) => fromRaw(bits) / EXP_POLY_A0);
+const EXP_PRESCALE = fromRaw(0x3ff71547652b82fen) * 64;
+
+/**
+ * OpenCV's softdouble exp of x, f64_exp: x 64 / ln(2) (clamped to 3000 * 64 in magnitude from 2048 on) rounded to an
+ * integer v, 2^(v >> 6) times the entry v & 63 of EXP_TABLE times the polynomial of the rounding difference over 64.
+ * Every step is a float64 operation rounded to nearest even, as softfloat's, so the results are OpenCV's bit for bit.
+ */
+export function softdoubleExp(x) {
+    if (Number.isNaN(x)) {
+        return NaN;
+    }
+    if (!Number.isFinite(x)) {
+        return x > 0 ? x : 0;
+    }
+    let x0 = Math.abs(x) >= 2048 ? Math.sign(x) * 3000 * 64 : x * EXP_PRESCALE;
+    const v = roundHalfEven(x0);
+    const t = Math.min(Math.max((v >> 6) + 1023, 0), 2047);
+    const scale = t === 0 ? 0 : t === 2047 ? Infinity : 2 ** (t - 1023);
+    x0 = (x0 - v) * (1 / 64);
+    const [a0, a1, a2, a3, a4] = EXP_POLY;
+    const polynomial = ((((a0 * x0 + a1) * x0 + a2) * x0 + a3) * x0 + a4) * x0 + 1 / EXP_POLY_A0;
+    return scale * EXP_POLY_A0 * EXP_TABLE[v & 63] * polynomial;
+}
+
+/**
+ * masknmf's highpass kernel of the one-photon motion correction (compute_highpass_filter_kernel, after CaImAn) for
+ * sigma: the outer product of cv2.getGaussianKernel(n, sigma) with itself, n = 2 floor(3 sigma / 2) + 1, its entries
+ * below the largest entry of its first column set to 0 and the others minus their mean (numpy's pairwise sum), rounded
+ * to float32. Returns { radius, taps }: the half side of the kernel and its nonzero taps row by row, (row offset,
+ * column offset, weight, 0) each, see highpass_frames.wgsl. The Gaussian is cv2's getGaussianKernelBitExact, whose
+ * values decide which entries on the circle of the radius remain.
+ */
+export function getHighpassTaps(sigma) {
+    const n = Math.floor((3 * sigma) / 2) * 2 + 1;
+    const radius = (n - 1) / 2;
+    // exp(x^2 (-0.125 / sigma^2)) for x = 1 - n, 3 - n, ... before the center, which is 1, normalized to a sum of 1
+    const scale = -0.125 / (sigma * sigma);
+    const values = [];
+    let sum = 0;
+    for (let i = 0, x = 1 - n; i < radius; i++, x += 2) {
+        const t = softdoubleExp(x * x * scale);
+        values.push(t);
+        sum += t;
+    }
+    const inverse = 1 / (sum * 2 + 1);
+    const gaussian = new Float64Array(n);
+    values.forEach((t, i) => {
+        gaussian[i] = t * inverse;
+        gaussian[n - 1 - i] = t * inverse;
+    });
+    gaussian[radius] = inverse;
+    const kernel = Float64Array.from({ length: n * n }, (_, e) => gaussian[Math.floor(e / n)] * gaussian[e % n]);
+    const threshold = Math.max(...Array.from(gaussian, (g) => g * gaussian[0]));
+    const inside = kernel.filter((value) => value >= threshold);
+    const mean = pairwiseSum(inside) / inside.length;
+    const taps = [];
+    kernel.forEach((value, e) => {
+        const weight = value >= threshold ? Math.fround(value - mean) : 0;
+        if (weight !== 0) {
+            taps.push(Math.floor(e / n) - radius, (e % n) - radius, weight, 0);
+        }
+    });
+    return { radius, taps: new Float32Array(taps) };
+}
+
+/**
+ * masknmf's shift mask of a motion correction (construct_moco_template), the pixel weighting of the compression in its
+ * pipelines: 0 on the rows and columns at the edges of the frames that the shifts of motionCorrection, the result of
+ * motionCorrect, move in from outside the frames, 1 on the other pixels. The rows from height + floor(min) on with a
+ * negative min of the row shifts, the rows before ceil(max) with a positive max, the columns likewise.
+ */
+export function constructMocoTemplate({ shifts, height, width }) {
+    const min = [Infinity, Infinity];
+    const max = [-Infinity, -Infinity];
+    for (let i = 0; i < shifts.length; i++) {
+        min[i % 2] = Math.min(min[i % 2], shifts[i]);
+        max[i % 2] = Math.max(max[i % 2], shifts[i]);
+    }
+    // the first and the end of the rows and of the columns of weight 1
+    const first = max.map((value) => (value > 0 ? Math.ceil(value) : 0));
+    const end = [height, width].map((n, axis) => Math.max(min[axis] < 0 ? n + Math.floor(min[axis]) : n, 0));
+    const weighting = new Float32Array(height * width);
+    for (let row = first[0]; row < end[0]; row++) {
+        weighting.fill(1, row * width + first[1], row * width + Math.max(end[1], first[1]));
+    }
+    return weighting;
+}
+
 // Python's random.Random of an integer seed: the Mersenne Twister MT19937 of CPython's _randommodule.c, seeded by
 // init_by_array with the 32-bit words of |seed|, and random.sample of range(n)
 export class PythonRandom {
@@ -465,14 +590,27 @@ export class PythonRandom {
  * such frames differ a little from masknmf's. maxShifts are the largest shifts in rows and in columns; template is the
  * template [height * width] or null for computeTemplate to compute it; batchSize is the frames whose shifts are
  * estimated together: the invalid shifts of a frame are set below the largest cross-correlation of its batch.
- * masknmf's TwoPhotonCalciumPipeline uses its frame_batch_size, 300.
+ * masknmf's TwoPhotonCalciumPipeline uses its frame_batch_size, 300. pixelWeighting is masknmf's pixel_weighting
+ * [height * width] or null: the weight of each pixel in the L2 objective of the template passes and of the shift
+ * estimation, 2 conj(fft2(w^2 template)) fft2(frames) - conj(fft2(w^2)) fft2(frames^2), see fft_columns.wgsl.
+ * referenceHighpassSigma is the sigma of masknmf's highpass filter of the frames that the template and the shifts come
+ * from, the reference_highpass_sigma of its SpatialHighpassMotionCorrectionConfig (5 in its one-photon pipeline), or
+ * null for the raw frames: see highpass_frames.wgsl. The shifts apply to the raw frames.
  */
 export class RigidMotionCorrector extends GPUComputation {
-    constructor({ maxShifts = [15, 15], template = null, batchSize = 300 } = {}) {
+    constructor({
+        maxShifts = [15, 15],
+        template = null,
+        batchSize = 300,
+        pixelWeighting = null,
+        referenceHighpassSigma = null,
+    } = {}) {
         super();
         this._maxShifts = [Math.abs(Math.trunc(maxShifts[0])), Math.abs(Math.trunc(maxShifts[1]))];
         this._template = template === null ? null : Float32Array.from(template);
         this._batchSize = batchSize;
+        this._pixelWeighting = pixelWeighting === null ? null : Float32Array.from(pixelWeighting);
+        this._referenceHighpassSigma = referenceHighpassSigma;
         // [height, width, bits, signed] of the movie that the buffers and constants are for, see _setMovieFormat
         this._movieFormat = null;
         // the uploads of the raw frames: one part of a batch at most. A larger pool was not faster at fields of view of
@@ -497,6 +635,14 @@ export class RigidMotionCorrector extends GPUComputation {
 
     get batchSize() {
         return this._batchSize;
+    }
+
+    get pixelWeighting() {
+        return this._pixelWeighting;
+    }
+
+    get referenceHighpassSigma() {
+        return this._referenceHighpassSigma;
     }
 
     /**
@@ -571,9 +717,10 @@ export class RigidMotionCorrector extends GPUComputation {
                     ? firstPart
                     : movie.readRowsPerFrame(start + first, start + last, 0, movie.height);
             const rawName = onBatch === null ? "raw" : `raw ${(start / this._batchSize) % 2}`;
-            const raw = await this._estimateShifts(read, n, shifts, start, rawName);
+            const uploaded = await this._estimateShifts(read, n, shifts, start, rawName);
             if (onBatch !== null) {
                 const batchShifts = readBuffer(shifts, Float32Array, 2 * n, { poll: false, offset: 8 * start });
+                const raw = uploaded?.[0] ?? null;
                 previous = await this._callOnBatch(onBatch, previous, [raw, start, n, batchShifts]);
             }
             onProgress?.(start + n, nFrames);
@@ -588,6 +735,7 @@ export class RigidMotionCorrector extends GPUComputation {
             width: movie.width,
             maxShifts: this._maxShifts,
             batchSize: this._batchSize,
+            pixelWeighting: this._pixelWeighting,
         };
     }
 
@@ -617,15 +765,24 @@ export class RigidMotionCorrector extends GPUComputation {
         const [paddedHeight, paddedWidth] = this._frameWindows.lengths;
         const spectrumBytes = 8 * paddedHeight * (Math.floor(paddedWidth / 2) + 1);
         const rawBytes = 4 * Math.ceil((n * height * width) / 2);
+        const weighted = this._pixelWeighting !== null;
+        // with a pixel weighting: the template spectra of w^2 template and of w^2 and the copy of the second, the
+        // spectra of the squared frames, and the weights; with the highpass filter the reference frames
+        const templateSpectra = weighted ? 3 : 1;
+        const spectra = weighted ? 2 : 1;
+        const weightsBytes = weighted ? 4 * height * width : 0;
+        const referenceBytes = this._highpass === null ? 0 : 4 * n * height * width;
         return (
             4 * height * width +
-            spectrumBytes +
+            templateSpectra * spectrumBytes +
             2 * rawBytes +
-            n * spectrumBytes +
+            referenceBytes +
+            spectra * n * spectrumBytes +
             Math.min(this._peakFrames, n) * spectrumBytes +
             16 * n * paddedHeight +
             8 * n +
             8 * N_SUMS * n * paddedWidth +
+            weightsBytes +
             this._uploads.maxBytes
         );
     }
@@ -692,12 +849,33 @@ export class RigidMotionCorrector extends GPUComputation {
         });
         this._firstInvalid = getFirstInvalid(paddedHeight, paddedWidth, this._maxShifts);
         this._placeholder = createEmptyBuffer(16);
-        // the bytes of a buffer of a part: the frames of a batch in parts whose spectra and raw frames fit in it, see
-        // _estimateShifts, and the inverse column FFTs of at most as many frames as fit in it, see _encodePeaks
+        const weighting = this._pixelWeighting;
+        if (weighting !== null && weighting.length !== height * width) {
+            throw new Error(`the pixel weighting has ${weighting.length} pixels, the frames ${height * width}`);
+        }
+        this._weights = weighting === null ? this._placeholder : createBuffer(weighting);
+        // the buffer of the nonzero taps of masknmf's highpass kernel (see getHighpassTaps), its radius and its taps;
+        // the frames of the template and the shifts are float32 with the filter, else the raw frames
+        this._highpass = null;
+        this._referenceFormat = format;
+        const sigma = this._referenceHighpassSigma;
+        if (sigma !== null) {
+            const { radius, taps } = getHighpassTaps(sigma);
+            if (Math.min(height, width) <= radius) {
+                throw new Error(`the highpass kernel of sigma ${sigma} needs frames of more than ${radius} pixels`);
+            }
+            this._highpass = { taps: createBuffer(taps), radius, nTaps: taps.length / 4 };
+            this._referenceFormat = [0, false];
+        }
+        // the bytes of a buffer of a part: the frames of a batch in parts whose spectra (the spectra of the frames and
+        // of their squares with a pixel weighting, half as many frames each) and raw or reference frames fit in it,
+        // see _estimateShifts, and the inverse column FFTs of at most as many frames as fit in it, see _encodePeaks
         const bindingBytes = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
         this._partBytes = Math.min(bindingBytes, MAX_PART_BYTES);
-        const spectrumFrames = Math.floor(this._partBytes / (8 * paddedHeight * nHalf));
-        const rawFrames = Math.floor(this._partBytes / ((height * width * format[0]) / 8));
+        const spectra = weighting === null ? 1 : 2;
+        const spectrumFrames = Math.floor(this._partBytes / (8 * spectra * paddedHeight * nHalf));
+        const frameBits = this._highpass === null ? format[0] : 32;
+        const rawFrames = Math.floor(this._partBytes / ((height * width * frameBits) / 8));
         this._spectrumFrames = Math.max(1, Math.min(spectrumFrames, rawFrames));
         this._peakFrames = Math.max(1, Math.min(PEAK_FRAMES, spectrumFrames));
         this._applyLines = getFittingConstant(
@@ -770,31 +948,78 @@ export class RigidMotionCorrector extends GPUComputation {
     }
 
     /**
+     * the frames that the template and the shifts come from, of the n raw frames of raw (all rows): raw itself, or with
+     * referenceHighpassSigma masknmf's highpassed frames in float32, see highpass_frames.wgsl
+     */
+    _encodeReference(encoder, raw, n) {
+        if (this._highpass === null) {
+            return raw;
+        }
+        const [height, width] = this._movieFormat;
+        const reference = this._buffer("reference", 4 * n * height * width);
+        this._encodeHighpass(encoder, "frames", raw, n, 0, height, 0, height, reference);
+        return reference;
+    }
+
+    /**
+     * masknmf's highpassed frames (see highpass_frames.wgsl) of the rows firstRow:firstRow + nRows of n raw frames into
+     * out [n, nRows, width], float32: raw holds the rows rawFirstRow:rawFirstRow + rawRows of each frame, which include
+     * the rows within the radius of the kernel from the output rows
+     */
+    _encodeHighpass(encoder, key, raw, n, rawFirstRow, rawRows, firstRow, nRows, out) {
+        const [height, width, , signed] = this._movieFormat;
+        const { taps, radius, nTaps } = this._highpass;
+        const shader = this._shader("highpass_frames", key);
+        const constants = {
+            height,
+            width,
+            raw_first_row: rawFirstRow,
+            raw_rows: rawRows,
+            raw_unsigned: !signed,
+            radius,
+            n_taps: nTaps,
+        };
+        setConstantsAndResources(shader, constants, { 0: raw, 1: taps, 2: out });
+        shader.setUniform(3, new Uint32Array([n, firstRow, nRows, 0]));
+        shader.encode(encoder, Math.ceil(width / 16), Math.ceil(nRows / 16), n);
+    }
+
+    /**
      * masknmf's first template, the median of the first TEMPLATE_FRAMES frames, into template: in bands of rows whose
-     * raw frames fit one part
+     * raw frames fit one part. With referenceHighpassSigma, the median of their highpassed frames: a band of rows is
+     * read with the rows within the radius of the kernel around it, and its highpassed rows fit one part.
      */
     async _computeFirstTemplate(movie, template) {
         const nFrames = Math.min(movie.nFrames, TEMPLATE_FRAMES);
         const [height, width, bits] = this._movieFormat;
-        const rowBytes = (nFrames * width * bits) / 8;
+        const radius = this._highpass === null ? 0 : this._highpass.radius;
+        const rowBytes = (nFrames * width * (this._highpass === null ? bits : 32)) / 8;
         const bandRows = Math.max(1, Math.min(height, Math.floor(this._partBytes / rowBytes)));
         for (let firstRow = 0; firstRow < height; firstRow += bandRows) {
             const lastRow = Math.min(firstRow + bandRows, height);
-            const raw = await this._upload(await movie.readRowsPerFrame(0, nFrames, firstRow, lastRow));
+            const rawFirstRow = Math.max(0, firstRow - radius);
+            const rawLastRow = Math.min(height, lastRow + radius);
+            const raw = await this._upload(await movie.readRowsPerFrame(0, nFrames, rawFirstRow, rawLastRow));
             const encoder = this._newEncoder();
-            const nPixels = (lastRow - firstRow) * width;
-            this._encodeMedian(encoder, "first", raw, nFrames, nPixels, firstRow * width, template, false);
+            const nRows = lastRow - firstRow;
+            let band = raw;
+            if (this._highpass !== null) {
+                band = this._buffer("first_reference", 4 * nFrames * nRows * width);
+                const rawRows = rawLastRow - rawFirstRow;
+                this._encodeHighpass(encoder, "first", raw, nFrames, rawFirstRow, rawRows, firstRow, nRows, band);
+            }
+            this._encodeMedian(encoder, "first", band, nFrames, nRows * width, firstRow * width, template, false);
             this._submit(encoder);
         }
     }
 
     /**
-     * the median of each of nPixels pixels over nFrames frames into out from firstPixel on: raw frames, or float32
-     * with numpyMedian
+     * the median of each of nPixels pixels over nFrames frames into out from firstPixel on: reference frames (see
+     * _encodeReference), or float32 with numpyMedian
      */
     _encodeMedian(encoder, key, frames, nFrames, nPixels, firstPixel, out, numpyMedian) {
         const shader = this._shader("pixel_median", key);
-        const [bits, signed] = numpyMedian ? [0, false] : this._movieFormat.slice(2);
+        const [bits, signed] = numpyMedian ? [0, false] : this._referenceFormat;
         const constants = {
             n_frames: nFrames,
             n_padded: nextPowerOfTwo(nFrames),
@@ -808,33 +1033,86 @@ export class RigidMotionCorrector extends GPUComputation {
         shader.encode(encoder, ...dispatchGrid(Math.ceil(nPixels / 8)));
     }
 
-    /** the half spectrum of the padded template, masknmf's fft2 of the template, see real_fft_rows.wgsl */
+    /**
+     * the half spectrum of the padded template, masknmf's fft2 of the template, see real_fft_rows.wgsl; with a pixel
+     * weighting w the spectra of w^2 template and of w^2, see fft_columns.wgsl
+     */
     _encodeTemplateSpectrum(encoder) {
-        const [height, width] = this._frameWindows.lengths;
-        const spectrum = this._buffer("template_spectrum", 8 * height * (Math.floor(width / 2) + 1));
-        this._encodeHalfSpectra(encoder, "template", this._buffers.get("template"), 1, 0, spectrum, this._frameWindows);
+        this._encodeTemplateSpectra(encoder, "template", this._frameWindows, "template_spectrum");
     }
 
     /**
-     * the half spectra of the n padded raw frames of raw times the conjugate spectrum of the template into spectrum:
-     * masknmf's fft_l2_objective, see fft_columns.wgsl
+     * the half spectra of the windows of the template into the buffer name, see _encodeTemplateSpectrum: with a pixel
+     * weighting w those of w^2 template, then those of w^2
      */
-    _encodeSpectra(encoder, raw, n, spectrum) {
+    _encodeTemplateSpectra(encoder, key, windows, name) {
+        const [height, width] = windows.lengths;
+        const nValues = windows.nWindows * height * (Math.floor(width / 2) + 1);
+        const template = this._buffers.get("template");
+        if (this._pixelWeighting === null) {
+            const spectrum = this._buffer(name, 8 * nValues);
+            this._encodeHalfSpectra(encoder, key, template, [0, false], 1, 0, spectrum, windows);
+            return;
+        }
+        const spectrum = this._buffer(name, 16 * nValues);
+        const weights = this._buffer(`${name}_weights`, 8 * nValues);
+        this._encodeHalfSpectra(encoder, key, template, [0, false], 1, 0, spectrum, windows, { weighting: 2 });
+        this._encodeHalfSpectra(encoder, `${key}_weights`, template, [0, false], 1, 0, weights, windows, {
+            weighting: 3,
+        });
+        encoder.copyBufferToBuffer(weights, 0, spectrum, 8 * nValues, 8 * nValues);
+    }
+
+    /**
+     * the half spectra of the n padded reference frames of reference (see _encodeReference) times the conjugate
+     * spectrum of the template into spectrum: masknmf's fft_l2_objective, see _encodeObjective
+     */
+    _encodeSpectra(encoder, reference, n, spectrum, squaredSpectrum) {
         const template = this._buffers.get("template_spectrum");
-        this._encodeHalfSpectra(encoder, "frames", raw, n, 0, spectrum, this._frameWindows, template);
+        const windows = this._frameWindows;
+        this._encodeObjective(encoder, "frames", reference, n, 0, spectrum, squaredSpectrum, windows, template);
+    }
+
+    /**
+     * masknmf's fft_l2_objective of the windows of the reference frames first:first + n of frames into spectrum, see
+     * fft_columns.wgsl: the half spectra of the frames times the conjugate half spectra of the windows of the template
+     * in templateSpectrum. With a pixel weighting its weighted objective, after the spectra of the squared frames in
+     * squaredSpectrum (which a placeholder replaces without the weighting).
+     */
+    _encodeObjective(encoder, key, frames, n, first, spectrum, squaredSpectrum, windows, templateSpectrum) {
+        const format = this._referenceFormat;
+        if (this._pixelWeighting !== null) {
+            this._encodeHalfSpectra(encoder, `${key}_squared`, frames, format, n, first, squaredSpectrum, windows, {
+                weighting: 1,
+            });
+        }
+        this._encodeHalfSpectra(encoder, key, frames, format, n, first, spectrum, windows, {
+            templateSpectrum,
+            squaredSpectrum,
+        });
     }
 
     /**
      * the half spectra [n windows.nWindows, height, nHalf] of the windows of the frames first:first + n of frames into
-     * spectrum, see real_fft_rows.wgsl: of raw frames times the conjugate half spectra of the windows of the template
-     * in templateSpectrum, masknmf's fft_l2_objective (see fft_columns.wgsl), or without templateSpectrum of float32
-     * frames, the template
+     * spectrum, see real_fft_rows.wgsl: frames of the [raw_bits, raw_signed] frameFormat, of the values that weighting
+     * selects; times the conjugate half spectra of the windows of the template in templateSpectrum if given, masknmf's
+     * fft_l2_objective, the weighted one with a pixel weighting (see fft_columns.wgsl)
      */
-    _encodeHalfSpectra(encoder, key, frames, n, first, spectrum, windows, templateSpectrum = null) {
+    _encodeHalfSpectra(
+        encoder,
+        key,
+        frames,
+        frameFormat,
+        n,
+        first,
+        spectrum,
+        windows,
+        { templateSpectrum = null, squaredSpectrum = null, weighting = 0 } = {}
+    ) {
         const [height, width] = this._movieFormat;
         const [windowHeight, windowWidth] = windows.lengths;
         const nHalf = Math.floor(windowWidth / 2) + 1;
-        const [bits, signed] = templateSpectrum === null ? [0, false] : this._movieFormat.slice(2);
+        const [bits, signed] = frameFormat;
         const config = getKernelConfig();
         const rows = this._shader("real_fft_rows", key, { fft: true });
         const constants = {
@@ -845,6 +1123,7 @@ export class RigidMotionCorrector extends GPUComputation {
             n_windows: windows.nWindows,
             raw_bits: bits,
             raw_signed: signed,
+            weighting,
             wg_size: config.getMotionCorrectionValue("realFftRowsWorkgroup", windowWidth),
         };
         setConstantsAndResources(rows, constants, {
@@ -852,22 +1131,29 @@ export class RigidMotionCorrector extends GPUComputation {
             1: windows.twiddles[1],
             2: spectrum,
             4: windows.origins,
+            5: this._weights,
         });
         rows.setUniform(3, new Uint32Array([first, 0, 0, 0]));
         rows.encode(encoder, Math.ceil(windowHeight / 2), n * windows.nWindows);
         const columns = this._shader("fft_columns", key, { fft: true });
-        const template = templateSpectrum ?? this._placeholder;
+        const weighted = templateSpectrum !== null && this._pixelWeighting !== null;
         setConstantsAndResources(
             columns,
             {
                 height: windowHeight,
                 n_half: nHalf,
                 multiply_template: templateSpectrum !== null,
+                weighted,
                 n_windows: windows.nWindows,
                 lines: windows.columnLines,
                 wg_size: config.getMotionCorrectionValue("fftColumnsWorkgroup", windowHeight),
             },
-            { 0: spectrum, 1: windows.twiddles[0], 2: template }
+            {
+                0: spectrum,
+                1: windows.twiddles[0],
+                2: templateSpectrum ?? this._placeholder,
+                5: weighted ? squaredSpectrum : this._placeholder,
+            }
         );
         columns.encode(encoder, Math.ceil(nHalf / windows.columnLines), n * windows.nWindows);
     }
@@ -971,9 +1257,10 @@ export class RigidMotionCorrector extends GPUComputation {
     /**
      * masknmf's estimate_rigid_shifts of n raw frames, one batch, into out[firstOut:firstOut + n]; read(start, stop)
      * gives a promise of the raw frames start:stop of the batch (a typed array). The frames are read and uploaded into
-     * the buffer rawName (see _upload) in parts whose spectra and raw frames fit one part each, and for more than one
-     * part read and transformed again for the subpixel rounds, after the integer shifts of all frames of the batch.
-     * Returns the buffer of the raw frames if one part holds them all, else null.
+     * the buffer rawName (see _upload) in parts whose spectra and raw or reference frames fit one part each, and for
+     * more than one part read and transformed again for the subpixel rounds, after the integer shifts of all frames of
+     * the batch. Returns the buffers of the raw frames and of their reference frames (see _encodeReference) if one
+     * part holds them all, else null.
      */
     async _estimateShifts(read, n, out, firstOut, rawName = "raw") {
         const [height, width] = this._frameWindows.lengths;
@@ -982,15 +1269,21 @@ export class RigidMotionCorrector extends GPUComputation {
         for (let start = 0; start < n; start += partFrames) {
             starts.push(start);
         }
-        const spectrum = this._buffer("spectrum", 8 * partFrames * height * (Math.floor(width / 2) + 1));
+        const spectrumBytes = 8 * partFrames * height * (Math.floor(width / 2) + 1);
+        const spectrum = this._buffer("spectrum", spectrumBytes);
+        // the spectra of the squared frames of a pixel weighting
+        const squared =
+            this._pixelWeighting === null ? this._placeholder : this._buffer("squared_spectrum", spectrumBytes);
         const peaks = this._buffer("peaks", 16 * n * height);
         const shifts = this._buffer("batch_shifts", 8 * n);
-        let raw = null;
+        let uploaded = null;
         for (const start of starts) {
             const stop = Math.min(start + partFrames, n);
-            raw = await this._upload(await read(start, stop), rawName);
+            const raw = await this._upload(await read(start, stop), rawName);
             const encoder = this._newEncoder();
-            this._encodeSpectra(encoder, raw, stop - start, spectrum);
+            const reference = this._encodeReference(encoder, raw, stop - start);
+            uploaded = [raw, reference];
+            this._encodeSpectra(encoder, reference, stop - start, spectrum, squared);
             this._encodePeaks(encoder, spectrum, stop - start, start, peaks);
             this._submit(encoder);
         }
@@ -1010,9 +1303,10 @@ export class RigidMotionCorrector extends GPUComputation {
             const stop = Math.min(start + partFrames, n);
             if (starts.length > 1) {
                 this._submit(encoder);
-                raw = await this._upload(await read(start, stop), rawName);
+                const raw = await this._upload(await read(start, stop), rawName);
                 encoder = this._newEncoder();
-                this._encodeSpectra(encoder, raw, stop - start, spectrum);
+                const reference = this._encodeReference(encoder, raw, stop - start);
+                this._encodeSpectra(encoder, reference, stop - start, spectrum, squared);
             }
             this._encodeSubpixel(
                 encoder,
@@ -1028,29 +1322,28 @@ export class RigidMotionCorrector extends GPUComputation {
             );
         }
         this._submit(encoder);
-        return starts.length === 1 ? raw : null;
+        return starts.length === 1 ? uploaded : null;
     }
 
     /**
-     * the mean of n raw frames motion corrected with the template, into means[index]; read(start, stop) gives a promise
-     * of the raw frames start:stop of the chunk (a typed array). masknmf's register_frames_rigid (estimate_rigid_shifts
-     * in batches of batchSize frames, apply_rigid_shifts of whole frames and interpolate_to_border) and np.mean of the
-     * corrected frames, in parts of at most PART_FRAMES frames whose buffers fit one part each. The shifts apply to the
-     * padded frames, as masknmf applies them to the windows of a RigidRegistrationArray.
+     * the mean of n reference frames (see _encodeReference) motion corrected with the template, into means[index];
+     * read(start, stop) gives a promise of the raw frames start:stop of the chunk (a typed array). masknmf's
+     * register_frames_rigid (estimate_rigid_shifts in batches of batchSize frames, apply_rigid_shifts of whole frames
+     * and interpolate_to_border) and np.mean of the corrected frames, in parts of at most PART_FRAMES frames whose
+     * buffers fit one part each. The shifts apply to the padded frames, as masknmf applies them to the windows of a
+     * RigidRegistrationArray.
      */
     async _correctChunkMean(read, n, means, index) {
         const [height, width, , signed] = this._movieFormat;
         const [paddedHeight, paddedWidth] = this._frameWindows.lengths;
         const shifts = this._buffer("chunk_shifts", 8 * n);
-        let raw = null;
+        let uploaded = null;
         for (let start = 0; start < n; start += this._batchSize) {
             const readBatch = (first, last) => read(start + first, start + last);
-            raw = await this._estimateShifts(readBatch, Math.min(this._batchSize, n - start), shifts, start);
+            uploaded = await this._estimateShifts(readBatch, Math.min(this._batchSize, n - start), shifts, start);
         }
-        // the raw frames of the chunk stay in raw if they were one part of one batch
-        if (n > this._batchSize) {
-            raw = null;
-        }
+        // the reference frames of the chunk stay in their buffer if they were one part of one batch
+        const reference = uploaded === null || n > this._batchSize ? null : uploaded[1];
         const chunkShifts = await readBuffer(shifts, Float32Array, 2 * n);
         const ramps = this._buffer("ramps", 8 * n * (paddedHeight + paddedWidth));
         writeBuffer(ramps, getPhaseRamps(chunkShifts, [paddedHeight, paddedWidth]));
@@ -1068,6 +1361,7 @@ export class RigidMotionCorrector extends GPUComputation {
             height,
             width,
             raw_unsigned: !signed,
+            raw_float: this._highpass !== null,
             n_window_rows: paddedHeight,
             n_window_cols: paddedWidth,
             window_first_row: 0,
@@ -1106,10 +1400,10 @@ export class RigidMotionCorrector extends GPUComputation {
         for (let start = 0; start < n; start += partFrames) {
             starts.push(start);
         }
-        // per part: its frames, its first frame in the ramps, in the tiles and in raw, whose frames are those of the
-        // chunk, or those of the part if raw is null
+        // per part: its frames, its first frame in the ramps, in the tiles and in its reference frames, whose frames
+        // are those of the chunk, or those of the part if reference is null
         const parts = starts.map(
-            (start) => new Uint32Array([Math.min(partFrames, n - start), start, 0, raw === null ? 0 : start])
+            (start) => new Uint32Array([Math.min(partFrames, n - start), start, 0, reference === null ? 0 : start])
         );
         const shaders = entries.map(([entryPoint, wgSize, resources, nWorkgroups]) => {
             const shader = this._shader("apply_rigid_shifts", entryPoint, { entryPoint, fft: true });
@@ -1143,28 +1437,30 @@ export class RigidMotionCorrector extends GPUComputation {
             }
             mean.encode(encoder, ...dispatchGrid(Math.ceil(this._nPixels / 256)), 1, i);
         };
-        await this._submitChunkParts(read, n, raw, partFrames, readsRaw, encodePart);
+        await this._submitChunkParts(read, n, reference, partFrames, readsRaw, encodePart);
     }
 
     /**
-     * encodePart(encoder, i, nPart) for each part i of partFrames frames of a chunk of n raw frames, whose raw frames
-     * binding 0 of readsRaw holds: raw, or without raw the frames of the part, read(start, stop). The parts go in one
-     * submit if they read raw: on NVIDIA, a submit per part makes the next upload of raw frames slower. Else each part
-     * reads its own raw frames, uploaded after the submit of the parts before it.
+     * encodePart(encoder, i, nPart) for each part i of partFrames frames of a chunk of n raw frames, whose reference
+     * frames (see _encodeReference) binding 0 of readsRaw holds: reference, or without reference those of the part, of
+     * the raw frames read(start, stop). The parts go in one submit if they read reference: on NVIDIA, a submit per part
+     * makes the next upload of raw frames slower. Else each part reads its own raw frames, uploaded after the submit
+     * of the parts before it.
      */
-    async _submitChunkParts(read, n, raw, partFrames, readsRaw, encodePart) {
-        if (raw !== null) {
-            readsRaw.setResource(0, raw);
+    async _submitChunkParts(read, n, reference, partFrames, readsRaw, encodePart) {
+        if (reference !== null) {
+            readsRaw.setResource(0, reference);
         }
         let encoder = this._newEncoder();
         for (let i = 0, start = 0; start < n; i++, start += partFrames) {
             const nPart = Math.min(partFrames, n - start);
-            if (raw === null) {
+            if (reference === null) {
                 if (i > 0) {
                     this._submit(encoder);
                     encoder = this._newEncoder();
                 }
-                readsRaw.setResource(0, await this._upload(await read(start, start + nPart)));
+                const raw = await this._upload(await read(start, start + nPart));
+                readsRaw.setResource(0, this._encodeReference(encoder, raw, nPart));
             }
             encodePart(encoder, i, nPart);
         }
@@ -1183,7 +1479,8 @@ export class RigidMotionCorrector extends GPUComputation {
  * largest rigid shifts of the frames, maxDeviationRigid the largest difference of the shift of a patch from the rigid
  * shift of its frame, and template and batchSize those of RigidMotionCorrector: the invalid shifts of a frame and of
  * its patches are set below the largest cross-correlation of their batch. masknmf's pipelines use their
- * frame_batch_size, 300.
+ * frame_batch_size, 300. pixelWeighting weights the frames and, cut into the patches, the patches, and
+ * referenceHighpassSigma filters the frames of the template and the shifts, see RigidMotionCorrector.
  */
 export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
     constructor({
@@ -1193,8 +1490,10 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
         maxDeviationRigid = [2, 2],
         template = null,
         batchSize = 300,
+        pixelWeighting = null,
+        referenceHighpassSigma = null,
     } = {}) {
-        super({ maxShifts: maxRigidShifts, template, batchSize });
+        super({ maxShifts: maxRigidShifts, template, batchSize, pixelWeighting, referenceHighpassSigma });
         this._minimumPatchSizes = minimumPatchSizes.map((value) => Math.trunc(value));
         this._overlaps = overlaps.map((value) => Math.trunc(value));
         this._maxDeviationRigid = maxDeviationRigid.map((value) => Math.abs(Math.trunc(value)));
@@ -1306,13 +1605,14 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
                         ? firstPart
                         : movie.readRowsPerFrame(start + first, start + last, 0, movie.height);
                 const rawName = onBatch === null ? "raw" : `raw ${(start / this._batchSize) % 2}`;
-                const raw = await this._estimateShifts(read, n, rigidShifts, 0, rawName);
-                await this._estimatePatchShifts(read, raw, n, rigidShifts, out, start - segment);
+                const uploaded = await this._estimateShifts(read, n, rigidShifts, 0, rawName);
+                await this._estimatePatchShifts(read, uploaded, n, rigidShifts, out, start - segment);
                 if (onBatch !== null) {
                     const batchShifts = readBuffer(out, Float32Array, 2 * n * nPatches, {
                         poll: false,
                         offset: 8 * (start - segment) * nPatches,
                     });
+                    const raw = uploaded?.[0] ?? null;
                     previous = await this._callOnBatch(onBatch, previous, [raw, start, n, batchShifts]);
                 }
                 onProgress?.(start + n, nFrames);
@@ -1334,6 +1634,7 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
             maxRigidShifts: this._maxShifts,
             maxDeviationRigid: this._maxDeviationRigid,
             batchSize: this._batchSize,
+            pixelWeighting: this._pixelWeighting,
         };
     }
 
@@ -1369,12 +1670,18 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
         const bindingBytes = getDevice().limits.maxStorageBufferBindingSize;
         const getGrownBytes = (first, second) =>
             second > first ? Math.max(second, Math.min(Math.floor(1.5 * second), bindingBytes)) : 0;
+        // with a pixel weighting: the template spectra of w^2 template and of w^2 and the copy of the second, and the
+        // spectra of the squared frames, in a buffer that grows as the one of the spectra
+        const weighted = this._pixelWeighting !== null;
+        const templateSpectra = weighted ? 3 : 1;
+        const squaredBytes = weighted ? getGrownBytes(n * spectrumBytes, partFrames * patchSpectraBytes) : 0;
         return (
             batchBytes +
             8 * this._batchSize +
             8 * Math.min(segmentBatches * this._batchSize, movie.nFrames) * nPatches +
-            patchSpectraBytes +
+            templateSpectra * patchSpectraBytes +
             getGrownBytes(n * spectrumBytes, partFrames * patchSpectraBytes) +
+            squaredBytes +
             getGrownBytes(Math.min(this._peakFrames, n) * spectrumBytes, partFrames * patchSpectraBytes) +
             16 * n * nPatches +
             8 * n * nPatches +
@@ -1417,31 +1724,32 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
                 [2, 1]
             ),
         };
-        // the frames of a part of the patches: their spectra fit one part buffer, and their patches one dispatch
-        const spectrumBytes = 8 * nPatches * patchHeight * nHalf;
+        // the frames of a part of the patches: their spectra (twice with a pixel weighting) fit one part buffer, and
+        // their patches one dispatch
+        const spectrumBytes = 8 * nPatches * patchHeight * nHalf * (this._pixelWeighting === null ? 1 : 2);
         const partFrames = Math.min(Math.floor(this._partBytes / spectrumBytes), Math.floor(maxWorkgroups / nPatches));
         this._patchFrames = Math.max(1, partFrames);
         this._pixelCenters = [height, width].map((n) => createBuffer(getPixelCenters(n)));
     }
 
-    /** the half spectra of the padded template and of its patches, masknmf's fft2 of each, see real_fft_rows.wgsl */
+    /**
+     * the half spectra of the padded template and of its patches, masknmf's fft2 of each, see real_fft_rows.wgsl; with
+     * a pixel weighting those of the weighted objective, see _encodeTemplateSpectra
+     */
     _encodeTemplateSpectrum(encoder) {
         super._encodeTemplateSpectrum(encoder);
-        const windows = this._patchWindows;
-        const [patchHeight, patchWidth] = windows.lengths;
-        const nValues = windows.nWindows * patchHeight * (Math.floor(patchWidth / 2) + 1);
-        const spectrum = this._buffer("template_patch_spectrum", 8 * nValues);
-        this._encodeHalfSpectra(encoder, "template_patches", this._buffers.get("template"), 1, 0, spectrum, windows);
+        this._encodeTemplateSpectra(encoder, "template_patches", this._patchWindows, "template_patch_spectrum");
     }
 
     /**
      * masknmf's _estimate_patchwise_rigid_shifts of n raw frames, one batch, with their rigid shifts in rigidShifts,
-     * into the frames firstOut:firstOut + n of out [frames, patches]: raw holds the raw frames of the batch, or is null
-     * and read(start, stop) gives a promise of the raw frames start:stop of the batch. The patches of parts of the
-     * batch whose spectra fit one part buffer go to the GPU together, and for more than one part their spectra are
-     * computed again for the subpixel rounds, after the integer shifts of all patches of the batch.
+     * into the frames firstOut:firstOut + n of out [frames, patches]: uploaded holds the buffers of the raw frames of
+     * the batch and of their reference frames (see _encodeReference), or is null and read(start, stop) gives a promise
+     * of the raw frames start:stop of the batch. The patches of parts of the batch whose spectra fit one part buffer go
+     * to the GPU together, and for more than one part their spectra are computed again for the subpixel rounds, after
+     * the integer shifts of all patches of the batch.
      */
-    async _estimatePatchShifts(read, raw, n, rigidShifts, out, firstOut) {
+    async _estimatePatchShifts(read, uploaded, n, rigidShifts, out, firstOut) {
         const windows = this._patchWindows;
         const [patchHeight, patchWidth] = windows.lengths;
         const nHalf = Math.floor(patchWidth / 2) + 1;
@@ -1452,8 +1760,11 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
             starts.push(start);
         }
         // the buffers of the spectra and of the inverse column FFTs of the rigid shifts, which the batch no longer uses
-        const spectrum = this._buffer("spectrum", 8 * partFrames * nPatches * patchHeight * nHalf);
-        const columns = this._buffer("columns", 8 * partFrames * nPatches * patchHeight * nHalf);
+        const spectrumBytes = 8 * partFrames * nPatches * patchHeight * nHalf;
+        const spectrum = this._buffer("spectrum", spectrumBytes);
+        const squared =
+            this._pixelWeighting === null ? this._placeholder : this._buffer("squared_spectrum", spectrumBytes);
+        const columns = this._buffer("columns", spectrumBytes);
         const peaks = this._buffer("patch_peaks", 16 * n * nPatches);
         const shifts = this._buffer("patch_batch_shifts", 8 * n * nPatches);
         const template = this._buffers.get("template_patch_spectrum");
@@ -1483,15 +1794,21 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
             { ...constants, wg_size: config.getMotionCorrectionValue("patchPeaksWorkgroup", patchWidth) },
             { 0: columns, 1: windows.twiddles[1], 2: rigidShifts, 3: peaks }
         );
-        // the buffer of the raw frames start:stop of the batch, and the first of them in it
-        const upload = async (start, stop) =>
-            raw !== null ? [raw, start] : [await this._upload(await read(start, stop)), 0];
+        // the buffer of the reference frames start:stop of the batch, and the first of them in it
+        const upload = async (encoder, start, stop) => {
+            if (uploaded !== null) {
+                return [uploaded[1], start];
+            }
+            const raw = await this._upload(await read(start, stop));
+            return [this._encodeReference(encoder, raw, stop - start), 0];
+        };
         for (const start of starts) {
             const stop = Math.min(start + partFrames, n);
-            const [frames, first] = await upload(start, stop);
             const nSpectra = (stop - start) * nPatches;
             const encoder = this._newEncoder();
-            this._encodeHalfSpectra(encoder, "patches", frames, stop - start, first, spectrum, windows, template);
+            const [frames, first] = await upload(encoder, start, stop);
+            const nPart = stop - start;
+            this._encodeObjective(encoder, "patches", frames, nPart, first, spectrum, squared, windows, template);
             inverse.setUniform(4, new Uint32Array([nSpectra, 0, 0, 0]));
             inverse.encode(encoder, Math.ceil(nHalf / windows.columnLines), nSpectra);
             maxima.setUniform(5, new Uint32Array([nSpectra, start * nPatches, 0, 0]));
@@ -1511,9 +1828,19 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
             const stop = Math.min(start + partFrames, n);
             if (starts.length > 1) {
                 this._submit(encoder);
-                const [frames, first] = await upload(start, stop);
                 encoder = this._newEncoder();
-                this._encodeHalfSpectra(encoder, "patches", frames, stop - start, first, spectrum, windows, template);
+                const [frames, first] = await upload(encoder, start, stop);
+                this._encodeObjective(
+                    encoder,
+                    "patches",
+                    frames,
+                    stop - start,
+                    first,
+                    spectrum,
+                    squared,
+                    windows,
+                    template
+                );
             }
             this._encodeSubpixel(
                 encoder,
@@ -1532,28 +1859,26 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
     }
 
     /**
-     * the mean of n raw frames motion corrected with the template, into means[index]; read(start, stop) gives a promise
-     * of the raw frames start:stop of the chunk (a typed array). masknmf's register_frames_pwrigid (the shifts of the
-     * patches in batches of batchSize frames, apply_pwrigid_shifts of whole frames) and np.mean of the corrected
-     * frames, in parts of at most PART_FRAMES frames whose tiles fit one part buffer each, see
-     * apply_pwrigid_shifts.wgsl
+     * the mean of n reference frames (see _encodeReference) motion corrected with the template, into means[index];
+     * read(start, stop) gives a promise of the raw frames start:stop of the chunk (a typed array). masknmf's
+     * register_frames_pwrigid (the shifts of the patches in batches of batchSize frames, apply_pwrigid_shifts of whole
+     * frames) and np.mean of the corrected frames, in parts of at most PART_FRAMES frames whose tiles fit one part
+     * buffer each, see apply_pwrigid_shifts.wgsl
      */
     async _correctChunkMean(read, n, means, index) {
         const [height, width, , signed] = this._movieFormat;
         const [nPatchRows, nPatchCols] = this._patchGrid;
         const shifts = this._buffer("chunk_patch_shifts", 8 * n * nPatchRows * nPatchCols);
         const rigidShifts = this._buffer("rigid_shifts", 8 * Math.min(n, this._batchSize));
-        let raw = null;
+        let uploaded = null;
         for (let start = 0; start < n; start += this._batchSize) {
             const readBatch = (first, last) => read(start + first, start + last);
             const nBatch = Math.min(this._batchSize, n - start);
-            raw = await this._estimateShifts(readBatch, nBatch, rigidShifts, 0);
-            await this._estimatePatchShifts(readBatch, raw, nBatch, rigidShifts, shifts, start);
+            uploaded = await this._estimateShifts(readBatch, nBatch, rigidShifts, 0);
+            await this._estimatePatchShifts(readBatch, uploaded, nBatch, rigidShifts, shifts, start);
         }
-        // the raw frames of the chunk stay in raw if they were one part of one batch
-        if (n > this._batchSize) {
-            raw = null;
-        }
+        // the reference frames of the chunk stay in their buffer if they were one part of one batch
+        const reference = uploaded === null || n > this._batchSize ? null : uploaded[1];
         const tiledWidth = getTiledWidth(width);
         const correctionBytes = Math.min(this._partBytes, MAX_CORRECTION_BYTES);
         const partFrames = Math.max(1, Math.min(PART_FRAMES, Math.floor(correctionBytes / (4 * height * tiledWidth))));
@@ -1572,6 +1897,7 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
             first_row: 0,
             n_rows: height,
             raw_unsigned: !signed,
+            raw_float: this._highpass !== null,
             n_out_frames: partFrames,
         };
         setConstantsAndResources(apply, constants, {
@@ -1580,10 +1906,10 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
             3: this._pixelCenters[1],
             4: tiles,
         });
-        // per part: its frames, its first frame in the shifts, in the tiles and in raw, whose frames are those of the
-        // chunk, or those of the part if raw is null
+        // per part: its frames, its first frame in the shifts, in the tiles and in its reference frames, whose frames
+        // are those of the chunk, or those of the part if reference is null
         const parts = starts.map(
-            (start) => new Uint32Array([Math.min(partFrames, n - start), start, 0, raw === null ? 0 : start])
+            (start) => new Uint32Array([Math.min(partFrames, n - start), start, 0, reference === null ? 0 : start])
         );
         apply.setUniform(5, parts);
         const mean = this._shader("chunk_mean", "pwrigid");
@@ -1608,7 +1934,7 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
             apply.encode(encoder, ...dispatchGrid(Math.ceil((nPart * height * width) / 64)), 1, i);
             mean.encode(encoder, ...dispatchGrid(Math.ceil(this._nPixels / 256)), 1, i);
         };
-        await this._submitChunkParts(read, n, raw, partFrames, apply, encodePart);
+        await this._submitChunkParts(read, n, reference, partFrames, apply, encodePart);
     }
 }
 
@@ -1698,6 +2024,27 @@ export class MotionCorrection extends GPUComputation {
     async correctFrames(out, frames = null) {
         const [nFrames, height] = this._shape;
         await this._correctBand(0, height, frames ?? [0, nFrames], out, null);
+    }
+
+    /**
+     * The corrected rows firstRow:lastRow of all frames, as int16 values in the buffer rows of each chunk (see
+     * _prepareBand), read from the rows of the raw frames that the band needs: encodeRows(encoder, rows, start, stop)
+     * encodes the work on the rows of the frames start:stop
+     */
+    async correctRows(firstRow, lastRow, encodeRows) {
+        await this._correctBand(firstRow, lastRow, [0, this._shape[0]], null, encodeRows);
+    }
+
+    /**
+     * masknmf's motion corrected whole frame t into out, float32 in tiles as correctFrames gives one frame, from
+     * rawFrame, its raw values as readRowsPerFrame gives them, which the caller read already
+     */
+    async correctRawFrame(rawFrame, t, out) {
+        const [, height, width] = this._shape;
+        const band = this._prepareBand(0, height, [t, t + 1], out, null);
+        const raw = this._chunkBuffer("raw", 2 * height * width, 1, 1);
+        await this._uploads.write(raw, getRawBytes(rawFrame));
+        band.correctChunk(raw, 0, t, t + 1);
     }
 
     /**

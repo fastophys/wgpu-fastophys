@@ -6,6 +6,7 @@ import {
     createBuffer,
     createEmptyBuffer,
     dispatchGrid,
+    getFittingConstant,
     readBuffer,
     roundUp,
     setConstantsAndResources,
@@ -17,17 +18,17 @@ import { SignalBuffers, computeOverlapGraph } from "./hals.js";
 export const CORRELATION_SHADERS = [
     "assemble_columns.wgsl",
     "bitmask_overlaps.wgsl",
-    "cell_gram.wgsl",
-    "cell_quadratic_form.wgsl",
+    "cell_gram_bounds.wgsl",
+    "cell_quadratic_form_bounds.wgsl",
     "gather_columns.wgsl",
     "gemm_nt.wgsl",
     "reductions.wgsl",
-    "residual_image_values.wgsl",
-    "residual_pixels.wgsl",
+    "residual_image_values_bounds.wgsl",
+    "residual_pixels_bounds.wgsl",
     "residual_support_values.wgsl",
     "row_sums.wgsl",
     "scatter.wgsl",
-    "standard_image_bitmasks.wgsl",
+    "standard_image_bitmasks_bounds.wgsl",
     "standardize.wgsl",
     "trace_products.wgsl",
     "x_sub_y.wgsl",
@@ -182,9 +183,15 @@ export class CorrelationImages extends GPUComputation {
     constructor(compression) {
         super();
         this._compression = compression;
-        if (compression.maxCellCols > 192) {
-            throw new Error(`cell_gram.wgsl stages at most 192 columns of U per cell, got: ${compression.maxCellCols}`);
+        // the columns of a chunk of cell_gram_bounds.wgsl: 32 as cell_gram.wgsl, fewer for cells with more columns of U
+        // than its slots or the workgroup memory of the device hold
+        const maxCellCols = compression.maxCellCols;
+        const chunkColumns = [32, 16, 8].filter((kc) => kc * maxCellCols <= 6144);
+        if (chunkColumns.length === 0) {
+            throw new Error(`cell_gram_bounds.wgsl stages at most 768 columns of U per cell, got: ${maxCellCols}`);
         }
+        const gramConstants = { max_cell_cols: compression.maxCellCols };
+        this._gramChunkColumns = getFittingConstant("cell_gram_bounds.wgsl", gramConstants, "kc", chunkColumns);
 
         // one n_pad x n_pad matrix per cell, n_pad = n_cols rounded up to a multiple of 4
         const [cellColPtr] = compression.getCellStructure();
@@ -277,36 +284,46 @@ export class CorrelationImages extends GPUComputation {
         return images;
     }
 
-    /** per cell out_c (+)= alpha * P_c Q_c^T over the first nK columns of the rows, see cell_gram.wgsl */
+    /** per cell out_c (+)= alpha * P_c Q_c^T over the first nK columns of the rows, see cell_gram_bounds.wgsl */
     _encodeCellGram(encoder, key, p, q, nK, kStride, out, symmetric, { accumulate = false, alpha = 1.0 } = {}) {
         const comp = this._compression;
         const tiles = comp.spatialCompressed;
-        const shader = this._shader("cell_gram", key);
+        const shader = this._shader("cell_gram_bounds", key);
         setConstantsAndResources(
             shader,
-            { max_cell_cols: comp.maxCellCols, n_k: nK, k_stride4: kStride / 4, symmetric, accumulate, alpha },
+            {
+                max_cell_cols: comp.maxCellCols,
+                n_k: nK,
+                k_stride4: kStride / 4,
+                symmetric,
+                accumulate,
+                alpha,
+                n_cells_x: comp.nCells[1],
+                kc: this._gramChunkColumns,
+            },
             { 0: tiles.cellColPtr, 1: tiles.cellCols, 2: this._gramPtr, 3: p, 4: q, 5: out }
         );
         // workgroups of 256 blocks per cell, for the cell with the most blocks
         const nb = Math.ceil(comp.maxCellCols / 4);
         const maxBlocks = symmetric ? (nb * (nb + 1)) / 2 : nb * nb;
-        shader.encode(encoder, comp.nCells[0] * comp.nCells[1], Math.ceil(maxBlocks / 256));
+        shader.encode(encoder, comp.nCells[1], comp.nCells[0], Math.ceil(maxBlocks / 256));
     }
 
     /**
      * quadratic and linear forms of the rows of U with the matrices of the cells and a vector, see
-     * cell_quadratic_form.wgsl
+     * cell_quadratic_form_bounds.wgsl
      */
     _encodeQuadraticForm(encoder, key, gram, sums, epilogue, nSum, out0, out1, noiseTerm = 0) {
         const comp = this._compression;
         const tiles = comp.spatialCompressed;
-        const shader = this._shader("cell_quadratic_form", key);
+        const shader = this._shader("cell_quadratic_form_bounds", key);
         setConstantsAndResources(
             shader,
             {
                 cell_size: comp.cellSize,
                 n_cells_x: comp.nCells[1],
-                n_cells_y: comp.nCells[0],
+                height: comp.fovShape[0],
+                width: comp.fovShape[1],
                 max_cell_cols: comp.maxCellCols,
                 epilogue,
                 n_sum: nSum,
@@ -323,7 +340,7 @@ export class CorrelationImages extends GPUComputation {
             }
         );
         shader.setUniform(8, new Float32Array([noiseTerm, 0, 0, 0]));
-        shader.encode(encoder, comp.nCells[0] * comp.nCells[1]);
+        shader.encode(encoder, comp.nCells[1], comp.nCells[0]);
     }
 
     /**
@@ -487,17 +504,23 @@ export class CorrelationImages extends GPUComputation {
         this._w = [w, n4];
         const bits = this._buffer("bits", 4 * n * rowWords);
         encoder.clearBuffer(bits);
-        let shader = this._shader("standard_image_bitmasks");
+        let shader = this._shader("standard_image_bitmasks_bounds");
+        const constants = {
+            cell_size: comp.cellSize,
+            n_cells_x: comp.nCells[1],
+            height: comp.fovShape[0],
+            width: comp.fovShape[1],
+            threshold: mergeThreshold,
+            row_words: rowWords,
+        };
+        // the columns of U staged at once, as many as the workgroup memory of the device holds: the same sums
+        constants.chunk_cols = getFittingConstant("standard_image_bitmasks_bounds.wgsl", constants, "chunk_cols", [
+            comp.maxCellCols,
+            ...[128, 64, 32, 16].filter((n) => n < comp.maxCellCols),
+        ]);
         setConstantsAndResources(
             shader,
-            {
-                cell_size: comp.cellSize,
-                n_cells_x: comp.nCells[1],
-                n_cells_y: comp.nCells[0],
-                max_cell_cols: comp.maxCellCols,
-                threshold: mergeThreshold,
-                row_words: rowWords,
-            },
+            constants,
             {
                 0: tiles.cellColPtr,
                 1: tiles.cellCols,
@@ -510,7 +533,7 @@ export class CorrelationImages extends GPUComputation {
             }
         );
         shader.setUniform(8, new Uint32Array([n, n4, 0, 0]));
-        shader.encode(encoder, Math.ceil(n / 64), nCells);
+        shader.encode(encoder, Math.ceil(n / 64), comp.nCells[1], comp.nCells[0]);
         this._submit(encoder);
 
         // the candidate pairs on the host while the GPU computes, and each of their signals with itself for the areas
@@ -674,8 +697,10 @@ export class CorrelationImages extends GPUComputation {
         const norm2 = this._buffer("norm2", 4 * this._nPixels);
         const xEntries = this._buffer("x_entries", 4 * s.aPixels.length);
         const uvSums = this._buffer("uv_sums", 4 * this._nPixels);
-        const constants = { cell_size: comp.cellSize, n_cells_x: comp.nCells[1], n_frames: comp.nFrames };
-        shader = this._shader("residual_pixels", null, { entryPoint: "residual_pixels_x" });
+        const [height, width] = comp.fovShape;
+        const nFrames = comp.nFrames;
+        const constants = { cell_size: comp.cellSize, n_cells_x: comp.nCells[1], height, width, n_frames: nFrames };
+        shader = this._shader("residual_pixels_bounds", null, { entryPoint: "residual_pixels_bounds_x" });
         setConstantsAndResources(shader, constants, {
             0: tiles.cellColPtr,
             1: tiles.cellCols,
@@ -689,8 +714,8 @@ export class CorrelationImages extends GPUComputation {
             20: uvSums,
         });
         shader.setUniform(19, new Uint32Array([n4, noiseBits]));
-        shader.encode(encoder, comp.nCells[0] * comp.nCells[1]);
-        shader = this._shader("residual_pixels");
+        shader.encode(encoder, comp.nCells[1], comp.nCells[0]);
+        shader = this._shader("residual_pixels_bounds");
         setConstantsAndResources(shader, constants, {
             5: b.pixelPtr,
             6: b.pixelEntries,
@@ -709,7 +734,7 @@ export class CorrelationImages extends GPUComputation {
             20: uvSums,
         });
         shader.setUniform(19, new Uint32Array([n4, noiseBits]));
-        shader.encode(encoder, comp.nCells[0] * comp.nCells[1]);
+        shader.encode(encoder, comp.nCells[1], comp.nCells[0]);
 
         this._residCorrImgSupportValues = this._buffer("support_values", 4 * s.aPixels.length);
         this._signalMaxima = this._buffer("signal_maxima", 8 * n);
@@ -837,9 +862,9 @@ export class CorrelationImages extends GPUComputation {
         const dilatedPtrBuffer = createBuffer(dilatedPtr);
         const pixelsBuffer = createBuffer(pixels);
         const aEntriesBuffer = createBuffer(aEntries);
-        const constants = { cell_size: comp.cellSize, n_cells_x: comp.nCells[1] };
+        const constants = { cell_size: comp.cellSize, n_cells_x: comp.nCells[1], width: comp.fovShape[1] };
         const sizes = new Uint32Array([n, roundUp(n, 4), 0, 0]);
-        shader = this._shader("residual_image_values", null, { entryPoint: "residual_image_values_x" });
+        shader = this._shader("residual_image_values_bounds", null, { entryPoint: "residual_image_values_bounds_x" });
         setConstantsAndResources(shader, constants, {
             0: dilatedPtrBuffer,
             1: pixelsBuffer,
@@ -852,7 +877,7 @@ export class CorrelationImages extends GPUComputation {
         });
         shader.setUniform(17, sizes);
         shader.encode(encoder, ...dispatchGrid(n));
-        shader = this._shader("residual_image_values");
+        shader = this._shader("residual_image_values_bounds");
         setConstantsAndResources(shader, constants, {
             0: dilatedPtrBuffer,
             1: pixelsBuffer,

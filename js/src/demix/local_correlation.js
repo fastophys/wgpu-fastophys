@@ -17,9 +17,9 @@ import {
 // the WGSL files of LocalCorrelationImage, for preloadShaders
 export const LOCAL_CORRELATION_SHADERS = [
     "neighbor_average.wgsl",
-    "neighbor_correlations.wgsl",
+    "neighbor_correlations_bounds.wgsl",
     "reductions.wgsl",
-    "residual_traces.wgsl",
+    "residual_traces_bounds.wgsl",
     "subtract_ring.wgsl",
     "trace_statistics_workgroup.wgsl",
     "trace_statistics_workgroup_unrolled.wgsl",
@@ -33,11 +33,12 @@ const SIGNS = { unconstrained: 0, positive: 1, negative: 2 };
  * with the robust noise term. Superpixel initialization finds its peaks, at the end of a pass it is the global
  * residual correlation image.
  *
- * Band by band, one row of cells at a time: the residual traces of the band (residual_traces.wgsl, with V - q0 q1 from
- * subtract_ring.wgsl in a buffer of the size of V for the call), detrended by a SplineDetrender if given, the
- * statistics of each trace (trace_statistics_workgroup.wgsl, which needs no subgroups)
- * and the correlations with the pixels to the left and above (neighbor_correlations.wgsl, the row above from the
- * previous band), then the means (neighbor_average.wgsl). At most 32768 frames.
+ * Band by band, one row of cells at a time: the residual traces of the band (residual_traces_bounds.wgsl, with
+ * V - q0 q1 from subtract_ring.wgsl in a buffer of the size of V for the call), detrended by a SplineDetrender if
+ * given, the statistics of each trace (trace_statistics_workgroup.wgsl, which needs no subgroups) and the correlations
+ * with the pixels to the left and above (neighbor_correlations_bounds.wgsl, the row above from the previous band), then
+ * the means (neighbor_average.wgsl). A band is nCells[1] cells wide, its pixels outside the field of view have traces
+ * of 0 and no correlations. At most 32768 frames.
  */
 export class LocalCorrelationImage extends GPUComputation {
     /**
@@ -59,11 +60,13 @@ export class LocalCorrelationImage extends GPUComputation {
             );
         }
 
-        const nBandPixels = compression.cellSize * width;
+        // a band is a row of cells, whose last one can extend past the field of view
+        const bandWidth = compression.nCells[1] * compression.cellSize;
+        const nBandPixels = compression.cellSize * bandWidth;
         this._traces = createEmptyBuffer(4 * nBandPixels * compression.nFramesPadded);
-        this._carryTraces = createEmptyBuffer(4 * width * compression.nFramesPadded);
+        this._carryTraces = createEmptyBuffer(4 * bandWidth * compression.nFramesPadded);
         this._stats = createEmptyBuffer(16 * nBandPixels);
-        this._carryStats = createEmptyBuffer(16 * width);
+        this._carryStats = createEmptyBuffer(16 * bandWidth);
         this._partial = createEmptyBuffer(16 * nFrameGroups * nPixels);
         this._image = createEmptyBuffer(4 * nPixels);
         // the pixel-major view of a without signals
@@ -91,7 +94,8 @@ export class LocalCorrelationImage extends GPUComputation {
         const cellSize = comp.cellSize;
         const [nCellsY, nCellsX] = comp.nCells;
         const n4 = comp.nFramesPadded / 4;
-        const nBandPixels = cellSize * width;
+        const bandWidth = nCellsX * cellSize;
+        const nBandPixels = cellSize * bandWidth;
         const signIndex = madThreshold !== 0 ? SIGNS[sign] : 0;
 
         const encoder = this._newEncoder();
@@ -124,10 +128,10 @@ export class LocalCorrelationImage extends GPUComputation {
 
         // the band of each dispatch, and whether a band is above it
         const bands = Array.from({ length: nCellsY }, (_, band) => new Uint32Array([band, band > 0 ? 1 : 0, 0, 0]));
-        const traces = this._shader("residual_traces");
+        const traces = this._shader("residual_traces_bounds");
         setConstantsAndResources(
             traces,
-            { cell_size: cellSize, n_cells_x: nCellsX, max_cell_cols: comp.maxCellCols, n4 },
+            { cell_size: cellSize, n_cells_x: nCellsX, height, width, max_cell_cols: comp.maxCellCols, n4 },
             {
                 0: tiles.cellColPtr,
                 1: tiles.cellCols,
@@ -160,11 +164,12 @@ export class LocalCorrelationImage extends GPUComputation {
         // T s^2 in float32, as masknmf computes it, passed as its bits
         const noiseTerm = new Float32Array([Math.fround(comp.nFrames) * Math.fround(Math.fround(noise) ** 2)]);
         statistics.setUniform(2, new Uint32Array([nBandPixels, new Uint32Array(noiseTerm.buffer)[0], 0, 0]));
-        const correlations = this._shader("neighbor_correlations");
+        const correlations = this._shader("neighbor_correlations_bounds");
         const constants = {
             cell_size: cellSize,
             n_cells_x: nCellsX,
-            n_cells_y: nCellsY,
+            height,
+            width,
             n4,
             n_frames: comp.nFrames,
             group4: roundUp(Math.ceil(n4 / this._nGroups), 4),
@@ -172,7 +177,7 @@ export class LocalCorrelationImage extends GPUComputation {
         };
         // the vec4s of frames staged at once, as many as the workgroup memory of the device holds
         const chunks = Array.from({ length: 8 }, (_, i) => 8 - i);
-        constants.chunk4 = getFittingConstant("neighbor_correlations.wgsl", constants, "chunk4", chunks);
+        constants.chunk4 = getFittingConstant("neighbor_correlations_bounds.wgsl", constants, "chunk4", chunks);
         setConstantsAndResources(correlations, constants, {
             0: this._traces,
             1: this._carryTraces,
@@ -182,7 +187,7 @@ export class LocalCorrelationImage extends GPUComputation {
         });
         correlations.setUniform(5, bands);
 
-        const lastRow = (cellSize - 1) * width;
+        const lastRow = (cellSize - 1) * bandWidth;
         for (let band = 0; band < nCellsY; band++) {
             traces.encode(encoder, Math.ceil(n4 / 8), nCellsX, 1, band);
             if (detrender !== null) {
@@ -191,8 +196,8 @@ export class LocalCorrelationImage extends GPUComputation {
             statistics.encode(encoder, ...dispatchGrid(nBandPixels));
             correlations.encode(encoder, this._nGroups, nCellsX, 1, band);
             // the band's last row for the next band
-            encoder.copyBufferToBuffer(this._traces, 16 * lastRow * n4, this._carryTraces, 0, 16 * width * n4);
-            encoder.copyBufferToBuffer(this._stats, 16 * lastRow, this._carryStats, 0, 16 * width);
+            encoder.copyBufferToBuffer(this._traces, 16 * lastRow * n4, this._carryTraces, 0, 16 * bandWidth * n4);
+            encoder.copyBufferToBuffer(this._stats, 16 * lastRow, this._carryStats, 0, 16 * bandWidth);
         }
         const average = this._shader("neighbor_average");
         setConstantsAndResources(

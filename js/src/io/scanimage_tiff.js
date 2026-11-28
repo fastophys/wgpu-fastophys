@@ -317,6 +317,15 @@ export class ScanImageTiff {
         };
         return Promise.all(Array.from({ length: stop - start }, (_, i) => readFrame(start + i)));
     }
+
+    /**
+     * the rows firstRow:lastRow of the frames start:stop in float32, one Float32Array [lastRow - firstRow, width] per
+     * frame, as TiffMovie.getRows: for the compression without a motion correction
+     */
+    async getRows(start, stop, firstRow, lastRow) {
+        const frames = await this.readRowsPerFrame(start, stop, firstRow, lastRow);
+        return frames.map((rows) => Float32Array.from(rows));
+    }
 }
 
 /** throws for the files that ScanImageTiff does not read: several planes or several scan fields */

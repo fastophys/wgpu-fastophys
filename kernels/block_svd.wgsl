@@ -7,6 +7,13 @@
 // rows_combination.wgsl for a CSR of n_rows rows per block, each with the n_rows rows of the block in tb; their number
 // to n_components, 0 for a block that masknmf leaves empty.
 //
+// With weighted, masknmf takes Uo from the SVD of W S, W the diagonal matrix of the weights of the block's pixels, and
+// the final projection Uo^T S tb of the unweighted S. With the SVD M = U_M Sigma_M V_M^T of M = Uo^T S [r, k1], r the
+// columns of Uo, the spatial components are Uo U_M and the temporal components Sigma_M V_M^T tb. The kernel takes the
+// SVD of M^T = V_M Sigma_M U_M^T: its r columns give r singular values, as masknmf's SVD of the r rows of Uo^T S tb,
+// where the k1 columns of M would also give k1 - r values of rounding errors. Its rotated columns are V_M Sigma_M and
+// its rotations U_M.
+//
 // One-sided Jacobi (Hestenes) in float32: pairs of columns of S are rotated until every pair is orthogonal to float32
 // precision, |a_i . a_j| <= eps |a_i| |a_j|, the singular values are the norms of the columns and V the product of the
 // rotations. The pairs of a step are disjoint (the circle method), so a step rotates all of them at once. One workgroup
@@ -30,10 +37,15 @@ var<storage, read_write> values: array<f32>;
 // [n_blocks]
 @group(0) @binding(4)
 var<storage, read_write> n_components: array<u32>;
+// with weighted, the weight of each pixel of each block, [n_blocks, n_pixels]
+@group(0) @binding(5)
+var<storage, read> weights: array<f32>;
 
 override n_pixels: u32;
 // columns of S and spatial, rows of each block in tb, a multiple of 4
 override n_rows: u32;
+// whether Uo is the basis of W S
+override weighted: bool = false;
 
 const wg_size: u32 = 256u;
 // rows per invocation, n_pixels <= wg_size max_rows
@@ -80,26 +92,10 @@ fn get_pair(r: u32, m: u32, n: u32) -> vec2<u32> {
     return vec2<u32>(min(i, j), max(i, j));
 }
 
-// workgroups x and y index the blocks as dispatch_grid's 2D grids
-@compute @workgroup_size(wg_size)
-fn block_svd(
-    @builtin(workgroup_id) wid: vec3u,
-    @builtin(num_workgroups) nwg: vec3u,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let block = wid.y * nwg.x + wid.x;
-    if (lid == 0u) {
-        k1 = rows_tb[block];
-    }
-    let k = workgroupUniformLoad(&k1);
-    let first = block * n_pixels * n_rows;
-    for (var i = 0u; i < max_rows; i++) {
-        let p = lid + wg_size * i;
-        for (var c = 0u; c < max_columns; c++) {
-            let index = first + min(p, n_pixels - 1u) * n_rows + min(c, n_rows - 1u);
-            rows[i][c] = select(0.0, s[index], p < n_pixels && c < k);
-        }
-    }
+// The SVD of the first k columns of the rows of the invocations, k the same for all of them: the columns rotated until
+// they are orthogonal, v the product of the rotations, sigma the norms of the columns, order the columns in descending
+// order of them. Returns the number of norms that are not 0.
+fn jacobi_svd(lid: u32, k: u32) -> u32 {
     for (var e = lid; e < max_columns * max_columns; e += wg_size) {
         v[e / max_columns][e % max_columns] = select(0.0, 1.0, e / max_columns == e % max_columns);
     }
@@ -215,8 +211,100 @@ fn block_svd(
         }
     }
     workgroupBarrier();
-    let nnz = workgroupUniformLoad(&n_nonzero);
+    return workgroupUniformLoad(&n_nonzero);
+}
 
+// With weighted, after jacobi_svd of W S and Uo in spatial: M^T = S^T Uo [k, r], then its SVD, which gives the spatial
+// components Uo U_M in spatial and the coefficients Sigma_M V_M^T of the temporal components in values. Returns their
+// number.
+fn project_weighted(lid: u32, block: u32, first: u32, k: u32, r: u32) -> u32 {
+    // M^T into v, its value (l, j) the sum over the pixels p of S[p, l] Uo[p, j], in batches of the values start:end
+    let n_values = k * r;
+    for (var start = 0u; start < n_values; start += 3u * pair_batch) {
+        let end = min(start + 3u * pair_batch, n_values);
+        for (var e = start; e < end; e++) {
+            let l = e / r;
+            let c = order[e % r];
+            var sum = 0.0;
+            for (var i = 0u; i < max_rows; i++) {
+                let p = lid + wg_size * i;
+                let y = s[first + min(p, n_pixels - 1u) * n_rows + l];
+                sum += select(0.0, y * (rows[i][c] / sigma[c]), p < n_pixels);
+            }
+            partials[e - start][lid] = sum;
+        }
+        sum_partials(lid, end - start);
+        if (lid == 0u) {
+            for (var e = start; e < end; e++) {
+                v[e / r][e % r] = partials[e - start][0];
+            }
+        }
+        // the sums are read before the next batch writes its own
+        workgroupBarrier();
+    }
+    // row l of M^T to invocation l, read before jacobi_svd sets v
+    for (var i = 0u; i < max_rows; i++) {
+        for (var c = 0u; c < max_columns; c++) {
+            rows[i][c] = select(0.0, v[min(lid, max_columns - 1u)][c], i == 0u && lid < k && c < r);
+        }
+    }
+    workgroupBarrier();
+    let nnz = jacobi_svd(lid, r);
+
+    // row j of Sigma_M V_M^T, the rotated column order[j] of M^T
+    if (lid < n_rows) {
+        for (var j = 0u; j < n_rows; j++) {
+            let c = order[min(j, max_columns - 1u)];
+            values[block * n_rows * n_rows + j * n_rows + lid] = select(0.0, rows[0][c], j < nnz && lid < k);
+        }
+    }
+    // Uo U_M, Uo read back into the rows, U_M in v
+    for (var i = 0u; i < max_rows; i++) {
+        let p = lid + wg_size * i;
+        if (p < n_pixels) {
+            for (var j = 0u; j < r; j++) {
+                rows[i][j] = spatial[first + p * n_rows + j];
+            }
+            for (var j = 0u; j < n_rows; j++) {
+                let c = order[min(j, max_columns - 1u)];
+                var sum = 0.0;
+                for (var l = 0u; l < r; l++) {
+                    sum += rows[i][l] * v[l][c];
+                }
+                spatial[first + p * n_rows + j] = select(0.0, sum, j < nnz);
+            }
+        }
+    }
+    return nnz;
+}
+
+// workgroups x and y index the blocks as dispatch_grid's 2D grids
+@compute @workgroup_size(wg_size)
+fn block_svd(
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(num_workgroups) nwg: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let block = wid.y * nwg.x + wid.x;
+    if (lid == 0u) {
+        k1 = rows_tb[block];
+    }
+    let k = workgroupUniformLoad(&k1);
+    let first = block * n_pixels * n_rows;
+    for (var i = 0u; i < max_rows; i++) {
+        let p = lid + wg_size * i;
+        var w = 1.0;
+        if (weighted) {
+            w = weights[block * n_pixels + min(p, n_pixels - 1u)];
+        }
+        for (var c = 0u; c < max_columns; c++) {
+            let index = first + min(p, n_pixels - 1u) * n_rows + min(c, n_rows - 1u);
+            rows[i][c] = select(0.0, w * s[index], p < n_pixels && c < k);
+        }
+    }
+    let nnz = jacobi_svd(lid, k);
+
+    // Uo, the columns of nonzero singular values in descending order
     for (var i = 0u; i < max_rows; i++) {
         let p = lid + wg_size * i;
         if (p < n_pixels) {
@@ -226,13 +314,19 @@ fn block_svd(
             }
         }
     }
-    for (var e = lid; e < n_rows * n_rows; e += wg_size) {
-        let j = e / n_rows;
-        let l = e % n_rows;
-        let c = order[min(j, max_columns - 1u)];
-        values[block * n_rows * n_rows + e] = select(0.0, sigma[c] * v[min(l, max_columns - 1u)][c], j < nnz && l < k);
+    var n_kept = nnz;
+    if (weighted && nnz > 0u) {
+        n_kept = project_weighted(lid, block, first, k, nnz);
+    } else {
+        for (var e = lid; e < n_rows * n_rows; e += wg_size) {
+            let j = e / n_rows;
+            let l = e % n_rows;
+            let c = order[min(j, max_columns - 1u)];
+            let value = sigma[c] * v[min(l, max_columns - 1u)][c];
+            values[block * n_rows * n_rows + e] = select(0.0, value, j < nnz && l < k);
+        }
     }
     if (lid == 0u) {
-        n_components[block] = nnz;
+        n_components[block] = n_kept;
     }
 }

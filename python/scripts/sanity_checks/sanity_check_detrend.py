@@ -1,19 +1,24 @@
 """
 Compare the WGSL maximin spline detrending (SplineDetrender) against masknmf's MaximinSplineDetrend on the CPU, on the
 traces of small_movie.tif: the raw traces of its pixels, in rows and in the compressor's tiles (see TILE_WIDTH), the
-traces of U V of its compression by the Compressor, and the raw traces of 256 pixels repeated to 10000 frames.
-maximin.wgsl computes the 2000 frames in two segments and the 10000 frames in seven. With the 1p pipeline's two
-detrenders at 11 frames per second
-(spline_detrender): for the compression a window of 40 s, a knot every 25 s and sigma 0.3 s, for the demixing a window
-of 20 s and a knot every 20 s.
+traces of U V of its compression by the Compressor, the raw traces of 256 pixels repeated to 10000 frames, and the
+first 30 frames of the raw traces, too short for the windows. maximin.wgsl computes the 2000 frames in two segments
+and the 10000 frames in seven. With the detrenders of masknmf's pipelines (spline_detrender) at 11 frames per second,
+sigma 0.3 s: the 2p compression (a window of 40 s, a knot every 25 s) and demixing (20 s, 20 s), with mirrored edges;
+the 1p compression (15 s, 10 s) and demixing (15 s, 10 s, the knots dense at the start from 0.5 s on), with "line"
+edges.
 
 The detrended traces and the coefficients of WGSL and of masknmf (float32) are compared to the same steps in float64
-from the same traces with the same Gaussian and basis: numpy's reflect padding and scipy's minimum_filter1d and
-maximum_filter1d in mirror mode, which is torch's reflect padding, and the solve matrix in float64. The WGSL errors
-must be at most 2x masknmf's, relative to the max of the float64 values, and the tiles must give the values of the
-rows. With sigma 0.1 the Gaussian rounds to the identity in float32 (its tails are 2e-22 and the traces are at least
-21), so the envelope must equal scipy's min and max filters of the float32 traces exactly.
+from the same traces with the same Gaussian and basis: with mirrored edges numpy's reflect padding and scipy's
+minimum_filter1d and maximum_filter1d in mirror mode, which is torch's reflect padding; with "line" edges the point
+reflection about the lines through the first and the last frames, then the stages without padding; and the solve
+matrix in float64. The WGSL errors must be at most 2x masknmf's, relative to the max of the float64 values, and the
+tiles must give the values of the rows. With sigma 0.1 the Gaussian rounds to the identity in float32 (its tails are
+2e-22 and the traces are at least 21), so the envelope must equal scipy's min and max filters of the float32 traces
+exactly.
 """
+
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -23,7 +28,7 @@ import torch
 from scipy.ndimage import maximum_filter1d, minimum_filter1d
 
 import fastplotlib as fpl
-from masknmf.compression.preprocessing import MaximinSplineDetrend
+from masknmf.compression.preprocessing import MaximinSplineDetrend, geometric_knot_positions
 
 from w_uphoria.core import select_adapter, SplineDetrender
 from w_uphoria.core._gpu import create_buffer, read_buffer, round_up
@@ -37,8 +42,14 @@ torch.set_num_threads(16)
 device = pygfx.renderers.wgpu.get_shared().device
 
 frame_rate = 11.0
-# (window, seconds per knot) of the 1p pipeline's detrenders, sigma 0.3 s
-pipeline_detrenders = {"compression": (40, 25), "demixing": (20, 20)}
+# masknmf's spline_detrender of its pipelines, sigma 0.3 s: the window and the seconds per knot, the edge mode, and
+# the first knot of the knots dense at the start (growth 1.5) or None
+pipeline_detrenders = {
+    "2p compression": (40, 25, "mirror", None),
+    "2p demixing": (20, 20, "mirror", None),
+    "1p compression": (15, 10, "line", None),
+    "1p demixing": (15, 10, "line", 0.5),
+}
 
 movie = tifffile.imread("./data/small_movie.tif").astype(np.float32)
 n_frames, height, width = movie.shape
@@ -46,15 +57,24 @@ raw = np.ascontiguousarray(movie.reshape(n_frames, -1).T)
 compression = get_compression(Compressor().compress(movie))
 uv = torch.sparse.mm(compression["u"].coalesce(), compression["v"]).numpy()
 long_raw = np.tile(raw[:: raw.shape[0] // 256][:256], 5)
+short_raw = np.ascontiguousarray(raw[:, :30])
 
 
 def get_parameters(name: str, n: int) -> dict:
-    """masknmf's spline_detrender of the 1p pipeline"""
-    window_seconds, knot_seconds = pipeline_detrenders[name]
+    """masknmf's spline_detrender of a pipeline for n frames"""
+    window_seconds, knot_seconds, edge_mode, first_seconds = pipeline_detrenders[name]
+    num_knots = max(4, int(n / frame_rate / knot_seconds))
+    knot_positions = None
+    if first_seconds is not None:
+        positions = geometric_knot_positions(n, frame_rate, first_seconds, 1.5, knot_seconds)
+        if positions:
+            knot_positions, num_knots = positions, len(positions)
     return {
-        "num_knots": max(4, int(n / frame_rate / knot_seconds)),
+        "num_knots": num_knots,
+        "knot_positions": knot_positions,
         "window": int(window_seconds * frame_rate),
         "sigma": max(2.0, 0.3 * frame_rate),
+        "edge_mode": edge_mode,
     }
 
 
@@ -92,22 +112,42 @@ def detrend_wgsl_tiled(parameters: dict) -> tuple[np.ndarray, np.ndarray]:
     return detrended, read_buffer(coefficients, np.float32, (height * width, rank4))[:, : detrender.spline_rank]
 
 
-def detrend_float64(traces: np.ndarray, masknmf_detrender: MaximinSplineDetrend) -> tuple[np.ndarray, np.ndarray]:
+def detrend_float64(
+    traces: np.ndarray, masknmf_detrender: MaximinSplineDetrend, knot_positions: list[float] | None
+) -> tuple[np.ndarray, np.ndarray]:
     """masknmf's steps in float64 with its Gaussian and window, the basis in float64 and its solve matrix"""
     weights = masknmf_detrender.gaussian_kernel.view(-1).numpy().astype(np.float64)
     radius = (weights.size - 1) // 2
+    window = masknmf_detrender.window
+    half = window // 2
     n_t = traces.shape[1]
-    padded = np.pad(traces.astype(np.float64), ((0, 0), (radius, radius)), mode="reflect")
-    smoothed = sum(weights[k] * padded[:, k : k + n_t] for k in range(weights.size))
-    envelope = minimum_filter1d(smoothed, masknmf_detrender.window, axis=1, mode="mirror")
-    envelope = maximum_filter1d(envelope, masknmf_detrender.window, axis=1, mode="mirror")
+    x = traces.astype(np.float64)
+    if masknmf_detrender.edge_mode == "line":
+        # the point reflection about the lines through the first and the last n frames, then no more padding
+        padding = 2 * half + radius
+        n = max(1, min(max(2, half), n_t))
+        s = np.arange(n, dtype=np.float64)
+        fit = np.ones(1) if n == 1 else (s @ s - s * s.sum()) / (n * (s @ s) - s.sum() ** 2)
+        a0 = x[:, :n] @ fit
+        a1 = x[:, ::-1][:, :n] @ fit
+        left = 2 * a0[:, None] - x[:, 1 : padding + 1][:, ::-1]
+        right = 2 * a1[:, None] - x[:, -padding - 1 : -1][:, ::-1]
+        padded = np.concatenate([left, x, right], axis=1)
+        n_smoothed = n_t + 4 * half
+        smoothed = sum(weights[k] * padded[:, k : k + n_smoothed] for k in range(weights.size))
+        rolling_min = minimum_filter1d(smoothed, window, axis=1)[:, half : n_smoothed - half]
+        envelope = maximum_filter1d(rolling_min, window, axis=1)[:, half : half + n_t]
+    else:
+        padded = np.pad(x, ((0, 0), (radius, radius)), mode="reflect")
+        smoothed = sum(weights[k] * padded[:, k : k + n_t] for k in range(weights.size))
+        envelope = minimum_filter1d(smoothed, window, axis=1, mode="mirror")
+        envelope = maximum_filter1d(envelope, window, axis=1, mode="mirror")
+    num_knots = masknmf_detrender.basis.shape[1] - 4
     basis = MaximinSplineDetrend._build_basis(
-        n_t,
-        MaximinSplineDetrend._resolve_interior_knots(masknmf_detrender.spline_rank - 4, None),
-        3,
+        n_t, MaximinSplineDetrend._resolve_interior_knots(num_knots, knot_positions), 3
     )
     coefficients = envelope @ np.linalg.solve(basis.T @ basis, basis.T).T
-    return traces.astype(np.float64) - coefficients @ basis.T, coefficients
+    return x - coefficients @ basis.T, coefficients
 
 
 def relative_error(x: np.ndarray, reference: np.ndarray) -> float:
@@ -116,14 +156,22 @@ def relative_error(x: np.ndarray, reference: np.ndarray) -> float:
 
 
 results = []
-cases = [("raw", raw), ("U V", uv), ("raw, 10000 frames", long_raw)]
+cases = [("raw", raw), ("U V", uv), ("raw, 10000 frames", long_raw), ("raw, 30 frames", short_raw)]
 for (case, traces), name in ((c, n) for c in cases for n in pipeline_detrenders):
     parameters = get_parameters(name, traces.shape[1])
-    detrended, coefficients, _ = detrend_wgsl(traces, parameters)
-    masknmf_detrender = MaximinSplineDetrend(traces.shape[1], **parameters)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        detrended, coefficients, detrender = detrend_wgsl(traces, parameters)
+        masknmf_detrender = MaximinSplineDetrend(traces.shape[1], **parameters)
     detrended_masknmf, coefficients_masknmf = masknmf_detrender(torch.from_numpy(traces.T.copy()))
-    detrended64, coefficients64 = detrend_float64(traces, masknmf_detrender)
-    row = {"traces": case, "detrender": name, **parameters}
+    detrended64, coefficients64 = detrend_float64(traces, masknmf_detrender, parameters["knot_positions"])
+    row = {
+        "traces": case,
+        "detrender": name,
+        "window": detrender.window,
+        "masknmf window": masknmf_detrender.window,
+        "warnings": len(caught),
+    }
     for quantity, wgsl, masknmf_value, reference in (
         ("detrended", detrended, detrended_masknmf.numpy().T, detrended64),
         ("coefficients", coefficients, coefficients_masknmf.numpy().T, coefficients64),
@@ -139,7 +187,7 @@ for (case, traces), name in ((c, n) for c in cases for n in pipeline_detrenders)
     print(row)
 
 # the envelope with the Gaussian of sigma 0.1, the identity in float32
-parameters = {**get_parameters("demixing", n_frames), "sigma": 0.1}
+parameters = {**get_parameters("2p demixing", n_frames), "sigma": 0.1}
 _, _, detrender = detrend_wgsl(raw, parameters)
 envelope = read_buffer(detrender._buffers["envelope"], np.float32, (raw.shape[0], round_up(n_frames, 4)))[:, :n_frames]
 window = detrender.window
@@ -151,7 +199,8 @@ table = pd.DataFrame(results)
 print("errors relative to the max of the float64 values")
 print(table.to_string(index=False, float_format="%.2e"))
 passed = (
-    (table["detrended wgsl"] <= 2 * table["detrended torch_float32"]).all()
+    (table["window"] == table["masknmf window"]).all()
+    and (table["detrended wgsl"] <= 2 * table["detrended torch_float32"]).all()
     and (table["coefficients wgsl"] <= 2 * table["coefficients torch_float32"]).all()
     and table["tiles = rows"].dropna().astype(bool).all()
     and exact_envelope

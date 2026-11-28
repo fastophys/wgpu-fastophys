@@ -4,8 +4,9 @@
 // the parameters are the values of the kernels before the tuning, bounded by the limits of the device.
 
 // part of the adapter key, changed when a kernel or a list of candidates of the tuner changes, so that the configs of
-// older tunings are not used
-export const TUNING_VERSION = 4;
+// older tunings are not used. The browser version's is 5 since its kernels of 16 x 16 cells (the *_bounds.wgsl kernels),
+// which the Python version does not run
+export const TUNING_VERSION = 5;
 // the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 // of 221 and 441 frames
 export const DEFAULT_SEGMENT_FRAMES = 1536;

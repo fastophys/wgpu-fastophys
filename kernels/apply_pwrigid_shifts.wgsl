@@ -50,9 +50,15 @@ const tile_width: u32 = 16u;
 // grid_sample's bicubic coefficient
 const a: f32 = -0.75;
 
+// raw holds float32 frames instead of 16-bit integers: the highpassed reference frames of highpass_frames.wgsl
+override raw_float: bool = false;
+
 // pixel (y, x) of frame t of the chunk, y a row of the frame in raw
 fn raw_value(t: u32, y: u32, x: u32) -> f32 {
     let index = ((chunk.w + t) * raw_rows + y - raw_first_row) * width + x;
+    if (raw_float) {
+        return bitcast<f32>(raw[index]);
+    }
     let word = raw[index / 2u];
     let half = select(word & 0xffffu, word >> 16u, (index & 1u) == 1u);
     if (raw_unsigned) {

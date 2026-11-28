@@ -76,6 +76,90 @@ export function buildBasis(nFrames, interiorKnots, degree) {
 }
 
 /**
+ * masknmf's window, sigma and smoothing radius of MaximinSplineDetrend for nFrames frames, see get_maximin_sizes of
+ * the Python version: the window made odd, and for recordings too short for them a smaller sigma and window, with
+ * masknmf's warnings. Returns [window, sigma, radius].
+ */
+export function getMaximinSizes(nFrames, window, sigma, edgeMode) {
+    let radius = Math.max(1, Math.trunc(3 * sigma));
+    if (edgeMode === "mirror") {
+        window = Math.min(window, nFrames);
+        if (window % 2 === 0) {
+            window += 1;
+        }
+        if (radius > nFrames - 1) {
+            console.warn(
+                `MaximinSplineDetrend: ${nFrames} frames is too short for sigma=${sigma}; using ` +
+                    `sigma=${(nFrames - 1) / 3} (smoothing radius ${nFrames - 1} frames) instead.`
+            );
+            radius = nFrames - 1;
+            sigma = radius / 3;
+        }
+        if (Math.floor(window / 2) > nFrames - 1) {
+            window = 2 * (nFrames - 1) - 1;
+            console.warn(
+                `MaximinSplineDetrend: ${nFrames} frames is too short for the window; using a ${window}-frame ` +
+                    "window instead."
+            );
+        }
+        return [window, sigma, radius];
+    }
+    if (window % 2 === 0) {
+        window += 1;
+    }
+    const maxPadding = nFrames - 1;
+    if (radius > maxPadding - 2) {
+        radius = maxPadding - 2;
+        console.warn(
+            `MaximinSplineDetrend: ${nFrames} frames is too short for sigma=${sigma}; using sigma=${radius / 3} ` +
+                `(smoothing radius ${radius} frames) instead.`
+        );
+        sigma = radius / 3;
+    }
+    const maxWindow = 2 * Math.floor((maxPadding - radius) / 2) + 1;
+    if (window > maxWindow) {
+        console.warn(
+            `MaximinSplineDetrend: ${nFrames} frames is too short for a ${window}-frame window; using a ` +
+                `${maxWindow}-frame window instead.`
+        );
+        window = maxWindow;
+    }
+    return [window, sigma, radius];
+}
+
+/**
+ * the weights of the value at frame 0 of the least squares line through frames 0:n of a trace, see get_line_anchor of
+ * the Python version: (S2 - s S1) / (n S2 - S1^2), S1 and S2 the sums of s and s^2, in float64 rounded to float32
+ */
+export function getLineAnchor(n) {
+    if (n === 1) {
+        return new Float32Array([1]);
+    }
+    const s1 = (n * (n - 1)) / 2;
+    const s2 = ((n - 1) * n * (2 * n - 1)) / 6;
+    return Float32Array.from({ length: n }, (_, s) => (s2 - s * s1) / (n * s2 - s1 * s1));
+}
+
+/**
+ * masknmf's interior knots of its pipelines' spline_detrender with knots dense at the start (geometric_knot_positions):
+ * as fractions of the recording, the first firstSeconds in, each gap growth times the one before, at most
+ * maxSpacingSeconds and at least 4 frames, none within 4 frames of the end
+ */
+export function getGeometricKnotPositions(nFrames, frameRate, firstSeconds, growth, maxSpacingSeconds) {
+    const minGapSeconds = 4 / frameRate;
+    const duration = nFrames / frameRate;
+    let gap = Math.max(firstSeconds, minGapSeconds);
+    let t = gap;
+    const positions = [];
+    while (t < duration - minGapSeconds) {
+        positions.push(t / duration);
+        gap = Math.min(Math.max(gap * growth, minGapSeconds), maxSpacingSeconds);
+        t += gap;
+    }
+    return positions;
+}
+
+/**
  * masknmf's MaximinSplineDetrend on the GPU: each trace minus the least squares fit of its lower envelope by a
  * B-spline basis, the envelope the rolling max of the rolling min over window frames of the trace smoothed by a
  * Gaussian of width sigma (maximin.wgsl). The Gaussian and the basis are masknmf's, the solve matrix (B^T B)^-1 B^T
@@ -84,8 +168,15 @@ export function buildBasis(nFrames, interiorKnots, degree) {
  * and selects the variants spline_coefficients.wgsl and subtract_trend_rows.wgsl (see kernel_config.js).
  */
 export class SplineDetrender extends GPUComputation {
-    /** nFrames, numKnots, knotPositions, degree, window, sigma: masknmf's parameters of the same names */
-    constructor(nFrames, { numKnots, knotPositions = null, degree = 3, window = 600, sigma = 10.0 }) {
+    /**
+     * nFrames, numKnots, knotPositions, degree, window, sigma, edgeMode: masknmf's parameters of the same names, with
+     * its smaller window and sigma for short recordings (see getMaximinSizes). edgeMode "line" pads each trace once by
+     * point reflection about lines through its first and its last frames, see maximin.wgsl.
+     */
+    constructor(
+        nFrames,
+        { numKnots, knotPositions = null, degree = 3, window = 600, sigma = 10.0, edgeMode = "mirror" }
+    ) {
         super();
         if (numKnots < 1) {
             throw new Error(`numKnots must be >= 1, got ${numKnots}`);
@@ -93,17 +184,23 @@ export class SplineDetrender extends GPUComputation {
         if (window < 3) {
             throw new Error(`window must be >= 3, got ${window}`);
         }
-        // a recording shorter than the window is one window
-        window = Math.min(window, nFrames);
-        if (window % 2 === 0) {
-            window += 1;
-        }
         if (sigma <= 0) {
             throw new Error(`sigma must be > 0, got ${sigma}`);
         }
+        if (edgeMode !== "mirror" && edgeMode !== "line") {
+            throw new Error(`edgeMode must be "mirror" or "line", got ${edgeMode}`);
+        }
+        if (nFrames < 4) {
+            throw new Error(`MaximinSplineDetrend needs at least 4 frames, got ${nFrames}`);
+        }
+        [window, sigma, this._radius] = getMaximinSizes(nFrames, window, sigma, edgeMode);
         this.window = window;
+        this.edgeMode = edgeMode;
         this._halfWindow = Math.floor(window / 2);
-        this._radius = Math.max(1, Math.trunc(3 * sigma));
+        // with "line" edges the pad on each side of the traces, and the intercept weights of their lines
+        this._padding = edgeMode === "line" ? 2 * this._halfWindow + this._radius : 0;
+        this._nAnchor = edgeMode === "line" ? Math.max(1, Math.min(Math.max(2, this._halfWindow), nFrames)) : 1;
+        this._anchor = createBuffer(getLineAnchor(this._nAnchor));
         const capacity = Math.min(SEGMENT_CAPACITY, Math.floor(getDevice().limits.maxComputeWorkgroupStorageSize / 8));
         // the frames of a segment at most, the halos are 4 half windows and 2 Gaussian radii
         this._maxSegmentFrames = capacity - 4 * this._halfWindow - 2 * this._radius;
@@ -190,13 +287,15 @@ export class SplineDetrender extends GPUComputation {
 
     /**
      * the segment length of maximin.wgsl in a layout, see KernelConfig.getSegmentFrames, and the largest extent of the
-     * stages of a segment: the trace, the smoothed trace and the padded rolling min
+     * stages of a segment: the trace, the smoothed trace and the padded rolling min, in the trace extended by the pads
+     * of "line" edges
      */
     _getSegments(config, tiled) {
         const segmentFrames = config.getSegmentFrames(tiled, this.window, this._nFrames, this._maxSegmentFrames);
+        const nExtended = this._nFrames + 2 * this._padding;
         const capacity = Math.max(
-            Math.min(this._nFrames, segmentFrames + 4 * this._halfWindow + 2 * this._radius),
-            Math.min(this._nFrames, segmentFrames + 2 * this._halfWindow) + 2 * this._halfWindow
+            Math.min(nExtended, segmentFrames + 4 * this._halfWindow + 2 * this._radius),
+            Math.min(nExtended, segmentFrames + 2 * this._halfWindow) + 2 * this._halfWindow
         );
         return [segmentFrames, capacity];
     }
@@ -256,9 +355,17 @@ export class SplineDetrender extends GPUComputation {
                 capacity,
                 int16_values: int16Values,
                 offset,
+                line_edges: this.edgeMode === "line",
+                padding: this._padding,
+                n_anchor: this._nAnchor,
                 ...SplineDetrender._getLayout(tiledWidth),
             },
-            { 0: traces, 1: this._weights, 2: this._buffer("envelope", 4 * batches[0][0] * this._nFramesPadded) }
+            {
+                0: traces,
+                1: this._weights,
+                2: this._buffer("envelope", 4 * batches[0][0] * this._nFramesPadded),
+                4: this._anchor,
+            }
         );
         maximin.setUniform(3, batches);
         return maximin;

@@ -13,6 +13,9 @@ Asserted per kind of motion correction:
 - with the detrender of the compression of the pipelines (a window of 40 s, a knot every 25 s, sigma 0.3 s): against the
   float32 path, the trend bases equal, the rank within 1%, the images within 2e-4 relative to their max (the int16 path
   rounds the detrended values)
+- with the raw movie and a motion corrector of the kind (compress with motion_corrector): the shifts equal to those of
+  the registration array, and U, V and the images equal, bit for bit, to those of the registration array with masknmf's
+  shift mask of its shifts (construct_moco_template) as the pixel weighting, which has pixels of weight 0
 Reported: the motion correction reads, the times and the differences.
 """
 
@@ -22,6 +25,7 @@ import numpy as np
 import pygfx
 
 import fastplotlib as fpl
+from masknmf.motion_correction.moco_preprocessing import construct_moco_template
 
 from w_uphoria.core import select_adapter
 from w_uphoria.core._gpu import create_empty_buffer, read_buffer
@@ -56,12 +60,17 @@ class CountedMotionCorrection(MotionCorrection):
 _compressor.MotionCorrection = CountedMotionCorrection
 
 
-def compress(dataset, **parameters) -> tuple[dict, list]:
-    """the compression of dataset as arrays, and the row groups of its motion correction reads"""
+def compress(dataset, **parameters) -> tuple[dict, list, float]:
+    """the compression of dataset as arrays, the row groups of its motion correction reads and its seconds"""
     CountedMotionCorrection.reads = []
     start = time.perf_counter()
     result = Compressor(**parameters).compress(dataset, seed=0)
     seconds = time.perf_counter() - start
+    return get_arrays(result), CountedMotionCorrection.reads, seconds
+
+
+def get_arrays(result) -> dict:
+    """U, V and the images of a compression as arrays, with a detrender also the coefficients of the trend"""
     u = result.spatial_compressed.coalesce()
     arrays = {
         "u indices": u.indices().numpy(),
@@ -72,7 +81,7 @@ def compress(dataset, **parameters) -> tuple[dict, list]:
     }
     if result.spatial_trend_basis is not None:
         arrays["trend"] = result.spatial_trend_basis.numpy()
-    return arrays, CountedMotionCorrection.reads, seconds
+    return arrays
 
 
 def get_rounded_frames(registration, chunk_frames: int = 100) -> np.ndarray:
@@ -154,6 +163,25 @@ for kind, registration in registrations.items():
     print(
         f"  detrended ({seconds:.2f} s): rank {detrended['v'].shape[0]} against {detrended_floats['v'].shape[0]} of the "
         f"float32 path, {differences}{'' if ok else ' NOT ok'}"
+    )
+    passed &= ok
+
+    corrector = RigidMotionCorrector() if kind == "rigid" else PiecewiseRigidMotionCorrector()
+    start = time.perf_counter()
+    corrector_registration, result = Compressor().compress(movie, seed=0, motion_corrector=corrector)
+    seconds = time.perf_counter() - start
+    shifts = registration.shifts.cpu().numpy()
+    mask = construct_moco_template(shifts, (height, width))
+    weighted, _, _ = compress(registration, pixel_weighting=mask)
+    differences = get_differences(get_arrays(result), weighted)
+    ok = (
+        np.array_equal(corrector_registration.shifts.cpu().numpy(), shifts)
+        and (mask == 0).any()
+        and all(value is True for value in differences.values())
+    )
+    print(
+        f"  with the motion corrector ({seconds:.2f} s), {int((mask == 0).sum())} pixels of weight 0: against the "
+        f"registration array with the shift mask {'equal' if ok else differences}{'' if ok else ' NOT ok'}"
     )
     passed &= ok
 

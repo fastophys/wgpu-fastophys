@@ -62,13 +62,19 @@ export function createUploadBuffer(nbytes) {
 
 const shaderSources = new Map();
 
-/** fetches the WGSL files of kernels/ that loadShader takes, so that loadShader is synchronous like the Python one */
+/**
+ * fetches the WGSL files of kernels/ that loadShader takes, so that loadShader is synchronous like the Python one.
+ * The browser asks the server whether its cached copy of each file is current: a server without Cache-Control headers,
+ * such as Python's http.server, lets the browser keep a copy of a file that changed, which can lack the constants of
+ * the JavaScript that sets them
+ */
 export async function preloadShaders(filenames) {
     await Promise.all(
         filenames
             .filter((filename) => !shaderSources.has(filename))
             .map(async (filename) => {
-                const response = await fetch(new URL(`../../../kernels/${filename}`, import.meta.url));
+                const url = new URL(`../../../kernels/${filename}`, import.meta.url);
+                const response = await fetch(url, { cache: "no-cache" });
                 if (!response.ok) {
                     throw new Error(`could not load ${filename}: ${response.status}`);
                 }

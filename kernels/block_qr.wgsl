@@ -12,7 +12,9 @@
 // column with all columns are summed over the workgroup at once (sum_products).
 //
 //     block_qr:      the Q of the sketch of each block of a batch, Z_b [n_pixels, n_columns] (block_products.wgsl's
-//                    block_sketch out)
+//                    block_sketch out). With weighted, the Q of W_b Z_b, W_b the diagonal matrix of the weights of the
+//                    block's pixels, written as W_b Q: masknmf's sketch of the weighted block W_b Y_b, whose products
+//                    with Y_b then give those of W_b Y_b (see _decompose_blocks in _compressor.py)
 //     tsqr_leaves, tsqr_nodes, tsqr_apply_nodes, tsqr_apply_leaves:
 //                    the Q of B_b^T [n_frames, n_columns] of each block (block_products.wgsl's block_projection out),
 //                    by a tree of QR decompositions (TSQR): the frames in n_leaves leaves of at most 1024 frames, leaf
@@ -36,12 +38,16 @@ var<storage, read_write> bt: array<f32>;
 // n_columns4] vec4s, the R of each leaf or node, then the block of its parent's Q
 @group(0) @binding(3)
 var<storage, read_write> r: array<vec4<f32>>;
+// block_qr with weighted: the weight of each pixel of each block, [n_blocks, n_pixels]
+@group(0) @binding(4)
+var<storage, read> weights: array<f32>;
 
 override n_columns: u32;
 // vec4s of the columns, at most 8
 override n_columns4: u32;
-// block_qr: the rows of a block
+// block_qr: the rows of a block, and whether they are weighted
 override n_pixels: u32 = 1u;
+override weighted: bool = false;
 // tsqr_leaves, tsqr_apply_leaves
 override n_frames: u32 = 1u;
 override n_frames_padded: u32 = 4u;
@@ -574,7 +580,8 @@ fn times_block(x: Row, first: u32) -> Row {
     return y;
 }
 
-// row p of the block of z from row first, 0 beyond n_pixels and from column n_columns on
+// row p of the block of z from row first, with weighted times the weight of its pixel, 0 beyond n_pixels and from
+// column n_columns on
 fn load_z(first: u32, p: u32) -> Row {
     var x = Row();
     if (p < n_pixels) {
@@ -601,12 +608,20 @@ fn load_z(first: u32, p: u32) -> Row {
         if (n_columns4 > 7u) {
             x.c7 = z[i + 7u];
         }
+        if (weighted) {
+            x = row_fma(weights[first + p], x, Row());
+        }
     }
     return row_mask(x, 0u);
 }
 
-fn store_q(first: u32, p: u32, x: Row) {
+// row p of the block of q from row first, with weighted times the weight of its pixel
+fn store_q(first: u32, p: u32, row: Row) {
     if (p < n_pixels) {
+        var x = row;
+        if (weighted) {
+            x = row_fma(weights[first + p], row, Row());
+        }
         let i = (first + p) * n_columns4;
         q[i] = x.c0;
         if (n_columns4 > 1u) {

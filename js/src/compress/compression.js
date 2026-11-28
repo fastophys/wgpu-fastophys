@@ -3,7 +3,11 @@
 // (CompressionBuffers).
 
 import { createBuffer, roundUp } from "../core/gpu.js";
-import { bincount, gcd, getLargestGroup, getPointers } from "../core/arrays.js";
+import { bincount, getLargestGroup, getPointers } from "../core/arrays.js";
+
+// the side of a cell in pixels, see computeCellTiles: the kernels of the cells (the *_bounds.wgsl kernels) take 4
+// horizontally adjacent pixels of a cell per invocation
+export const CELL_SIZE = 16;
 
 /**
  * the block (row, col, row_end, col_end), ends exclusive, that supports each column of U [rank * 4], from the entries
@@ -28,74 +32,68 @@ export function getColumnBlocks({ rows, cols }, rank, [height, width]) {
 
 /**
  * Sparse matrices with the entries of U [n_pixels, rank] (coalesced COO, pixels row-major, see Compressor.compress) as
- * one dense tile per cell, for each array of valueArrays the values of the entries (U and its local projector). Each
- * column of U is supported on one block of pixels and the blocks overlap. Every pixel of a cell, a square whose side is
- * the gcd of the block starts, block sizes and fov dimensions, lies in the same set of blocks, so all pixels of a cell
- * are supported on the same columns of U.
+ * one dense tile per cell, for each array of valueArrays the values of the entries (U and its local projector). The
+ * cells are squares of CELL_SIZE pixels from the top left pixel of the field of view, and the last row and column of
+ * cells extend past it, so that the cells of any field of view have this size. The Python version takes the gcd of the
+ * block starts, block sizes and fov dimensions instead, whose cells lie in the same blocks. Each column of U is
+ * supported on one block of pixels, and the columns of a cell are all columns of each block that touches it, in order.
+ * A tile column holds the values of its column at the pixels of the cell, 0 outside its block and outside the field of
+ * view. On a field of view whose Python cells have CELL_SIZE pixels, the tiles are the same.
  *
- * Returns the side of a cell in pixels, cellColPtr [n_cells + 1] the start of each cell's columns in cellCols,
- * cellCols [n_tile_cols] the column of U of each tile column, and tiles, for each array of valueArrays
- * [n_tile_cols * cell_size**2], the values of each tile column contiguous, the pixels of a cell in row-major order
+ * Returns cellColPtr [n_cells + 1] the start of each cell's columns in cellCols, cellCols [n_tile_cols] the column of U
+ * of each tile column, and tiles, for each array of valueArrays [n_tile_cols * CELL_SIZE**2], the values of each tile
+ * column contiguous, the pixels of a cell in row-major order
  */
 export function computeCellTiles({ rows, cols }, valueArrays, rank, [height, width]) {
     const rects = getColumnBlocks({ rows, cols }, rank, [height, width]);
-    let cellSize = gcd(height, width);
-    for (let c = 0; c < rank; c++) {
+    const nCellsX = Math.ceil(width / CELL_SIZE);
+    const nCells = Math.ceil(height / CELL_SIZE) * nCellsX;
+    const nCellPixels = CELL_SIZE ** 2;
+
+    // the columns of each cell, those whose block touches it, in order
+    const counts = new Uint32Array(nCells);
+    const forEachCell = (c, callback) => {
         const [y, x, yEnd, xEnd] = rects.subarray(4 * c, 4 * c + 4);
-        cellSize = [y, x, yEnd - y, xEnd - x].reduce(gcd, cellSize);
+        for (let cellY = Math.floor(y / CELL_SIZE); cellY <= Math.floor((yEnd - 1) / CELL_SIZE); cellY++) {
+            for (let cellX = Math.floor(x / CELL_SIZE); cellX <= Math.floor((xEnd - 1) / CELL_SIZE); cellX++) {
+                callback(cellY * nCellsX + cellX);
+            }
+        }
+    };
+    for (let c = 0; c < rank; c++) {
+        forEachCell(c, (cell) => counts[cell]++);
+    }
+    const cellColPtr = getPointers(counts);
+    const cellCols = new Uint32Array(cellColPtr[nCells]);
+    const next = cellColPtr.slice(0, -1);
+    for (let c = 0; c < rank; c++) {
+        forEachCell(c, (cell) => {
+            cellCols[next[cell]++] = c;
+        });
     }
 
-    const nCellsX = width / cellSize;
-    const nCells = (height / cellSize) * nCellsX;
-    const nCellPixels = cellSize ** 2;
-
-    // one tile column for each (cell, column of U) pair, sorted by cell, then column
-    const keys = new Float64Array(rows.length);
+    // the tile column of each entry, by binary search of its column among those of its cell
+    const tiles = valueArrays.map(() => new Float32Array(cellCols.length * nCellPixels));
     for (let entry = 0; entry < rows.length; entry++) {
         const y = Math.floor(rows[entry] / width);
         const x = rows[entry] % width;
-        keys[entry] = (Math.floor(y / cellSize) * nCellsX + Math.floor(x / cellSize)) * rank + cols[entry];
-    }
-    const sorted = keys.slice().sort();
-    const tileKeys = [];
-    for (let i = 0; i < sorted.length; i += nCellPixels) {
-        if (sorted[i] !== sorted[i + nCellPixels - 1] || sorted[i + nCellPixels] === sorted[i]) {
-            throw new Error("the pixels of a cell are not supported on the same set of columns of U");
-        }
-        tileKeys.push(sorted[i]);
-    }
-
-    const cellColPtr = new Uint32Array(nCells + 1);
-    const cellCols = new Uint32Array(tileKeys.length);
-    tileKeys.forEach((key, tile) => {
-        cellColPtr[Math.floor(key / rank) + 1]++;
-        cellCols[tile] = key % rank;
-    });
-    for (let cell = 0; cell < nCells; cell++) {
-        cellColPtr[cell + 1] += cellColPtr[cell];
-    }
-
-    // the tile column of each entry, by binary search of its key
-    const tiles = valueArrays.map(() => new Float32Array(tileKeys.length * nCellPixels));
-    for (let entry = 0; entry < rows.length; entry++) {
-        let low = 0;
-        let high = tileKeys.length - 1;
+        const cell = Math.floor(y / CELL_SIZE) * nCellsX + Math.floor(x / CELL_SIZE);
+        let low = cellColPtr[cell];
+        let high = cellColPtr[cell + 1] - 1;
         while (low < high) {
             const middle = (low + high) >> 1;
-            if (tileKeys[middle] < keys[entry]) {
+            if (cellCols[middle] < cols[entry]) {
                 low = middle + 1;
             } else {
                 high = middle;
             }
         }
-        const y = Math.floor(rows[entry] / width);
-        const x = rows[entry] % width;
-        const index = low * nCellPixels + (y % cellSize) * cellSize + (x % cellSize);
+        const index = low * nCellPixels + (y % CELL_SIZE) * CELL_SIZE + (x % CELL_SIZE);
         valueArrays.forEach((values, m) => {
             tiles[m][index] = values[entry];
         });
     }
-    return { cellSize, cellColPtr, cellCols, tiles };
+    return { cellColPtr, cellCols, tiles };
 }
 
 /**
@@ -127,6 +125,19 @@ export function computeBlocks(u, rank, fovShape) {
 }
 
 /**
+ * V [rank, n_frames] row-major on the GPU, [rank, n_frames_padded] with each row padded with zeros to n_frames_padded
+ * values, a multiple of 4, so that rows of V can be read with vec4 loads
+ */
+export function createTemporalBuffer(v, rank, nFrames) {
+    const nFramesPadded = roundUp(nFrames, 4);
+    const padded = new Float32Array(rank * nFramesPadded);
+    for (let k = 0; k < rank; k++) {
+        padded.set(v.subarray(k * nFrames, (k + 1) * nFrames), k * nFramesPadded);
+    }
+    return createBuffer(padded);
+}
+
+/**
  * The compression on the GPU: U and its local projector as cell tiles (spatialCompressed,
  * spatialCompressedLocalProjector: { cellColPtr, cellCols, tiles }, see computeCellTiles), the blocks of the columns of
  * U (see computeBlocks), V [rank, n_frames_padded] (temporalCompressed), the mean image and the noise image
@@ -143,26 +154,25 @@ export class CompressionBuffers {
         // the number of columns of U
         this.rank = compression.rank;
 
-        const { cellSize, cellColPtr, cellCols, tiles } = computeCellTiles(
+        const { cellColPtr, cellCols, tiles } = computeCellTiles(
             compression.u,
             [compression.u.values, compression.uLocalProjector],
             this.rank,
             this.fovShape
         );
-        // the kernels process 4 horizontally adjacent pixels of a cell per invocation
-        if (cellSize % 4 !== 0) {
-            throw new Error(`cell size must be a multiple of 4, got: ${cellSize}`);
-        }
-        this.cellSize = cellSize;
-        // the number of cells along (height, width)
-        this.nCells = [height / cellSize, width / cellSize];
+        this.cellSize = CELL_SIZE;
+        // the number of cells along (height, width), the last ones extending past the field of view
+        this.nCells = [Math.ceil(height / CELL_SIZE), Math.ceil(width / CELL_SIZE)];
         // the largest number of columns of U that support a cell
         this.maxCellCols = getLargestGroup(cellColPtr);
+        // the length of the rows of values of the pixels, n_pixels rounded up to a multiple of 4 for the kernels that
+        // read them as vec4s (gemm_nt.wgsl), the values past the pixels 0
+        this.nPixelsPadded = roundUp(height * width, 4);
 
         const { blockColPtr, colBlock, blockRects } = computeBlocks(compression.u, this.rank, this.fovShape);
-        // the columns of a cell are all columns of each block that contains the cell, a block's columns consecutive
-        // and in order: spatial_hals.wgsl walks the columns of a cell one block at a time, temporal_hals_w.wgsl reads a
-        // block's columns from where the first one is
+        // the columns of a cell are all columns of each block that touches the cell, a block's columns consecutive and
+        // in order: spatial_hals_bounds.wgsl walks the columns of a cell one block at a time,
+        // temporal_hals_w_bounds.wgsl reads a block's columns from where the first one is
         for (let cell = 0; cell + 1 < cellColPtr.length; cell++) {
             let k = cellColPtr[cell];
             while (k < cellColPtr[cell + 1]) {
@@ -177,16 +187,15 @@ export class CompressionBuffers {
         // kept on the host to build the signal structures, see getCellStructure and getBlockStructure
         this._cellStructure = [cellColPtr, cellCols];
         this._blockStructure = [blockColPtr, colBlock, blockRects];
-        // the number of blocks, the largest number of columns of U of a block and of cells of a block
+        // the number of blocks, the largest number of columns of U of a block and of cells that a block touches
         this.nBlocks = blockRects.length / 4;
         this.maxBlockCols = getLargestGroup(blockColPtr);
         let maxBlockCells = 0;
         for (let b = 0; b < this.nBlocks; b++) {
             const [row, col, rowEnd, colEnd] = blockRects.subarray(4 * b, 4 * b + 4);
-            maxBlockCells = Math.max(
-                maxBlockCells,
-                Math.floor((rowEnd - row) / cellSize) * Math.floor((colEnd - col) / cellSize)
-            );
+            const cellRows = Math.floor((rowEnd - 1) / CELL_SIZE) - Math.floor(row / CELL_SIZE) + 1;
+            const cellCols = Math.floor((colEnd - 1) / CELL_SIZE) - Math.floor(col / CELL_SIZE) + 1;
+            maxBlockCells = Math.max(maxBlockCells, cellRows * cellCols);
         }
         this.maxBlockCells = maxBlockCells;
 
@@ -205,11 +214,7 @@ export class CompressionBuffers {
 
         // time padded to a multiple of 4 so rows of V can be read with vec4 loads
         this.nFramesPadded = roundUp(nFrames, 4);
-        const v = new Float32Array(this.rank * this.nFramesPadded);
-        for (let k = 0; k < this.rank; k++) {
-            v.set(compression.v.subarray(k * nFrames, (k + 1) * nFrames), k * this.nFramesPadded);
-        }
-        this.temporalCompressed = createBuffer(v);
+        this.temporalCompressed = createTemporalBuffer(compression.v, this.rank, nFrames);
         this.meanImage = createBuffer(compression.meanImage);
         this.noiseVarianceImage = createBuffer(compression.noiseStdImage);
     }
@@ -222,5 +227,18 @@ export class CompressionBuffers {
     /** host copies of [blockColPtr, colBlock, blockRects], see computeBlocks */
     getBlockStructure() {
         return this._blockStructure;
+    }
+
+    /**
+     * the compression with U, its local projector and their structures of this one, the temporal buffer
+     * temporalCompressed [rank, n_frames_padded] and the images meanImage and noiseImage [height * width], as the
+     * filters of a compression make them (filters.js)
+     */
+    withTemporal(temporalCompressed, meanImage, noiseImage) {
+        const compression = Object.assign(Object.create(CompressionBuffers.prototype), this);
+        compression.temporalCompressed = temporalCompressed;
+        compression.meanImage = createBuffer(meanImage);
+        compression.noiseVarianceImage = createBuffer(noiseImage);
+        return compression;
     }
 }

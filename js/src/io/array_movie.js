@@ -2,7 +2,7 @@
 // lazily by a pool of module workers (hdf5_worker.js, zarr_worker.js), each with its own reader of the file or folder:
 // the frames of a read are split between the workers. It gives the members of TiffMovie: an array of 8-bit or 16-bit
 // integers is a raw movie, which the motion correction reads with readRowsPerFrame, and a float32 array is a motion
-// corrected movie, which the compression reads with getRows. HDF5 and zarr give no frame rate.
+// corrected movie. The compression reads either with getRows, in float32. HDF5 and zarr give no frame rate.
 
 // the workers of a movie, at most
 const MAX_WORKERS = 4;
@@ -138,9 +138,13 @@ class ArrayMovie {
         return frames;
     }
 
-    /** the rows firstRow:lastRow of the float32 frames start:stop, one Float32Array per frame, as TiffMovie.getRows */
-    getRows(start, stop, firstRow, lastRow) {
-        return this.readRowsPerFrame(start, stop, firstRow, lastRow);
+    /**
+     * the rows firstRow:lastRow of the frames start:stop in float32, one Float32Array per frame, as TiffMovie.getRows:
+     * the integers of a raw movie converted
+     */
+    async getRows(start, stop, firstRow, lastRow) {
+        const frames = await this.readRowsPerFrame(start, stop, firstRow, lastRow);
+        return this.dtype === "float32" ? frames : frames.map((rows) => Float32Array.from(rows));
     }
 }
 

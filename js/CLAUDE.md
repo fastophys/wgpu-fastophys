@@ -24,6 +24,7 @@ Each term has one meaning in this file and in `docs/`.
 | shift | The displacement of a frame onto the template, in rows and columns, in pixels. |
 | patch | One of the overlapping regions of a frame in the piecewise rigid motion correction. Each patch has its own shift. |
 | field of view | The `height` x `width` pixels of a frame. |
+| cell | A square of 16 x 16 pixels of the field of view, from its top left pixel. The last row and column of cells extend past the field of view. The kernels of the demixing read U one cell at a time (`CompressionBuffers` in `compression.js`). |
 | compression | masknmf's PMD decomposition of the movie: U `[n_pixels, rank]`, sparse, and V `[rank, n_frames]`, with a mean image and a noise image. |
 | PMD frame | Frame t of U V. Its values are in the units of the compression: the movie less its mean and trend, divided by the noise of each pixel. |
 | signal | One source that the demixing finds, usually a neuron. masknmf calls it a component. |
@@ -34,7 +35,10 @@ Each term has one meaning in this file and in `docs/`.
 | ring term | The model of the fluctuating background: U q0 q1. |
 | AC frame | Frame t of `a c^T`, the sum of all signals. |
 | residual frame | Frame t of U V - U q0 q1 - `a c^T` - `b`. |
-| pass | One run of the demixing loop: its iterations, 40 in `main.js`, then despeckle and the outputs. |
+| pass | One run of the demixing loop: its iterations, 40 by default, then despeckle and the outputs. |
+| step | One of the four parts of the pipeline in the UI: the motion correction, the compression, the initialization and the demixing. |
+| card | The panel of a step in the UI: the values of its parameters, its status and its run button (`steps.js`). |
+| tab | The view of one step in the main area: its images and plots. One tab shows at a time. |
 | motion correction read | One read of the raw movie by `MotionCorrection.correct` in `compress`. It applies the shifts on the fly to the rows of consecutive row groups: as many row groups as fit in the GPU memory together. The template passes of masknmf's motion correction are another thing. |
 | superpixel | A peak of the local correlation image, the seed of a new signal. A pure superpixel is a superpixel that the initialization keeps. |
 | readback | A copy of a GPU buffer or texture to the CPU. |
@@ -55,11 +59,13 @@ Each term has one meaning in this file and in `docs/`.
 4. Choose the device. The menu has one entry for each adapter that the browser gives. With two GPUs, "low power"
    usually selects the integrated GPU and "high performance" the discrete GPU.
 5. Drop a movie or a raw movie onto the page: a TIFF or HDF5 file, or a zarr folder. If the file or folder holds
-   several arrays, choose one in the dataset menu. A later drop of another movie clears the page and opens it.
-6. Type the frame rate if the file does not give it.
-7. For a raw movie, choose "rigid" or "piecewise rigid", and the template passes if masknmf's default does not suit.
-   Click "motion correct" to examine the shifts before the compression. Without it, "compress" estimates the shifts.
-8. Click "compress", then "demix".
+   several arrays, choose one in the start dialog. A later drop of another movie clears the page and opens it.
+6. In the start dialog, type the frame rate if the file does not give it, and choose the first step: the motion
+   correction of a raw movie, or the compression.
+7. In the card of each step at the left, set the values of its parameters, then click "Run": the motion correction,
+   the compression, the initialization, then the demixing. Without a run of the motion correction, the compression of
+   a raw movie that starts with the motion correction estimates the shifts. A raw movie that starts with the
+   compression is compressed as it is.
 
 Any static web server can serve the page from the root of the repository, for example `python3 -m http.server`. The
 page needs the folders `js/`, `js/node_modules/` and `kernels/` at their places in the repository.
@@ -96,7 +102,7 @@ test writes one line for each check, and exits with code 1 if a check fails.
 
 | Test | What it checks |
 |---|---|
-| `ui_test.mjs` | The UI on a movie. First it checks the tuning at the first visit: the overlay, a stored config for each adapter, the tuning panel, and no tuning after a reload. Then it drops the movie, compresses it and runs a pass. It checks the steps of the compression, the progress bar, the colorbars, the selection of a signal, and pan and zoom. Then it drops the movie again and checks that the page clears the movie before. With a raw movie, it first checks "motion correct": the motion corrected image, the shifts, and the vectors of piecewise rigid shifts. It also checks the save of the HDF5 file. After the pass, it checks the drop of that file, and "compress" without "motion correct", each in a new Firefox with the stored kernel configs. It also checks that the page shows no errors. |
+| `ui_test.mjs` | The UI on a movie. First it checks the first visit: the dialog with the time of the tuning and the choice of the default adapter, the overlay of the tuning, a stored config for each adapter, the tuning panel, and no dialog and no tuning after a reload, whose device menu shows the default adapter. Then it drops the movie, starts it in the start dialog, and checks the cards: their statuses, and a value beyond its limit, which disables the run. It compresses the movie, initializes without signals, then twice with signals, and runs a pass. It checks the steps of the compression, the region of the compression (a click, Shift+Click and the lasso) with its traces before and after the compression, which stay for a new run of a later step, the error of the initialization without signals, the progress bars of the cards, a status "out of date", the colorbars, the choice of signals (a double click, Shift+double click, the highlight of a signal and its subplot, the overlay switch and its legend, the compressed switch, and no choice by a click), pan and zoom, and a new run of the pass, which must give the same signals. Then it drops the movie again and checks that the page clears the movie before. It checks the tab of each step, the titles of the images, the colormap menu of a colorbar, the sliders of the superpixels and the contour switch. With a raw movie, it first runs the motion correction and checks its tab: the movie alone before the run, then the motion corrected image, the template switch, the rolling mean, the shift plots and the vectors. For piecewise rigid shifts, it checks the patch switch, and with at least 2 patches the choice of patches with a click and Shift+Click and the highlight of a patch and its subplot. It also checks the save of the HDF5 file. After the pass, it checks the drop of that file, the compression without a run of the motion correction, and the compression of the raw movie as it is with the traces of a pixel, each in a new Firefox with the stored kernel configs. It also checks that the page shows no errors. |
 | `no_webgpu_test.mjs` | The WebGPU notice. Without WebGPU, the notice shows its four guides and a drop shows an error. With WebGPU, the notice is hidden. |
 | `site_test.mjs` | The site of `build_site.py`: no `*.md`, `docs/`, `tests/` or npm files, an `index.html` in every folder, and every folder opens the page. It also checks that the site holds the files that the workers of the HDF5 and zarr readers load. |
 
@@ -128,8 +134,8 @@ them. `ui_test.mjs` does not compare the results with the Python version.
 |---|---|
 | Browser | WebGPU. A browser without WebGPU shows a notice with guides to turn it on (`index.html`). |
 | Address | HTTPS or `localhost`. Browsers give WebGPU only to secure pages. |
-| Browser storage | `localStorage` holds the kernel configs. Without it, the page tunes the kernels at each visit. |
-| Reloads | Firefox frees the GPU memory of a page only when it collects the objects of the page, some time after a reload. On a GPU with a small MAP_WRITE heap, such as the RTX 3080 (about 96 MiB), fast reloads can lose the device. On the RTX 3080, it occurred after five pages that only opened a movie, or after two pages with "motion correct". A wait of one minute between reloads prevents it. A drop of a new movie needs no reload: it frees the GPU memory of the movie before at once. |
+| Browser storage | `localStorage` holds the kernel configs, the default adapter, the values of the cards and the colormap of each image. Without it, the page shows the first-visit dialog and tunes the kernels at each visit, and the device menu, the cards and the images show the defaults. |
+| Reloads | Firefox frees the GPU memory of a page only when it collects the objects of the page, some time after a reload. On a GPU with a small MAP_WRITE heap, such as the RTX 3080 (about 96 MiB), fast reloads can lose the device. On the RTX 3080, it occurred after five pages that only opened a movie, or after two pages with a run of the motion correction. A wait of one minute between reloads prevents it. A drop of a new movie needs no reload: it frees the GPU memory of the movie before at once. |
 | Workgroup memory | At least 32 KiB, which many GPUs give. `jacobi_eigh.wgsl` needs 32,768 bytes. |
 | Storage buffers of a kernel | At least 16 (`maxStorageBuffersPerShaderStage`). Chrome gives 16, Firefox 64. |
 | Movie file | TIFF, little-endian, uncompressed, one float32 sample per pixel, the frames one after another (`TiffMovie` in `tiff.js`). ImageJ writes the IFD of the first page only into a file of more than 4 GiB. `TiffMovie` reads such files. |
@@ -141,12 +147,13 @@ them. `ui_test.mjs` does not compare the results with the Python version.
 | GPU memory of the motion correction | 3 buffers of at most 512 MiB for the parts of a batch (`MAX_PART_BYTES` in `motion_correction.js`), and at most 512 MiB of uploads of the raw frames. The correction of the parts of a chunk adds buffers of at most 128 MiB (`MAX_CORRECTION_BYTES`). |
 | Patches of the piecewise rigid motion correction | Sizes whose prime factors are 2, 3, 5 and 7: `getPatchStarts` in `motion_correction.js` rounds masknmf's sizes up to `nextFastLen`. At most 65,535 patches in a frame (`maxComputeWorkgroupsPerDimension`). |
 | Number of frames | In the description of the first page of a TIFF file: tifffile's `{"shape": [n_frames, height, width]}` or ImageJ's `images=`, with one channel. In a ScanImage file, the pages. In an HDF5 or zarr array, its first dimension. |
-| Frame rate | ImageJ's `finterval` in the description, ScanImage's metadata, or typed in by the user. HDF5 and zarr give none. |
+| Frame rate | ImageJ's `finterval` in the description, ScanImage's metadata, or typed in by the user in the start dialog. HDF5 and zarr give none. |
 | Field of view | At least 10 pixels in each dimension (`checkFovSize` in `compressor.js`). |
+| Blocks of the compression | Even sizes, at most 64 columns and 1,024 pixels (`QR_MAX_ROWS` in `compressor.js`), and at most 23 components (`MAX_COMPONENTS`): `block_products.wgsl` takes 28 columns of the sketch, with 5 oversamples. The card of the compression checks them. |
 | GPU memory of the compression | Two row groups of one row of blocks and the buffers of one stage. A row of blocks of all frames has 32 x `width` x `n_frames` x 4 bytes. With the motion correction: one row group of one row of blocks in int16 values (32 x `width` x `n_frames` x 2 bytes), the buffers of one stage, and 640 MiB for the motion correction and its uploads (`CORRECTION_BYTES` in `compressor.js`). `compress` stops with an error if they do not fit. With `motionCorrector` and one motion correction read, the read also holds the buffers of the shift estimation if they fit (`getEstimationBytes` in `motion_correction.js`): about 0.7 GiB for rigid shifts and 2.1 GiB for piecewise rigid shifts of 512 x 512 frames. Else `compress` estimates the shifts first. |
 | Storage bindings of the compression | A row of blocks of all frames must fit in 8 bindings (`MAX_MOVIE_PARTS` in `compressor.js`). |
 | Frames of the demixing | At most 32,768 (`LocalCorrelationImage` in `local_correlation.js`). |
-| Columns of U per cell | At most 192 (`CorrelationImages` in `correlation.js`). |
+| Columns of U per cell | At most 256 with 32 KiB of workgroup memory (`residual_traces_bounds.wgsl`), and at most 768 (`cell_gram_bounds.wgsl`). A cell at the edge of the field of view touches up to 9 blocks of 32 x 32 pixels: 207 columns with 23 components. |
 
 ## Files
 
@@ -155,9 +162,18 @@ package in `../python/w_uphoria/`. The table gives their paths in that folder.
 
 | File | Role | Python counterpart |
 |---|---|---|
-| `index.html` | The page: top bar, WebGPU notice, drop zone, image canvas, shifts canvas, trace canvas, slider. It loads the libraries. | UI of `run_pipeline_2p.py` |
-| `src/main.js` | The UI: device, rendering, layout, interactions, and the calls of the motion correction, the compression and the demixing. | UI of `run_pipeline_2p.py`, masknmf's `MotionCorrectionVis` |
+| `index.html` | The page: top bar, WebGPU notice, panel of the steps, drop zone, tab bar, image canvas, slider, the boxes of the plots, start dialog. It loads the libraries. | UI of `run_pipeline_2p.py` |
+| `src/main.js` | The UI: device, rendering, layout, interactions, the runs of the steps, and the calls of the motion correction, the compression and the demixing. | UI of `run_pipeline_2p.py`, masknmf's `MotionCorrectionVis` |
+| `src/ui/theme.css` | The dark theme and the layout of the page, the cards and the dialogs. | none |
+| `src/ui/parameters.js` | The parameters of each step: type, default, limits and help text of each value, and the checks of a step against the movie. | masknmf's `launcher.py` |
+| `src/ui/form.js` | The form of the values of a step, one control for each type of value, and their errors. | none |
+| `src/ui/steps.js` | The card of a step: its status, form, messages, progress bar and run button. | none |
+| `src/ui/start_dialog.js` | The start dialog: the dataset of a file with several arrays, the frame rate and the first step. | none |
+| `src/ui/first_visit_dialog.js` | The first-visit dialog before the tuning of GPUs without stored parameters: the advice to close the other programs that use the GPU, the time of the tuning, Firefox in other browsers, and the default GPU of the device menu. | none |
 | `src/ui/colorbar.js` | The colorbar of the contrast limits of one image. | fastplotlib's `ImguiColorbar` |
+| `src/ui/colormaps.js` | The colormaps of the images: plasma, viridis, magma, inferno, gnuplot2 and gray, 256 RGBA colors each. The colors of the chosen signals, colorcet's glasbey_light. | matplotlib's colormaps, colorcet |
+| `src/ui/colormap_menu.js` | The colormap menu of a right click on a colorbar. | none |
+| `src/ui/line_plots.js` | Line plots of series over the frames, which three.js draws on the device of the computations: the shifts of the motion correction, the traces of a region and the traces of the chosen signals. A series holds its values on the CPU or in a storage buffer of the computations, which the lines read without a copy back. | masknmf's `MotionCorrectionVis` |
 | `src/ui/rois.js` | The contours and centers of the signals, and the signal at a pixel. | masknmf's `compute_contours`, `component_at_pixel` |
 | `src/ui/rois_worker.js` | Runs the contours and centers of `rois.js` in a Web Worker. | none |
 | `src/ui/tuning_panel.js` | The tuning panel: the stored kernel config of each adapter. | none |
@@ -170,10 +186,11 @@ package in `../python/w_uphoria/`. The table gives their paths in that folder.
 | `src/io/zarr_worker.js` | Reads a zarr folder with zarrita in a Web Worker, for `array_movie.js`. | none |
 | `vendor/` | `zarrita.js`: zarrita, @zarrita/storage and numcodecs in one ES module, which `build_vendor.mjs` makes, with their licenses. | none |
 | `src/motion_correct/motion_correction.js` | The template and the shifts of the rigid and the piecewise rigid motion correction of a raw movie, and its motion corrected frames for the compression. | `motion_correct/_correctors.py`, `motion_correct/_correction.py` |
-| `src/motion_correct/frames.js` | The motion corrected frames of a raw movie, as a texture. | `motion_correct/_viz.py` |
+| `src/motion_correct/frames.js` | The motion corrected frames of a raw movie, as a texture. The rolling mean of the raw and the motion corrected frames of the tab of the motion correction, from caches of the frames of the window on the GPU (`RollingFrames`). | `motion_correct/_viz.py`; the rolling mean has no Python version |
 | `src/compress/compressor.js` | The compression. | `compress/_compressor.py` |
 | `src/core/detrender.js` | masknmf's spline detrender. | `core/_detrend.py` |
 | `src/compress/compression.js` | The compression on the GPU for the demixing and the frames: U in tiles, V, the images. | `compress/_buffers.py` |
+| `src/compress/region_traces.js` | The traces of a region of the compression tab, the mean over its pixels in each frame. Before the compression: the rows of the region from the file, or for a raw movie with a motion correction its motion corrected rows (`MotionCorrection.correctRows` and `region_means` of `region_traces.wgsl`). After the compression: masknmf's `CompressionArray` with rescale and its trend, the sum of w_j V[j, t] on the GPU (`weighted_rows`) plus the mean and the trend of the region. Also the lines of the signal plots: the traces of the chosen signals scaled to the units of the compressed movie, and masknmf's `compression_array_roi_averages`. | No Python version |
 | `src/demix/frames.js` | The PMD, AC and residual frames, as textures. | `demix/_viz.py` |
 | `src/demix/demixer.js` | The superpixel initialization and the demixing pass. | `demix/_demixer.py` |
 | `src/demix/hals.js` | The buffers of the signals, their index structures, and the HALS updates. | `demix/_buffers.py`, `demix/_hals.py` |
@@ -186,6 +203,7 @@ package in `../python/w_uphoria/`. The table gives their paths in that folder.
 | `src/core/arrays.js` | numpy's integer, sorting and statistics functions on typed arrays. | numpy |
 | `src/core/kernel_config.js` | The kernel config of the device, its key and its storage in `localStorage`. | `core/_kernel_config.py` |
 | `src/tuning.js` | The tuner: the kernel config of the device, measured on generated data, and the hardware values. | `tuning.py` |
+| `src/upload_bytes_worker.js` | Measures the memory of the `MAP_WRITE` buffers of the uploads, for the tuner, in a Web Worker that the page terminates after it. | none |
 | `src/core/gpu.js` | The device, the buffers, the shaders, the readbacks, GEMM. | `core/_gpu.py`, `core/_shader.py`, `core/_computation.py`, `core/_gemm.py`, `core/_tiles.py` |
 | `tests/` | The tests of the UI, see "Tests". | none |
 
@@ -216,15 +234,21 @@ The data moves in this order:
    file, else as a `TiffMovie`. A drop of a folder opens it as a `ZarrMovie`. The UI shows its frames. A movie of
    integers is a raw movie. If a movie is open, `clearMovie` in `main.js` frees all its GPU memory first
    (`destroyComputations` in `gpu.js`).
-3. For a raw movie, "motion correct" runs a `RigidMotionCorrector` or a `PiecewiseRigidMotionCorrector`: the template,
-   then the shifts. `MotionCorrectedFrames` computes the motion corrected frames from the shifts.
-4. "compress" runs `Compressor.compress`, for a raw movie with the shifts or with a motion corrector. The result holds
-   U, V and the images on the CPU.
+3. The start dialog gives the frame rate and the first step. For a raw movie, a run of the motion correction runs a
+   `RigidMotionCorrector` or a `PiecewiseRigidMotionCorrector`: the template, then the shifts. `MotionCorrectedFrames`
+   computes the motion corrected frames from the shifts.
+4. A run of the compression runs `Compressor.compress`, for a raw movie with the shifts, with a motion corrector, or
+   as it is. The result holds U, V and the images on the CPU.
 5. `CompressionBuffers` uploads the compression to the GPU. `DemixingFrames` computes the PMD, AC and residual frames
-   from it. `Demixer.create` prepares the demixing.
-6. "demix" runs `Demixer.initializeSignals`, then the async generator `Demixer.demix`. The generator yields after each
-   iteration. The UI updates the frames, the contours and the progress after each yield.
-7. After the last iteration, the generator despeckles the footprints and computes the outputs of the pass.
+   from it.
+6. A run of the initialization prepares the demixing with `Demixer.create` at its first run, then runs
+   `Demixer.initializeSignals`.
+7. A run of the demixing runs the async generator `Demixer.demix`. The generator yields after each iteration. The UI
+   updates the frames, the contours and the progress after each yield. After the last iteration, the generator
+   despeckles the footprints and computes the outputs of the pass.
+8. A new run of a step frees all GPU memory (`destroyComputations`) and shows the results of the steps before it again
+   from their copies on the CPU (`prepareRun` in `main.js`). A new initialization before a pass only removes the last
+   one.
 
 Web Workers keep the main thread free:
 
@@ -233,10 +257,18 @@ Web Workers keep the main thread free:
 - `hdf5_worker.js` and `zarr_worker.js` read and decompress the frames of HDF5 files and zarr folders, 4 workers for
   each movie.
 
+`upload_bytes_worker.js` keeps GPU memory away from the page: the tuner measures the upload memory in it and
+terminates it after the measurement. Firefox frees the GPU memory of a terminated worker at once, but that of a page
+only when it collects the objects of the page.
+
 ## Rules for changes
 
 - Keep the WGSL kernels in `../kernels/`. The Python version runs the same files. A change of a kernel changes both
   versions. Test both.
+- The `*_bounds.wgsl` kernels are browser-only copies of the Python kernels of the cells, for the cells of 16 x 16
+  pixels of the browser version. Keep their sums those of the Python kernels: then a field of view whose Python cells
+  have 16 x 16 pixels gives the results of the Python version, bit for bit. A change of a Python kernel of the cells
+  needs the same change in its copy.
 - Keep each JavaScript module of the computations in the folder of its Python modules: `src/core/`, `src/io/`,
   `src/motion_correct/`, `src/compress/` or `src/demix/`. Use the Python names in camelCase.
 - Keep the results equal to those of the Python version. Compare a changed computation with the Python version on the
@@ -276,6 +308,8 @@ Web Workers keep the main thread free:
 - Do not use `SharedArrayBuffer`. The site has no cross-origin isolation headers.
 - Do not put private files into `src/` or `vendor/`. `build_site.py` publishes `index.html` and all files of `src/` and
   `vendor/`.
+- Give each value of a step a field in `STEP_FIELDS` of `parameters.js`, with its limits. Put a limit across values,
+  or against the movie, into `checkStep`. Pass the value to the computation in the function of the step in `main.js`.
 - After a change of the UI, run the tests of `tests/`. For a new feature of the UI, add a check to `ui_test.mjs`.
 - Format the code as the existing code: 4 spaces, double quotes, semicolons, lines of at most 120 characters.
 - Write a comment above each function and class. Say what it computes, and name the masknmf function that it repeats.

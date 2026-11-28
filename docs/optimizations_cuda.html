@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NVIDIA Features for CUDA Kernels of masknmf</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<style>
+:root {
+  --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --border: #d1d9e0; --code-bg: #f6f8fa; --link: #0969da;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --border: #3d444d; --code-bg: #151b23; --link: #4493f8; }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+.layout {
+  display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 40px;
+  max-width: 1300px; margin: 0 auto; padding: 32px 24px 64px;
+}
+nav.toc {
+  position: sticky; top: 24px; align-self: start; max-height: calc(100vh - 48px); overflow-y: auto;
+  font-size: 13px; line-height: 1.45;
+}
+nav.toc ul { list-style: none; margin: 0; padding: 0; }
+nav.toc li { margin: 3px 0; }
+nav.toc li.level-2 { margin-top: 10px; font-weight: 600; }
+nav.toc li.level-3 { padding-left: 14px; }
+nav.toc a { color: var(--muted); text-decoration: none; }
+nav.toc a:hover { color: var(--link); }
+main { min-width: 0; max-width: 980px; }
+h1, h2, h3 { line-height: 1.25; margin: 1.6em 0 0.6em; }
+h1 { font-size: 2em; margin-top: 0; }
+h2 { font-size: 1.5em; padding-bottom: 0.3em; border-bottom: 1px solid var(--border); }
+h3 { font-size: 1.2em; }
+a { color: var(--link); }
+hr { border: 0; border-top: 1px solid var(--border); margin: 2em 0; }
+code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.85em; }
+:not(pre) > code { background: var(--code-bg); padding: 0.15em 0.35em; border-radius: 5px; }
+pre { background: var(--code-bg); padding: 14px 16px; border-radius: 6px; overflow-x: auto; line-height: 1.45; }
+pre code { font-size: 1em; }
+.highlight { background: var(--code-bg); border-radius: 6px; }
+.highlight pre { margin: 0; background: transparent; }
+.table-wrap { overflow-x: auto; margin: 1em 0; }
+table { border-collapse: collapse; font-size: 0.92em; }
+th, td { border: 1px solid var(--border); padding: 6px 12px; vertical-align: top; text-align: left; }
+th { background: var(--code-bg); }
+.math.display { overflow-x: auto; overflow-y: hidden; margin: 1em 0; }
+img.figure { display: block; max-width: 100%; height: auto; margin: 1.5em auto 0.5em; }
+.highlight .hll { background-color: #ffffcc }
+.highlight .c { color: #3D7B7B; font-style: italic } /* Comment */
+.highlight .err { border: 1px solid #F00 } /* Error */
+.highlight .k { color: #008000; font-weight: bold } /* Keyword */
+.highlight .o { color: #666 } /* Operator */
+.highlight .ch { color: #3D7B7B; font-style: italic } /* Comment.Hashbang */
+.highlight .cm { color: #3D7B7B; font-style: italic } /* Comment.Multiline */
+.highlight .cp { color: #9C6500 } /* Comment.Preproc */
+.highlight .cpf { color: #3D7B7B; font-style: italic } /* Comment.PreprocFile */
+.highlight .c1 { color: #3D7B7B; font-style: italic } /* Comment.Single */
+.highlight .cs { color: #3D7B7B; font-style: italic } /* Comment.Special */
+.highlight .gd { color: #A00000 } /* Generic.Deleted */
+.highlight .ge { font-style: italic } /* Generic.Emph */
+.highlight .ges { font-weight: bold; font-style: italic } /* Generic.EmphStrong */
+.highlight .gr { color: #E40000 } /* Generic.Error */
+.highlight .gh { color: #000080; font-weight: bold } /* Generic.Heading */
+.highlight .gi { color: #008400 } /* Generic.Inserted */
+.highlight .go { color: #717171 } /* Generic.Output */
+.highlight .gp { color: #000080; font-weight: bold } /* Generic.Prompt */
+.highlight .gs { font-weight: bold } /* Generic.Strong */
+.highlight .gu { color: #800080; font-weight: bold } /* Generic.Subheading */
+.highlight .gt { color: #04D } /* Generic.Traceback */
+.highlight .kc { color: #008000; font-weight: bold } /* Keyword.Constant */
+.highlight .kd { color: #008000; font-weight: bold } /* Keyword.Declaration */
+.highlight .kn { color: #008000; font-weight: bold } /* Keyword.Namespace */
+.highlight .kp { color: #008000 } /* Keyword.Pseudo */
+.highlight .kr { color: #008000; font-weight: bold } /* Keyword.Reserved */
+.highlight .kt { color: #B00040 } /* Keyword.Type */
+.highlight .m { color: #666 } /* Literal.Number */
+.highlight .s { color: #BA2121 } /* Literal.String */
+.highlight .na { color: #687822 } /* Name.Attribute */
+.highlight .nb { color: #008000 } /* Name.Builtin */
+.highlight .nc { color: #00F; font-weight: bold } /* Name.Class */
+.highlight .no { color: #800 } /* Name.Constant */
+.highlight .nd { color: #A2F } /* Name.Decorator */
+.highlight .ni { color: #717171; font-weight: bold } /* Name.Entity */
+.highlight .ne { color: #CB3F38; font-weight: bold } /* Name.Exception */
+.highlight .nf { color: #00F } /* Name.Function */
+.highlight .nl { color: #767600 } /* Name.Label */
+.highlight .nn { color: #00F; font-weight: bold } /* Name.Namespace */
+.highlight .nt { color: #008000; font-weight: bold } /* Name.Tag */
+.highlight .nv { color: #19177C } /* Name.Variable */
+.highlight .ow { color: #A2F; font-weight: bold } /* Operator.Word */
+.highlight .w { color: #BBB } /* Text.Whitespace */
+.highlight .mb { color: #666 } /* Literal.Number.Bin */
+.highlight .mf { color: #666 } /* Literal.Number.Float */
+.highlight .mh { color: #666 } /* Literal.Number.Hex */
+.highlight .mi { color: #666 } /* Literal.Number.Integer */
+.highlight .mo { color: #666 } /* Literal.Number.Oct */
+.highlight .sa { color: #BA2121 } /* Literal.String.Affix */
+.highlight .sb { color: #BA2121 } /* Literal.String.Backtick */
+.highlight .sc { color: #BA2121 } /* Literal.String.Char */
+.highlight .dl { color: #BA2121 } /* Literal.String.Delimiter */
+.highlight .sd { color: #BA2121; font-style: italic } /* Literal.String.Doc */
+.highlight .s2 { color: #BA2121 } /* Literal.String.Double */
+.highlight .se { color: #AA5D1F; font-weight: bold } /* Literal.String.Escape */
+.highlight .sh { color: #BA2121 } /* Literal.String.Heredoc */
+.highlight .si { color: #A45A77; font-weight: bold } /* Literal.String.Interpol */
+.highlight .sx { color: #008000 } /* Literal.String.Other */
+.highlight .sr { color: #A45A77 } /* Literal.String.Regex */
+.highlight .s1 { color: #BA2121 } /* Literal.String.Single */
+.highlight .ss { color: #19177C } /* Literal.String.Symbol */
+.highlight .bp { color: #008000 } /* Name.Builtin.Pseudo */
+.highlight .fm { color: #00F } /* Name.Function.Magic */
+.highlight .vc { color: #19177C } /* Name.Variable.Class */
+.highlight .vg { color: #19177C } /* Name.Variable.Global */
+.highlight .vi { color: #19177C } /* Name.Variable.Instance */
+.highlight .vm { color: #19177C } /* Name.Variable.Magic */
+.highlight .il { color: #666 } /* Literal.Number.Integer.Long */
+@media (prefers-color-scheme: dark) {
+.highlight .hll { background-color: #6e7681 }
+.highlight .c { color: #8B949E; font-style: italic } /* Comment */
+.highlight .err { color: #F85149 } /* Error */
+.highlight .esc { color: #E6EDF3 } /* Escape */
+.highlight .g { color: #E6EDF3 } /* Generic */
+.highlight .k { color: #FF7B72 } /* Keyword */
+.highlight .l { color: #A5D6FF } /* Literal */
+.highlight .n { color: #E6EDF3 } /* Name */
+.highlight .o { color: #FF7B72; font-weight: bold } /* Operator */
+.highlight .x { color: #E6EDF3 } /* Other */
+.highlight .p { color: #E6EDF3 } /* Punctuation */
+.highlight .ch { color: #8B949E; font-style: italic } /* Comment.Hashbang */
+.highlight .cm { color: #8B949E; font-style: italic } /* Comment.Multiline */
+.highlight .cp { color: #8B949E; font-weight: bold; font-style: italic } /* Comment.Preproc */
+.highlight .cpf { color: #8B949E; font-style: italic } /* Comment.PreprocFile */
+.highlight .c1 { color: #8B949E; font-style: italic } /* Comment.Single */
+.highlight .cs { color: #8B949E; font-weight: bold; font-style: italic } /* Comment.Special */
+.highlight .gd { color: #FFA198; background-color: #490202 } /* Generic.Deleted */
+.highlight .ge { color: #E6EDF3; font-style: italic } /* Generic.Emph */
+.highlight .ges { color: #E6EDF3; font-weight: bold; font-style: italic } /* Generic.EmphStrong */
+.highlight .gr { color: #FFA198 } /* Generic.Error */
+.highlight .gh { color: #79C0FF; font-weight: bold } /* Generic.Heading */
+.highlight .gi { color: #56D364; background-color: #0F5323 } /* Generic.Inserted */
+.highlight .go { color: #8B949E } /* Generic.Output */
+.highlight .gp { color: #8B949E } /* Generic.Prompt */
+.highlight .gs { color: #E6EDF3; font-weight: bold } /* Generic.Strong */
+.highlight .gu { color: #79C0FF } /* Generic.Subheading */
+.highlight .gt { color: #FF7B72 } /* Generic.Traceback */
+.highlight .g-Underline { color: #E6EDF3; text-decoration: underline } /* Generic.Underline */
+.highlight .kc { color: #79C0FF } /* Keyword.Constant */
+.highlight .kd { color: #FF7B72 } /* Keyword.Declaration */
+.highlight .kn { color: #FF7B72 } /* Keyword.Namespace */
+.highlight .kp { color: #79C0FF } /* Keyword.Pseudo */
+.highlight .kr { color: #FF7B72 } /* Keyword.Reserved */
+.highlight .kt { color: #FF7B72 } /* Keyword.Type */
+.highlight .ld { color: #79C0FF } /* Literal.Date */
+.highlight .m { color: #A5D6FF } /* Literal.Number */
+.highlight .s { color: #A5D6FF } /* Literal.String */
+.highlight .na { color: #E6EDF3 } /* Name.Attribute */
+.highlight .nb { color: #E6EDF3 } /* Name.Builtin */
+.highlight .nc { color: #F0883E; font-weight: bold } /* Name.Class */
+.highlight .no { color: #79C0FF; font-weight: bold } /* Name.Constant */
+.highlight .nd { color: #D2A8FF; font-weight: bold } /* Name.Decorator */
+.highlight .ni { color: #FFA657 } /* Name.Entity */
+.highlight .ne { color: #F0883E; font-weight: bold } /* Name.Exception */
+.highlight .nf { color: #D2A8FF; font-weight: bold } /* Name.Function */
+.highlight .nl { color: #79C0FF; font-weight: bold } /* Name.Label */
+.highlight .nn { color: #FF7B72 } /* Name.Namespace */
+.highlight .nx { color: #E6EDF3 } /* Name.Other */
+.highlight .py { color: #79C0FF } /* Name.Property */
+.highlight .nt { color: #7EE787 } /* Name.Tag */
+.highlight .nv { color: #79C0FF } /* Name.Variable */
+.highlight .ow { color: #FF7B72; font-weight: bold } /* Operator.Word */
+.highlight .pm { color: #E6EDF3 } /* Punctuation.Marker */
+.highlight .w { color: #6E7681 } /* Text.Whitespace */
+.highlight .mb { color: #A5D6FF } /* Literal.Number.Bin */
+.highlight .mf { color: #A5D6FF } /* Literal.Number.Float */
+.highlight .mh { color: #A5D6FF } /* Literal.Number.Hex */
+.highlight .mi { color: #A5D6FF } /* Literal.Number.Integer */
+.highlight .mo { color: #A5D6FF } /* Literal.Number.Oct */
+.highlight .sa { color: #79C0FF } /* Literal.String.Affix */
+.highlight .sb { color: #A5D6FF } /* Literal.String.Backtick */
+.highlight .sc { color: #A5D6FF } /* Literal.String.Char */
+.highlight .dl { color: #79C0FF } /* Literal.String.Delimiter */
+.highlight .sd { color: #A5D6FF } /* Literal.String.Doc */
+.highlight .s2 { color: #A5D6FF } /* Literal.String.Double */
+.highlight .se { color: #79C0FF } /* Literal.String.Escape */
+.highlight .sh { color: #79C0FF } /* Literal.String.Heredoc */
+.highlight .si { color: #A5D6FF } /* Literal.String.Interpol */
+.highlight .sx { color: #A5D6FF } /* Literal.String.Other */
+.highlight .sr { color: #79C0FF } /* Literal.String.Regex */
+.highlight .s1 { color: #A5D6FF } /* Literal.String.Single */
+.highlight .ss { color: #A5D6FF } /* Literal.String.Symbol */
+.highlight .bp { color: #E6EDF3 } /* Name.Builtin.Pseudo */
+.highlight .fm { color: #D2A8FF; font-weight: bold } /* Name.Function.Magic */
+.highlight .vc { color: #79C0FF } /* Name.Variable.Class */
+.highlight .vg { color: #79C0FF } /* Name.Variable.Global */
+.highlight .vi { color: #79C0FF } /* Name.Variable.Instance */
+.highlight .vm { color: #79C0FF } /* Name.Variable.Magic */
+.highlight .il { color: #A5D6FF } /* Literal.Number.Integer.Long */
+}
+@media (max-width: 1000px) {
+  .layout { grid-template-columns: minmax(0, 1fr); padding: 20px 16px 48px; }
+  nav.toc { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="layout">
+<nav class="toc"><ul>
+<li class="level-2"><a href="#the-steps-of-masknmf">The Steps of masknmf</a></li>
+<li class="level-2"><a href="#1-reading-the-movie">1. Reading the Movie</a></li>
+<li class="level-2"><a href="#2-streaming-the-blocks">2. Streaming the Blocks</a></li>
+<li class="level-2"><a href="#3-tensor-cores-at-fp32-accuracy">3. Tensor Cores at FP32 Accuracy</a></li>
+<li class="level-2"><a href="#4-cuda-graphs">4. CUDA Graphs</a></li>
+<li class="level-2"><a href="#5-fused-ffts">5. Fused FFTs</a></li>
+<li class="level-2"><a href="#6-batched-small-factorizations">6. Batched Small Factorizations</a></li>
+<li class="level-2"><a href="#7-block-sparse-products">7. Block-Sparse Products</a></li>
+<li class="level-2"><a href="#8-thread-block-clusters">8. Thread Block Clusters</a></li>
+<li class="level-2"><a href="#9-float64">9. Float64</a></li>
+<li class="level-2"><a href="#10-several-gpus">10. Several GPUs</a></li>
+<li class="level-2"><a href="#11-a-profile-first">11. A Profile First</a></li>
+<li class="level-2"><a href="#references">References</a></li>
+</ul></nav>
+<main>
+<h1 id="nvidia-features-for-cuda-kernels-of-masknmf">NVIDIA Features for CUDA Kernels of masknmf</h1>
+<p>masknmf runs its motion correction, compression and demixing as PyTorch operations, which run on any GPU that PyTorch
+supports. CUDA kernels written for masknmf would run only on NVIDIA GPUs, but they could use features of these GPUs that
+PyTorch's operations don't use. This document lists these features, where masknmf would use each one, and what NVIDIA
+or the authors of a paper measured for it. Some of the features pay off only on the data-center GPUs of clusters, such
+as the A100, the H100 and the B200.</p>
+<p>I didn't measure any of these features. The numbers come from the sources in the <a href="#references">References</a>, each cited
+where it's used. The statements about masknmf come from its code, in the version of 2026-11-10. The examples use the
+large movie of <code>docs/optimizations_compression.md</code>: 11,796 frames of 512-by-512 pixels, 6.2 GB in int16.</p>
+<p>The sections are in the order of the gain that I expect, largest first. I have no profile of masknmf on a data-center
+GPU, so this order is an estimate. Section 11 describes the profile that would check it.</p>
+<ol>
+<li><a href="#1-reading-the-movie">Reading the Movie</a></li>
+<li><a href="#2-streaming-the-blocks">Streaming the Blocks</a></li>
+<li><a href="#3-tensor-cores-at-fp32-accuracy">Tensor Cores at FP32 Accuracy</a></li>
+<li><a href="#4-cuda-graphs">CUDA Graphs</a></li>
+<li><a href="#5-fused-ffts">Fused FFTs</a></li>
+<li><a href="#6-batched-small-factorizations">Batched Small Factorizations</a></li>
+<li><a href="#7-block-sparse-products">Block-Sparse Products</a></li>
+<li><a href="#8-thread-block-clusters">Thread Block Clusters</a></li>
+<li><a href="#9-float64">Float64</a></li>
+<li><a href="#10-several-gpus">Several GPUs</a></li>
+<li><a href="#11-a-profile-first">A Profile First</a></li>
+</ol>
+<h2 id="the-steps-of-masknmf">The Steps of masknmf</h2>
+<p>Each step of masknmf reads the movie, or arrays of its size, many times:</p>
+<ul>
+<li>The motion correction computes the cross-correlation of each frame with the template from their 2D FFTs
+(<code>masknmf/motion_correction/registration_methods.py:131–137</code>). The piecewise rigid correction does the same for each
+patch (<code>registration_methods.py:565–571</code>).</li>
+<li>The compression decomposes the movie in blocks of 32-by-32 pixels that start every 16 pixels, one block at a time, in
+a Python loop. A block is a 1,024-by-<span class="math inline">T</span> float32 array, where <span class="math inline">T</span> is the number of frames: 48 MB for the large movie.
+For an earlier version of masknmf, Table 1 of <code>docs/optimizations_compression.md</code> counts 16 reads and 7 writes of a
+block. The version of 2026-11-10 also runs 4 power iterations, and each one reads the block twice more
+(<code>masknmf/compression/decomposition.py:35–36</code>, <code>57–59</code>). A block is then read about 24 times.</li>
+<li>The demixing runs 40 iterations by default (<code>masknmf/pipelines/configs/demixing_configs.py:26</code>). Each iteration
+updates the footprints and the traces of the signals with HALS, from products with the compressed movie.</li>
+</ul>
+<p>The WGSL kernels of our port read each block 11 times in int16, with the same 4 power iterations (<code>docs/pipeline.md</code>).
+In the browser version of our port, the read of the raw movie takes most of the time of the motion correction
+(<code>js/docs/computation.md</code>).</p>
+<hr />
+<h2 id="1-reading-the-movie">1. Reading the Movie</h2>
+<p>GPUDirect Storage (GDS) reads a file from NVMe drives into the memory of the GPU, through the cuFile API. Without GDS,
+the CPU reads the file into its own memory and then copies it to the GPU. With GDS, in NVIDIA's words, &quot;a direct data
+path has only one copy, from source to target&quot; [2].</p>
+<p>NVIDIA measured GDS with its gdsio benchmark on a DGX-2, with 2 NVMe drives in RAID 0, 8 threads and reads of 1 MiB
+[1]. A GPU on the same PCIe switch as the drives read 6.5 GB/s, at an average latency of 1.2 ms. A GPU on another
+switch read 3.9 GB/s, at 2 ms. The place of the GPU in the PCIe tree thus changes the rate by 40%.</p>
+<p>GDS can't read faster than the drives. It removes the copy through the memory of the CPU and the work of the CPU. On
+2026-11-28, I measured the reads of the raw large movie on the laptop of our Radeon 780M. A read from its NVMe drive
+took 1.76 s with 4 threads (3.5 GB/s). A copy from the page cache into an array took 0.31 s (20 GB/s). There, the
+drive is the limit, and GDS would gain little. I expect GDS to gain most on servers whose drives together read faster
+than the CPU can copy.</p>
+<p>The large movie is a TIFF file. nvTIFF decodes TIFF files on the GPU, in strips or in tiles, uncompressed or compressed
+with LZW, PackBits, Deflate, Zstandard, JPEG or JPEG 2000 [3]. masknmf would use GDS and nvTIFF for the reads of the
+raw movie by the motion correction.</p>
+<hr />
+<h2 id="2-streaming-the-blocks">2. Streaming the Blocks</h2>
+<p>Most of masknmf's work on a block does little arithmetic for each value that it reads. Examples are the mean, the
+normalization and the products of Table 1 of <code>docs/optimizations_compression.md</code>. The bandwidth of the memory limits
+such kernels: 3.35 TB/s on an H100 SXM [4]. A kernel reaches this rate only when it keeps many reads in flight while it
+computes.</p>
+<p>Since Ampere, a kernel can copy data from global memory to shared memory asynchronously with <code>cuda::memcpy_async</code>,
+without registers in between [6]. Since Hopper, the Tensor Memory Accelerator (TMA) copies tensors of 1 to 5
+dimensions between global memory and shared memory [5]. With these copies, a thread block loads the next tile of a
+block while it computes with the current tile. An SM of the H100 has 228 KB of shared memory, and a thread block can
+use 227 KB of it [5]. The tiles can thus be large. NVIDIA's blog on the asynchronous copies gives no measured speedup
+[6], so the gain must be measured on masknmf's own kernels.</p>
+<p>The L2 cache could keep a block between its reads. A block of the large movie is 24 MB in int16 and 48 MB in float32,
+and the H100 has 50 MB of L2 cache [5]. If the kernels decompose one block at a time, as masknmf does, an int16 block
+could stay in the L2 cache through all its reads. An access policy window marks a range of memory to persist in a part
+of the L2 cache that CUDA sets aside [7]. That part is smaller than the whole cache. An int16 block thus fits in it only
+in movies of fewer than about 24,000 frames. I found no measured gain of these windows on an A100 or an H100.</p>
+<hr />
+<h2 id="3-tensor-cores-at-fp32-accuracy">3. Tensor Cores at FP32 Accuracy</h2>
+<p>Tensor Cores multiply small matrices much faster than the FP32 units of the SMs. An H100 SXM does 67 TFLOPS with its
+FP32 units [4], and 494.7 TFLOPS with its TF32 Tensor Cores without sparsity [13]. But TF32 keeps 10 of the 23 bits of
+the mantissa of FP32, so TF32 products change the results, and FP16 products change them more. Two methods give the
+accuracy of FP32 on Tensor Cores:</p>
+<ul>
+<li>3xTF32 splits each FP32 value into a TF32 value and a TF32 remainder, and sums three of the four products of these
+parts. CUTLASS provides it as the <code>OpMultiplyAddFastF32</code> operator, with FP32 inputs and outputs [9]. On an A100,
+Ootomo and Yokota reached 33 TFLOPS with the accuracy of the FP32 units, whose peak is 19.5 TFLOPS [8]. NVIDIA
+measured matrix products 1.7–1.9 times faster than in FP32 on an A100, for the shapes of a machine-learning model of
+interatomic forces [9].</li>
+<li>BF16x9 sums nine BF16 products for each FP32 product, on the Tensor Cores of Blackwell GPUs. cuBLAS provides it
+[11]. On a B200 and for matrices of 32,768 by 32,768, it ran 3 times faster than FP32 on the same GPU [11]. It also
+ran 4 times faster than FP32 on an H200 [11]. In NVIDIA's test with a weather model, its accuracy was the same as
+with FP32, or better [12].</li>
+</ul>
+<p>Ootomo and Yokota also ran a randomized SVD with FP32-by-FP16 products on Tensor Cores [10]. It ran 1.28 times faster
+than in FP32, with the same accuracy. In masknmf, the FP16 matrix would be the random matrix of the sketch, and its
+rounding changes the results.</p>
+<p>Tensor Cores make a product faster only if it does many operations for each byte that it reads. An H100 SXM reaches its
+FP32 peak only above 20 operations per byte (67 TFLOPS / 3.35 TB/s). Below that, the memory is the limit, and faster
+arithmetic gains nothing:</p>
+<ul>
+<li>The sketches of the compression multiply each value of a block by the 25 values of a row of <span class="math inline">\Omega</span>. These are the
+20 components and the 5 oversamples of masknmf's defaults (<code>masknmf/compression/compression_strategies.py:16</code>,
+<code>decomposition.py:47</code>). That is 50 operations per value: 12.5 per byte in float32, and 25 per byte in int16. In
+float32, as masknmf stores the blocks, the memory limits the sketches. In int16, the FP32 units limit them, and
+Tensor Cores could make them up to 25 / 20 = 1.25 times faster.</li>
+<li>In the demixing, <span class="math inline">\mathbf{C}</span> holds the traces of the <span class="math inline">k</span> signals. The products over the frames, such as
+<span class="math inline">\mathbf{C} \mathbf{C}^\mathsf{T}</span>, use each value of <span class="math inline">\mathbf{C}</span> for each of the <span class="math inline">k</span> signals. That is about <span class="math inline">k/2</span>
+operations per byte in float32, so Tensor Cores make these products faster when <span class="math inline">k</span> is above about 40. masknmf
+computes them for one subset of <span class="math inline">s</span> signals at a time (<code>masknmf/demixing/regression_update.py:71–76</code>), and so uses
+each value only <span class="math inline">s</span> times. A CUDA version would compute them for all signals at once.</li>
+</ul>
+<p>GeForce GPUs gain nothing from 3xTF32. The RTX 3080 does 29.8 TFLOPS with its FP32 units, and also 29.8 TFLOPS with
+its TF32 Tensor Cores without sparsity [14]. Three TF32 products thus take longer than one FP32 product.</p>
+<p>The other modes of the Tensor Cores change the results: FP16 or TF32 inputs, and 2:4 sparsity, which needs two zeros in
+every four values. The values of a movie have no such zeros.</p>
+<hr />
+<h2 id="4-cuda-graphs">4. CUDA Graphs</h2>
+<p>A CUDA graph records a sequence of kernels once, and then one call launches the whole sequence. NVIDIA measured 16–26%
+shorter times on the parts of an application that became graphs, whose kernels took 2–8 µs each on an A100 [15].
+PyTorch records graphs with <code>torch.cuda.CUDAGraph</code>.</p>
+<p>The demixing suits graphs: it runs the same sequence of operations in each of its 40 iterations, and each operation
+launches one or more kernels. A graph needs fixed shapes and addresses, so each iteration that deletes signals or
+changes the supports of the footprints would need a new graph. A graph also can't contain a wait of the CPU. masknmf's
+compression waits for the GPU at least 13 times for each block (<code>docs/optimizations_compression.md</code>, Section 1.3). It
+would need batches of blocks, as in our port, before graphs could help it.</p>
+<hr />
+<h2 id="5-fused-ffts">5. Fused FFTs</h2>
+<p>cuFFTDx computes FFTs inside a kernel. One kernel can then compute an FFT, a product and the inverse FFT, with no write
+of the spectra to memory. NVIDIA compared such a kernel with two cuFFT calls and a separate kernel for the product, on
+a B200 [16]. The fused kernel was 30% to 2 times faster, depending on the precision and the size of the FFT.</p>
+<p>masknmf computes the cross-correlation of the frames with the template in three operations
+(<code>masknmf/motion_correction/registration_methods.py:131–137</code>). These are <code>torch.fft.fft2</code> of the frames, the product
+with the conjugate of the spectrum of the template, and <code>torch.fft.ifft2</code>. The piecewise rigid correction runs the same
+three operations for each patch (<code>registration_methods.py:565–571</code>). A fused kernel would compute all three, and it
+could also find the peak of the cross-correlation.</p>
+<hr />
+<h2 id="6-batched-small-factorizations">6. Batched Small Factorizations</h2>
+<p>The batched Jacobi solvers of cuSOLVER factorize many small matrices of the same size in one call. <code>gesvdjBatched</code>
+computes the SVDs of matrices of at most 32 by 32 [17]. <code>syevjBatched</code> computes the eigendecompositions of symmetric
+matrices [17]. On an H100, a user measured on the order of a million SVDs per second, for matrices of 16 by 16 and 32
+by 32 [18].</p>
+<p>For each block, masknmf runs a QR decomposition and four SVDs on the GPU. The CPU waits for the GPU at least 13 times
+for each block (<code>docs/optimizations_compression.md</code>, Section 1.3). Our port replaces the SVDs of long matrices by the
+eigendecompositions of 25-by-25 Gram matrices (Section 1.4 of the same document). It runs them on the CPU, for all
+blocks of a batch at once. In CUDA, one call of <code>syevjBatched</code> could compute them on the GPU, with no wait of the CPU.</p>
+<hr />
+<h2 id="7-block-sparse-products">7. Block-Sparse Products</h2>
+<p>cuSPARSE's Blocked-ELL format stores a sparse matrix as dense blocks of the same size [19]. Its product with a dense
+matrix runs the dense blocks on Tensor Cores. NVIDIA measured it with FP16 values and FP32 sums. With blocks of 32 by
+32, it was faster than cuBLAS's dense product when less than 40% of the blocks held values on a V100 [19]. On an A100,
+the limit was 50%. Chen et al. found it slow with blocks smaller than 8 by 8 [20].</p>
+<p>masknmf's demixing multiplies sparse matrices, such as the spatial components <span class="math inline">\mathbf{U}</span> of the compressed movie, by
+dense matrices with <code>torch.sparse.mm</code> (<code>masknmf/demixing/signal_demixer.py:2248</code>). Each column of <span class="math inline">\mathbf{U}</span> comes
+from one block of the compression and is zero outside its 32-by-32 pixels. With its columns grouped by block,
+<span class="math inline">\mathbf{U}</span> thus has dense blocks and blocks of zeros. Blocked-ELL also takes float and double values [19], but NVIDIA
+measured it with FP16 values, which change the results. A CUDA version would need FP32 accuracy on the Tensor Cores
+(Section 3).</p>
+<hr />
+<h2 id="8-thread-block-clusters">8. Thread Block Clusters</h2>
+<p>On Hopper GPUs, the thread blocks of a cluster can read, write and do atomic operations in the shared memory of each
+other [5]. In portable code, a cluster has at most 8 thread blocks [5]. A reduction over the frames can then combine
+the partial results of 8 thread blocks in shared memory, without a round trip through global memory.</p>
+<p>The power iterations of masknmf compute the QR decomposition of <span class="math inline">X^\mathsf{T} Q</span>, a matrix of <span class="math inline">T</span> rows, where <span class="math inline">X</span> is a
+block (<code>masknmf/compression/decomposition.py:57–59</code>). Our port computes this decomposition as a tall-skinny QR (TSQR),
+which combines the R factors of groups of rows in a tree. In CUDA, the thread blocks of a cluster could combine their
+R factors in shared memory. I found no measured gain for such a QR.</p>
+<hr />
+<h2 id="9-float64">9. Float64</h2>
+<p>masknmf computes some steps in float64. It refines the shift of each frame below a pixel in complex128
+(<code>masknmf/motion_correction/registration_methods.py:256–286</code>). It also computes two eigendecompositions in float64: at
+the end of the compression (<code>masknmf/compression/decomposition.py:572</code>), and for the background of the demixing
+(<code>masknmf/demixing/signal_demixer.py:2245–2253</code>).</p>
+<p>For a frame of the large movie, the refinement multiplies a 12-by-512 matrix by the 512-by-512 spectrum of the
+cross-correlation (<code>registration_methods.py:283–286</code>). That is about 25 million float64 operations per frame, and 300
+billion for the 11,796 frames.</p>
+<p>An H100 SXM runs float64 at half its FP32 rate: 34 TFLOPS in FP64, and 67 TFLOPS in FP64 on its Tensor Cores [4].
+GeForce GPUs of the Ampere generation run FP64 at 1/64 of their FP32 rate [14]: 0.47 TFLOPS on the RTX 3080. At these
+peak rates, the refinement of the large movie takes at least 0.64 s on an RTX 3080. On an H100, it takes at least 9 ms
+with the FP64 units.</p>
+<hr />
+<h2 id="10-several-gpus">10. Several GPUs</h2>
+<p>The blocks of the compression don't depend on each other, and neither do the frames of the motion correction once
+masknmf has the template. Several GPUs can therefore share them. On a cluster, a separate movie on each GPU is the
+simplest way to use many GPUs.</p>
+<hr />
+<h2 id="11-a-profile-first">11. A Profile First</h2>
+<p>Before writing any of these kernels, I would profile masknmf on an H100 with Nsight Systems, for the large movie. The
+profile would give the times of the reads of the file, of each kernel and of each wait of the CPU. I expect the reads
+of the file and the products of the compression to take most of the time, but I haven't measured it.</p>
+<hr />
+<h2 id="references">References</h2>
+<ol>
+<li>NVIDIA. <em>GPUDirect Storage Benchmarking on Direct Attached Storage</em>. GPUDirect Storage Benchmarking and Configuration
+Guide. https://docs.nvidia.com/gpudirect-storage/configuration-guide/gpudirect-storage-benchmarking-on-direct-attached-storage.html</li>
+<li>NVIDIA. <em>GPUDirect Storage Benefits</em>. GPUDirect Storage Design Guide.
+https://docs.nvidia.com/gpudirect-storage/design-guide/gpudirect-storage-benefits.html</li>
+<li>NVIDIA. <em>nvTIFF</em>. https://docs.nvidia.com/cuda/nvtiff/index.html</li>
+<li>NVIDIA. <em>NVIDIA H100 Tensor Core GPU</em>, specifications of the H100 SXM. https://www.nvidia.com/en-us/data-center/h100/</li>
+<li>NVIDIA. <em>NVIDIA Hopper Tuning Guide</em>. https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html</li>
+<li>NVIDIA. <em>Controlling Data Movement to Boost Performance on the NVIDIA Ampere Architecture</em>. NVIDIA Technical Blog,
+2020. https://developer.nvidia.com/blog/controlling-data-movement-to-boost-performance-on-ampere-architecture/</li>
+<li>NVIDIA. <em>L2 Cache Control</em>. CUDA Programming Guide.
+https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/l2-cache-control.html</li>
+<li>H. Ootomo and R. Yokota. <em>Recovering single precision accuracy from Tensor Cores while surpassing the FP32
+theoretical peak performance</em>. arXiv:2203.03341, 2022. https://arxiv.org/abs/2203.03341</li>
+<li>NVIDIA. <em>Unlocking Tensor Core Performance for Machine Learning Interatomic Potentials</em>. NVIDIA Technical Blog.
+https://developer.nvidia.com/blog/unlocking-tensor-core-performance-for-machine-learning-interatomic-potentials/</li>
+<li>H. Ootomo and R. Yokota. <em>Mixed-Precision Random Projection for RandNLA on Tensor Cores</em>. arXiv:2304.04612, 2023.
+https://arxiv.org/abs/2304.04612</li>
+<li>NVIDIA. <em>Boosting Matrix Multiplication Speed and Flexibility with NVIDIA cuBLAS 12.9</em>. NVIDIA Technical Blog.
+https://developer.nvidia.com/blog/boosting-matrix-multiplication-speed-and-flexibility-with-nvidia-cublas-12-9</li>
+<li>NVIDIA. <em>Unlocking Tensor Core Performance with Floating Point Emulation in cuBLAS</em>. NVIDIA Technical Blog.
+https://developer.nvidia.com/blog/unlocking-tensor-core-performance-with-floating-point-emulation-in-cublas/</li>
+<li>G. K. Lockwood. <em>H100</em>. https://glennklockwood.com/garden/processors/H100</li>
+<li>NVIDIA. <em>NVIDIA Ampere GA102 GPU Architecture</em>, whitepaper V2.1.
+https://images.nvidia.com/aem-dam/en-zz/Solutions/geforce/ampere/pdf/NVIDIA-ampere-GA102-GPU-Architecture-Whitepaper-V1.pdf</li>
+<li>R. Van der Wijngaart. <em>Employing CUDA Graphs in a Dynamic Environment</em>. NVIDIA Technical Blog, 2021.
+https://developer.nvidia.com/blog/employing-cuda-graphs-in-a-dynamic-environment/</li>
+<li>NVIDIA. <em>cuFFTDx Examples</em>. https://docs.nvidia.com/cuda/cufftdx/examples.html</li>
+<li>NVIDIA. <em>cuSOLVER Library</em>, release 13.5, sections 2.4.3.8 (<code>gesvdjBatched</code>) and 2.4.3.16 (<code>syevjBatched</code>).
+https://docs.nvidia.com/cuda/cusolver/index.html</li>
+<li>NVIDIA Developer Forums. <em>cuSOLVER</em>, post of 2025-08-20. https://forums.developer.nvidia.com/t/cusolver/342683</li>
+<li>T. Yamaguchi and F. Busato. <em>Accelerating Matrix Multiplication with Block Sparse Format and NVIDIA Tensor Cores</em>.
+NVIDIA Technical Blog, 2021.
+https://developer.nvidia.com/blog/accelerating-matrix-multiplication-with-block-sparse-format-and-nvidia-tensor-cores</li>
+<li>Z. Chen, Z. Qu, L. Liu, Y. Ding and Y. Xie. <em>Efficient Tensor Core-Based GPU Kernels for Structured Sparsity under
+Reduced Precision</em>. SC '21, 2021. https://par.nsf.gov/servlets/purl/10300133</li>
+</ol>
+
+</main>
+</div>
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+  if (!window.katex) return;
+  for (const element of document.querySelectorAll(".math")) {
+    katex.render(element.textContent, element, {
+      displayMode: element.classList.contains("display"),
+      throwOnError: false,
+    });
+  }
+});
+</script>
+</body>
+</html>

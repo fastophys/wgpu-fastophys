@@ -2,6 +2,7 @@
 masknmf's maximin spline detrending (MaximinSplineDetrend) on the GPU, see SplineDetrender
 """
 
+import warnings
 from collections.abc import Sequence
 
 import numpy as np
@@ -24,6 +25,66 @@ SEGMENT_CAPACITY = 8000
 MAX_ENVELOPE_BYTES = 1 << 28
 
 
+def get_maximin_sizes(n_frames: int, window: int, sigma: float, edge_mode: str) -> tuple[int, float, int]:
+    """
+    masknmf's window, sigma and smoothing radius of MaximinSplineDetrend for n_frames frames: the window made odd, and
+    for recordings too short for them a smaller sigma and window, with masknmf's warnings. With mirrored edges a
+    recording shorter than the window is one window, and each of the three pads is shorter than the trace. With "line"
+    edges the one pad of 2 (window // 2) + radius frames on each side has at most n_frames - 1 frames.
+    """
+    radius = max(1, int(3 * sigma))
+    if edge_mode == "mirror":
+        window = min(window, n_frames)
+        if window % 2 == 0:
+            window += 1
+        if radius > n_frames - 1:
+            warnings.warn(
+                f"MaximinSplineDetrend: {n_frames} frames is too short for sigma={sigma:g}; using "
+                f"sigma={(n_frames - 1) / 3:g} (smoothing radius {n_frames - 1} frames) instead."
+            )
+            radius = n_frames - 1
+            sigma = radius / 3
+        if window // 2 > n_frames - 1:
+            window = 2 * (n_frames - 1) - 1
+            warnings.warn(
+                f"MaximinSplineDetrend: {n_frames} frames is too short for the window; using a {window}-frame window "
+                "instead."
+            )
+        return window, sigma, radius
+    if window % 2 == 0:
+        window += 1
+    max_padding = n_frames - 1
+    if radius > max_padding - 2:
+        radius = max_padding - 2
+        warnings.warn(
+            f"MaximinSplineDetrend: {n_frames} frames is too short for sigma={sigma:g}; using sigma={radius / 3:g} "
+            f"(smoothing radius {radius} frames) instead."
+        )
+        sigma = radius / 3
+    max_window = 2 * ((max_padding - radius) // 2) + 1
+    if window > max_window:
+        warnings.warn(
+            f"MaximinSplineDetrend: {n_frames} frames is too short for a {window}-frame window; using a "
+            f"{max_window}-frame window instead."
+        )
+        window = max_window
+    return window, sigma, radius
+
+
+def get_line_anchor(n: int) -> np.ndarray:
+    """
+    the weights of the value at frame 0 of the least squares line through frames 0:n of a trace, masknmf's
+    pinv([1, s])[0] of _point_reflect_pad: (S2 - s S1) / (n S2 - S1^2), S1 and S2 the sums of s and s^2 (exact
+    integers), in float64 rounded to float32; [1] for one frame
+    """
+    if n == 1:
+        return np.ones(1, dtype=np.float32)
+    s = np.arange(n, dtype=np.float64)
+    s1 = n * (n - 1) // 2
+    s2 = (n - 1) * n * (2 * n - 1) // 6
+    return ((s2 - s * s1) / (n * s2 - s1 * s1)).astype(np.float32)
+
+
 class SplineDetrender(GPUComputation):
     """
     masknmf's MaximinSplineDetrend on the GPU: each trace minus the least squares fit of its lower envelope by a
@@ -35,8 +96,10 @@ class SplineDetrender(GPUComputation):
 
     Parameters
     ----------
-    n_frames, num_knots, knot_positions, degree, window, sigma:
-        masknmf's parameters of the same names
+    n_frames, num_knots, knot_positions, degree, window, sigma, edge_mode:
+        masknmf's parameters of the same names, with its smaller window and sigma for short recordings (see
+        get_maximin_sizes). edge_mode "line" pads each trace once by point reflection about lines through its first
+        and its last frames, see maximin.wgsl.
     """
 
     def __init__(
@@ -47,6 +110,7 @@ class SplineDetrender(GPUComputation):
         degree: int = 3,
         window: int = 600,
         sigma: float = 10.0,
+        edge_mode: str = "mirror",
     ):
         super().__init__()
         device = pygfx.renderers.wgpu.get_shared().device
@@ -54,15 +118,20 @@ class SplineDetrender(GPUComputation):
             raise ValueError(f"num_knots must be >= 1, got {num_knots}")
         if window < 3:
             raise ValueError(f"window must be >= 3, got {window}")
-        # a recording shorter than the window is one window
-        window = min(window, n_frames)
-        if window % 2 == 0:
-            window += 1
         if sigma <= 0:
             raise ValueError(f"sigma must be > 0, got {sigma}")
+        if edge_mode not in ("mirror", "line"):
+            raise ValueError(f'edge_mode must be "mirror" or "line", got {edge_mode!r}')
+        if n_frames < 4:
+            raise ValueError(f"MaximinSplineDetrend needs at least 4 frames, got {n_frames}")
+        window, sigma, self._radius = get_maximin_sizes(n_frames, window, sigma, edge_mode)
         self.window = window
+        self.edge_mode = edge_mode
         self._half_window = window // 2
-        self._radius = max(1, int(3 * sigma))
+        # with "line" edges the pad on each side of the traces, and the intercept weights of their lines
+        self._padding = 2 * self._half_window + self._radius if edge_mode == "line" else 0
+        self._n_anchor = max(1, min(max(2, self._half_window), n_frames)) if edge_mode == "line" else 1
+        self._anchor = create_buffer(device, get_line_anchor(self._n_anchor))
         capacity = min(SEGMENT_CAPACITY, device.limits["max-compute-workgroup-storage-size"] // 8)
         # the frames of a segment at most, the halos are 4 half windows and 2 Gaussian radii
         self._max_segment_frames = capacity - 4 * self._half_window - 2 * self._radius
@@ -128,12 +197,14 @@ class SplineDetrender(GPUComputation):
     def _get_segments(self, config: KernelConfig, tiled: bool) -> tuple[int, int]:
         """
         the segment length of maximin.wgsl in a layout, see KernelConfig.get_segment_frames, and the largest extent of
-        the stages of a segment: the trace, the smoothed trace and the padded rolling min
+        the stages of a segment: the trace, the smoothed trace and the padded rolling min, in the trace extended by the
+        pads of "line" edges
         """
         segment_frames = config.get_segment_frames(tiled, self.window, self._n_frames, self._max_segment_frames)
+        n_extended = self._n_frames + 2 * self._padding
         capacity = max(
-            min(self._n_frames, segment_frames + 4 * self._half_window + 2 * self._radius),
-            min(self._n_frames, segment_frames + 2 * self._half_window) + 2 * self._half_window,
+            min(n_extended, segment_frames + 4 * self._half_window + 2 * self._radius),
+            min(n_extended, segment_frames + 2 * self._half_window) + 2 * self._half_window,
         )
         return segment_frames, capacity
 
@@ -193,9 +264,17 @@ class SplineDetrender(GPUComputation):
                 "capacity": capacity,
                 "int16_values": int16_values,
                 "offset": offset,
+                "line_edges": self.edge_mode == "line",
+                "padding": self._padding,
+                "n_anchor": self._n_anchor,
                 **self._get_layout(tiled_width),
             },
-            {0: traces, 1: self._weights, 2: self._buffer("envelope", 4 * int(batches[0, 0]) * self._n_frames_padded)},
+            {
+                0: traces,
+                1: self._weights,
+                2: self._buffer("envelope", 4 * int(batches[0, 0]) * self._n_frames_padded),
+                4: self._anchor,
+            },
         )
         maximin.set_uniform(3, batches)
         return maximin

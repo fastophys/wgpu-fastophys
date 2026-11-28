@@ -19,6 +19,7 @@ from masknmf.compression.decomposition import (
     filter_by_failures,
     update_block_sizes,
 )
+from masknmf.motion_correction.moco_preprocessing import construct_moco_template
 from masknmf.motion_correction.piecewise_rigid_strategy import PiecewiseRigidRegistrationArray
 from masknmf.motion_correction.rigid_strategy import RigidRegistrationArray
 
@@ -46,8 +47,11 @@ from ..motion_correct._correctors import (
 N_OVERSAMPLES = 5
 N_POWER_ITERATIONS = 4
 N_SIMULATIONS = 250
-# the rows of a matrix of block_qr.wgsl, 4 per invocation of its workgroups of 256
+# the rows of a matrix of block_qr.wgsl, 4 per invocation of its workgroups of 256: the most pixels of a block
 QR_MAX_ROWS = 1024
+# the most components of a block: block_products.wgsl takes at most 7 vec4s of columns, the components and the
+# oversamples of the sketch
+MAX_COMPONENTS = 4 * 7 - N_OVERSAMPLES
 # the bindings of the parts of a row group that block_products.wgsl reads
 MAX_MOVIE_PARTS = 8
 # masknmf's GB of device_memory_gb
@@ -294,7 +298,9 @@ class BlockData:
     values or with int16_values int16 values two per u32 to which offset is added, in parts of n_rows rows and
     frame_width columns, one buffer each, with the mean and noise std of their pixels [n_parts n_rows, frame_width], the
     rows of the parts one after the other, and the offset of each block's first pixel in a frame of these rows; or with
-    noise the seed of each block. The chunks of block_sketch, see get_sketch_chunks.
+    noise the seed of each block. The chunks of block_sketch, see get_sketch_chunks. With weights, masknmf's
+    pixel_weighting of each pixel of each block [n_blocks, n_pixels], pixels row-major, for block_qr.wgsl and
+    block_svd.wgsl.
     """
 
     n_blocks: int
@@ -308,6 +314,7 @@ class BlockData:
     n_rows: int
     int16_values: bool = False
     offset: float = 0.0
+    weights: wgpu.GPUBuffer | None = None
 
 
 @dataclass
@@ -328,8 +335,8 @@ class BlockDecomposition:
 class Compressor(GPUComputation):
     """
     masknmf's compression of a motion corrected movie into U and V (CompressStrategy, pmd_decomposition) on the GPU,
-    with the parameters of CompressStrategy without spatial or temporal averaging, pixel or frame weighting or
-    denoisers, of all frames. The random matrices are drawn on the GPU (see get_seeds).
+    with the parameters of CompressStrategy without spatial or temporal averaging, frame weighting or denoisers, of all
+    frames. The random matrices are drawn on the GPU (see get_seeds).
 
     Parameters
     ----------
@@ -347,6 +354,12 @@ class Compressor(GPUComputation):
 
     compute_normalizer: bool
         whether the pixels are normalized by their noise std
+
+    pixel_weighting: np.ndarray, optional
+        masknmf's pixel_weighting, the weight of each pixel [height, width]: the spatial basis of each block is that of
+        its weighted pixels, the final projection that of its pixels (see _decompose_blocks). With the motion_corrector
+        of compress, it is multiplied by masknmf's shift mask of the shifts (construct_moco_template), as masknmf's
+        pipelines weight the compression after their motion correction
 
     detrender: SplineDetrender, optional
         masknmf's detrender: the traces of the pixels are detrended before the decompositions of the blocks, the trend
@@ -367,6 +380,7 @@ class Compressor(GPUComputation):
         sim_conf: int = 5,
         max_consecutive_failures: int = 1,
         compute_normalizer: bool = True,
+        pixel_weighting: np.ndarray | None = None,
         detrender: SplineDetrender | None = None,
         device_memory_gb: float | None = None,
     ):
@@ -376,6 +390,7 @@ class Compressor(GPUComputation):
         self._sim_conf = sim_conf
         self._max_consecutive_failures = max_consecutive_failures
         self._compute_normalizer = compute_normalizer
+        self._pixel_weighting = None if pixel_weighting is None else np.asarray(pixel_weighting, dtype=np.float32)
         self._detrender = detrender
         self._device_memory_gb = device_memory_gb
 
@@ -434,7 +449,8 @@ class Compressor(GPUComputation):
         corrected on the GPU into int16 values (see _decompose_movie). With motion_corrector, dataset is a raw movie of
         8-bit or 16-bit integers whose shifts motion_corrector estimates: first its template if it has none, then the
         shifts in the motion correction read if the movie has one read and the buffers of the estimation fit beside it
-        (MotionCorrectionWithEstimation), else before the reads.
+        (MotionCorrectionWithEstimation), else before the reads. The pixel weighting is then multiplied by masknmf's
+        shift mask of these shifts.
 
         Returns masknmf's CompressionArray of U, V, the mean image, the noise std image (noise_variance_image) and
         u_local_projector (spatial_compressed_local_projector), with a detrender also spatial_trend_basis and
@@ -445,10 +461,17 @@ class Compressor(GPUComputation):
         if self._detrender is not None and self._detrender.basis.shape[0] != n_frames:
             raise ValueError(f"the detrender is for {self._detrender.basis.shape[0]} frames, not {n_frames}")
         check_fov_size((height, width))
+        weighting = self._pixel_weighting
+        if weighting is not None and weighting.shape != (height, width):
+            raise ValueError(f"the pixel weighting has the shape {weighting.shape}, the frames {(height, width)}")
         self._set_movie_shape(n_frames, (height, width))
         block_height, block_width = self._block_shape
         if block_width > 64:
             raise ValueError(f"block_products.wgsl reads rows of at most 64 pixels of a block, not {block_width}")
+        if min(self._max_components, n_frames) > MAX_COMPONENTS:
+            raise ValueError(
+                f"block_products.wgsl takes at most {MAX_COMPONENTS} components, not {self._max_components}"
+            )
         row_starts = get_block_starts(height, block_height)
         col_starts = get_block_starts(width, block_width)
         # the template of motion_corrector, with reads of its own; its GPU buffers are freed before the GPU memory of
@@ -563,14 +586,15 @@ class Compressor(GPUComputation):
         (MotionCorrection) into int16 values, in motion correction reads of the raw movie (see
         get_motion_correction_reads); other datasets are read as dataset[start:stop, first_row:last_row, :] in float32
         and tiled on the GPU (_write_tiled_movie), one row group at a time. With a detrender, each row group is
-        detrended in place. A generator of GPU stages for _run_stages that returns, per block in masknmf's order, its
-        spatial components, its temporal components [k, n_frames] and their roughness sums, the mean and noise std
-        images, with a detrender the coefficients of the trend of each pixel [n_pixels, spline_rank], and with
-        motion_corrector masknmf's registration array of motion_correct, else None.
+        detrended in place. The decompositions weight the pixels with _get_pixel_weighting. A generator of GPU stages
+        for _run_stages that returns, per block in masknmf's order, its spatial components, its temporal components
+        [k, n_frames] and their roughness sums, the mean and noise std images, with a detrender the coefficients of the
+        trend of each pixel [n_pixels, spline_rank], and with motion_corrector masknmf's registration array of
+        motion_correct, else None.
         """
         device = pygfx.renderers.wgpu.get_shared().device
         n_frames, height, width = dataset.shape
-        block_height = self._block_shape[0]
+        block_height, block_width = self._block_shape
         # masknmf limits the components of a block to the number of frames
         max_components = min(self._max_components, n_frames)
         blocks_seed, _, _ = get_seeds(seed)
@@ -585,10 +609,17 @@ class Compressor(GPUComputation):
         # correction read, at least one, and the buffers of the motion correction, see get_motion_correction_reads.
         binding_bytes = min(device.limits["max-storage-buffer-binding-size"], device.limits["max-buffer-size"])
         resident_groups = 1 if corrected else 2
+        # the blocks are weighted with a pixel weighting or with the shift mask of motion_corrector
+        weighted = self._pixel_weighting is not None or motion_corrector is not None
 
         def get_stage_bytes(n_blocks: int, n_rows: int, n_parts: int, part_width: int) -> int:
-            """the bytes of a stage (see _get_stage_bytes), with the motion correction those of its buffers too"""
+            """
+            the bytes of a stage (see _get_stage_bytes), with the weights of the pixels of its blocks and with the
+            motion correction the bytes of its buffers too
+            """
             stage_bytes = self._get_stage_bytes(n_blocks, n_rows, n_parts, part_width)
+            if weighted:
+                stage_bytes += 4 * n_blocks * self._n_pixels
             return stage_bytes + CORRECTION_BYTES if corrected else stage_bytes
 
         def get_layout(budget: float) -> tuple[int, int, int, int]:
@@ -691,10 +722,16 @@ class Compressor(GPUComputation):
                         part_width,
                     )
                 parts = read_parts[i]
+            if i == 0:
+                # the weight of each pixel, with motion_corrector from its shifts, which the first read gives
+                if isinstance(correction, MotionCorrectionWithEstimation):
+                    registration = correction.registration
+                pixel_weighting = self._get_pixel_weighting(registration, (height, width))
             n_part_pixels = len(parts) * n_rows * part_width
             pixel_mean = self._buffer("pixel_mean", 4 * n_part_pixels)
             pixel_noise_std = self._buffer("pixel_noise_std", 4 * n_part_pixels)
-            # the first pixel of each block in a frame of the rows of the parts, one after the other
+            # the first pixel of each block in a frame of the rows of the parts, one after the other, and the weights of
+            # the pixels of each block
             offsets = np.array(
                 [
                     (j // n_block_cols * n_rows + row_starts[k] - first_row) * part_width
@@ -704,6 +741,14 @@ class Compressor(GPUComputation):
                     for j in range(len(col_starts))
                 ]
             )
+            weights = None
+            if pixel_weighting is not None:
+                block_weights = [
+                    pixel_weighting[row_starts[k] : row_starts[k] + block_height, j : j + block_width].ravel()
+                    for k in block_rows
+                    for j in col_starts
+                ]
+                weights = create_buffer(device, np.stack(block_weights))
             data = BlockData(
                 len(offsets),
                 False,
@@ -717,6 +762,7 @@ class Compressor(GPUComputation):
                 correction is not None,
                 # the detrended int16 values have no offset
                 0.0 if correction is None or self._detrender is not None else correction.offset,
+                weights,
             )
             encoder = self._new_encoder()
             if self._detrender is not None:
@@ -757,9 +803,18 @@ class Compressor(GPUComputation):
                 (len(offsets), decomposition.rows_per_block, self._n_frames_padded),
             )
             blocks.extend(zip(decomposition.spatial, temporal[:, :, :n_frames], decomposition.roughness_sums))
-        if isinstance(correction, MotionCorrectionWithEstimation):
-            registration = correction.registration
         return blocks, mean_image, noise_std_image, trend_coefficients, registration
+
+    def _get_pixel_weighting(self, registration, fov_shape: tuple[int, int]) -> np.ndarray | None:
+        """
+        The weight of each pixel of fov_shape: the pixel weighting, with registration, masknmf's registration array of
+        the motion_corrector of compress, times masknmf's shift mask of its shifts (construct_moco_template), as
+        masknmf's pipelines weight the compression after their motion correction. None without both.
+        """
+        if registration is None:
+            return self._pixel_weighting
+        mask = construct_moco_template(registration.shifts.cpu().numpy(), fov_shape).astype(np.float32)
+        return mask if self._pixel_weighting is None else self._pixel_weighting * mask
 
     def _select_components(self, spatial: np.ndarray, sums: np.ndarray, thresholds: tuple[float, float]) -> np.ndarray:
         """
@@ -810,12 +865,15 @@ class Compressor(GPUComputation):
         self, key: str, data: BlockData, rank: int, seed: int, first_block: int = 0
     ) -> Generator[tuple[wgpu.GPUCommandEncoder, list], list[np.ndarray], BlockDecomposition]:
         """
-        masknmf's blockwise_decomposition (singlepass, without averaging, weighting and denoisers) of the blocks of
-        data, with the random matrices of its truncated_random_svd drawn from seed, those of the blocks first_block:
+        masknmf's blockwise_decomposition (singlepass, without averaging, frame weighting and denoisers) of the blocks
+        of data, with the random matrices of its truncated_random_svd drawn from seed, those of the blocks first_block:
         of a larger batch, on the GPU in float32 in one stage: the sketch and its QR (block_qr.wgsl) with masknmf's
         N_POWER_ITERATIONS power iterations, B = Q^T Y and its Gram matrices, through which the SVD of B and the PCA of
         its temporal projection with masknmf's float32 cutoff give the temporal basis tb (block_pca.wgsl), and the
         spatial basis S = Y tb^T, whose SVD gives the spatial components and the temporal components (block_svd.wgsl).
+        With data.weights, the diagonal matrix W of the weights of each block: masknmf takes the truncated SVD of W Y,
+        from the QR of the sketch W Z, which block_qr.wgsl writes as W Q, whose products with Y are those of W Y; and
+        the basis of W S with the final projection of Y (block_svd.wgsl).
 
         A generator of GPU stages for _run_stages: each step records the commands of a stage, yields them with the
         buffers to read after them, as (buffer, dtype, shape), and is sent their contents.
@@ -839,7 +897,7 @@ class Compressor(GPUComputation):
         z = self._buffer(f"z {key}", 4 * n * n_pixels * kp)
         self._encode_block_products(encoder, "block_sketch", key, data, omega, k4, z)
         w_q = self._buffer(f"w_q {key}", 4 * n * n_pixels * kp)
-        self._encode_block_qr(encoder, key, z, w_q, n, n_sketch, k4)
+        self._encode_block_qr(encoder, key, z, w_q, n, n_sketch, k4, data.weights)
 
         # masknmf's power iterations: Omega replaced by the Q of the QR of B^T = Y^T Q (the TSQR of block_qr.wgsl), then
         # Q by the Q of the QR of Y times it; b holds B, the row after its blocks is ones, for the PCA's offsets in
@@ -853,7 +911,7 @@ class Compressor(GPUComputation):
             self._encode_block_products(encoder, "block_projection", key, data, w_q, k4, b)
             self._encode_tsqr(encoder, key, b, n, n_sketch, k4)
             self._encode_block_products(encoder, "block_sketch", key, data, b, k4, z)
-            self._encode_block_qr(encoder, key, z, w_q, n, n_sketch, k4)
+            self._encode_block_qr(encoder, key, z, w_q, n, n_sketch, k4, data.weights)
 
         # B = Q^T Y, its Gram matrices and the sums of its rows
         gram_b = self._buffer(f"gram_b {key}", 4 * n * kp * kp)
@@ -879,7 +937,7 @@ class Compressor(GPUComputation):
         spatial = self._buffer(f"spatial {key}", 4 * n * n_pixels * rp)
         values_temporal = self._buffer(f"values_temporal {key}", 4 * n * rp * rp)
         n_components = self._buffer(f"n_components {key}", 4 * n)
-        self._encode_block_svd(encoder, key, s, rows_tb, spatial, values_temporal, n_components, n, rp)
+        self._encode_block_svd(encoder, key, s, rows_tb, spatial, values_temporal, n_components, n, rp, data.weights)
         temporal = self._buffer(f"temporal {key}", 4 * n * rp * n_frames_padded)
         sums = self._buffer(f"roughness {key}", 16 * n * rp)
         row_ptr, cols = self._get_block_csr(n, rp, rp)
@@ -1107,12 +1165,21 @@ class Compressor(GPUComputation):
         n_blocks: int,
         n_columns: int,
         n_columns4: int,
+        weights: wgpu.GPUBuffer | None = None,
     ):
-        """q = Q of the reduced QR of the first n_columns columns of each block of z [n_blocks, n_pixels, 4 n_columns4],
-        see block_qr.wgsl"""
+        """
+        q = Q of the reduced QR of the first n_columns columns of each block of z [n_blocks, n_pixels, 4 n_columns4],
+        with weights [n_blocks, n_pixels] the Q of the weighted rows times the weights, see block_qr.wgsl
+        """
         shader = self._shader("block_qr", key)
+        constants = {
+            "n_pixels": self._n_pixels,
+            "n_columns": n_columns,
+            "n_columns4": n_columns4,
+            "weighted": weights is not None,
+        }
         set_constants_and_resources(
-            shader, {"n_pixels": self._n_pixels, "n_columns": n_columns, "n_columns4": n_columns4}, {0: z, 1: q}
+            shader, constants, {0: z, 1: q, 4: self._buffer("unused", 16) if weights is None else weights}
         )
         shader.encode(encoder, *dispatch_grid(n_blocks))
 
@@ -1211,17 +1278,23 @@ class Compressor(GPUComputation):
         n_components: wgpu.GPUBuffer,
         n_blocks: int,
         n_rows: int,
+        weights: wgpu.GPUBuffer | None = None,
     ):
         """
         spatial [n_blocks, n_pixels, n_rows], the spatial components of each block, values, the coefficients of its
         temporal components for _get_block_csr's (row_ptr, cols), and n_components, their number, from S [n_blocks,
-        n_pixels, n_rows] and the rows of tb of each block, see block_svd.wgsl
+        n_pixels, n_rows] and the rows of tb of each block, with weights [n_blocks, n_pixels] from the basis of the
+        weighted S, see block_svd.wgsl
         """
         shader = self._shader("block_svd", key)
         constants = {"n_pixels": self._n_pixels, "n_rows": n_rows}
         # the pairs of columns summed at once, as many as the workgroup memory of the device holds
         constants["pair_batch"] = get_fitting_constant("block_svd.wgsl", constants, "pair_batch", range(12, 0, -1))
-        set_constants_and_resources(shader, constants, {0: s, 1: rows_tb, 2: spatial, 3: values, 4: n_components})
+        constants["weighted"] = weights is not None
+        resources = {0: s, 1: rows_tb, 2: spatial, 3: values, 4: n_components}
+        set_constants_and_resources(
+            shader, constants, {**resources, 5: self._buffer("unused", 16) if weights is None else weights}
+        )
         shader.encode(encoder, *dispatch_grid(n_blocks))
 
     def _encode_row_roughness(

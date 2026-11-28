@@ -8,9 +8,17 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from pathlib import Path
 
+import numpy as np
 import torch
+from masknmf.compression.preprocessing import geometric_knot_positions
 from masknmf.demixing import NoSignalsDetectedError
+from masknmf.motion_correction.moco_preprocessing import construct_moco_template
 from masknmf.pipelines.configs.demixing_configs import CustomInitConfig, NMFConfig, SuperpixelInitConfig
+from masknmf.pipelines.configs.motion_correction_configs import (
+    PiecewiseRigidMotionCorrectionConfig,
+    RigidMotionCorrectionConfig,
+    SpatialHighpassMotionCorrectionConfig,
+)
 from masknmf.pipelines.onephoton_calcium.onephoton_calcium_population_imaging import OnePhotonCalciumPipeline
 from masknmf.pipelines.twophoton_calcium.twophoton_population_imaging import TwoPhotonCalciumPipeline
 
@@ -19,17 +27,49 @@ from ..compress._buffers import CompressionBuffers, get_compression
 from ..compress._compressor import Compressor
 from ..compress._filters import CompressionFilters
 from ..demix._demixer import Demixer
+from ..motion_correct._correctors import PiecewiseRigidMotionCorrector, RigidMotionCorrector
 
 
 def get_spline_detrender(
-    n_frames: int, frame_rate: float, window_seconds: float, knot_seconds: float, sigma_seconds: float
+    n_frames: int,
+    frame_rate: float,
+    window_seconds: float,
+    knot_seconds: float,
+    sigma_seconds: float,
+    geometric_first_seconds: float | None = None,
+    geometric_growth: float = 1.5,
+    edge_mode: str = "mirror",
 ) -> SplineDetrender:
-    """masknmf's spline_detrender of its pipelines, the window, the knot spacing and the smoothing in seconds"""
+    """
+    masknmf's spline_detrender of its pipelines, the window, the knot spacing and the smoothing in seconds: knots every
+    knot_seconds, or with geometric_first_seconds dense at the start (geometric_knot_positions), the first one
+    geometric_first_seconds in and each gap geometric_growth times the last, at most knot_seconds
+    """
+    if int(window_seconds * frame_rate) < 3:
+        raise ValueError(
+            f"at {frame_rate} fps this pipeline's {window_seconds} s detrending window is under 3 frames; it needs at "
+            f"least {3 / window_seconds:g} fps"
+        )
+    knot_positions = None
+    num_knots = max(4, int(n_frames / frame_rate / knot_seconds))
+    if geometric_first_seconds is not None:
+        positions = geometric_knot_positions(
+            n_frames,
+            frame_rate,
+            first_seconds=geometric_first_seconds,
+            growth=geometric_growth,
+            max_spacing_seconds=knot_seconds,
+        )
+        # a recording too short for any knot keeps the uniform ones
+        if positions:
+            knot_positions, num_knots = positions, len(positions)
     return SplineDetrender(
         n_frames,
-        num_knots=max(4, int(n_frames / frame_rate / knot_seconds)),
+        num_knots=num_knots,
+        knot_positions=knot_positions,
         window=int(window_seconds * frame_rate),
         sigma=max(2.0, sigma_seconds * frame_rate),
+        edge_mode=edge_mode,
     )
 
 
@@ -53,26 +93,32 @@ def get_parameters(config: SuperpixelInitConfig | NMFConfig, detrender: SplineDe
 
 class CalciumPipeline(ABC):
     """
-    masknmf's calcium imaging pipelines with their default_configs, after the motion correction: ``compress``
-    compresses the movie with a spline detrender and filters the compression, ``demix_filtered`` runs the demixing
-    passes on the filtered compression, ``demix_unfiltered`` those on the compression, the first from the signals of
-    the filtered passes, and ``export`` writes the results of the last pass. The detrenders are those of masknmf's
-    runs: windows of 40 s and knots every 25 s for the compression, 20 s and 20 s for the demixing, smoothing of 0.3 s.
-    Not ported: the motion correction, the denoised compression (the Compressor compresses as CompressStrategy does,
-    without the pixel weighting by the shifts of the motion correction), the raw traces (estimate_temporal_demixed_raw)
-    and the infill of bad frames. A subclass gives the configs of its pipeline and its filters.
+    masknmf's calcium imaging pipelines with their default_configs: ``motion_correct`` motion corrects a raw movie,
+    ``compress`` compresses the movie, or after motion_correct its registration array weighted by the shift mask, with
+    a spline detrender and filters the compression, ``demix_filtered`` runs the demixing passes on the filtered
+    compression, ``demix_unfiltered`` those on the compression, the first from the signals of the filtered passes, and
+    ``export`` writes the results of the last pass. Not ported: the denoised compression (the Compressor compresses as
+    CompressStrategy does), the raw traces (estimate_temporal_demixed_raw), the infill of bad frames and negative
+    indicators. A subclass gives the configs of its pipeline, its filters, and the arguments of get_spline_detrender
+    after the frames and the frame rate of the detrenders of its run, compression_detrender and demixing_detrender.
 
     Parameters
     ----------
     movie: array-like
-        the motion corrected movie [n_frames, height, width]
+        the movie [n_frames, height, width]: motion corrected, or for motion_correct a raw movie of 8-bit or 16-bit
+        integers
 
     frame_rate: float
         frames per second, for the detrenders
 
     frame_batch_size: int
-        masknmf's frame_batch_size of the pipeline, the max number of signals of a group
+        masknmf's frame_batch_size of the pipeline, the frames of a batch of the motion correction and the max number
+        of signals of a group
     """
+
+    # the arguments of get_spline_detrender after the frames and the frame rate, of the compression and the demixing
+    compression_detrender: dict
+    demixing_detrender: dict
 
     def __init__(self, movie, frame_rate: float, frame_batch_size: int = 300):
         self._movie = movie
@@ -82,8 +128,10 @@ class CalciumPipeline(ABC):
         # the detrender of the current demixing (_run_passes)
         self._demixing_detrender = None
 
-        # (CompressionBuffers, compression results) of compress, the demixer of the current demixing and the results
-        # of demix_unfiltered
+        # masknmf's registration array and shift mask of motion_correct, (CompressionBuffers, compression results) of
+        # compress, the demixer of the current demixing and the results of demix_unfiltered
+        self.registration = None
+        self.shift_mask = None
         self.compression = None
         self.filtered_compression = None
         self.demixer = None
@@ -97,20 +145,65 @@ class CalciumPipeline(ABC):
     def _filter(self, compression: CompressionBuffers, results: dict, seed: int) -> tuple[CompressionBuffers, dict]:
         """the filtered compression of a compression and its results, in the same two forms"""
 
+    def motion_correct(self, exclude_border_radius: int = 0):
+        """
+        masknmf's motion correction of the raw movie (motion_correct of its runs) with the pipeline's
+        motion_correct_config, with its motion_correct_filter_config from the highpassed frames: the template, then the
+        shifts. Sets registration, masknmf's registration array, which compress compresses, and shift_mask, masknmf's
+        shift mask (construct_moco_template): 0 on the rows and columns at the edges into which the shifts move pixels
+        from outside the frames and on the exclude_border_radius pixels at the edges, 1 on the others, with which
+        compress weights the pixels.
+        """
+        config = self._configs["motion_correct_config"]
+        filter_config = self._configs.get("motion_correct_filter_config")
+        if filter_config is not None and not isinstance(filter_config, SpatialHighpassMotionCorrectionConfig):
+            raise ValueError(
+                f"only the spatial highpass filter of the motion correction is ported, not {filter_config}"
+            )
+        sigma = None if filter_config is None else filter_config.reference_highpass_sigma
+        parameters = dataclasses.asdict(config) | {
+            "batch_size": self._frame_batch_size,
+            "reference_highpass_sigma": sigma,
+        }
+        if isinstance(config, PiecewiseRigidMotionCorrectionConfig):
+            corrector = PiecewiseRigidMotionCorrector(**parameters)
+        elif isinstance(config, RigidMotionCorrectionConfig):
+            corrector = RigidMotionCorrector(**parameters)
+        else:
+            raise ValueError(f"only the rigid and the piecewise rigid motion corrections are ported, not {config}")
+        self.registration = corrector.motion_correct(self._movie)
+        corrector.destroy()
+        shift_mask = construct_moco_template(self.registration.shifts.cpu().numpy(), self._movie.shape[1:])
+        if exclude_border_radius > 0:
+            shift_mask[:exclude_border_radius, :] = 0
+            shift_mask[:, :exclude_border_radius] = 0
+            shift_mask[-exclude_border_radius:, :] = 0
+            shift_mask[:, -exclude_border_radius:] = 0
+        self.shift_mask = shift_mask.astype(np.float32)
+
     def compress(self, seed: int = 0):
-        """masknmf's compression of the movie with the compression detrender, and its filtered compression"""
+        """
+        masknmf's compression of the movie, or after motion_correct of its registration array weighted by the shift
+        mask, with the compression detrender, and its filtered compression
+        """
         config = self._configs["compress_config"]
+        dataset = self._movie if self.registration is None else self.registration
+        # masknmf multiplies the pixel weighting of the config by the shift mask (compress_strategy of its runs)
+        weighting = config.pixel_weighting
+        if self.shift_mask is not None:
+            weighting = self.shift_mask if weighting is None else weighting * self.shift_mask
         compressor = Compressor(
             block_sizes=config.block_sizes,
             max_components=config.max_components,
             sim_conf=config.sim_conf,
             max_consecutive_failures=config.max_consecutive_failures,
             compute_normalizer=config.compute_normalizer,
+            pixel_weighting=weighting,
             # a detrender of this compression only: its shaders keep the last movie they detrended bound, the
             # Compressor's buffer of a group of rows of all frames
-            detrender=get_spline_detrender(self._movie.shape[0], self._frame_rate, 40, 25, 0.3),
+            detrender=get_spline_detrender(self._movie.shape[0], self._frame_rate, **self.compression_detrender),
         )
-        results = get_compression(compressor.compress(self._movie, seed))
+        results = get_compression(compressor.compress(dataset, seed))
         self.compression = (CompressionBuffers(results), results)
         self.filtered_compression = self._filter(*self.compression, seed)
 
@@ -145,7 +238,9 @@ class CalciumPipeline(ABC):
         initialization without signals, which raises for the first pass"""
         # a detrender of this demixing only: its shaders keep the last traces they detrended bound, those of the
         # local correlation image of the demixer
-        self._demixing_detrender = get_spline_detrender(self._movie.shape[0], self._frame_rate, 20, 20, 0.3)
+        self._demixing_detrender = get_spline_detrender(
+            self._movie.shape[0], self._frame_rate, **self.demixing_detrender
+        )
         for i, singlepass in enumerate(passes):
             init_config, nmf_config = singlepass.InitConfig, singlepass.NMFConfig
             try:
@@ -168,9 +263,20 @@ class CalciumPipeline(ABC):
 
 class OnePhotonPipeline(CalciumPipeline):
     """
-    masknmf's OnePhotonCalciumPipeline, see CalciumPipeline: the filtered compression is the global signal filter, then
-    the spatial highpass
+    masknmf's OnePhotonCalciumPipeline, see CalciumPipeline: the motion correction is piecewise rigid with the shifts of
+    the highpassed frames, the filtered compression is the global signal filter, then the spatial highpass. The
+    detrenders of its run have windows of 15 s, knots every 10 s, a smoothing of 0.3 s and "line" edges, the knots of
+    the demixing dense at the start from 0.5 s on.
     """
+
+    compression_detrender = {"window_seconds": 15, "knot_seconds": 10, "sigma_seconds": 0.3, "edge_mode": "line"}
+    demixing_detrender = {
+        "window_seconds": 15,
+        "knot_seconds": 10,
+        "sigma_seconds": 0.3,
+        "geometric_first_seconds": 0.5,
+        "edge_mode": "line",
+    }
 
     def _get_configs(self) -> dict:
         return OnePhotonCalciumPipeline.default_configs()
@@ -187,8 +293,12 @@ class OnePhotonPipeline(CalciumPipeline):
 class TwoPhotonPipeline(CalciumPipeline):
     """
     masknmf's TwoPhotonCalciumPipeline, see CalciumPipeline, with blocks of 32 x 32 pixels instead of its 20 x 20: the
-    filtered compression is the spatial highpass
+    motion correction is rigid, the filtered compression is the spatial highpass. The detrenders of its run have
+    windows of 40 s and knots every 25 s for the compression, 20 s and 20 s for the demixing, and a smoothing of 0.3 s.
     """
+
+    compression_detrender = {"window_seconds": 40, "knot_seconds": 25, "sigma_seconds": 0.3}
+    demixing_detrender = {"window_seconds": 20, "knot_seconds": 20, "sigma_seconds": 0.3}
 
     def _get_configs(self) -> dict:
         configs = TwoPhotonCalciumPipeline.default_configs()

@@ -23,6 +23,7 @@ import {
     MOTION_CORRECTION_SHADERS,
     MotionCorrection,
     MotionCorrectionWithEstimation,
+    constructMocoTemplate,
 } from "../motion_correct/motion_correction.js";
 
 // the WGSL files of the Compressor, with those of its MotionCorrection, for preloadShaders
@@ -46,8 +47,11 @@ export const COMPRESSOR_SHADERS = [
 const N_OVERSAMPLES = 5;
 const N_POWER_ITERATIONS = 4;
 const N_SIMULATIONS = 250;
-// the rows of a matrix of block_qr.wgsl, 4 per invocation of its workgroups of 256
-const QR_MAX_ROWS = 1024;
+// the rows of a matrix of block_qr.wgsl, 4 per invocation of its workgroups of 256: the most pixels of a block
+export const QR_MAX_ROWS = 1024;
+// the most components of a block: block_products.wgsl takes at most 7 vec4s of columns, the components and the
+// oversamples of the sketch
+export const MAX_COMPONENTS = 4 * 7 - N_OVERSAMPLES;
 // the bindings of the parts of a row group that block_products.wgsl reads
 const MAX_MOVIE_PARTS = 8;
 // masknmf's GB of device_memory_gb
@@ -450,14 +454,18 @@ function percentile(values, q) {
 
 /**
  * masknmf's compression of a motion corrected movie into U and V (CompressStrategy, pmd_decomposition) on the GPU,
- * with the parameters of CompressStrategy without spatial or temporal averaging, pixel or frame weighting or
- * denoisers, of all frames. The random matrices are drawn on the GPU (see getSeeds).
+ * with the parameters of CompressStrategy without spatial or temporal averaging, frame weighting or denoisers, of all
+ * frames. The random matrices are drawn on the GPU (see getSeeds).
  *
  * blockSizes: height and width of the blocks, truncated to the field of view
  * maxComponents: max number of components of a block
  * simConf: percentile of the roughness statistics of simulated noise blocks below which components are kept
  * maxConsecutiveFailures: number of rejected components after which the components of a block are no longer kept
  * computeNormalizer: whether the pixels are normalized by their noise std
+ * pixelWeighting: masknmf's pixel_weighting, the weight of each pixel [height, width] row-major: the spatial basis of
+ *     each block is that of its weighted pixels, the final projection that of its pixels (see _encodeDecomposition).
+ *     With the motionCorrector of compress, it is multiplied by masknmf's shift mask of the shifts
+ *     (constructMocoTemplate), as masknmf's pipelines weight the compression after their motion correction
  * detrender: masknmf's detrender (SplineDetrender): the traces of the pixels are detrended before the decompositions of
  *     the blocks, the trend is spatialTrendBasis and temporalTrendBasis, its mean is in the mean image
  * deviceMemoryGb: GPU memory in GB of 2^30 bytes for a row group of the movie, the next one and the other buffers of a
@@ -471,6 +479,7 @@ export class Compressor extends GPUComputation {
         simConf = 5,
         maxConsecutiveFailures = 1,
         computeNormalizer = true,
+        pixelWeighting = null,
         detrender = null,
         deviceMemoryGb = null,
     } = {}) {
@@ -480,6 +489,7 @@ export class Compressor extends GPUComputation {
         this._simConf = simConf;
         this._maxConsecutiveFailures = maxConsecutiveFailures;
         this._computeNormalizer = computeNormalizer;
+        this._pixelWeighting = pixelWeighting === null ? null : Float32Array.from(pixelWeighting);
         this._detrender = detrender;
         this._deviceMemoryGb = deviceMemoryGb;
 
@@ -561,14 +571,16 @@ export class Compressor extends GPUComputation {
 
     /**
      * masknmf's pmd_decomposition of a TiffMovie, with the random matrices drawn from seed (see getSeeds). The movie is
-     * read in groups of rows of blocks (see _decomposeMovie). A raw movie, a ScanImageTiff or a TiffMovie of integers,
-     * needs motionCorrection or motionCorrector. With motionCorrection, the result of motionCorrect or
-     * loadMotionCorrection, movie is its raw movie, motion corrected on the GPU into int16 values (MotionCorrection).
+     * read in groups of rows of blocks (see _decomposeMovie), in float32 (getRows): a raw movie, of 8-bit or 16-bit
+     * integers, without motionCorrection or motionCorrector is compressed as it is, as the Python version reads it.
+     * With motionCorrection, the result of motionCorrect or loadMotionCorrection, movie is its raw movie, motion
+     * corrected on the GPU into int16 values (MotionCorrection).
      * With motionCorrector, a RigidMotionCorrector or PiecewiseRigidMotionCorrector, movie is a raw movie whose shifts
      * motionCorrector estimates: first its template if it has none, then the shifts in the motion correction read if
      * the movie has one read and the buffers of the estimation fit beside it (MotionCorrectionWithEstimation), else
-     * before the reads. onProgress(step, nSteps, what), if given, is called at
-     * the start of each step: one per row group, then the assembly of U and V.
+     * before the reads. The pixel weighting is then multiplied by masknmf's shift mask of these shifts.
+     * onProgress(step, nSteps, what), if given, is called at the start of each step: one per row group, then the
+     * assembly of U and V.
      *
      * Returns the compression as masknmf's CompressionArray holds it: U [n_pixels, rank] in coalesced order (by row,
      * then column) and u_local_projector (spatial_compressed_local_projector) with the same entries, V [rank, n_frames],
@@ -580,21 +592,26 @@ export class Compressor extends GPUComputation {
         if (motionCorrection !== null && motionCorrector !== null) {
             throw new Error("compress takes motionCorrection or motionCorrector, not both");
         }
-        const { nFrames, height, width, dtype } = movie;
-        if (dtype !== "float32" && motionCorrection === null && motionCorrector === null) {
-            throw new Error(`the raw movie of ${dtype} values needs motionCorrection or motionCorrector`);
-        }
+        const { nFrames, height, width } = movie;
         if (this._detrender !== null && this._detrender.basis.length / this._detrender.splineRank !== nFrames) {
             throw new Error(
                 `the detrender is for ${this._detrender.basis.length / this._detrender.splineRank} frames, not ${nFrames}`
             );
         }
         checkFovSize([height, width]);
+        const weighting = this._pixelWeighting;
+        if (weighting !== null && weighting.length !== height * width) {
+            throw new Error(`the pixel weighting has ${weighting.length} pixels, the frames ${height * width}`);
+        }
         this._setMovieShape(nFrames, [height, width]);
         this._timings = { movie: 0, gpu: 0, reads: 0, uploads: 0 };
         const [blockHeight, blockWidth] = this._blockShape;
         if (blockWidth > 64) {
             throw new Error(`block_products.wgsl reads rows of at most 64 pixels of a block, not ${blockWidth}`);
+        }
+        if (Math.min(this._maxComponents, nFrames) > MAX_COMPONENTS) {
+            const maxComponents = this._maxComponents;
+            throw new Error(`block_products.wgsl takes at most ${MAX_COMPONENTS} components, not ${maxComponents}`);
         }
         const rowStarts = getBlockStarts(height, blockHeight);
         const colStarts = getBlockStarts(width, blockWidth);
@@ -762,7 +779,7 @@ export class Compressor extends GPUComputation {
     ) {
         const device = getDevice();
         const { nFrames, height, width } = movie;
-        const blockHeight = this._blockShape[0];
+        const [blockHeight, blockWidth] = this._blockShape;
         // masknmf limits the components of a block to the number of frames
         const maxComponents = Math.min(this._maxComponents, nFrames);
         const [blocksSeed] = getSeeds(seed);
@@ -779,8 +796,11 @@ export class Compressor extends GPUComputation {
         // correction, see getMotionCorrectionReads.
         const bindingBytes = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
         const residentGroups = corrected ? 1 : 2;
+        // the blocks are weighted with a pixel weighting or with the shift mask of motionCorrector
+        const weighted = this._pixelWeighting !== null || motionCorrector !== null;
         const getStageBytes = (nBlocks, nRows, nParts, partWidth) =>
             this._getStageBytes(nBlocks, nRows, nParts, partWidth) +
+            (weighted ? 4 * nBlocks * this._nPixels : 0) +
             (corrected ? CORRECTION_BYTES : 4 * nRows * width * nFrames);
         const getLayout = (budgetBytes) =>
             getMovieLayout(
@@ -921,6 +941,8 @@ export class Compressor extends GPUComputation {
         const frameBytes = Math.max(...rowRanges.map(([first, last]) => 4 * (last - first) * width));
         const uploadBytes = (getKernelConfig().hardware.uploadBytes ?? DEFAULT_UPLOAD_BYTES) - MAX_WRITE_BYTES;
         this._maxUploads = Math.max(1, Math.floor(uploadBytes / Math.max(CHUNK_BYTES, frameBytes)));
+        // the weight of each pixel, see _getPixelWeighting
+        let pixelWeighting = null;
         let writing = writeRows(0);
         for (const [g, blockRows] of blockRowGroups.entries()) {
             const [firstRow, lastRow] = rowRanges[g];
@@ -931,10 +953,18 @@ export class Compressor extends GPUComputation {
             const waiting = performance.now();
             const parts = await writing;
             this._timings.movie += (performance.now() - waiting) / 1000;
+            if (g === 0) {
+                // with motionCorrector from its shifts, which the first read gives
+                if (correction instanceof MotionCorrectionWithEstimation) {
+                    estimated = correction.motionCorrection;
+                }
+                pixelWeighting = this._getPixelWeighting(motionCorrector === null ? null : estimated);
+            }
             const nPartPixels = parts.length * nRows * partWidth;
             const pixelMean = this._buffer("pixel_mean", 4 * nPartPixels);
             const pixelNoiseStd = this._buffer("pixel_noise_std", 4 * nPartPixels);
-            // the first pixel of each block in a frame of the rows of the parts, one after the other
+            // the first pixel of each block in a frame of the rows of the parts, one after the other, and the weights
+            // of the pixels of each block
             const offsets = Uint32Array.from(
                 blockRows.flatMap((k) =>
                     colStarts.map((col, j) => {
@@ -943,6 +973,21 @@ export class Compressor extends GPUComputation {
                     })
                 )
             );
+            let weights = null;
+            if (pixelWeighting !== null) {
+                const blockWeights = new Float32Array(offsets.length * blockHeight * blockWidth);
+                let first = 0;
+                for (const k of blockRows) {
+                    for (const col of colStarts) {
+                        for (let row = rowStarts[k]; row < rowStarts[k] + blockHeight; row++) {
+                            const pixel = row * width + col;
+                            blockWeights.set(pixelWeighting.subarray(pixel, pixel + blockWidth), first);
+                            first += blockWidth;
+                        }
+                    }
+                }
+                weights = createBuffer(blockWeights);
+            }
             const data = {
                 nBlocks: offsets.length,
                 noise: false,
@@ -956,6 +1001,7 @@ export class Compressor extends GPUComputation {
                 int16Values: correction !== null,
                 // the detrended int16 values have no offset
                 offset: correction === null || this._detrender !== null ? 0 : correction.offset,
+                weights,
             };
             // the detrending of the rows that the group does not share with the one before (whose stage detrended those),
             // the rows shared with the next group, the pixel statistics and the decompositions of the group's blocks in
@@ -1040,9 +1086,6 @@ export class Compressor extends GPUComputation {
         this._uploads.forEach(({ buffer }) => buffer.destroy());
         this._uploads = [];
         correction?.destroy();
-        if (correction instanceof MotionCorrectionWithEstimation) {
-            estimated = correction.motionCorrection;
-        }
 
         // the statistics and the trend of each row from the row group that detrended it, the first one with the row, each
         // part in its columns of the field of view
@@ -1067,6 +1110,24 @@ export class Compressor extends GPUComputation {
             components.push(...groupComponents);
         }
         return { components, meanImage, noiseStdImage, trendCoefficients, motionCorrection: estimated };
+    }
+
+    /**
+     * The weight of each pixel [height, width] row-major: the pixel weighting, with motionCorrection, the shifts that
+     * the motionCorrector of compress estimated, times masknmf's shift mask of them (constructMocoTemplate), as
+     * masknmf's pipelines weight the compression after their motion correction. null without both.
+     */
+    _getPixelWeighting(motionCorrection) {
+        if (motionCorrection === null) {
+            return this._pixelWeighting;
+        }
+        const mask = constructMocoTemplate(motionCorrection);
+        if (this._pixelWeighting !== null) {
+            mask.forEach((value, i) => {
+                mask[i] = value * this._pixelWeighting[i];
+            });
+        }
+        return mask;
     }
 
     /**
@@ -1176,12 +1237,15 @@ export class Compressor extends GPUComputation {
     }
 
     /**
-     * masknmf's blockwise_decomposition (singlepass, without averaging, weighting and denoisers) of the blocks of
-     * data, with the random matrices of its truncated_random_svd drawn from seed, those of the blocks firstBlock:
+     * masknmf's blockwise_decomposition (singlepass, without averaging, frame weighting and denoisers) of the blocks
+     * of data, with the random matrices of its truncated_random_svd drawn from seed, those of the blocks firstBlock:
      * of a larger batch, on the GPU in float32 in one stage: the sketch and its QR (block_qr.wgsl) with masknmf's
      * N_POWER_ITERATIONS power iterations, B = Q^T Y and its Gram matrices, through which the SVD of B and the PCA of
      * its temporal projection with masknmf's float32 cutoff give the temporal basis tb (block_pca.wgsl), and the
      * spatial basis S = Y tb^T, whose SVD gives the spatial components and the temporal components (block_svd.wgsl).
+     * With data.weights [nBlocks, n_pixels], the diagonal matrix W of the weights of each block: masknmf takes the
+     * truncated SVD of W Y, from the QR of the sketch W Z, which block_qr.wgsl writes as W Q, whose products with Y are
+     * those of W Y; and the basis of W S with the final projection of Y (block_svd.wgsl).
      *
      * Records the commands into encoder, so that the caller reads the results with others of its own in one round, a
      * round trip to the GPU taking about 100 ms in Firefox. Returns the buffer temporal, the temporal components as
@@ -1215,7 +1279,9 @@ export class Compressor extends GPUComputation {
         const z = this._buffer(`z ${key}`, 4 * n * nPixels * kp);
         this._encodeBlockProducts(encoder, "block_sketch", key, data, omega, k4, z);
         const wQ = this._buffer(`w_q ${key}`, 4 * n * nPixels * kp);
-        this._encodeBlockQr(encoder, key, z, wQ, n, nSketch, k4);
+        // the weights of the pixels, none for the simulated blocks
+        const weights = data.weights ?? null;
+        this._encodeBlockQr(encoder, key, z, wQ, n, nSketch, k4, weights);
 
         // masknmf's power iterations: Omega replaced by the Q of the QR of B^T = Y^T Q (the TSQR of block_qr.wgsl), then
         // Q by the Q of the QR of Y times it; b holds B, the row after its blocks is ones, for the PCA's offsets in
@@ -1229,7 +1295,7 @@ export class Compressor extends GPUComputation {
             this._encodeBlockProducts(encoder, "block_projection", key, data, wQ, k4, b);
             this._encodeTsqr(encoder, key, b, n, nSketch, k4);
             this._encodeBlockProducts(encoder, "block_sketch", key, data, b, k4, z);
-            this._encodeBlockQr(encoder, key, z, wQ, n, nSketch, k4);
+            this._encodeBlockQr(encoder, key, z, wQ, n, nSketch, k4, weights);
         }
 
         // B = Q^T Y, its Gram matrices and the sums of its rows
@@ -1256,7 +1322,7 @@ export class Compressor extends GPUComputation {
         const spatialBuffer = this._buffer(`spatial ${key}`, 4 * n * nPixels * rp);
         const valuesTemporal = this._buffer(`values_temporal ${key}`, 4 * n * rp * rp);
         const nComponentsBuffer = this._buffer(`n_components ${key}`, 4 * n);
-        this._encodeBlockSvd(encoder, key, s, rowsTb, spatialBuffer, valuesTemporal, nComponentsBuffer, n, rp);
+        this._encodeBlockSvd(encoder, key, s, rowsTb, spatialBuffer, valuesTemporal, nComponentsBuffer, n, rp, weights);
         const temporal = this._buffer(`temporal ${key}`, 4 * n * rp * nFramesPadded);
         const sums = this._buffer(`roughness ${key}`, 16 * n * rp);
         [rowPtr, cols] = this._getBlockCsr(n, rp, rp);
@@ -1430,13 +1496,16 @@ export class Compressor extends GPUComputation {
         return this._blockCsrs.get(id);
     }
 
-    /** q = Q of the reduced QR of the first nColumns columns of each block of z [nBlocks, n_pixels, 4 nColumns4] */
-    _encodeBlockQr(encoder, key, z, q, nBlocks, nColumns, nColumns4) {
+    /**
+     * q = Q of the reduced QR of the first nColumns columns of each block of z [nBlocks, n_pixels, 4 nColumns4], with
+     * weights [nBlocks, n_pixels] the Q of the weighted rows times the weights, see block_qr.wgsl
+     */
+    _encodeBlockQr(encoder, key, z, q, nBlocks, nColumns, nColumns4, weights = null) {
         const shader = this._shader("block_qr", key);
         setConstantsAndResources(
             shader,
-            { n_pixels: this._nPixels, n_columns: nColumns, n_columns4: nColumns4 },
-            { 0: z, 1: q }
+            { n_pixels: this._nPixels, n_columns: nColumns, n_columns4: nColumns4, weighted: weights !== null },
+            { 0: z, 1: q, 4: weights ?? this._buffer("unused", 16) }
         );
         shader.encode(encoder, ...dispatchGrid(nBlocks));
     }
@@ -1518,15 +1587,18 @@ export class Compressor extends GPUComputation {
     /**
      * spatial [nBlocks, n_pixels, nRows], the spatial components of each block, values, the coefficients of its
      * temporal components for _getBlockCsr's (rowPtr, cols), and nComponents, their number, from S [nBlocks, n_pixels,
-     * nRows] and the rows of tb of each block, see block_svd.wgsl
+     * nRows] and the rows of tb of each block, with weights [nBlocks, n_pixels] from the basis of the weighted S, see
+     * block_svd.wgsl
      */
-    _encodeBlockSvd(encoder, key, s, rowsTb, spatial, values, nComponents, nBlocks, nRows) {
+    _encodeBlockSvd(encoder, key, s, rowsTb, spatial, values, nComponents, nBlocks, nRows, weights = null) {
         const shader = this._shader("block_svd", key);
         const constants = { n_pixels: this._nPixels, n_rows: nRows };
         // the pairs of columns summed at once, as many as the workgroup memory of the device holds
         const pairBatches = Array.from({ length: 12 }, (_, i) => 12 - i);
         constants.pair_batch = getFittingConstant("block_svd.wgsl", constants, "pair_batch", pairBatches);
-        setConstantsAndResources(shader, constants, { 0: s, 1: rowsTb, 2: spatial, 3: values, 4: nComponents });
+        constants.weighted = weights !== null;
+        const resources = { 0: s, 1: rowsTb, 2: spatial, 3: values, 4: nComponents };
+        setConstantsAndResources(shader, constants, { ...resources, 5: weights ?? this._buffer("unused", 16) });
         shader.encode(encoder, ...dispatchGrid(nBlocks));
     }
 

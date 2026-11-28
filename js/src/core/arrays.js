@@ -173,6 +173,38 @@ export function linspace(start, stop, num) {
     return values;
 }
 
+/**
+ * np.sum of float64 values, numpy's pairwise summation (pairwise_sum of its add reduction): fewer than 8 values from 0
+ * in order, up to 128 values in 8 interleaved sums then ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7)) and the
+ * values after the last multiple of 8, more values as the sums of two halves, the first a multiple of 8 long
+ */
+export function pairwiseSum(values, start = 0, n = values.length) {
+    if (n < 8) {
+        let sum = 0;
+        for (let i = start; i < start + n; i++) {
+            sum += values[i];
+        }
+        return sum;
+    }
+    if (n <= 128) {
+        const r = Array.from(values.slice(start, start + 8));
+        let i = 8;
+        for (; i < n - (n % 8); i += 8) {
+            for (let j = 0; j < 8; j++) {
+                r[j] += values[start + i + j];
+            }
+        }
+        let sum = r[0] + r[1] + (r[2] + r[3]) + (r[4] + r[5] + (r[6] + r[7]));
+        for (; i < n; i++) {
+            sum += values[start + i];
+        }
+        return sum;
+    }
+    let half = Math.floor(n / 2);
+    half -= half % 8;
+    return pairwiseSum(values, start, half) + pairwiseSum(values, start + half, n - half);
+}
+
 /** np.argmax(values): the index of the first largest value, or of the first nan */
 export function argmax(values) {
     let best = 0;

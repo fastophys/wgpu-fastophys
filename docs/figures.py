@@ -2566,12 +2566,13 @@ def support_update_flow():
 
 @figure
 def onephoton_flow():
-    """the steps of the 1p pipeline, from the motion corrected movie to the results"""
-    fig, ax = new_figure(30.6, 26.4)
+    """the steps of the 1p pipeline, from the raw movie to the results"""
+    fig, ax = new_figure(30.6, 29.1)
     x, w = 2.0, 22.0
     bottom = flow(ax, x, 0.6, w, [
-        ("the motion corrected movie", "cpu"),
-        ("compress: the Compressor, with the compression detrender", "kernel"),
+        ("the raw movie", "cpu"),
+        ("motion_correct: piecewise rigid, the shifts of the highpassed\nframes, the shift mask", "kernel"),
+        ("compress: the Compressor, the pixels weighted by the shift mask,\nwith the compression detrender", "kernel"),
         ("filter_global_signal, rank 20", "kernel"),
         ("filter_spatial_highpass, filter_sigma 5", "kernel"),
         ("demix_filtered, pass 0: superpixels, demix without the ring model", "kernel"),
@@ -2582,8 +2583,8 @@ def onephoton_flow():
         ("export: masknmf's DemixingResults of the last pass", "cpu"),
     ], height=1.7, gap=1.0)
     # the compression, without the filters, for the unfiltered passes
-    y_compress = 0.6 + 1 * 2.7 + 0.85
-    y_unfiltered = 0.6 + 6 * 2.7 + 0.85
+    y_compress = 0.6 + 2 * 2.7 + 0.85
+    y_unfiltered = 0.6 + 7 * 2.7 + 0.85
     ax.plot([x + w, x + w + 2.5, x + w + 2.5], [y_compress, y_compress, y_unfiltered], color=BLACK, lw=1.0)
     arrow(ax, (x + w + 2.5, y_unfiltered), (x + w, y_unfiltered))
     text(ax, x + w + 2.8, (y_compress + y_unfiltered) / 2, "the\ncompression", size=8, ha="left")

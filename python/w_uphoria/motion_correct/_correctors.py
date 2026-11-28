@@ -16,6 +16,7 @@ import wgpu
 from masknmf.motion_correction import piecewise_rigid_strategy, rigid_strategy
 from masknmf.motion_correction.piecewise_rigid_strategy import PiecewiseRigidRegistrationArray
 from masknmf.motion_correction.rigid_strategy import RigidRegistrationArray, next_fast_len
+from masknmf.motion_correction.spatial_filters import compute_highpass_filter_kernel
 
 from ..core._shader import ComputeShader
 from ..core._kernel_config import get_kernel_config
@@ -179,22 +180,48 @@ class RigidMotionCorrector(RawFrameUploader):
     batch_size: int
         the frames whose shifts are estimated together: the invalid shifts of a frame are set below the largest
         cross-correlation of its batch. masknmf's TwoPhotonCalciumPipeline uses its frame_batch_size, 300.
+    pixel_weighting: np.ndarray | None
+        masknmf's pixel_weighting [height, width]: the weight of each pixel in the L2 objective of the template passes
+        and of the shift estimation, 2 conj(fft2(w^2 template)) fft2(frames) - conj(fft2(w^2)) fft2(frames^2), see
+        fft_columns.wgsl. None for the cross-correlation fft2(frames) conj(fft2(template)).
+    reference_highpass_sigma: float | None
+        the sigma of masknmf's highpass filter of the frames that the template and the shifts come from, the
+        reference_highpass_sigma of its SpatialHighpassMotionCorrectionConfig (5 in its one-photon pipeline): CaImAn's
+        kernel, then the values below 0 set to 0, see highpass_frames.wgsl. The shifts apply to the raw frames. None
+        for the raw frames.
     """
 
     def __init__(
-        self, max_shifts: tuple[int, int] = (15, 15), template: np.ndarray | None = None, batch_size: int = 300
+        self,
+        max_shifts: tuple[int, int] = (15, 15),
+        template: np.ndarray | None = None,
+        batch_size: int = 300,
+        pixel_weighting: np.ndarray | None = None,
+        reference_highpass_sigma: float | None = None,
     ):
         # the staging memory of the raw frames of one part of a batch at most, as the UploadPool of the browser version
         super().__init__(MAX_PART_BYTES)
         self._max_shifts = (abs(int(max_shifts[0])), abs(int(max_shifts[1])))
         self._template = None if template is None else np.asarray(template, dtype=np.float32)
         self._batch_size = int(batch_size)
+        self._pixel_weighting = None if pixel_weighting is None else np.asarray(pixel_weighting, dtype=np.float32)
+        if self._pixel_weighting is not None and self._pixel_weighting.ndim != 2:
+            raise ValueError(f"the pixel weighting must be [height, width], not of the shape {pixel_weighting.shape}")
+        self._reference_highpass_sigma = None if reference_highpass_sigma is None else float(reference_highpass_sigma)
         # (height, width, bits, signed) of the movie that the buffers and constants are for, see _set_movie_format
         self._movie_format = None
 
     @property
     def max_shifts(self) -> tuple[int, int]:
         return self._max_shifts
+
+    @property
+    def pixel_weighting(self) -> np.ndarray | None:
+        return self._pixel_weighting
+
+    @property
+    def reference_highpass_sigma(self) -> float | None:
+        return self._reference_highpass_sigma
 
     @property
     def template(self) -> np.ndarray | None:
@@ -255,11 +282,16 @@ class RigidMotionCorrector(RawFrameUploader):
                 return reference_movie[start + first : start + last]
 
             n = min(self._batch_size, n_frames - start)
-            raw = self._estimate_shifts(read, n, shifts, start)
+            uploaded = self._estimate_shifts(read, n, shifts, start)
             if on_batch is not None:
+                raw = None if uploaded is None else uploaded[0]
                 self._call_on_batch(on_batch, raw, start, n, read_buffer(shifts, np.float32, (n, 2), offset=8 * start))
         strategy = rigid_strategy.RigidMotionCorrector(
-            max_shifts=self._max_shifts, template=self._template, batch_size=self._batch_size, device="cpu"
+            max_shifts=self._max_shifts,
+            template=self._template,
+            pixel_weighting=self._pixel_weighting,
+            batch_size=self._batch_size,
+            device="cpu",
         )
         return RigidRegistrationArray(
             input_movie=reference_movie,
@@ -291,15 +323,24 @@ class RigidMotionCorrector(RawFrameUploader):
         height, width = self._shape
         padded_height, padded_width = self._frame_windows.lengths
         spectrum_bytes = 8 * padded_height * (padded_width // 2 + 1)
+        weighted = self._pixel_weighting is not None
+        # with a pixel weighting: the template spectra of w^2 template and of w^2 and the copy of the second, the
+        # spectra of the squared frames, and the weights; with the highpass filter the reference frames
+        template_spectra = 3 if weighted else 1
+        spectra = 2 if weighted else 1
+        weights_bytes = 4 * height * width if weighted else 0
+        reference_bytes = 0 if self._highpass is None else 4 * n * height * width
         return (
             4 * height * width
-            + spectrum_bytes
+            + template_spectra * spectrum_bytes
             + 4 * -(-n * height * width // 2)
-            + n * spectrum_bytes
+            + reference_bytes
+            + spectra * n * spectrum_bytes
             + min(self._peak_frames, n) * spectrum_bytes
             + 16 * n * padded_height
             + 8 * n
             + 8 * N_SUMS * n * padded_width
+            + weights_bytes
             + self._upload_bytes
         )
 
@@ -352,12 +393,33 @@ class RigidMotionCorrector(RawFrameUploader):
         self._rounds = [(grid.size, int(np.argmin(np.abs(grid)))) for grid in grids]
         self._first_invalid = get_first_invalid(padded_height, padded_width, self._max_shifts)
         self._placeholder = create_empty_buffer(device, 16)
-        # the bytes of a buffer of a part: the frames of a batch in parts whose spectra and raw frames fit in it, see
-        # _estimate_shifts, and the inverse column FFTs of at most as many frames as fit in it, see _encode_peaks
+        weighting = self._pixel_weighting
+        if weighting is not None and weighting.shape != (height, width):
+            raise ValueError(f"the pixel weighting has the shape {weighting.shape}, the frames {(height, width)}")
+        self._weights = self._placeholder if weighting is None else create_buffer(device, weighting)
+        # the nonzero taps of masknmf's highpass kernel, (row offset, column offset, weight, 0) each, its radius and its
+        # taps; the frames of the template and the shifts are float32 with the filter, else the raw frames
+        self._highpass = None
+        self._reference_format = self._movie_format[2:]
+        if self._reference_highpass_sigma is not None:
+            sigma = self._reference_highpass_sigma
+            kernel = compute_highpass_filter_kernel([sigma, sigma]).numpy()
+            radius = kernel.shape[0] // 2
+            if min(height, width) <= radius:
+                raise ValueError(f"the highpass kernel of sigma {sigma} needs frames of more than {radius} pixels")
+            rows, columns = np.nonzero(kernel)
+            taps = np.stack([rows - radius, columns - radius, kernel[rows, columns], np.zeros(rows.size)], axis=1)
+            self._highpass = (create_buffer(device, taps.astype(np.float32)), radius, rows.size)
+            self._reference_format = (0, False)
+        # the bytes of a buffer of a part: the frames of a batch in parts whose spectra (the spectra of the frames and
+        # of their squares with a pixel weighting, half as many frames each) and raw or reference frames fit in it,
+        # see _estimate_shifts, and the inverse column FFTs of at most as many frames as fit in it, see _encode_peaks
         binding_bytes = min(device.limits["max-storage-buffer-binding-size"], device.limits["max-buffer-size"])
         self._part_bytes = min(binding_bytes, MAX_PART_BYTES)
-        spectrum_frames = self._part_bytes // (8 * padded_height * n_half)
-        self._spectrum_frames = max(1, min(spectrum_frames, self._part_bytes // (2 * height * width)))
+        spectra = 1 if weighting is None else 2
+        spectrum_frames = self._part_bytes // (8 * spectra * padded_height * n_half)
+        reference_bytes = 2 if self._highpass is None else 4
+        self._spectrum_frames = max(1, min(spectrum_frames, self._part_bytes // (reference_bytes * height * width)))
         self._peak_frames = max(1, min(PEAK_FRAMES, spectrum_frames))
         self._apply_lines = get_fitting_constant(
             "apply_rigid_shifts.wgsl",
@@ -411,32 +473,76 @@ class RigidMotionCorrector(RawFrameUploader):
             self._encode_template_spectrum(encoder)
             self._submit(encoder)
 
+    def _encode_reference(self, encoder, raw, n: int) -> wgpu.GPUBuffer:
+        """
+        the frames that the template and the shifts come from, of the n raw frames of raw (all rows): raw itself, or
+        with reference_highpass_sigma masknmf's highpassed frames in float32, see highpass_frames.wgsl
+        """
+        if self._highpass is None:
+            return raw
+        height, width = self._shape
+        reference = self._buffer("reference", 4 * n * height * width)
+        self._encode_highpass(encoder, "frames", raw, n, 0, height, 0, height, reference)
+        return reference
+
+    def _encode_highpass(
+        self, encoder, key: str, raw, n: int, raw_first_row: int, raw_rows: int, first_row: int, n_rows: int, out
+    ):
+        """
+        masknmf's highpassed frames (see highpass_frames.wgsl) of the rows first_row:first_row + n_rows of n raw frames
+        into out [n, n_rows, width], float32: raw holds the rows raw_first_row:raw_first_row + raw_rows of each frame,
+        which include the rows within the radius of the kernel from the output rows
+        """
+        height, width = self._shape
+        taps, radius, n_taps = self._highpass
+        shader = self._shader("highpass_frames", key)
+        constants = {
+            "height": height,
+            "width": width,
+            "raw_first_row": raw_first_row,
+            "raw_rows": raw_rows,
+            "raw_unsigned": not self._movie_format[3],
+            "radius": radius,
+            "n_taps": n_taps,
+        }
+        set_constants_and_resources(shader, constants, {0: raw, 1: taps, 2: out})
+        shader.set_uniform(3, np.array([n, first_row, n_rows, 0], dtype=np.uint32))
+        shader.encode(encoder, -(-width // 16), -(-n_rows // 16), n)
+
     def _compute_first_template(self, frames, template):
         """
         masknmf's first template, the median of the first TEMPLATE_FRAMES frames, into template: in bands of rows whose
-        raw frames fit one binding
+        raw frames fit one binding. With reference_highpass_sigma, the median of their highpassed frames: a band of
+        rows is read with the rows within the radius of the kernel around it, and its highpassed rows fit one binding.
         """
         n_frames = min(frames.shape[0], TEMPLATE_FRAMES)
         height, width = self._shape
-        row_bytes = 2 * n_frames * width
+        radius = 0 if self._highpass is None else self._highpass[1]
+        row_bytes = (2 if self._highpass is None else 4) * n_frames * width
         band_rows = max(1, min(height, self._part_bytes // row_bytes))
         for first_row in range(0, height, band_rows):
             last_row = min(first_row + band_rows, height)
-            raw = self._upload(frames[:n_frames, first_row:last_row])
+            raw_first_row, raw_last_row = max(0, first_row - radius), min(height, last_row + radius)
+            raw = self._upload(frames[:n_frames, raw_first_row:raw_last_row])
             encoder = self._new_encoder()
-            n_pixels = (last_row - first_row) * width
-            self._encode_median(encoder, "first", raw, n_frames, n_pixels, first_row * width, template, False)
+            n_rows = last_row - first_row
+            band = raw
+            if self._highpass is not None:
+                band = self._buffer("first_reference", 4 * n_frames * n_rows * width)
+                raw_rows = raw_last_row - raw_first_row
+                self._encode_highpass(encoder, "first", raw, n_frames, raw_first_row, raw_rows, first_row, n_rows, band)
+            self._encode_median(encoder, "first", band, n_frames, n_rows * width, first_row * width, template, False)
             self._submit(encoder)
 
     def _encode_median(
         self, encoder, key: str, frames, n_frames: int, n_pixels: int, first_pixel: int, out, numpy_median: bool
     ):
         """
-        the median of each of n_pixels pixels over n_frames frames into out from first_pixel on: raw frames, or float32
-        with numpy_median
+        the median of each of n_pixels pixels over n_frames frames into out from first_pixel on: reference frames (see
+        _encode_reference), or float32 with numpy_median
         """
         shader = self._shader("pixel_median", key)
-        bits, signed = (0, False) if numpy_median else self._movie_format[2:]
+        bits, signed = (0, False) if numpy_median else self._reference_format
         constants = {
             "n_frames": n_frames,
             "n_padded": next_power_of_two(n_frames),
@@ -450,32 +556,82 @@ class RigidMotionCorrector(RawFrameUploader):
         shader.encode(encoder, *dispatch_grid(-(-n_pixels // 8)))
 
     def _encode_template_spectrum(self, encoder):
-        """the half spectrum of the padded template, masknmf's fft2 of the template, see real_fft_rows.wgsl"""
-        height, width = self._frame_windows.lengths
-        spectrum = self._buffer("template_spectrum", 8 * height * (width // 2 + 1))
-        self._encode_half_spectra(encoder, "template", self._buffers["template"], 1, 0, spectrum, self._frame_windows)
-
-    def _encode_spectra(self, encoder, raw, n: int, spectrum):
         """
-        the half spectra of the n padded raw frames of raw times the conjugate spectrum of the template into spectrum:
-        masknmf's fft_l2_objective, see fft_columns.wgsl
+        the half spectrum of the padded template, masknmf's fft2 of the template, see real_fft_rows.wgsl; with a pixel
+        weighting w the spectra of w^2 template and of w^2, see fft_columns.wgsl
+        """
+        self._encode_template_spectra(encoder, "template", self._frame_windows, "template_spectrum")
+
+    def _encode_template_spectra(self, encoder, key: str, windows: FFTWindows, name: str):
+        """
+        the half spectra of the windows of the template into the buffer name, see _encode_template_spectrum: with a
+        pixel weighting w those of w^2 template, then those of w^2
+        """
+        height, width = windows.lengths
+        n_values = windows.n_windows * height * (width // 2 + 1)
+        template = self._buffers["template"]
+        if self._pixel_weighting is None:
+            spectrum = self._buffer(name, 8 * n_values)
+            self._encode_half_spectra(encoder, key, template, (0, False), 1, 0, spectrum, windows)
+            return
+        spectrum = self._buffer(name, 16 * n_values)
+        weights = self._buffer(f"{name}_weights", 8 * n_values)
+        self._encode_half_spectra(encoder, key, template, (0, False), 1, 0, spectrum, windows, weighting=2)
+        self._encode_half_spectra(encoder, f"{key}_weights", template, (0, False), 1, 0, weights, windows, weighting=3)
+        encoder.copy_buffer_to_buffer(weights, 0, spectrum, 8 * n_values, 8 * n_values)
+
+    def _encode_spectra(self, encoder, reference, n: int, spectrum, squared_spectrum):
+        """
+        the half spectra of the n padded reference frames of reference (see _encode_reference) times the conjugate
+        spectrum of the template into spectrum: masknmf's fft_l2_objective, see _encode_objective
         """
         template = self._buffers["template_spectrum"]
-        self._encode_half_spectra(encoder, "frames", raw, n, 0, spectrum, self._frame_windows, template)
+        self._encode_objective(
+            encoder, "frames", reference, n, 0, spectrum, squared_spectrum, self._frame_windows, template
+        )
+
+    def _encode_objective(
+        self, encoder, key: str, frames, n: int, first: int, spectrum, squared_spectrum, windows, template_spectrum
+    ):
+        """
+        masknmf's fft_l2_objective of the windows of the reference frames first:first + n of frames into spectrum, see
+        fft_columns.wgsl: the half spectra of the frames times the conjugate half spectra of the windows of the
+        template in template_spectrum. With a pixel weighting its weighted objective, after the spectra of the squared
+        frames in squared_spectrum (which a placeholder replaces without the weighting).
+        """
+        frame_format = self._reference_format
+        if self._pixel_weighting is not None:
+            self._encode_half_spectra(
+                encoder, f"{key}_squared", frames, frame_format, n, first, squared_spectrum, windows, weighting=1
+            )
+        self._encode_half_spectra(
+            encoder, key, frames, frame_format, n, first, spectrum, windows, template_spectrum, squared_spectrum
+        )
 
     def _encode_half_spectra(
-        self, encoder, key: str, frames, n: int, first: int, spectrum, windows: FFTWindows, template_spectrum=None
+        self,
+        encoder,
+        key: str,
+        frames,
+        frame_format: tuple[int, bool],
+        n: int,
+        first: int,
+        spectrum,
+        windows: FFTWindows,
+        template_spectrum=None,
+        squared_spectrum=None,
+        weighting: int = 0,
     ):
         """
         the half spectra [n windows.n_windows, height, n_half] of the windows of the frames first:first + n of frames
-        into spectrum, see real_fft_rows.wgsl: of raw frames times the conjugate half spectra of the windows of the
-        template in template_spectrum, masknmf's fft_l2_objective (see fft_columns.wgsl), or without
-        template_spectrum of float32 frames, the template
+        into spectrum, see real_fft_rows.wgsl: frames of the raw_bits and raw_signed frame_format, of the values that
+        weighting selects; times the conjugate half spectra of the windows of the template in template_spectrum if
+        given, masknmf's fft_l2_objective, the weighted one with a pixel weighting (see fft_columns.wgsl)
         """
         height, width = self._shape
         window_height, window_width = windows.lengths
         n_half = window_width // 2 + 1
-        bits, signed = (0, False) if template_spectrum is None else self._movie_format[2:]
+        bits, signed = frame_format
         config = get_kernel_config()
         rows = self._shader("real_fft_rows", key, fft=True)
         constants = {
@@ -486,24 +642,28 @@ class RigidMotionCorrector(RawFrameUploader):
             "n_windows": windows.n_windows,
             "raw_bits": bits,
             "raw_signed": signed,
+            "weighting": weighting,
             "wg_size": config.get_motion_correction_value("real_fft_rows_workgroup", window_width),
         }
         set_constants_and_resources(
-            rows, constants, {0: frames, 1: windows.twiddles[1], 2: spectrum, 4: windows.origins}
+            rows, constants, {0: frames, 1: windows.twiddles[1], 2: spectrum, 4: windows.origins, 5: self._weights}
         )
         rows.set_uniform(3, np.array([first, 0, 0, 0], dtype=np.uint32))
         rows.encode(encoder, -(-window_height // 2), n * windows.n_windows)
         columns = self._shader("fft_columns", key, fft=True)
+        weighted = template_spectrum is not None and self._pixel_weighting is not None
         constants = {
             "height": window_height,
             "n_half": n_half,
             "multiply_template": template_spectrum is not None,
+            "weighted": weighted,
             "n_windows": windows.n_windows,
             "lines": windows.column_lines,
             "wg_size": config.get_motion_correction_value("fft_columns_workgroup", window_height),
         }
         template = self._placeholder if template_spectrum is None else template_spectrum
-        set_constants_and_resources(columns, constants, {0: spectrum, 1: windows.twiddles[0], 2: template})
+        squared = squared_spectrum if weighted else self._placeholder
+        set_constants_and_resources(columns, constants, {0: spectrum, 1: windows.twiddles[0], 2: template, 5: squared})
         columns.encode(encoder, -(-n_half // windows.column_lines), n * windows.n_windows)
 
     def _encode_peaks(self, encoder, spectrum, n: int, first_peak: int, peaks):
@@ -600,26 +760,32 @@ class RigidMotionCorrector(RawFrameUploader):
             sums_shader.encode(encoder, -(-(width // 2 + 1) // wg_sums), n, uniform_entry=r)
             step_shader.encode(encoder, n, uniform_entry=r)
 
-    def _estimate_shifts(self, read, n: int, out, first_out: int) -> wgpu.GPUBuffer | None:
+    def _estimate_shifts(self, read, n: int, out, first_out: int) -> tuple[wgpu.GPUBuffer, wgpu.GPUBuffer] | None:
         """
         masknmf's estimate_rigid_shifts of n raw frames, one batch, into out[first_out:first_out + n]; read(start,
         stop) gives the raw frames start:stop of the batch. The frames are read and uploaded in parts whose spectra and
-        raw frames fit one binding each, and for more than one part read and transformed again for the subpixel rounds,
-        after the integer shifts of all frames of the batch. Returns the buffer of the raw frames if one part holds
-        them all, else None.
+        raw or reference frames fit one binding each, and for more than one part read and transformed again for the
+        subpixel rounds, after the integer shifts of all frames of the batch. Returns the buffers of the raw frames and
+        of their reference frames (see _encode_reference) if one part holds them all, else None.
         """
         height, width = self._frame_windows.lengths
         part_frames = min(n, self._spectrum_frames)
         starts = range(0, n, part_frames)
-        spectrum = self._buffer("spectrum", 8 * part_frames * height * (width // 2 + 1))
+        spectrum_bytes = 8 * part_frames * height * (width // 2 + 1)
+        spectrum = self._buffer("spectrum", spectrum_bytes)
+        # the spectra of the squared frames of a pixel weighting
+        weighted = self._pixel_weighting is not None
+        squared = self._buffer("squared_spectrum", spectrum_bytes) if weighted else self._placeholder
         peaks = self._buffer("peaks", 16 * n * height)
         shifts = self._buffer("batch_shifts", 8 * n)
-        raw = None
+        uploaded = None
         for start in starts:
             stop = min(start + part_frames, n)
             raw = self._upload(read(start, stop))
             encoder = self._new_encoder()
-            self._encode_spectra(encoder, raw, stop - start, spectrum)
+            reference = self._encode_reference(encoder, raw, stop - start)
+            uploaded = (raw, reference)
+            self._encode_spectra(encoder, reference, stop - start, spectrum, squared)
             self._encode_peaks(encoder, spectrum, stop - start, start, peaks)
             self._submit(encoder)
         integer_shifts = self._shader("integer_shifts")
@@ -640,7 +806,8 @@ class RigidMotionCorrector(RawFrameUploader):
                 self._submit(encoder)
                 raw = self._upload(read(start, stop))
                 encoder = self._new_encoder()
-                self._encode_spectra(encoder, raw, stop - start, spectrum)
+                reference = self._encode_reference(encoder, raw, stop - start)
+                self._encode_spectra(encoder, reference, stop - start, spectrum, squared)
             self._encode_subpixel(
                 encoder,
                 "frames",
@@ -654,30 +821,30 @@ class RigidMotionCorrector(RawFrameUploader):
                 self._max_shifts,
             )
         self._submit(encoder)
-        return raw if len(starts) == 1 else None
+        return uploaded if len(starts) == 1 else None
 
     def _correct_chunk_mean(self, read, n: int, means, index: int):
         """
-        the mean of n raw frames motion corrected with the template, into means[index]; read(start, stop) gives the
-        raw frames start:stop of the chunk. masknmf's register_frames_rigid (estimate_rigid_shifts in batches of
-        batch_size frames, apply_rigid_shifts of whole frames and interpolate_to_border) and np.mean of the corrected
-        frames, in parts of at most PART_FRAMES frames whose buffers fit one binding each. The shifts apply to the
-        padded frames, as masknmf applies them to the windows of a RigidRegistrationArray.
+        the mean of n reference frames (see _encode_reference) motion corrected with the template, into means[index];
+        read(start, stop) gives the raw frames start:stop of the chunk. masknmf's register_frames_rigid
+        (estimate_rigid_shifts in batches of batch_size frames, apply_rigid_shifts of whole frames and
+        interpolate_to_border) and np.mean of the corrected frames, in parts of at most PART_FRAMES frames whose
+        buffers fit one binding each. The shifts apply to the padded frames, as masknmf applies them to the windows of
+        a RigidRegistrationArray.
         """
         height, width = self._shape
         padded_height, padded_width = self._frame_windows.lengths
         device = pygfx.renderers.wgpu.get_shared().device
         shifts = self._buffer("chunk_shifts", 8 * n)
-        raw = None
+        uploaded = None
         for start in range(0, n, self._batch_size):
 
             def read_batch(first: int, last: int, start: int = start) -> np.ndarray:
                 return read(start + first, start + last)
 
-            raw = self._estimate_shifts(read_batch, min(self._batch_size, n - start), shifts, start)
-        # the raw frames of the chunk stay in raw if they were one part of one batch
-        if n > self._batch_size:
-            raw = None
+            uploaded = self._estimate_shifts(read_batch, min(self._batch_size, n - start), shifts, start)
+        # the reference frames of the chunk stay in their buffer if they were one part of one batch
+        reference = None if uploaded is None or n > self._batch_size else uploaded[1]
         chunk_shifts = torch.from_numpy(read_buffer(shifts, np.float32, (n, 2)).copy())
         ramps = self._buffer("ramps", 8 * n * (padded_height + padded_width))
         device.queue.write_buffer(ramps, 0, get_phase_ramps(chunk_shifts, [padded_height, padded_width]))
@@ -695,6 +862,7 @@ class RigidMotionCorrector(RawFrameUploader):
             "height": height,
             "width": width,
             "raw_unsigned": not signed,
+            "raw_float": self._highpass is not None,
             "n_window_rows": padded_height,
             "n_window_cols": padded_width,
             "window_first_row": 0,
@@ -730,9 +898,11 @@ class RigidMotionCorrector(RawFrameUploader):
                 ),
             ]
         starts = range(0, n, part_frames)
-        # per part: its frames, its first frame in the ramps, in the tiles and in raw, whose frames are those of the
-        # chunk, or those of the part if raw is None
-        parts = np.array([[min(part_frames, n - s), s, 0, 0 if raw is None else s] for s in starts], dtype=np.uint32)
+        # per part: its frames, its first frame in the ramps, in the tiles and in its reference frames, whose frames are
+        # those of the chunk, or those of the part if reference is None
+        parts = np.array(
+            [[min(part_frames, n - s), s, 0, 0 if reference is None else s] for s in starts], dtype=np.uint32
+        )
         shaders = []
         for entry_point, wg_size, resources, n_workgroups in entries:
             shader = self._shader("apply_rigid_shifts", entry_point, entry_point=entry_point, fft=True)
@@ -760,25 +930,27 @@ class RigidMotionCorrector(RawFrameUploader):
                 shader.encode(encoder, n_workgroups, n_part, uniform_entry=i)
             mean.encode(encoder, *dispatch_grid(-(-self._n_pixels // 256)), uniform_entry=i)
 
-        self._submit_chunk_parts(read, n, raw, part_frames, reads_raw, encode_part)
+        self._submit_chunk_parts(read, n, reference, part_frames, reads_raw, encode_part)
 
-    def _submit_chunk_parts(self, read, n: int, raw, part_frames: int, reads_raw: ComputeShader, encode_part):
+    def _submit_chunk_parts(self, read, n: int, reference, part_frames: int, reads_raw: ComputeShader, encode_part):
         """
-        encode_part(encoder, i, n_part) for each part i of part_frames frames of a chunk of n raw frames, whose raw
-        frames binding 0 of reads_raw holds: raw, or without raw the frames of the part, read(start, stop). The parts go
-        in one submit if they read raw: on NVIDIA, a submit per part makes the next upload of raw frames slower. Else
-        each part reads its own raw frames, uploaded after the submit of the parts before it.
+        encode_part(encoder, i, n_part) for each part i of part_frames frames of a chunk of n raw frames, whose
+        reference frames (see _encode_reference) binding 0 of reads_raw holds: reference, or without reference those of
+        the part, of the raw frames read(start, stop). The parts go in one submit if they read reference: on NVIDIA, a
+        submit per part makes the next upload of raw frames slower. Else each part reads its own raw frames, uploaded
+        after the submit of the parts before it.
         """
-        if raw is not None:
-            reads_raw.set_resource(0, raw)
+        if reference is not None:
+            reads_raw.set_resource(0, reference)
         encoder = self._new_encoder()
         for i, start in enumerate(range(0, n, part_frames)):
             n_part = min(part_frames, n - start)
-            if raw is None:
+            if reference is None:
                 if i > 0:
                     self._submit(encoder)
                     encoder = self._new_encoder()
-                reads_raw.set_resource(0, self._upload(read(start, start + n_part)))
+                raw = self._upload(read(start, start + n_part))
+                reads_raw.set_resource(0, self._encode_reference(encoder, raw, n_part))
             encode_part(encoder, i, n_part)
         self._submit(encoder)
 
@@ -807,6 +979,12 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
     batch_size: int
         the frames whose shifts are estimated together: the invalid shifts of a frame and of its patches are set below
         the largest cross-correlation of their batch. masknmf's pipelines use their frame_batch_size, 300.
+    pixel_weighting: np.ndarray | None
+        masknmf's pixel_weighting [height, width] of the frames and, cut into the patches, of the patches, see
+        RigidMotionCorrector
+    reference_highpass_sigma: float | None
+        the sigma of masknmf's highpass filter of the frames that the template and the shifts come from, see
+        RigidMotionCorrector
     """
 
     def __init__(
@@ -817,8 +995,16 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
         max_deviation_rigid: tuple[int, int] = (2, 2),
         template: np.ndarray | None = None,
         batch_size: int = 300,
+        pixel_weighting: np.ndarray | None = None,
+        reference_highpass_sigma: float | None = None,
     ):
-        super().__init__(max_shifts=max_rigid_shifts, template=template, batch_size=batch_size)
+        super().__init__(
+            max_shifts=max_rigid_shifts,
+            template=template,
+            batch_size=batch_size,
+            pixel_weighting=pixel_weighting,
+            reference_highpass_sigma=reference_highpass_sigma,
+        )
         self._minimum_patch_sizes = (int(minimum_patch_sizes[0]), int(minimum_patch_sizes[1]))
         self._overlaps = (int(overlaps[0]), int(overlaps[1]))
         self._max_deviation_rigid = (abs(int(max_deviation_rigid[0])), abs(int(max_deviation_rigid[1])))
@@ -901,11 +1087,12 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
                     return reference_movie[start + first : start + last]
 
                 n = min(self._batch_size, n_frames - start)
-                raw = self._estimate_shifts(read, n, rigid_shifts, 0)
-                self._estimate_patch_shifts(read, raw, n, rigid_shifts, out, start - segment)
+                uploaded = self._estimate_shifts(read, n, rigid_shifts, 0)
+                self._estimate_patch_shifts(read, uploaded, n, rigid_shifts, out, start - segment)
                 if on_batch is not None:
                     offset = 8 * (start - segment) * n_patches
                     batch_shifts = read_buffer(out, np.float32, (n, *self._patch_grid, 2), offset=offset)
+                    raw = None if uploaded is None else uploaded[0]
                     self._call_on_batch(on_batch, raw, start, n, batch_shifts)
             shape = (segment_stop - segment, *self._patch_grid, 2)
             shifts[segment:segment_stop] = read_buffer(out, np.float32, shape)
@@ -915,6 +1102,7 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
             max_rigid_shifts=self._max_shifts,
             max_deviation_rigid=self._max_deviation_rigid,
             template=self._template,
+            pixel_weighting=self._pixel_weighting,
             batch_size=self._batch_size,
             device="cpu",
         )
@@ -954,12 +1142,18 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
         def get_grown_bytes(first: int, second: int) -> int:
             return max(second, min(3 * second // 2, binding_bytes)) - first if second > first else 0
 
+        # with a pixel weighting: the template spectra of w^2 template and of w^2 and the copy of the second, and the
+        # spectra of the squared frames, in a buffer that grows as the one of the spectra
+        weighted = self._pixel_weighting is not None
+        template_spectra = 3 if weighted else 1
+        squared_bytes = get_grown_bytes(n * spectrum_bytes, part_frames * patch_spectra_bytes) if weighted else 0
         return (
             batch_bytes
             + 8 * self._batch_size
             + 8 * min(segment_batches * self._batch_size, frames.shape[0]) * n_patches
-            + patch_spectra_bytes
+            + template_spectra * patch_spectra_bytes
             + get_grown_bytes(n * spectrum_bytes, part_frames * patch_spectra_bytes)
+            + squared_bytes
             + get_grown_bytes(min(self._peak_frames, n) * spectrum_bytes, part_frames * patch_spectra_bytes)
             + 16 * n * n_patches
             + 8 * n * n_patches
@@ -994,25 +1188,26 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
         )
         # the frames of a part of the patches: their spectra fit one part buffer, and their patches one dispatch
         spectrum_bytes = 8 * n_patches * patch_height * n_half
-        self._patch_frames = max(1, min(self._part_bytes // spectrum_bytes, max_workgroups // n_patches))
+        spectra = 1 if self._pixel_weighting is None else 2
+        self._patch_frames = max(1, min(self._part_bytes // (spectra * spectrum_bytes), max_workgroups // n_patches))
         self._pixel_centers = [create_buffer(device, get_pixel_centers(n)) for n in (height, width)]
 
     def _encode_template_spectrum(self, encoder):
-        """the half spectra of the padded template and of its patches, masknmf's fft2 of each, see real_fft_rows.wgsl"""
+        """
+        the half spectra of the padded template and of its patches, masknmf's fft2 of each, see real_fft_rows.wgsl;
+        with a pixel weighting those of the weighted objective, see _encode_template_spectra
+        """
         super()._encode_template_spectrum(encoder)
-        windows = self._patch_windows
-        patch_height, patch_width = windows.lengths
-        n_values = windows.n_windows * patch_height * (patch_width // 2 + 1)
-        spectrum = self._buffer("template_patch_spectrum", 8 * n_values)
-        self._encode_half_spectra(encoder, "template_patches", self._buffers["template"], 1, 0, spectrum, windows)
+        self._encode_template_spectra(encoder, "template_patches", self._patch_windows, "template_patch_spectrum")
 
-    def _estimate_patch_shifts(self, read, raw, n: int, rigid_shifts, out, first_out: int):
+    def _estimate_patch_shifts(self, read, uploaded, n: int, rigid_shifts, out, first_out: int):
         """
         masknmf's _estimate_patchwise_rigid_shifts of n raw frames, one batch, with their rigid shifts in rigid_shifts,
-        into the frames first_out:first_out + n of out [frames, patches]: raw holds the raw frames of the batch, or is
-        None and read(start, stop) gives the raw frames start:stop of the batch. The patches of parts of the batch
-        whose spectra fit one part buffer go to the GPU together, and for more than one part their spectra are
-        computed again for the subpixel rounds, after the integer shifts of all patches of the batch.
+        into the frames first_out:first_out + n of out [frames, patches]: uploaded holds the buffers of the raw frames
+        of the batch and of their reference frames (see _encode_reference), or is None and read(start, stop) gives the
+        raw frames start:stop of the batch. The patches of parts of the batch whose spectra fit one part buffer go to
+        the GPU together, and for more than one part their spectra are computed again for the subpixel rounds, after
+        the integer shifts of all patches of the batch.
         """
         windows = self._patch_windows
         patch_height, patch_width = windows.lengths
@@ -1021,8 +1216,11 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
         part_frames = min(n, self._patch_frames)
         starts = range(0, n, part_frames)
         # the buffers of the spectra and of the inverse column FFTs of the rigid shifts, which the batch no longer uses
-        spectrum = self._buffer("spectrum", 8 * part_frames * n_patches * patch_height * n_half)
-        columns = self._buffer("columns", 8 * part_frames * n_patches * patch_height * n_half)
+        spectrum_bytes = 8 * part_frames * n_patches * patch_height * n_half
+        spectrum = self._buffer("spectrum", spectrum_bytes)
+        weighted = self._pixel_weighting is not None
+        squared = self._buffer("squared_spectrum", spectrum_bytes) if weighted else self._placeholder
+        columns = self._buffer("columns", spectrum_bytes)
         peaks = self._buffer("patch_peaks", 16 * n * n_patches)
         shifts = self._buffer("patch_batch_shifts", 8 * n * n_patches)
         template = self._buffers["template_patch_spectrum"]
@@ -1053,16 +1251,20 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
             {0: columns, 1: windows.twiddles[1], 2: rigid_shifts, 3: peaks},
         )
 
-        def upload(start: int, stop: int) -> tuple[wgpu.GPUBuffer, int]:
-            """the buffer of the raw frames start:stop of the batch, and the first of them in it"""
-            return (raw, start) if raw is not None else (self._upload(read(start, stop)), 0)
+        def upload(encoder, start: int, stop: int) -> tuple[wgpu.GPUBuffer, int]:
+            """the buffer of the reference frames start:stop of the batch, and the first of them in it"""
+            if uploaded is not None:
+                return uploaded[1], start
+            return self._encode_reference(encoder, self._upload(read(start, stop)), stop - start), 0
 
         for start in starts:
             stop = min(start + part_frames, n)
-            frames, first = upload(start, stop)
             n_spectra = (stop - start) * n_patches
             encoder = self._new_encoder()
-            self._encode_half_spectra(encoder, "patches", frames, stop - start, first, spectrum, windows, template)
+            frames, first = upload(encoder, start, stop)
+            self._encode_objective(
+                encoder, "patches", frames, stop - start, first, spectrum, squared, windows, template
+            )
             inverse.set_uniform(4, np.array([n_spectra, 0, 0, 0], dtype=np.uint32))
             inverse.encode(encoder, -(-n_half // windows.column_lines), n_spectra)
             maxima.set_uniform(5, np.array([n_spectra, start * n_patches, 0, 0], dtype=np.uint32))
@@ -1079,9 +1281,11 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
             stop = min(start + part_frames, n)
             if len(starts) > 1:
                 self._submit(encoder)
-                frames, first = upload(start, stop)
                 encoder = self._new_encoder()
-                self._encode_half_spectra(encoder, "patches", frames, stop - start, first, spectrum, windows, template)
+                frames, first = upload(encoder, start, stop)
+                self._encode_objective(
+                    encoder, "patches", frames, stop - start, first, spectrum, squared, windows, template
+                )
             self._encode_subpixel(
                 encoder,
                 "patches",
@@ -1098,27 +1302,27 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
 
     def _correct_chunk_mean(self, read, n: int, means, index: int):
         """
-        the mean of n raw frames motion corrected with the template, into means[index]; read(start, stop) gives the
-        raw frames start:stop of the chunk. masknmf's register_frames_pwrigid (the shifts of the patches in batches of
-        batch_size frames, apply_pwrigid_shifts of whole frames) and np.mean of the corrected frames, in parts of at
-        most PART_FRAMES frames whose tiles fit one part buffer each, see apply_pwrigid_shifts.wgsl
+        the mean of n reference frames (see _encode_reference) motion corrected with the template, into means[index];
+        read(start, stop) gives the raw frames start:stop of the chunk. masknmf's register_frames_pwrigid (the shifts
+        of the patches in batches of batch_size frames, apply_pwrigid_shifts of whole frames) and np.mean of the
+        corrected frames, in parts of at most PART_FRAMES frames whose tiles fit one part buffer each, see
+        apply_pwrigid_shifts.wgsl
         """
         height, width = self._shape
         n_patch_rows, n_patch_cols = self._patch_grid
         shifts = self._buffer("chunk_patch_shifts", 8 * n * n_patch_rows * n_patch_cols)
         rigid_shifts = self._buffer("rigid_shifts", 8 * min(n, self._batch_size))
-        raw = None
+        uploaded = None
         for start in range(0, n, self._batch_size):
 
             def read_batch(first: int, last: int, start: int = start) -> np.ndarray:
                 return read(start + first, start + last)
 
             n_batch = min(self._batch_size, n - start)
-            raw = self._estimate_shifts(read_batch, n_batch, rigid_shifts, 0)
-            self._estimate_patch_shifts(read_batch, raw, n_batch, rigid_shifts, shifts, start)
-        # the raw frames of the chunk stay in raw if they were one part of one batch
-        if n > self._batch_size:
-            raw = None
+            uploaded = self._estimate_shifts(read_batch, n_batch, rigid_shifts, 0)
+            self._estimate_patch_shifts(read_batch, uploaded, n_batch, rigid_shifts, shifts, start)
+        # the reference frames of the chunk stay in their buffer if they were one part of one batch
+        reference = None if uploaded is None or n > self._batch_size else uploaded[1]
         tiled_width = get_tiled_width(width)
         frame_bytes = 4 * height * tiled_width
         part_frames = max(1, min(PART_FRAMES, min(self._part_bytes, MAX_CORRECTION_BYTES) // frame_bytes))
@@ -1135,15 +1339,17 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
             "first_row": 0,
             "n_rows": height,
             "raw_unsigned": not signed,
+            "raw_float": self._highpass is not None,
             "n_out_frames": part_frames,
         }
         set_constants_and_resources(
             apply, constants, {1: shifts, 2: self._pixel_centers[0], 3: self._pixel_centers[1], 4: tiles}
         )
-        # per part: its frames, its first frame in the shifts, in the tiles and in raw, whose frames are those of the
-        # chunk, or those of the part if raw is None
+        # per part: its frames, its first frame in the shifts, in the tiles and in its reference frames, whose frames
+        # are those of the chunk, or those of the part if reference is None
         apply.set_uniform(
-            5, np.array([[min(part_frames, n - s), s, 0, 0 if raw is None else s] for s in starts], dtype=np.uint32)
+            5,
+            np.array([[min(part_frames, n - s), s, 0, 0 if reference is None else s] for s in starts], dtype=np.uint32),
         )
         mean = self._shader("chunk_mean", "pwrigid")
         set_constants_and_resources(
@@ -1170,7 +1376,7 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
             apply.encode(encoder, *dispatch_grid(-(-n_part * height * width // 64)), uniform_entry=i)
             mean.encode(encoder, *dispatch_grid(-(-self._n_pixels // 256)), uniform_entry=i)
 
-        self._submit_chunk_parts(read, n, raw, part_frames, apply, encode_part)
+        self._submit_chunk_parts(read, n, reference, part_frames, apply, encode_part)
 
 
 class MotionCorrectionWithEstimation(MotionCorrection):

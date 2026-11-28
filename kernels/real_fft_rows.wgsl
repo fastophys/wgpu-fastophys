@@ -10,6 +10,10 @@
 // The input is raw frames, 16-bit integers (raw_bits 16) two per u32 from the low bits on, signed if raw_signed, or
 // float32 frames (raw_bits 0), [frames, height, width]. One workgroup per two rows, window and frame, the FFT of
 // fft.wgsl by all wg_size invocations.
+//
+// With masknmf's pixel weighting w of the motion correction (weights, [height, width]), the terms of its weighted
+// objective: weighting 1 transforms the squares of the values (fft2 of the squared frames), 2 the values times the
+// squared weights (fft2(w^2 template)), and 3 the squared weights alone (fft2(w^2)). Weighting 0 transforms the values.
 
 @group(0) @binding(0)
 var<storage, read> input: array<u32>;
@@ -24,6 +28,8 @@ var<uniform> frames: vec4<u32>;
 // the first row and column of each window
 @group(0) @binding(4)
 var<storage, read> windows: array<vec2<u32>>;
+@group(0) @binding(5)
+var<storage, read> weights: array<f32>;
 
 override height: u32;
 override width: u32;
@@ -33,6 +39,7 @@ override padded_width: u32 = width;
 override n_windows: u32 = 1u;
 override raw_bits: u32;
 override raw_signed: bool;
+override weighting: u32 = 0u;
 override wg_size: u32;
 override max_length: u32 = padded_width;
 override n_half: u32 = padded_width / 2u + 1u;
@@ -49,6 +56,22 @@ fn pixel_value(t: u32, y: u32, x: u32) -> f32 {
     return select(f32(half), f32(i32(half << 16u) >> 16u), raw_signed);
 }
 
+// the value that the FFT transforms at pixel (y, x) of frame t, see weighting
+fn transformed_value(t: u32, y: u32, x: u32) -> f32 {
+    if (weighting == 0u) {
+        return pixel_value(t, y, x);
+    }
+    if (weighting == 1u) {
+        let value = pixel_value(t, y, x);
+        return value * value;
+    }
+    let w = weights[min(y, height - 1u) * width + min(x, width - 1u)];
+    if (weighting == 2u) {
+        return w * w * pixel_value(t, y, x);
+    }
+    return w * w;
+}
+
 // one workgroup per two rows and spectrum s, window s % n_windows of frame s / n_windows
 @compute @workgroup_size(wg_size)
 fn real_fft_rows(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
@@ -61,9 +84,9 @@ fn real_fft_rows(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_in
     for (var x = lid; x < padded_width; x += wg_size) {
         var second = 0.0;
         if (has_second) {
-            second = pixel_value(frames.x + t, origin.x + y + 1u, origin.y + x);
+            second = transformed_value(frames.x + t, origin.x + y + 1u, origin.y + x);
         }
-        line[x] = vec2<f32>(pixel_value(frames.x + t, origin.x + y, origin.y + x), second);
+        line[x] = vec2<f32>(transformed_value(frames.x + t, origin.x + y, origin.y + x), second);
     }
     workgroupBarrier();
     let u = transform(padded_width, false, 0u, 0u, lid, wg_size);

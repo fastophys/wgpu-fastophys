@@ -2,9 +2,9 @@
 // it runs the kernels of its candidate values on generated data, measures their GPU time with timestamp queries, and
 // compares their outputs bit for bit with those of the default value. It keeps the fastest candidate with equal bits,
 // so that the results do not depend on the tuning. It also measures hardware values that WebGPU does not give
-// (hardware_probes.wgsl): the workgroups that run at the same time, the L2 size and the read bandwidth, and on a device
-// of its own the memory of the buffers that the compression uploads through (measureUploadBytes). main.js runs it once
-// per adapter, at the first visit of the page.
+// (hardware_probes.wgsl): the workgroups that run at the same time, the L2 size and the read bandwidth, and in a
+// worker, on a device of its own, the memory of the buffers that the compression uploads through (measureUploadBytes).
+// main.js runs it once per adapter, at the first visit of the page.
 
 import {
     GEMM,
@@ -39,8 +39,8 @@ export const TUNING_SHADERS = [
         ...DETRENDER_SHADERS,
         ...LOCAL_CORRELATION_SHADERS,
         ...MOTION_CORRECTION_SHADERS,
-        "cell_spmm_t.wgsl",
-        "cell_spmm_t_unrolled.wgsl",
+        "cell_spmm_t_bounds.wgsl",
+        "cell_spmm_t_unrolled_bounds.wgsl",
         "count_differences.wgsl",
         "gemm_nt.wgsl",
         "gram.wgsl",
@@ -92,11 +92,6 @@ const N_RUNS = 2;
 const MAX_PASSES = 512;
 // the parts of tuneKernelConfig, for onProgress
 const N_PARTS = 6;
-// measureUploadBytes: the bytes of a MAP_WRITE buffer of the uploads of the compression (compressor.js) and of a round
-// of them, and the most bytes, those of a row group of its movie
-const UPLOAD_BUFFER_BYTES = 2 ** 23;
-const UPLOAD_ROUND_BYTES = 2 ** 26;
-const MAX_UPLOAD_BYTES = 2 ** 31;
 
 /** a command encoder whose compute passes write timestamps at their beginning and end, labels: those of the passes */
 class TimedEncoder {
@@ -465,8 +460,8 @@ class RecordingLocalCorrelationImage extends LocalCorrelationImage {
 }
 
 /**
- * the variants of cell_spmm_t.wgsl and of trace_statistics_workgroup.wgsl, each where it is faster than the original
- * with equal bits, on a random compression of 256 x 256 pixels
+ * the variants of cell_spmm_t_bounds.wgsl and of trace_statistics_workgroup.wgsl, each where it is faster than the
+ * original with equal bits, on a random compression of 256 x 256 pixels
  */
 async function tuneShaderVariants(timer, bits) {
     setKernelConfig(new KernelConfig());
@@ -474,37 +469,41 @@ async function tuneShaderVariants(timer, bits) {
     const shaders = {};
     const measurements = {};
 
-    // cell_spmm_t: the projection of 256 rows of x [256, n_pixels] onto the tiles of U, as background.js
+    // cell_spmm_t_bounds: the projection of 256 rows of x [256, n_pixels] onto the tiles of U, as background.js
     const nJ = 256;
     const [height, width] = comp.fovShape;
-    const x = generateNormal(nJ * height * width, 5);
+    const x = generateNormal(nJ * comp.nPixelsPadded, 5);
     const ones = createBuffer(new Float32Array(height * width).fill(1));
     const tiles = comp.spatialCompressed;
     const nTileCols = comp.getCellStructure()[1].length;
+    const projection = "cell_spmm_t_bounds.wgsl";
+    const projectionUnrolled = "cell_spmm_t_unrolled_bounds.wgsl";
+    const [nCellsY, nCellsX] = comp.nCells;
+    const nPixels = comp.nPixelsPadded;
     let times = new Map();
     const outputs = new Map();
-    for (const variant of [null, "cell_spmm_t_unrolled.wgsl"]) {
-        setKernelConfig(new KernelConfig({ shaders: variant === null ? {} : { "cell_spmm_t.wgsl": variant } }));
-        const shader = loadShader("cell_spmm_t.wgsl");
+    for (const variant of [null, projectionUnrolled]) {
+        setKernelConfig(new KernelConfig({ shaders: variant === null ? {} : { [projection]: variant } }));
+        const shader = loadShader(projection);
         const partial = createEmptyBuffer(4 * nTileCols * nJ);
         setConstantsAndResources(
             shader,
-            { cell_size: comp.cellSize, n_cells_x: comp.nCells[1], n_cells_y: comp.nCells[0], n_j: nJ },
+            { cell_size: comp.cellSize, n_cells_x: nCellsX, height, width, n_pixels: nPixels, n_j: nJ },
             { 0: tiles.cellColPtr, 1: tiles.tiles, 2: x, 3: ones, 4: partial }
         );
-        const nCells = comp.nCells[0] * comp.nCells[1];
-        const labelTimes = await timer.timeRuns((encoder) => shader.encode(encoder, Math.ceil(nJ / 64), nCells));
-        times.set(variant ?? "cell_spmm_t.wgsl", sumLabels(labelTimes));
-        outputs.set(variant ?? "cell_spmm_t.wgsl", partial);
+        const encode = (encoder) => shader.encode(encoder, Math.ceil(nJ / 64), nCellsX, nCellsY);
+        const labelTimes = await timer.timeRuns(encode);
+        times.set(variant ?? projection, sumLabels(labelTimes));
+        outputs.set(variant ?? projection, partial);
     }
     let differ = [];
     for (const [name, partial] of outputs) {
-        if ((await bits.count(partial, outputs.get("cell_spmm_t.wgsl"), nTileCols * nJ)) > 0) {
+        if ((await bits.count(partial, outputs.get(projection), nTileCols * nJ)) > 0) {
             differ.push(name);
         }
     }
-    if (getFastest(times, differ) === "cell_spmm_t_unrolled.wgsl") {
-        shaders["cell_spmm_t.wgsl"] = "cell_spmm_t_unrolled.wgsl";
+    if (getFastest(times, differ) === projectionUnrolled) {
+        shaders[projection] = projectionUnrolled;
     }
     measurements.cellSpmmT = { times: Object.fromEntries(times), differ };
     for (const buffer of [x, ones, ...outputs.values()]) {
@@ -831,58 +830,27 @@ async function measureHardware(timer) {
     return values;
 }
 
-/** until promise settles, an empty submit to device every ms, so that Firefox polls the device */
-async function pollDevice(device, promise) {
-    let settled = false;
-    promise.then(
-        () => {
-            settled = true;
-        },
-        () => {
-            settled = true;
-        }
-    );
-    while (!settled) {
-        device.queue.submit([]);
-        await new Promise((resolve) => setTimeout(resolve, 1));
-    }
-    return promise;
-}
-
 /**
- * the bytes of MAP_WRITE buffers of 8 MiB, which the compression uploads its movie through, that a device of adapter
- * allocates, in rounds of 64 MiB up to 2 GiB: those before the first round with an error or the loss of the device.
- * Firefox puts these buffers into a small memory heap on some GPUs, 96 MiB on an RTX 3080, and loses the device when
- * they do not fit, so the measurement has a device of its own. It destroys each buffer before its device: Firefox frees
- * a buffer without references only when it collects it, and on an RTX 3080 a device requested right after the
- * measurement then failed with an OperationError, "Not enough memory left."
+ * the bytes of MAP_WRITE buffers of 8 MiB, which the compression uploads its movie through, that a device of the
+ * adapter of powerPreference allocates: measured in a module worker (upload_bytes_worker.js), which it terminates
+ * after the measurement, so that Firefox frees the GPU memory of the measurement at once; undefined if the worker has
+ * no WebGPU
  */
-export async function measureUploadBytes(adapter) {
-    const device = await adapter.requestDevice();
-    let lost = false;
-    device.lost.then(() => {
-        lost = true;
-    });
-    let total = 0;
-    const buffers = [];
-    while (total < MAX_UPLOAD_BYTES && !lost) {
-        device.pushErrorScope("out-of-memory");
-        const usage = GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC;
-        for (let bytes = 0; bytes < UPLOAD_ROUND_BYTES; bytes += UPLOAD_BUFFER_BYTES) {
-            buffers.push(device.createBuffer({ size: UPLOAD_BUFFER_BYTES, usage }));
+export async function measureUploadBytes(powerPreference) {
+    const worker = new Worker(new URL("./upload_bytes_worker.js", import.meta.url), { type: "module" });
+    try {
+        const reply = await new Promise((resolve, reject) => {
+            worker.onmessage = ({ data }) => resolve(data);
+            worker.onerror = (event) => reject(new Error(`upload_bytes_worker.js: ${event.message}`));
+            worker.postMessage({ powerPreference });
+        });
+        if (reply.error !== undefined) {
+            throw new Error(reply.error);
         }
-        const error = await device.popErrorScope();
-        // the device notices at a submit that it lacks the memory
-        await pollDevice(device, Promise.race([device.queue.onSubmittedWorkDone(), device.lost]));
-        if (error !== null || lost) {
-            break;
-        }
-        total += UPLOAD_ROUND_BYTES;
+        return reply.uploadBytes;
+    } finally {
+        worker.terminate();
     }
-    // frees the buffers now
-    buffers.forEach((buffer) => buffer.destroy());
-    device.destroy();
-    return total;
 }
 
 /**

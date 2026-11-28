@@ -30,13 +30,13 @@ import {
 export const HALS_SHADERS = [
     "gemm_nt.wgsl",
     "reductions.wgsl",
-    "spatial_hals.wgsl",
+    "spatial_hals_bounds.wgsl",
     "spatial_hals_diff.wgsl",
     "temporal_gram.wgsl",
     "temporal_hals.wgsl",
     "temporal_hals_partials.wgsl",
     "temporal_hals_projection.wgsl",
-    "temporal_hals_w.wgsl",
+    "temporal_hals_w_bounds.wgsl",
 ];
 
 /** [q, r] of an integer key = q n + r */
@@ -183,10 +183,9 @@ function getOverlapGraph(signalPtr, signalPixels, pixelPtr, pixelSignals, nSigna
 export function computeSignalStructures(pixels, signals, nSignals, compression, frameBatchSize = null) {
     const [height, width] = compression.fovShape;
     const cellSize = compression.cellSize;
-    const nCellsX = width / cellSize;
-    const nCells = nCellsX * (height / cellSize);
+    const nCellsX = compression.nCells[1];
     const [cellColPtr, cellCols] = compression.getCellStructure();
-    const [blockColPtr, colBlock] = compression.getBlockStructure();
+    const [blockColPtr, colBlock, blockRects] = compression.getBlockStructure();
     const nBlocks = blockColPtr.length - 1;
     const nPixels = height * width;
     const nEntries = pixels.length;
@@ -244,10 +243,11 @@ export function computeSignalStructures(pixels, signals, nSignals, compression, 
     const upperEdges = Uint32Array.from(upper);
     const upperPtr = getPointers(upperCounts);
 
-    // (signal, block) pairs: blocks of the columns of the cells that the signal's pixels lie in, each once per signal
-    // (seenBy holds the last signal that found each cell and block), sorted. One block per run of a cell's columns:
-    // the columns of a block are consecutive in a cell's columns, see CompressionBuffers
-    const cellSeenBy = new Int32Array(nCells).fill(-1);
+    // (signal, block) pairs: the blocks that contain a pixel of the signal, among the blocks of the columns of the cell
+    // of the pixel, each once per signal (blockSeenBy holds the last signal that found each block), sorted. One block
+    // per run of a cell's columns: the columns of a block are consecutive in a cell's columns, see CompressionBuffers.
+    // A cell at the edge of the field of view has the columns of the blocks that touch it, which need not contain the
+    // pixel
     const blockSeenBy = new Int32Array(nBlocks).fill(-1);
     const pairCounts = new Uint32Array(nSignals);
     const signalBlocks = [];
@@ -255,14 +255,13 @@ export function computeSignalStructures(pixels, signals, nSignals, compression, 
         const blocks = [];
         for (let k = aPtr[s]; k < aPtr[s + 1]; k++) {
             const row = Math.floor(aPixels[k] / width);
-            const cell = Math.floor(row / cellSize) * nCellsX + Math.floor((aPixels[k] % width) / cellSize);
-            if (cellSeenBy[cell] === s) {
-                continue;
-            }
-            cellSeenBy[cell] = s;
+            const col = aPixels[k] % width;
+            const cell = Math.floor(row / cellSize) * nCellsX + Math.floor(col / cellSize);
             for (let c = cellColPtr[cell]; c < cellColPtr[cell + 1]; ) {
                 const block = colBlock[cellCols[c]];
-                if (blockSeenBy[block] !== s) {
+                const [blockRow, blockCol, blockRowEnd, blockColEnd] = blockRects.subarray(4 * block, 4 * block + 4);
+                const contains = row >= blockRow && row < blockRowEnd && col >= blockCol && col < blockColEnd;
+                if (contains && blockSeenBy[block] !== s) {
                     blockSeenBy[block] = s;
                     blocks.push(block);
                 }
@@ -315,18 +314,22 @@ export function computeSignalStructures(pixels, signals, nSignals, compression, 
 
 /**
  * Superblock of each block of U and the number of superblocks, see computeSuperblockStructures. From the position of
- * the block in the grid of blocks at a stride of one cell.
+ * the block in the grid of blocks: the index of its first row and of its first column among those of all blocks. The
+ * Python version takes the grid at a stride of one cell, the same grid when the blocks start every cell, as on a field
+ * of view whose cells have 16 x 16 pixels in both versions. With cells of 16 x 16 pixels, the last block can start in
+ * the cell of the block before it.
  */
 export function computeBlockSuperblocks(compression, superblockSize) {
     const [, , blockRects] = compression.getBlockStructure();
-    const cellSize = compression.cellSize;
     const nBlocks = blockRects.length / 4;
-    const superblockRows = Float64Array.from({ length: nBlocks }, (_, b) =>
-        Math.floor(Math.floor(blockRects[4 * b] / cellSize) / superblockSize)
-    );
-    const superblockCols = Float64Array.from({ length: nBlocks }, (_, b) =>
-        Math.floor(Math.floor(blockRects[4 * b + 1] / cellSize) / superblockSize)
-    );
+    const getSuperblockIndices = (offset) => {
+        const starts = Array.from({ length: nBlocks }, (_, b) => blockRects[4 * b + offset]);
+        const sorted = [...new Set(starts)].sort((a, b) => a - b);
+        const index = new Map(sorted.map((start, i) => [start, i]));
+        return Float64Array.from(starts, (start) => Math.floor(index.get(start) / superblockSize));
+    };
+    const superblockRows = getSuperblockIndices(0);
+    const superblockCols = getSuperblockIndices(1);
     const nCols = Math.max(...superblockCols) + 1;
     const blockSuperblock = Uint32Array.from(superblockRows, (row, b) => row * nCols + superblockCols[b]);
     return [blockSuperblock, Math.max(...blockSuperblock) + 1];
@@ -824,9 +827,9 @@ export class HALS {
 
         this._temporalGram = loadShader("temporal_gram.wgsl", { reductions: true });
         this._spatialHalsDiff = loadShader("spatial_hals_diff.wgsl");
-        this._spatialHalsUDiff = loadShader("spatial_hals.wgsl", { entryPoint: "spatial_hals_u_diff" });
-        this._spatialHals = loadShader("spatial_hals.wgsl");
-        this._temporalHalsW = loadShader("temporal_hals_w.wgsl");
+        this._spatialHalsUDiff = loadShader("spatial_hals_bounds.wgsl", { entryPoint: "spatial_hals_bounds_u_diff" });
+        this._spatialHals = loadShader("spatial_hals_bounds.wgsl");
+        this._temporalHalsW = loadShader("temporal_hals_w_bounds.wgsl");
         this._temporalHalsRingW = loadShader("temporal_hals_projection.wgsl", {
             entryPoint: "temporal_hals_ring_w",
             reductions: true,

@@ -1,6 +1,6 @@
 // The frames of the demixing viewer, as DemixingFrames of python/w_uphoria/demix/_viz.py: frame t of masknmf's PMD, AC
-// and residual arrays without rescaling, computed by demixing_frames.wgsl into textures from the cell tiles of U and
-// from V (CompressionBuffers of compression.js) and from the buffers of the signals (SignalBuffers of hals.js).
+// and residual arrays without rescaling, computed by demixing_frames_bounds.wgsl into textures from the cell tiles of U
+// and from V (CompressionBuffers of compression.js) and from the buffers of the signals (SignalBuffers of hals.js).
 
 import {
     createEmptyBuffer,
@@ -13,7 +13,7 @@ import {
 } from "../core/gpu.js";
 
 // the WGSL files of DemixingFrames, for preloadShaders
-export const DEMIXING_FRAMES_SHADERS = ["demixing_frames.wgsl", "ring_frame.wgsl"];
+export const DEMIXING_FRAMES_SHADERS = ["demixing_frames_bounds.wgsl", "ring_frame.wgsl"];
 
 /**
  * Frame t of masknmf's PMD, AC and residual arrays without rescaling, U V[:, t], a c[t] and
@@ -39,12 +39,14 @@ export class DemixingFrames {
         setConstantsAndResources(this._ringFrame, { rank: compression.rank }, { 3: this._x });
 
         const tiles = compression.spatialCompressed;
-        this._demixingFrames = loadShader("demixing_frames.wgsl");
+        this._demixingFrames = loadShader("demixing_frames_bounds.wgsl");
         setConstantsAndResources(
             this._demixingFrames,
             {
                 cell_size: compression.cellSize,
                 n_cells_x: compression.nCells[1],
+                height: compression.fovShape[0],
+                width: compression.fovShape[1],
                 n_frames_padded: compression.nFramesPadded,
                 max_cell_cols: compression.maxCellCols,
             },
