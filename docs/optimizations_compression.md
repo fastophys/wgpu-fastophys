@@ -1,10 +1,10 @@
 # Optimizations of the Compression
 
-This document compares the compression of the WGSL pipeline, `Compressor` in `project/_compressor.py`, with masknmf's
-PyTorch compression, `compression_routine` in `masknmf/compression/decomposition.py`, and explains where the kernels
-save time. Section 1 presents the largest gains. Sections 2, 3 and 4 explain how the kernels use registers and local
-memory, how they use workgroup memory, and how they fuse steps that masknmf runs as separate operations. Section 5 lists
-the data that still goes through memory. `docs/pipeline.md` describes every kernel of the compression.
+This document compares the compression of the WGSL pipeline, `Compressor` in `python/w_uphoria/compress/_compressor.py`,
+with masknmf's PyTorch compression, `compression_routine` in `masknmf/compression/decomposition.py`, and explains where
+the kernels save time. Section 1 presents the largest gains. Sections 2, 3 and 4 explain how the kernels use registers
+and local memory, how they use workgroup memory, and how they fuse steps that masknmf runs as separate operations.
+Section 5 lists the data that still goes through memory. `docs/pipeline.md` describes every kernel of the compression.
 
 The numbers in this document come from three sources:
 
@@ -122,10 +122,10 @@ Three changes account for the difference:
   kernels compute $D$ from the 25 rows of $P_1$ instead of the 1,024 rows of $X$. Operations 14 and 15 compute the same
   product $X D^\mathsf{T}$ when the weights are 1, and the kernels compute it once, as $S_2$.
 
-The kernels read a block in two orders. `block_sketch` has one invocation for each pixel, which loops over the frames,
-and `block_projection` has one invocation for each frame, which loops over the rows of the block. The movie is stored
-in tiles: a tile is 16 adjacent pixels of a row of a frame, and the buffer holds each tile in all frames one after the
-other, so that both orders read consecutive bytes. Figure 3 shows the words of a tile.
+The kernels read a block in two orders. An invocation of `block_sketch` loops over the frames of two pixels, and an
+invocation of `block_projection` loops over the rows of the block in two frames. The movie is stored in tiles: a tile
+is 16 adjacent pixels of a row of a frame, and the buffer holds each tile in all frames one after the other, so that
+both orders read consecutive bytes. Figure 3 shows the words of a tile.
 
 ![The 16 int16 values of a tile in one frame](figures/movie_tile_words.svg)
 
@@ -257,32 +257,32 @@ struct Columns {
 ```
 
 The number of vec4s of columns is the overridden variable `n_columns4`, and every function that works on a `Columns`
-tests it. The following function adds the products of 16 frames to the sums of a pixel:
+tests it. The following function of `block_projection` adds the products of a pixel with its row of `w` to the sums of
+a frame:
 
 ```wgsl
-// the columns of a pixel of block b plus their products with the 16 frames from 4 t4
-fn add_step(x: Columns, y: Frames, b: u32, t4: u32) -> Columns {
-    let index = b * 4u * n_columns4 * n_frames4 + t4;
-    let column4 = 4u * n_frames4;
+// x + y w_row
+fn add_pixel(x: Columns, y: f32, w_row: Columns) -> Columns {
+    let y4 = vec4<f32>(y);
     var z = x;
-    z.c0 = add_frames16(x.c0, y, index);
+    z.c0 = fma(y4, w_row.c0, x.c0);
     if (n_columns4 > 1u) {
-        z.c1 = add_frames16(x.c1, y, index + column4);
+        z.c1 = fma(y4, w_row.c1, x.c1);
     }
     if (n_columns4 > 2u) {
-        z.c2 = add_frames16(x.c2, y, index + 2u * column4);
+        z.c2 = fma(y4, w_row.c2, x.c2);
     }
     if (n_columns4 > 3u) {
-        z.c3 = add_frames16(x.c3, y, index + 3u * column4);
+        z.c3 = fma(y4, w_row.c3, x.c3);
     }
     if (n_columns4 > 4u) {
-        z.c4 = add_frames16(x.c4, y, index + 4u * column4);
+        z.c4 = fma(y4, w_row.c4, x.c4);
     }
     if (n_columns4 > 5u) {
-        z.c5 = add_frames16(x.c5, y, index + 5u * column4);
+        z.c5 = fma(y4, w_row.c5, x.c5);
     }
     if (n_columns4 > 6u) {
-        z.c6 = add_frames16(x.c6, y, index + 6u * column4);
+        z.c6 = fma(y4, w_row.c6, x.c6);
     }
     return z;
 }
@@ -291,9 +291,9 @@ fn add_step(x: Columns, y: Frames, b: u32, t4: u32) -> Columns {
 As shown, the code names each field, so the compiler knows which sums every instruction reads and writes. The tests of
 `n_columns4` are resolved when the compute pipeline is created, so the pipeline for 20 columns has no instructions for
 `c5` and `c6`. The structs `Frames`, `Words` and `RowWords` hold the 16 normalized values of a step, the words of 16
-frames and the words of a row of a block in the same way. `add_row` calls `add_row_pixel` for the 32 pixels of a row
-with constant offsets, so the `switch` of `row_word`, which picks the word of a pixel, has a constant argument in each
-call.
+frames and the words of a row of a block in the same way, and `ColumnsPair` holds the sums of the two pixels or the two
+frames of an invocation (Section 2.5). `add_row` calls `add_row_pixel` for the 32 pixels of a row with constant
+offsets, so the `switch` of `row_word`, which picks the word of a pixel, has a constant argument in each call.
 
 One kernel keeps arrays in local memory, indexed by loops whose bounds are known when the compute pipeline is created:
 `noise_projection` keeps its sums in arrays of `max_columns4` vec4s, indexed by loops over `n_columns4`. The driver
@@ -304,10 +304,10 @@ variables, which stay in registers. Table 3 lists what the driver reports for ea
 
 | Kernel | Vector registers | Spilled registers | Scratch memory | Workgroup memory (bytes) | Subgroups per SIMD |
 |---|---|---|---|---|---|
-| `block_sketch`, 28 columns | 128 | 0 | 0 | 0 | 8 |
-| `block_sketch`, 20 columns | 112 | 0 | 0 | 0 | 8 |
-| `block_projection`, 28 columns | 96 | 0 | 0 | 0 | 10 |
-| `block_sketch`, noise, 8 columns | 48 | 0 | 0 | 0 | 20 |
+| `block_sketch`, 28 columns | 240 | 0 | 0 | 0 | 4 |
+| `block_sketch`, 20 columns | 168 | 0 | 0 | 0 | 6 |
+| `block_projection`, 28 columns | 248 | 0 | 0 | 0 | 4 |
+| `block_sketch`, noise, 8 columns | 96 | 0 | 0 | 0 | 10 |
 | `noise_projection`, 8 columns | 40 | 0 | 0 | 0 | 24 |
 | `pixel_statistics` | 16 | 0 | 0 | 0 | 32 |
 | `normal` | 16 | 0 | 0 | 0 | 32 |
@@ -326,25 +326,26 @@ float32 tiles.
 ### 2.2 What the Registers of `block_sketch` Hold
 
 Figure 7 shows the variables of an invocation of `block_sketch` that stay in registers through its loop over the
-frames.
+frames of its two pixels.
 
 ![The variables of an invocation of block_sketch that stay in registers](figures/block_sketch_registers.svg)
 
 **Figure 7** The variables of an invocation of `block_sketch` that stay in registers, with 28 columns.
 
-As shown, the sums take 84 registers in three levels: `sum` adds 64 frames, `sum16` adds 16 of these sums, and `total`
-adds the sums of 1,024 frames, which keeps the rounding error of float32 sums over 11,796 frames small. `y` holds the 16
-normalized values of the current step, and `next` holds the words of the next 16 frames, which are loaded while the
-current step is multiplied (Section 2.3). Before it schedules the instructions, the compiler needs 121 registers, the
-116 of the figure and 5 more, and the driver allocates 128. With 20 columns, the compiler needs 97 registers and the
-driver allocates 112.
+As shown, the sums take 168 registers, 84 for each pixel, in three levels: `sum` adds 64 frames, `sum16` adds 16 of
+these sums, and `total` adds the sums of 1,024 frames, which keeps the rounding error of float32 sums over 11,796 frames
+small. `y0` and `y1` hold the 16 normalized values of each pixel in the current step, and `next0` and `next1` hold the
+words of the next 16 frames, which are loaded while the current step is multiplied (Section 2.3). Before it schedules
+the instructions, the compiler needs 209 registers, and the driver allocates 240. With 20 columns, the compiler needs
+161 registers and the driver allocates 168.
 
-The variables of `block_projection` that stay in registers through its loop over the rows of the block take 88
-registers: the 28 sums of its frame in `total`, the 28 sums of the current row in `row_sum`, the 16 words of the 32
-pixels of the current row, and the 16 words of the next row. The driver allocates 96 registers.
+The variables of `block_projection` that stay in registers through its loop over the rows of the block take 176
+registers: for each of its two frames, the 28 sums of the frame in `total`, the 28 sums of the current row in
+`row_sum`, the 16 words of the 32 pixels of the current row, and the 16 words of the next row. Before it schedules the
+instructions, the compiler needs 181 registers, and the driver allocates 248.
 
-More registers for each invocation leave room for fewer subgroups on a SIMD: 8 for `block_sketch` with 28 columns,
-against 32 for the kernels with 16 registers.
+More registers for each invocation leave room for fewer subgroups on a SIMD: 4 for `block_sketch` and
+`block_projection` with 28 columns, against 32 for the kernels with 16 registers.
 
 ### 2.3 Loads in Flight During the Products
 
@@ -355,28 +356,34 @@ the current one:
 ```wgsl
 for (var s = 0u; s < n_steps; s++) {
     let t = 16u * s;
-    var y: Frames;
+    var y0: Frames;
+    var y1: Frames;
     if (noise) {
-        y = noise_frames(offset, p, t);
+        y0 = noise_frames(offset, p0, t);
+        y1 = noise_frames(offset, p1, t);
     } else {
-        let words = next;
-        next = load_words(index, t + 16u);
-        y = movie_frames(words, col, mean, noise_std, t);
+        let words0 = next0;
+        let words1 = next1;
+        next0 = load_words(index0, t + 16u);
+        next1 = load_words(index1, t + 16u);
+        y0 = movie_frames(words0, col0, mean0, noise_std0, t);
+        y1 = movie_frames(words1, col1, mean1, noise_std1, t);
     }
-    sum = add_step(sum, y, b, 4u * s);
+    sum = add_step(sum, y0, y1, b, 4u * s);
     if (s % 4u == 3u) {
-        sum16 = add_columns(sum16, sum);
-        sum = Columns();
+        sum16 = add_columns_pair(sum16, sum);
+        sum = ColumnsPair();
         if (s % 64u == 63u) {
-            total = add_columns(total, sum16);
-            sum16 = Columns();
+            total = add_columns_pair(total, sum16);
+            sum16 = ColumnsPair();
         }
     }
 }
 ```
 
-As shown, `words` holds the words that the previous step loaded, and `next` receives the words of the next step, whose
-loads are in flight while the invocation multiplies `y`. Figure 8 shows the steps over time.
+As shown, `words0` and `words1` hold the words that the previous step loaded, and `next0` and `next1` receive the words
+of the next step, whose loads are in flight while the invocation multiplies `y0` and `y1`. Figure 8 shows the steps
+over time.
 
 ![The loads and the FMAs of the steps of an invocation of block_sketch](figures/block_sketch_prefetch.svg)
 
@@ -399,9 +406,10 @@ Figure 9 shows one FMA instruction of a subgroup of `block_sketch`.
 **Figure 9** One FMA instruction of a subgroup of `block_sketch`, with the pixels in a vector register and a value of
 `w` in a scalar register.
 
-As shown, each invocation loads its own pixel into a vector register, and one scalar load gives the value of `w` to the
-64 invocations. On the Radeon 780M, an FMA with one factor in a scalar register also runs faster than an FMA with all
-its operands in vector registers. Table 4 lists the rates of a microbenchmark of FMAs.
+As shown, each invocation loads its own pixels into vector registers, and one scalar load gives the value of `w` to
+the 64 invocations for the FMAs of both of their pixels. On the Radeon 780M, an FMA with one factor in a scalar register
+also runs faster than an FMA with all its operands in vector registers. Table 4 lists the rates of a microbenchmark of
+FMAs.
 
 **Table 4** Rate of FMAs on the Radeon 780M by where their operands are, in TFLOP/s
 
@@ -412,8 +420,42 @@ its operands in vector registers. Table 4 lists the rates of a microbenchmark of
 | One factor in a scalar register | 6.36 or 7.24, depending on the factor |
 
 As shown, the FMAs reach 79–90% of the peak with a scalar operand, and 54% with three vector registers. In
-`block_projection`, whose invocations are frames, the values of $Q$ and the means and noise standard deviations of the
-pixels are the same for a whole workgroup too, and so are the entries of the sparse matrix in `rows_combination`.
+`block_projection`, whose invocations compute frames, the values of $Q$ and the means and noise standard deviations of
+the pixels are the same for a whole workgroup too, and so are the entries of the sparse matrix in `rows_combination`.
+
+### 2.5 Two Pixels or Two Frames in Each Invocation
+
+An invocation of `block_sketch` computes two pixels of its block, pixels i and i + 256 of the 512 of its workgroup,
+and an invocation of `block_projection` computes two frames, frames i and i + 256 of the 512 of its workgroup. The
+invocation loads each value of `w` once and multiplies it with both pixels or both frames, so the kernels do half the
+scalar loads for the same FMAs. Each sum adds the same products in the same order as with one pixel or one frame per
+invocation, so the results are equal bit for bit. Table 5 lists the GPU times of the block products, from timestamps at
+the beginning and the end of each compute pass, for one compression of frames 0 to 2,999 of the motion corrected large
+movie in float32.
+
+**Table 5** GPU time of one compression of 3,000 frames of the large movie in float32, in ms: one pixel or frame per
+invocation → two
+
+| GPU | `block_sketch` | `block_projection` | All kernels of the compression |
+|---|---|---|---|
+| Radeon 780M | 822–824 → 916–940 | 965–974 → 902–908 | 2,510–2,525 → 2,546–2,574 |
+| RTX A1000 | 1,163–1,168 → 733–737 | 1,409–1,416 → 1,155–1,159 | 3,333–3,347 → 2,645–2,650 |
+| RTX 3080 | 259–262 → 164–165 | 314–317 → 251–252 | 751–757 → 593–594 |
+
+As shown, on the two NVIDIA GPUs the sketches take 37% less time, the projections 18% to 20% less, and the whole
+compression 21% less GPU time. On the Radeon 780M, the sketches take 13% more time and the projections 7% less, and
+the whole compression takes 2% more GPU time. The kernels keep the sums of two pixels or two frames, so they need about
+twice the registers (Table 3), and a SIMD of the Radeon 780M holds 4 of their subgroups instead of 8 and 10.
+
+Three other ways to share loads were measured in the same way, each against two pixels or two frames per invocation:
+
+- two blocks in each invocation of `block_sketch`: the same bits, and sketches that take 30% to 72% more time on the
+  three GPUs
+- two blocks in each invocation of `block_projection`: the same bits, and projections that take 16% less time on the
+  RTX A1000 and 23% less on the RTX 3080, but 28% more on the Radeon 780M
+- in `block_projection`, the sums over tiles of 16-by-16 pixels, then over the 4 tiles of each block: other bits, as
+  the order of the sums changes, and projections that take 8% less time on the RTX A1000 and 14% less on the RTX 3080,
+  but 2% more on the Radeon 780M
 
 ---
 
@@ -423,9 +465,9 @@ Workgroup memory belongs to a workgroup. Every invocation of the workgroup can r
 `workgroupBarrier` makes each invocation wait until all invocations of the workgroup reach it, after which each can
 read what the others wrote. On the Radeon 780M, a workgroup can have at most 65,536 bytes of workgroup memory. The
 kernels of the compression use it only where invocations share data: to share the loads of a chunk of a matrix, to add
-the partial sums of invocations, and to keep a segment of a trace through several stages. Table 5 lists them.
+the partial sums of invocations, and to keep a segment of a trace through several stages. Table 6 lists them.
 
-**Table 5** Workgroup memory in the kernels of the compression
+**Table 6** Workgroup memory in the kernels of the compression
 
 | Kernel | Bytes | What it holds |
 |---|---|---|
@@ -449,10 +491,11 @@ then by column. Figure 10 shows the order for a frame of 64-by-64 pixels.
 
 **Figure 10** The order of the workgroups of `block_sketch` for the 9 blocks of a frame of 64-by-64 pixels.
 
-As shown, the six workgroups that read rows 16 to 23 are dispatched one after the other, and workgroups 6 and 7, 8 and
-9, and 10 and 11 read the same pixels. For a batch of 310 blocks of the large movie, reading the movie in this order
-took 34 ms instead of 85 ms. `block_projection` dispatches its workgroups with the blocks varying fastest, so that
-neighboring blocks read their shared pixels at about the same time.
+As shown, the six workgroups that read rows 16 to 31 are dispatched one after the other, and workgroups 3 and 4, 5 and
+6, and 7 and 8 read the same pixels. With the earlier workgroups of 256 pixels, one pixel for each invocation, reading
+the movie in this order took 34 ms instead of 85 ms for a batch of 310 blocks of the large movie. `block_projection`
+dispatches its workgroups with the blocks varying fastest, so that neighboring blocks read their shared pixels at about
+the same time.
 
 ### 3.2 `cell_gram`: One Load for Seven Invocations
 
@@ -474,7 +517,7 @@ As shown, for each column of the chunk that its group takes, an invocation reads
 submatrix and the vec4 of its 4 columns, and adds their outer product to its sums: 16 FMAs. Each vec4 of the chunk is
 loaded from memory once, and the 7 invocations of a group whose submatrices contain its rows read it from workgroup
 memory. At the end, the groups add their partial submatrices through workgroup memory, 4 vec4s for each invocation,
-which takes the 16,384 bytes of Table 5.
+which takes the 16,384 bytes of Table 6.
 
 ### 3.3 Sums of Rows: `row_sums` and `row_roughness`
 
@@ -537,16 +580,18 @@ them. `block_sketch` reads the int16 words of a pixel once and writes its 28 sum
 
 While executing `block_sketch`, an invocation performs seven steps:
 
-1. It reads its block and the first of the 256 pixels of its workgroup from `chunks[wid.x]`, and adds `lid` to get its
-   pixel.
-2. It reads the mean and the noise standard deviation of its pixel.
-3. It loads the words of its pixel in frames 0 to 15.
+1. It reads its block and the first of the 512 pixels of its workgroup from `chunks[wid.x]`, and adds `lid` and
+   `lid + 256` to get its two pixels.
+2. It reads the mean and the noise standard deviation of its two pixels.
+3. It loads the words of its two pixels in frames 0 to 15.
 4. For each step of 16 frames, it starts the loads of the next 16 frames.
-5. It unpacks the 16 int16 values of the step, subtracts the mean, divides by the noise standard deviation, and sets
-   the values beyond the last frame to 0.
-6. It multiplies the 16 values by the values of the 28 rows of `w` at the same frames, and adds the products to `sum`.
-   Every 4 steps it adds `sum` to `sum16`, and every 64 steps `sum16` to `total`.
-7. After the last step, it writes its 28 sums: the row of the sketch of its pixel.
+5. It unpacks the 16 int16 values of each pixel in the step, subtracts the mean, divides by the noise standard
+   deviation, and sets the values beyond the last frame to 0.
+6. It multiplies the 16 values of each pixel by the values of the 28 rows of `w` at the same frames, each value of `w`
+   for both pixels, and adds the products to `sum`. Every 4 steps it adds `sum` to `sum16`, and every 64 steps `sum16`
+   to `total`.
+7. After the last step, it writes the 28 sums of each pixel: the rows of the sketch of its two pixels. A second pixel
+   beyond the block is the first pixel again, and its sums are not written.
 
 Step 5 is the function `movie_values4`, for 4 frames at a time:
 
@@ -570,10 +615,10 @@ being written anywhere, and the mean and the noise standard deviation are read o
 
 ### 4.2 The Other Fused Kernels
 
-Table 6 lists the other kernels of the compression that replace several of masknmf's operations, and what each kernel
+Table 7 lists the other kernels of the compression that replace several of masknmf's operations, and what each kernel
 writes to memory.
 
-**Table 6** masknmf's operations and the fused kernels
+**Table 7** masknmf's operations and the fused kernels
 
 | masknmf's operations | Kernel | What the kernel writes |
 |---|---|---|
@@ -586,10 +631,10 @@ writes to memory.
 
 ### 4.3 What the CPU Reads Back
 
-Between the stages, the CPU reads only what the factorizations need. Table 7 lists the reads of a batch of 310 blocks
+Between the stages, the CPU reads only what the factorizations need. Table 8 lists the reads of a batch of 310 blocks
 of the large movie.
 
-**Table 7** What the CPU reads for a batch of 310 blocks of the large movie
+**Table 8** What the CPU reads for a batch of 310 blocks of the large movie
 
 | When | What | Values per block | Bytes for the batch |
 |---|---|---|---|
@@ -616,5 +661,6 @@ The kernels still write some intermediate results to memory and read them back:
   them.
 
 The CPU waits for the GPU four times per batch, and the factorizations on the CPU between the stages are among the
-largest costs left in the pipeline. `block_projection` is limited by its scalar loads: with every read of the movie
-replaced by a cache hit, it still took 87 ms, and 35 ms with a seventh of the loads of $Q$.
+largest costs left in the pipeline. With one frame per invocation, `block_projection` was limited by its scalar loads:
+with every read of the movie replaced by a cache hit, it still took 87 ms, and 35 ms with a seventh of the loads of
+$Q$. Two frames per invocation halve these loads (Section 2.5).

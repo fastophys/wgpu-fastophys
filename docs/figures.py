@@ -1,6 +1,6 @@
 """
 Draws the figures of docs/pipeline.md, docs/optimizations_compression.md and docs/optimizations_demixing.md, and those
-of the memory of the gemm_nt examples (project/gemm_nt_naive.wgsl, gemm_nt_workgroup.wgsl and
+of the memory of the gemm_nt examples (kernels/gemm_nt_naive.wgsl, gemm_nt_workgroup.wgsl and
 gemm_nt_workgroup_register.wgsl), into docs/figures/*.svg in the style of The WebGPU Sourcebook: workgroups as boxes
 with a bar of workgroup memory and circles for invocations, matrices as grids of elements between two vertical bars,
 all in black and shades of gray except the colors of the memory in the figures of the gemm_nt examples.
@@ -855,7 +855,8 @@ def movie_tile_reads():
     """the two ways in which the compression kernels read a tile of the movie"""
     fig, ax = new_figure(32, 9.6)
     left, w, h, px = 2.0, 5.6, 1.0, 5.6 / 16
-    text(ax, left, 0.6, "pixel_statistics and block_sketch: one invocation per pixel", size=9, ha="left")
+    text(ax, left, 0.6, "pixel_statistics and block_sketch: each invocation loops over the frames of its pixels",
+         size=9, ha="left")
     y = 1.4
     for f, label in enumerate(["frame 0", "frame 1", "frame 2", "...", "frame T − 1"]):
         x = left + f * w
@@ -871,7 +872,8 @@ def movie_tile_reads():
         text(ax, x + w / 2, y + h + 0.4, label, size=8)
     text(ax, left, y + h + 1.3, "In each step, the 16 invocations of the tile read its 16 pixels in one frame, 32 "
                                 "consecutive bytes, and the next step reads the next frame.", size=8.5, ha="left")
-    text(ax, left, 5.4, "block_projection: one invocation per frame", size=9, ha="left")
+    text(ax, left, 5.4, "block_projection: each invocation loops over the pixels of a block in two frames", size=9,
+         ha="left")
     y = 6.2
     for f, label in enumerate(["frame 0", "frame 1", "frame 2", "...", "frame 255"]):
         x = left + f * w
@@ -880,8 +882,8 @@ def movie_tile_reads():
             continue
         box(ax, x, y, w, h, f"invocation {f if label != 'frame 255' else 255}", fill=DARK, size=8, color="white")
         text(ax, x + w / 2, y + h + 0.4, label, size=8)
-    text(ax, left, y + h + 1.3, "Invocation f reads the tile in frame f, so adjacent invocations read adjacent "
-                                "32 bytes of the buffer.", size=8.5, ha="left")
+    text(ax, left, y + h + 1.3, "Invocation f reads the tile in frames f and f + 256, so adjacent invocations read "
+                                "adjacent 32 bytes of the buffer.", size=8.5, ha="left")
     save(fig, "movie_tile_reads")
 
 
@@ -1713,20 +1715,28 @@ def rolling_min_doublings():
 
 @figure
 def block_sketch_workgroups():
-    """the 1,024 pixels of a block of 32-by-32 pixels and the 4 workgroups of block_sketch that compute them"""
+    """
+    the 1,024 pixels of a block of 32-by-32 pixels, the 2 workgroups of block_sketch that compute them, and the two
+    pixels of invocation 0
+    """
     fig, ax = new_figure(25, 11.6)
     left, top, s = 2.0, 1.0, 0.3
-    for band in range(4):
-        y = top + band * 8 * s
+    for band in range(2):
+        y = top + band * 16 * s
         fill = GRAY if band == 1 else "white"
-        ax.add_patch(Rectangle((left, y), 32 * s, 8 * s, facecolor=fill, edgecolor=BLACK, lw=1.4))
+        ax.add_patch(Rectangle((left, y), 32 * s, 16 * s, facecolor=fill, edgecolor=BLACK, lw=1.4))
         for i in range(1, 32):
-            ax.plot([left + i * s] * 2, [y, y + 8 * s], color=BLACK, lw=0.2)
-        for i in range(1, 8):
+            ax.plot([left + i * s] * 2, [y, y + 16 * s], color=BLACK, lw=0.2)
+        for i in range(1, 16):
             ax.plot([left, left + 32 * s], [y + i * s] * 2, color=BLACK, lw=0.2)
-        text(ax, left + 32 * s + 0.6, y + 4 * s, f"workgroup {band} of the block: rows {8 * band} to {8 * band + 7},\n"
-                                                 f"pixels {256 * band} to {256 * band + 255}", size=8, ha="left")
-    text(ax, left + 16 * s, top + 32 * s + 0.6, "the pixels of a block, one invocation per pixel", size=8.5)
+        text(ax, left + 32 * s + 0.6, y + 8 * s, f"workgroup {band} of the block: rows {16 * band} to "
+                                                 f"{16 * band + 15},\npixels {512 * band} to {512 * band + 511}",
+             size=8, ha="left")
+    # pixels 0 and 256 of workgroup 0: column 0 of rows 0 and 8
+    for row in (0, 8):
+        ax.add_patch(Rectangle((left, top + row * s), s, s, facecolor=DARK, edgecolor=BLACK, lw=0.6))
+    text(ax, left, top + 32 * s + 0.6, "the pixels of a block, two per invocation: invocation i of a workgroup "
+                                       "computes its pixels i and i + 256", size=8.5, ha="left")
     save(fig, "block_sketch_workgroups")
 
 
@@ -1735,7 +1745,7 @@ def block_projection_reads():
     """the tiles of a block in their frames, what a workgroup of block_projection reads, and what invocation 1 reads"""
     fig, ax = new_figure(33, 10.6)
     left, top, w, h = 8.0, 1.8, 3.0, 0.85
-    frames = ["frame 0", "frame 1", "frame 2", "...", "frame 255", "frames 256\nto T − 1"]
+    frames = ["frame 0", "frame 1", "...", "frame 256", "frame 257", "...", "frame 511", "frames 512\nto T − 1"]
     for c, label in enumerate(frames):
         text(ax, left + (c + 0.5) * w, top - 0.55, label, size=7.5)
     lines = ["block row 0, left tile", "block row 0, right tile", "block row 1, left tile", "...",
@@ -1747,10 +1757,10 @@ def block_projection_reads():
             if "..." in (label, frame):
                 text(ax, left + (c + 0.5) * w, y + h / 2, "...", size=8)
                 continue
-            fill = DARK if frame == "frame 1" else (GRAY if c < 5 else "white")
+            fill = DARK if frame in ("frame 1", "frame 257") else (GRAY if c < 7 else "white")
             box(ax, left + c * w, y, w, h, fill=fill, lw=0.7)
-    legend(ax, 2.0, top + 5 * h + 1.0, GRAY, "read by workgroup (b, 0): frames 0 to 255 of block b")
-    legend(ax, 2.0, top + 5 * h + 2.0, DARK, "read by invocation 1: frame 1")
+    legend(ax, 2.0, top + 5 * h + 1.0, GRAY, "read by workgroup (b, 0): frames 0 to 511 of block b")
+    legend(ax, 2.0, top + 5 * h + 2.0, DARK, "read by invocation 1: frames 1 and 257")
     text(ax, 2.0, top + 5 * h + 3.0,
          "Each box is the 16 pixels of a tile in one frame. The lines are far apart in memory.", size=8, ha="left")
     save(fig, "block_projection_reads")
@@ -1759,9 +1769,11 @@ def block_projection_reads():
 @figure
 def compression_stages():
     """the kernels of the GPU stage of a batch of blocks and the work on the CPU after it"""
-    fig, ax = new_figure(28, 20.6)
+    fig, ax = new_figure(28, 23.3)
     flow(ax, 2.0, 0.6, 22.0, [
         ("normal writes Ω, block_sketch computes S₁ = XΩ,\nblock_qr the Q of its QR decomposition", "kernel"),
+        ("4 power iterations: block_projection computes (XᵀQ)ᵀ, the TSQR\n"
+         "kernels Z, block_sketch XZ, block_qr the Q of XZ", "kernel"),
         ("block_projection computes P₁ = QᵀX,\n"
          "cell_gram its Gram matrix P₁P₁ᵀ, row_sums the sums of its rows", "kernel"),
         ("block_pca: the SVD of P₁ from its Gram matrix,\nthe PCA of the projection", "kernel"),
@@ -1770,7 +1782,7 @@ def compression_stages():
         ("rows_combination computes the temporal components,\nrow_roughness the sums of their roughness", "kernel"),
         ("the roughness statistics and the selection", "cpu"),
     ], height=1.8, gap=0.9)
-    flow_legend(ax, 2.0, 19.8, {"kernel": "kernels of the GPU stage", "cpu": "work on the CPU after the readback"})
+    flow_legend(ax, 2.0, 22.5, {"kernel": "kernels of the GPU stage", "cpu": "work on the CPU after the readback"})
     save(fig, "compression_stages")
 
 
@@ -2046,10 +2058,11 @@ def demix_iteration():
         ("_update_ring_term: the ring model (Section 6.2),\nfrom iteration ring_model_start_pt on", "kernel"),
         ("HALS.spatial_update: the footprints (Section 6.3)", "kernel"),
         ("the deletion of the signals whose footprint sums to 0", "kernel"),
-        ("HALS.temporal_update: the traces (Section 6.4)", "kernel"),
-        ("the deletion of the signals whose trace sums to 0", "kernel"),
+        ("HALS.temporal_update: the traces (Section 6.4),\nunconstrained in the last iteration", "kernel"),
+        ("the deletion of the signals whose trace sums to 0,\nin the last iteration whose trace is 0", "kernel"),
         ("every update_frequency (4) iterations:\n_update_supports (Section 6.5)", "kernel"),
-        ("after the last iteration: the outputs of the pass (Section 6.6)", "kernel"),
+        ("after the last iteration: despeckle and refit, the reassignment\n"
+         "of the background (Section 6.2), the outputs of the pass (Section 6.6)", "kernel"),
     ], height=1.6, gap=1.1)
     # the loop from the support update back to the ring model
     y_top = 0.6 + 0.8
@@ -2553,12 +2566,13 @@ def support_update_flow():
 
 @figure
 def onephoton_flow():
-    """the steps of the 1p pipeline, from the motion corrected movie to the results"""
-    fig, ax = new_figure(30.6, 26.4)
+    """the steps of the 1p pipeline, from the raw movie to the results"""
+    fig, ax = new_figure(30.6, 29.1)
     x, w = 2.0, 22.0
     bottom = flow(ax, x, 0.6, w, [
-        ("the motion corrected movie", "cpu"),
-        ("compress: the Compressor, with the compression detrender", "kernel"),
+        ("the raw movie", "cpu"),
+        ("motion_correct: piecewise rigid, the shifts of the highpassed\nframes, the shift mask", "kernel"),
+        ("compress: the Compressor, the pixels weighted by the shift mask,\nwith the compression detrender", "kernel"),
         ("filter_global_signal, rank 20", "kernel"),
         ("filter_spatial_highpass, filter_sigma 5", "kernel"),
         ("demix_filtered, pass 0: superpixels, demix without the ring model", "kernel"),
@@ -2569,8 +2583,8 @@ def onephoton_flow():
         ("export: masknmf's DemixingResults of the last pass", "cpu"),
     ], height=1.7, gap=1.0)
     # the compression, without the filters, for the unfiltered passes
-    y_compress = 0.6 + 1 * 2.7 + 0.85
-    y_unfiltered = 0.6 + 6 * 2.7 + 0.85
+    y_compress = 0.6 + 2 * 2.7 + 0.85
+    y_unfiltered = 0.6 + 7 * 2.7 + 0.85
     ax.plot([x + w, x + w + 2.5, x + w + 2.5], [y_compress, y_compress, y_unfiltered], color=BLACK, lw=1.0)
     arrow(ax, (x + w + 2.5, y_unfiltered), (x + w, y_unfiltered))
     text(ax, x + w + 2.8, (y_compress + y_unfiltered) / 2, "the\ncompression", size=8, ha="left")
@@ -2691,15 +2705,20 @@ def memory_levels():
 
 @figure
 def block_sketch_registers():
-    """the variables of an invocation of block_sketch that stay in registers through its loop"""
-    fig, ax = new_figure(35, 11.4)
+    """the variables of an invocation of block_sketch that stay in registers through its loop, for its two pixels"""
+    fig, ax = new_figure(37, 18.8)
     left, top, s, h, gap = 6.2, 1.6, 0.6, 0.8, 0.75
     rows = [
-        ("total: Columns", 28, "c", "the sums over all frames", "white"),
-        ("sum16: Columns", 28, "c", "the sums over 1,024 frames", "white"),
-        ("sum: Columns", 28, "c", "the sums over 64 frames", "white"),
-        ("y: Frames", 16, "f", "the 16 normalized values of the step", LIGHT),
-        ("next: Words", 16, "w", "the words of the next 16 frames", GRAY),
+        ("total.first", 28, "c", "the sums of the first pixel over all frames", "white"),
+        ("total.second", 28, "c", "the sums of the second pixel over all frames", "white"),
+        ("sum16.first", 28, "c", "the sums of the first pixel over 1,024 frames", "white"),
+        ("sum16.second", 28, "c", "the sums of the second pixel over 1,024 frames", "white"),
+        ("sum.first", 28, "c", "the sums of the first pixel over 64 frames", "white"),
+        ("sum.second", 28, "c", "the sums of the second pixel over 64 frames", "white"),
+        ("y0: Frames", 16, "f", "the 16 normalized values of the first pixel", LIGHT),
+        ("y1: Frames", 16, "f", "the 16 normalized values of the second pixel", LIGHT),
+        ("next0: Words", 16, "w", "the words of the first pixel in the next 16 frames", GRAY),
+        ("next1: Words", 16, "w", "the words of the second pixel in the next 16 frames", GRAY),
     ]
     for r, (name, n, field, note, fill) in enumerate(rows):
         y = top + r * (h + gap)
@@ -2710,10 +2729,10 @@ def block_sketch_registers():
             ax.add_patch(Rectangle((left + 4 * v * s, y), 4 * s, h, facecolor="none", edgecolor=BLACK, lw=1.4))
             text(ax, left + (4 * v + 2) * s, y - 0.3, f"{field}{v}", size=7, family="monospace")
         text(ax, left + 28 * s + 0.8, y + h / 2, note, size=8.5, ha="left")
-    y = top + 5 * (h + gap) + 0.3
+    y = top + len(rows) * (h + gap) + 0.3
     text(ax, left, y, "Each small box is one 32-bit register, and a thick box is one field of a struct: a vec4.",
          size=8.5, ha="left")
-    text(ax, left, y + 0.8, "These variables take 116 registers. The driver reports 128 vector registers, no spilled "
+    text(ax, left, y + 0.8, "These variables take 232 registers. The driver reports 240 vector registers, no spilled "
                             "registers and no scratch memory.", size=8.5, ha="left")
     save(fig, "block_sketch_registers")
 
@@ -2747,10 +2766,10 @@ def block_sketch_prefetch():
 @figure
 def scalar_operands():
     """the vector and scalar registers of one FMA instruction of a subgroup of block_sketch"""
-    fig, ax = new_figure(34, 14.4)
+    fig, ax = new_figure(34, 15.1)
     lanes = ["0", "1", "2", "3", "...", "62", "63"]
     left, w, h = 2.4, 2.0, 1.0
-    text(ax, left, 0.7, "movie: one pixel of each invocation, in frame t", size=8.5, ha="left")
+    text(ax, left, 0.7, "movie: the first pixel of each invocation, in frame t", size=8.5, ha="left")
     strip(ax, left, 1.3, [f"pixel {lane}" if lane != "..." else "..." for lane in lanes], w, h, size=7.5)
     wl, ww = 22.0, 2.4
     text(ax, wl, 0.7, "w: row j of Ωᵀ", size=8.5, ha="left")
@@ -2784,8 +2803,10 @@ def scalar_operands():
             x = left + i * w + w / 2 + 0.5
             arrow(ax, (x, bus), (x, sy), lw=1.0)
     text(ax, left + 7 * w + 0.3, sy + h / 2, "sum = fma(y, w[j, t], sum)", size=8.5, ha="left", family="monospace")
-    text(ax, 1.0, 13.6, "Each invocation loads its own pixel. One scalar load gives w[j, t] to all 64 invocations, and "
-                        "one FMA instruction computes their 64 products.", size=8.5, ha="left")
+    text(ax, 1.0, 13.6, "Each invocation loads its own pixels. One scalar load gives w[j, t] to all 64 invocations, "
+                        "and one FMA instruction computes", size=8.5, ha="left")
+    text(ax, 1.0, 14.3, "the 64 products of their first pixels. A second FMA instruction computes those of their "
+                        "second pixels with the same w[j, t].", size=8.5, ha="left")
     save(fig, "scalar_operands")
 
 
@@ -2797,29 +2818,29 @@ def sketch_dispatch_order():
     """the workgroups of block_sketch for 9 blocks of a 64-by-64 frame, numbered in the order of the dispatch"""
     fig, ax = new_figure(35, 11.6)
     starts = [(r, c) for r in (0, 16, 32) for c in (0, 16, 32)]
-    # get_sketch_chunks: the chunks of 256 pixels, 8 rows of a block, ordered by their first row, then by column
-    chunks = [(b, band) for b in range(9) for band in range(4)]
-    order = sorted(range(len(chunks)), key=lambda i: (starts[chunks[i][0]][0] + 8 * chunks[i][1],
+    # get_sketch_chunks: the chunks of 512 pixels, 16 rows of a block, ordered by their first row, then by column
+    chunks = [(b, band) for b in range(9) for band in range(2)]
+    order = sorted(range(len(chunks)), key=lambda i: (starts[chunks[i][0]][0] + 16 * chunks[i][1],
                                                       starts[chunks[i][0]][1]))
     position = {chunks[i]: n for n, i in enumerate(order)}
-    left, top, w, h = 5.6, 2.4, 2.1, 1.05
+    left, top, w, h = 5.6, 2.4, 2.1, 2.1
     for b, (r, c) in enumerate(starts):
         text(ax, left + (b + 0.5) * w, top - 0.75, f"block {b}\n({r}, {c})", size=7.5)
-    for band in range(8):
+    for band in range(4):
         y = top + band * h
-        text(ax, left - 0.3, y + h / 2, f"rows {8 * band} to {8 * band + 7}", size=7.5, ha="right")
+        text(ax, left - 0.3, y + h / 2, f"rows {16 * band} to {16 * band + 15}", size=7.5, ha="right")
         for b, (r, c) in enumerate(starts):
-            first = band - r // 8
-            if 0 <= first < 4:
-                gray = band == 2
+            first = band - r // 16
+            if 0 <= first < 2:
+                gray = band == 1
                 box(ax, left + b * w, y, w, h, str(position[(b, first)]), fill=GRAY if gray else "white", size=8.5)
             else:
                 ax.add_patch(Rectangle((left + b * w, y), w, h, facecolor="none", edgecolor=BLACK, lw=0.3))
     right = left + 9 * w + 1.0
-    for i, line in enumerate(["A box is a workgroup: 256 pixels, 8 rows", "of a block. Its number is its position",
+    for i, line in enumerate(["A box is a workgroup: 512 pixels, 16 rows", "of a block. Its number is its position",
                               "in the dispatch. Block (r, c) starts at", "row r and column c of the frame.", "",
-                              "The gray workgroups read rows 16 to 23", "of the frame, and they run one after",
-                              "the other: 6 to 11."]):
+                              "The gray workgroups read rows 16 to 31", "of the frame, and they run one after",
+                              "the other: 3 to 8."]):
         text(ax, right, top + 0.4 + 0.75 * i, line, size=8.5, ha="left")
     save(fig, "sketch_dispatch_order")
 

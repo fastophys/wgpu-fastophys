@@ -1,10 +1,10 @@
 # Optimizations of the Demixing
 
-This document compares the demixing of the WGSL pipeline, `Demixer` in `project/_demixer.py` and the classes that it
-runs, with masknmf's PyTorch demixing, `DemixingState.demix` in `masknmf/demixing/signal_demixer.py`, and explains where
-the kernels save time. Section 1 presents the largest gains. Sections 2, 3 and 4 explain how the kernels use registers
-and local memory, how they use workgroup memory, and how they fuse steps that masknmf runs as separate operations.
-Section 5 lists what is left. `docs/pipeline.md` describes every kernel of the demixing.
+This document compares the demixing of the WGSL pipeline, `Demixer` in `python/w_uphoria/demix/_demixer.py` and the
+classes that it runs, with masknmf's PyTorch demixing, `DemixingState.demix` in `masknmf/demixing/signal_demixer.py`,
+and explains where the kernels save time. Section 1 presents the largest gains. Sections 2, 3 and 4 explain how the
+kernels use registers and local memory, how they use workgroup memory, and how they fuse steps that masknmf runs as
+separate operations. Section 5 lists what is left. `docs/pipeline.md` describes every kernel of the demixing.
 
 The numbers in this document come from three sources:
 
@@ -608,4 +608,4 @@ The kernels still write these intermediate results to memory and read them back:
 
 The times in this document come from the report, and some kernels changed after its measurements: `cell_quadratic_form`,
 `trace_statistics`, `standard_image_bitmasks`, `temporal_hals_partials`, `temporal_hals`, and the update of the
-background in `_background.py`.
+background in `python/w_uphoria/demix/_background.py`.

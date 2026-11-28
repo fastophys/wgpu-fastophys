@@ -9,7 +9,7 @@
     <dc:format>image/svg+xml</dc:format>
     <dc:creator>
      <cc:Agent>
-      <dc:title>Matplotlib v3.11.0, https://matplotlib.org/</dc:title>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
      </cc:Agent>
     </dc:creator>
    </cc:Work>
@@ -393,7 +393,7 @@ L 640.44 51.84
 " clip-path="url(#pcf7052d3f7)" style="fill: none; stroke: #000000; stroke-width: 0.3; stroke-linecap: square"/>
    </g>
    <g id="text_1">
-    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="43.2" y="15.298242" transform="rotate(-0 43.2 15.298242)">pixel_statistics and block_sketch: one invocation per pixel</text>
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="43.2" y="15.298242" transform="rotate(-0 43.2 15.298242)">pixel_statistics and block_sketch: each invocation loops over the frames of its pixels</text>
    </g>
    <g id="text_2">
     <text style="font-size: 5.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle; fill: #ffffff" x="46.98" y="42.468711" transform="rotate(-0 46.98 42.468711)">0</text>
@@ -462,7 +462,7 @@ L 640.44 51.84
     <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="43.2" y="82.12834" transform="rotate(-0 43.2 82.12834)">In each step, the 16 invocations of the tile read its 16 pixels in one frame, 32 consecutive bytes, and the next step reads the next frame.</text>
    </g>
    <g id="text_24">
-    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="43.2" y="118.978242" transform="rotate(-0 43.2 118.978242)">block_projection: one invocation per frame</text>
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="43.2" y="118.978242" transform="rotate(-0 43.2 118.978242)">block_projection: each invocation loops over the pixels of a block in two frames</text>
    </g>
    <g id="text_25">
     <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle; fill: #ffffff" x="103.68" y="146.798438" transform="rotate(-0 103.68 146.798438)">invocation 0</text>
@@ -492,7 +492,7 @@ L 640.44 51.84
     <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: middle" x="587.52" y="166.238438" transform="rotate(-0 587.52 166.238438)">frame 255</text>
    </g>
    <g id="text_34">
-    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="43.2" y="185.80834" transform="rotate(-0 43.2 185.80834)">Invocation f reads the tile in frame f, so adjacent invocations read adjacent 32 bytes of the buffer.</text>
+    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Arial', 'Helvetica', sans-serif; text-anchor: start" x="43.2" y="185.80834" transform="rotate(-0 43.2 185.80834)">Invocation f reads the tile in frames f and f + 256, so adjacent invocations read adjacent 32 bytes of the buffer.</text>
    </g>
   </g>
  </g>

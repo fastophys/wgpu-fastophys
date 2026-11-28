@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>masknmf demixing</title>
+        <!-- the dark theme and the layout, see theme.css -->
+        <link rel="stylesheet" href="src/ui/theme.css" />
+        <!-- geotiff.js and ml-matrix as their UMD bundles, the globals GeoTIFF and mlMatrix -->
+        <script src="./node_modules/geotiff/dist-browser/geotiff.js"></script>
+        <script src="./node_modules/ml-matrix/matrix.umd.js"></script>
+        <script type="importmap">
+            {
+                "imports": {
+                    "three": "./node_modules/three/build/three.webgpu.js",
+                    "three/webgpu": "./node_modules/three/build/three.webgpu.js",
+                    "three/tsl": "./node_modules/three/build/three.tsl.js",
+                    "h5wasm": "./node_modules/h5wasm/dist/esm/hdf5_hl.js"
+                }
+            }
+        </script>
+    </head>
+    <body>
+        <header class="topbar">
+            <span class="brand">masknmf demixing</span>
+            <!-- the movie: its name, frames, size, values and frame rate, see showMovieInfo in main.js -->
+            <span id="movie-info"></span>
+            <span id="status">choose the device, then drop a raw or a motion corrected movie onto the page</span>
+            <span class="topbar-end">
+                <label>
+                    device
+                    <!-- the adapters that the browser gives, see listAdapters in main.js -->
+                    <select id="power"></select>
+                </label>
+                <!-- the stored parameters of the kernels of each adapter, see tuning_panel.js -->
+                <button id="tuning" disabled>tuning</button>
+            </span>
+        </header>
+        <div id="no-webgpu" hidden>
+            This browser has no WebGPU. Firefox or Chrome are recommended: get the latest version of Firefox or Chrome.
+            Guides to turn on WebGPU:
+            <a href="https://enablegpu.com/guides/firefox/" target="_blank" rel="noopener">Firefox</a>,
+            <a href="https://enablegpu.com/guides/chrome/" target="_blank" rel="noopener">Chrome</a>,
+            <a href="https://enablegpu.com/guides/safari/" target="_blank" rel="noopener">Safari</a>,
+            <a href="https://enablegpu.com/guides/edge/" target="_blank" rel="noopener">Edge</a>.
+        </div>
+        <!-- not in main.js, so that a browser that cannot load its modules also shows the notice -->
+        <script>
+            document.getElementById("no-webgpu").hidden = navigator.gpu !== undefined;
+        </script>
+        <div class="workspace">
+            <!-- the cards of the steps of the pipeline, see steps.js and createSteps in main.js -->
+            <aside id="steps"></aside>
+            <main id="main">
+                <div id="drop">
+                    <span class="drop-title">Drop a movie here</span>
+                    <span>a raw or a motion corrected movie: a TIFF or HDF5 file, or a zarr folder</span>
+                </div>
+                <div id="viewer" hidden>
+                    <!-- one tab for each step, which shows the images and plots of that step, see setActiveTab -->
+                    <div class="viewer-bar">
+                        <nav id="tabs" class="tabs" role="tablist">
+                            <button id="tab-motion-correction" type="button" role="tab" data-tab="motionCorrection">
+                                Motion correction
+                            </button>
+                            <button id="tab-compression" type="button" role="tab" data-tab="compression">
+                                Compression
+                            </button>
+                            <!-- the tabs of the filters and of the filtered demixing of the one-photon pipeline -->
+                            <button id="tab-filters" type="button" role="tab" data-tab="filters">Filters</button>
+                            <button id="tab-initialization" type="button" role="tab" data-tab="initialization">
+                                Initialization
+                            </button>
+                            <button id="tab-filtered-demixing" type="button" role="tab" data-tab="filteredDemixing">
+                                Filtered demixing
+                            </button>
+                            <button id="tab-demixing" type="button" role="tab" data-tab="demixing">Demixing</button>
+                        </nav>
+                    </div>
+                    <!-- the options of the view of the active tab, below the tabs and above the images, see updateTabs -->
+                    <div class="view-options">
+                        <span class="tab-options" data-tab="motionCorrection" hidden>
+                            <!-- the template of the motion correction right of the motion corrected movie -->
+                            <label class="tab-option">
+                                template
+                                <input id="show-template" type="checkbox" class="switch" />
+                            </label>
+                            <!-- right of the raw movie, the raw movie highpassed as the motion correction highpasses
+                                 the frames of its template and shifts, with the sigma of its card -->
+                            <label class="tab-option">
+                                highpass
+                                <input id="show-highpass" type="checkbox" class="switch" />
+                            </label>
+                            <!-- the rolling mean of the raw, the highpassed and the motion corrected movie over this
+                                 many frames, odd -->
+                            <label class="tab-option">
+                                rolling mean
+                                <input id="rolling-window" type="number" min="1" max="99" step="2" value="1" />
+                                frames
+                            </label>
+                        </span>
+                        <span class="tab-options" data-tab="compression" hidden>
+                            <!-- a drag draws a polygon around the pixels of the region, in place of a pan -->
+                            <label class="tab-option">
+                                lasso
+                                <input id="lasso" type="checkbox" class="switch" />
+                            </label>
+                        </span>
+                        <span class="tab-options" data-tab="initialization" hidden>
+                            <!-- the squares of the superpixels: their radius and the alpha of their colors -->
+                            <label class="tab-option">
+                                radius
+                                <input id="superpixel-radius" type="range" min="0" max="10" step="1" value="2" />
+                                <span id="superpixel-radius-value" class="tab-value">2 px</span>
+                            </label>
+                            <label class="tab-option">
+                                alpha
+                                <input id="superpixel-alpha" type="range" min="0" max="1" step="0.05" value="1" />
+                                <span id="superpixel-alpha-value" class="tab-value">1</span>
+                            </label>
+                        </span>
+                        <span class="tab-options" data-tab="demixing filteredDemixing" hidden>
+                            <!-- the contours of the signals over the demixed reconstruction and the residual -->
+                            <label class="tab-option">
+                                contours
+                                <input id="show-contours" type="checkbox" class="switch" checked />
+                            </label>
+                            <!-- the traces of the chosen signals in one subplot, in place of one subplot each -->
+                            <label class="tab-option">
+                                overlay
+                                <input id="overlay-signals" type="checkbox" class="switch" />
+                            </label>
+                            <!-- under each trace, the mean of the compressed movie over the support of its footprint -->
+                            <label class="tab-option">
+                                compressed
+                                <input id="show-compressed" type="checkbox" class="switch" />
+                            </label>
+                        </span>
+                    </div>
+                    <!-- the title of each image of the active tab, see placeImages -->
+                    <div id="image-titles"></div>
+                    <div id="images">
+                        <canvas id="canvas"></canvas>
+                        <!-- the polygon of a drag with the lasso, see startPan in main.js -->
+                        <svg id="lasso-path" hidden><polygon /></svg>
+                    </div>
+                    <!-- the frame index above the slider -->
+                    <div class="frame-controls">
+                        <span id="frame">frame 0</span>
+                        <input id="slider" type="range" min="0" max="0" value="0" disabled />
+                    </div>
+                    <!-- the plots of line_plots.js: the mean shifts of the motion correction and the shifts of the
+                         chosen patches, the traces of the region before and after the compression, and the traces of
+                         the chosen signals -->
+                    <div id="shift-plots" class="plots" hidden></div>
+                    <div id="region-plots" class="plots" hidden></div>
+                    <div id="signal-plots" class="plots" hidden></div>
+                </div>
+            </main>
+        </div>
+        <!-- the dataset, the frame rate and the first step after a drop, see start_dialog.js -->
+        <dialog id="start-dialog"></dialog>
+        <!-- the default GPU and the advice before the tuning of a GPU without stored parameters, see
+             first_visit_dialog.js -->
+        <dialog id="first-visit"></dialog>
+        <!-- the tuning of the kernels of the adapters without a stored config, see tuneAdapters in main.js -->
+        <div id="tuning-overlay" hidden>
+            <div>determining the kernel parameters for the detected GPUs</div>
+            <div id="tuning-step"></div>
+            <progress id="tuning-progress" max="1" value="0"></progress>
+        </div>
+        <dialog id="tuning-panel">
+            <form method="dialog" class="tuning-buttons">
+                <button autofocus>close</button>
+                <!-- removes the stored configs and reloads, before the first drop only -->
+                <button id="tune-again" type="button">tune again</button>
+            </form>
+            <div class="tuning-content"></div>
+        </dialog>
+        <script type="module" src="src/main.js"></script>
+    </body>
+</html>

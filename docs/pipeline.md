@@ -1,9 +1,10 @@
 # How the WGSL masknmf pipeline runs
 
-This document explains how the code in `project/` runs masknmf on the GPU with WebGPU. masknmf processes a calcium
-imaging movie in four steps: motion correction, compression, initialization and demixing. Its one-photon pipeline
-combines these steps (Section 7). For each step, this document presents the math, the WGSL kernels that perform it, and
-the Python classes that run these kernels.
+This document explains how the code in `python/w_uphoria/` and `kernels/` runs masknmf on the GPU with WebGPU. masknmf
+processes a calcium imaging movie in four steps: motion correction, compression, initialization and demixing. Its
+one-photon pipeline combines these steps (Section 7). For each step, this document presents the math, the WGSL kernels
+that perform it, and the Python classes that run these kernels. It names each Python module by its path in
+`python/w_uphoria/`, for example `core/_gpu.py`.
 
 The first two parts present the concepts that the rest of the document relies on.
 [Compute Shaders](#compute-shaders) explains how a kernel is executed by invocations organized into workgroups, and
@@ -334,9 +335,11 @@ kernels include, the timing of compute passes, and the kernel config of the adap
 
 ### 1.1 The Starting Point
 
-The project started from the code of my previous report. `project/_spmv.py` contained the class `ComputeShader`, which I
-adapted from pygfx, the function `create_storage_buffer`, the dataclass `MatrixCSR` and the viewer `SpMVImage`. Its
-kernels were `spmv_csr_scalar.wgsl`, `spmv_csr_vector.wgsl`, `matvec.wgsl` and `matvec_coalesced.wgsl`.
+The project started from the code of my previous report. Its module `_spmv.py` contained the class `ComputeShader`,
+which I adapted from pygfx, the function `create_storage_buffer`, the dataclass `MatrixCSR` and the viewer `SpMVImage`.
+Its kernels were `spmv_csr_scalar.wgsl`, `spmv_csr_vector.wgsl`, `matvec.wgsl` and `matvec_coalesced.wgsl`. Now
+`ComputeShader` is in `core/_shader.py`, `create_storage_buffer` in `core/_gpu.py`, and `MatrixCSR` and `SpMVImage` in
+`core/_spmv.py`.
 
 A `ComputeShader` holds one entry point of a WGSL module, the values of its overridden variables, and the buffers and
 textures that it accesses. Table 2 lists the methods that it had at the start of the project.
@@ -424,23 +427,23 @@ raises an error if the size exceeds `max-compute-workgroup-storage-size`
 
 ### 1.3 Helper Functions
 
-`_hals.py` holds the helper functions that all classes use. Table 3 lists them.
+`core/_gpu.py` holds the helper functions that all classes use. Table 3 lists them.
 
-**Table 3** Helper functions in `_hals.py`
+**Table 3** Helper functions in `core/_gpu.py`
 
 | Function | Description |
 |---|---|
 | `create_empty_buffer(device, nbytes)` | Creates a zeroed storage buffer with `STORAGE`, `COPY_DST` and `COPY_SRC` usage. It's at least 16 bytes long, so that an empty array can still be bound. `create_buffer(device, data)` also writes `data` into it. |
 | `check_buffer_size(buffer, nbytes)` | Returns the buffer if it holds `nbytes`. Otherwise it returns a new buffer: of `nbytes` if `buffer` is None, and of 1.5 times `nbytes` if it's too small, so that a buffer whose size changes often isn't created again every time. |
 | `read_buffer(buffer, dtype, shape)` | Reads a buffer back into a numpy array. It waits for the GPU. |
-| `load_shader(filename, entry_point=None, reductions=False, label=None, random=False)` | Creates a `ComputeShader` from a file in `project/`. With `reductions` or `random`, it prepends `reductions.wgsl` or `random.wgsl` (Section 1.6). |
+| `load_shader(filename, entry_point=None, reductions=False, label=None, random=False)` | Creates a `ComputeShader` from a file in `kernels/`. With `reductions` or `random`, it prepends `reductions.wgsl` or `random.wgsl` (Section 1.6). |
 | `set_constants_and_resources(shader, constants, resources)` | Sets overridden variables and resources together. Only the values that changed create the compute pipeline or the bind group again. |
 | `get_fitting_constant(filename, constants, name, values)` | Returns the first of `values` for the overridden variable `name` of a kernel whose workgroup memory, with the other `constants`, fits the limit of the device. `gemm_nt`, `block_svd` and `neighbor_correlations` choose with it how much they stage in workgroup memory at once (`tile_k`, `pair_batch` and `chunk4`), which doesn't change their results. |
 | `dispatch_grid(n)` | Returns a grid of n workgroups with at most 65,535 workgroups in the x dimension ([Dispatching Workgroups](#dispatching-workgroups)) |
-| `round_up(n, m)`, `next_power_of_two(n)`, `concatenated_ranges(starts, lengths)` | Index arithmetic for the structures that are built on the CPU |
+| `round_up(n, m)`, `next_power_of_two(n)` | Index arithmetic for the structures that are built on the CPU |
 | `get_subgroup_size()` | Runs a small kernel once and returns the size of the subgroups of compute shaders: 64 on the Radeon 780M, 32 on the RTX A1000, and None without the subgroups feature |
 
-`select_adapter(adapter, tune=False)` in `_compression.py` must be called before a fastplotlib `Figure` is created. It
+`select_adapter(adapter, tune=False)` in `core/_adapter.py` must be called before a fastplotlib `Figure` is created. It
 selects the adapter for fastplotlib, and requests the limits of the adapter for the size of buffers, the number of
 storage buffers per shader stage and the size of workgroups, because `trace_statistics.wgsl` uses up to 1,024
 invocations in a workgroup. It also enables the subgroups feature when the adapter has it, which wgpu-native calls
@@ -454,10 +457,10 @@ unloaded (`RTLD_NODELETE`).
 
 ### 1.4 `GPUComputation`
 
-`GPUComputation` in `_hals.py` is the base class of every class that runs several kernels: `MotionCorrection`,
-`Compressor`, `CompressionFilters`, `SplineDetrender`, `FluctuatingBaseline`, `CorrelationImages`, `SignalMerger`,
-`LocalCorrelationImage` and `Demixer`. It keeps the shaders, GEMMs and scratch buffers of a computation by name, and
-creates each of them the first time it's used. Table 4 lists its methods.
+`GPUComputation` in `core/_computation.py` is the base class of every class that runs several kernels:
+`MotionCorrection`, `Compressor`, `CompressionFilters`, `SplineDetrender`, `FluctuatingBaseline`, `CorrelationImages`,
+`SignalMerger`, `LocalCorrelationImage` and `Demixer`. It keeps the shaders, GEMMs and scratch buffers of a computation
+by name, and creates each of them the first time it's used. Table 4 lists its methods.
 
 **Table 4** Methods of `GPUComputation`
 
@@ -498,10 +501,10 @@ the GPU when the CPU needs the results.
 ### 1.5 Matrix Multiplication
 
 Many steps of this pipeline multiply matrices, such as the filtered compression, the ring model of the background, the
-HALS updates, the correlation images and the detrending. Three classes in `_hals.py` multiply matrices that are stored
-row by row: `GEMM`, `GEMMNN` and `Gram`. Each class has two methods. `set_arguments` sets the buffers and the sizes of a
-product, and `encode(encoder)` records the dispatches of the product into a command encoder. This section explains
-`GEMM` and its kernel, `gemm_nt.wgsl`, and then presents `GEMMNN` and `Gram`.
+HALS updates, the correlation images and the detrending. Three classes in `core/_gemm.py` multiply matrices that are
+stored row by row: `GEMM`, `GEMMNN` and `Gram`. Each class has two methods. `set_arguments` sets the buffers and the
+sizes of a product, and `encode(encoder)` records the dispatches of the product into a command encoder. This section
+explains `GEMM` and its kernel, `gemm_nt.wgsl`, and then presents `GEMMNN` and `Gram`.
 
 #### What `gemm_nt` Computes
 
@@ -917,14 +920,14 @@ needs where it uses them.
 
 ### 1.7 Timing
 
-`time_compute_passes(record)` in `_roofline.py` measures the time of compute passes on the GPU with timestamp queries,
-which need the `timestamp-query` feature. It calls `record` with a command encoder wrapped in `_TimestampEncoder`, which
-adds a timestamp at the beginning and at the end of each compute pass that `record` begins. It returns the milliseconds
-of the compute passes summed by label, and the time from the beginning of the first compute pass to the end of the last
-one. `measure_bandwidth` measures the bandwidth of the memory with a kernel that copies vec4s, and
-`measure_fma_throughput` measures the rate of FMAs with independent chains of FMAs. `benchmark_hals.py`, `tune_hals.py`
-and `benchmark_segments.py` use them, and `benchmark_background.py` uses `_TimestampEncoder` to time each compute pass
-of the ring model. The tuner of the kernel config (Section 1.8) uses `time_compute_passes`.
+`time_compute_passes(record)` in `core/_roofline.py` measures the time of compute passes on the GPU with timestamp
+queries, which need the `timestamp-query` feature. It calls `record` with a command encoder wrapped in
+`_TimestampEncoder`, which adds a timestamp at the beginning and at the end of each compute pass that `record` begins.
+It returns the milliseconds of the compute passes summed by label, and the time from the beginning of the first compute
+pass to the end of the last one. `measure_bandwidth` measures the bandwidth of the memory with a kernel that copies
+vec4s, and `measure_fma_throughput` measures the rate of FMAs with independent chains of FMAs. `benchmark_hals.py`,
+`tune_hals.py` and `benchmark_segments.py` use them, and `benchmark_background.py` uses `_TimestampEncoder` to time each
+compute pass of the ring model. The tuner of the kernel config (Section 1.8) uses `time_compute_passes`.
 
 ### 1.8 The Kernel Config of the Adapter
 
@@ -933,9 +936,9 @@ envelope of a trace in segments, and the segment length that keeps the GPU busy 
 that run at the same time and on the workgroup memory. On the RTX A1000, `subtract_trend_rows`, with 4 traces per
 invocation, takes a third of the time of `subtract_trend`, and on the Radeon 780M it takes more time.
 
-`_kernel_config.py` holds these parameters in a `KernelConfig`, and `_tuning.py` measures them for each adapter. Each
-tuned value gives the same results, bit for bit, as the default value: the tuner keeps only the candidates whose outputs
-have the same bits as the outputs of the default. The kernel config has these parameters:
+`core/_kernel_config.py` holds these parameters in a `KernelConfig`, and `tuning.py` measures them for each adapter.
+Each tuned value gives the same results, bit for bit, as the default value: the tuner keeps only the candidates whose
+outputs have the same bits as the outputs of the default. The kernel config has these parameters:
 
 - `maximin_segments`: the segment length of `maximin` for the points of a grid of layouts, windows and frame counts.
   Without tuned lengths, the segments have at most 1,536 frames.
@@ -955,7 +958,7 @@ have the same bits as the outputs of the default. The kernel config has these pa
 The classes read the kernel config when they're created. `set_kernel_config(config)` sets it, and
 `get_kernel_config()` returns it.
 
-`select_adapter` loads the kernel config of the adapter from a YAML file in `project/configs/tuned/`. The name of the
+`select_adapter` loads the kernel config of the adapter from a YAML file in `python/configs/tuned/`. The name of the
 file is the vendor ID, the device ID and a hash of the backend, the driver, the version of wgpu and `TUNING_VERSION`.
 So a new driver or a new version of wgpu gives a new name, and the config is measured again. If there's no file, or with
 `tune=True`, `select_adapter` calls `tune_kernel_config()` and stores its result. When a tuned kernel or a list of
@@ -991,7 +994,7 @@ counts the 32-bit words where the output of a candidate differs from the output 
 The kernel config also stores what the tuner measured: the hardware values, the time of each candidate, and the
 candidates whose bits differ. The browser version tunes the same parameters, except the kernel of the ring term,
 when the page is opened for the first time, and stores the kernel config of each adapter in the browser
-(`browser/docs/computation.md`).
+(`js/docs/computation.md`).
 
 ---
 
@@ -1047,10 +1050,11 @@ let value = f32(i32(half << 16u) >> 16u) + offset;
 As shown, `word & 0xffffu` keeps the first 16 bits of the word and `word >> 16u` the second 16 bits, and `select` picks
 the first for an even index and the second for an odd index.
 
-The compression kernels read the movie in two ways, and both read the memory in order. `pixel_statistics` and
-`block_sketch` have one invocation for each pixel, which loops over the frames, so the 16 invocations of a tile read the
-32 bytes of the tile in one frame at a time. `block_projection` has one invocation for each frame, so adjacent
-invocations read adjacent 32 bytes. Figure 25 shows both.
+The compression kernels read the movie in two ways, and both read the memory in order. An invocation of
+`pixel_statistics` loops over the frames of one pixel, and an invocation of `block_sketch` over the frames of two
+pixels, so the 16 invocations of a tile read the 32 bytes of the tile in one frame at a time. An invocation of
+`block_projection` loops over the pixels of a block in two frames, so adjacent invocations read adjacent 32 bytes.
+Figure 25 shows both.
 
 ![The two ways in which the compression kernels read a tile](figures/movie_tile_reads.svg)
 
@@ -1062,8 +1066,8 @@ movie that isn't motion corrected on the GPU, it writes float32 frames, one valu
 
 ### 2.2 `CompressionBuffers`: $\mathbf{U}$ Stored per Cell, and $\mathbf{V}$
 
-`CompressionBuffers(compression)` in `_compression.py` uploads a compression to the GPU. The compression is the dict
-that `get_compression(compression_array)` makes from a masknmf `CompressionArray`, or the path of a masknmf
+`CompressionBuffers(compression)` in `compress/_buffers.py` uploads a compression to the GPU. The compression is the
+dict that `get_compression(compression_array)` makes from a masknmf `CompressionArray`, or the path of a masknmf
 `DemixingResults` file, which `load_compression` reads.
 
 masknmf compresses the movie in blocks of 32-by-32 pixels that start every 16 pixels, so neighboring blocks overlap by
@@ -1127,9 +1131,9 @@ of a block and of cells of a block.
 
 ### 2.3 `SignalBuffers`: $\mathbf{A}$, $\mathbf{C}$, $b$ and the Ring Term
 
-`SignalBuffers(compression, a, c, b, factorized_ring_term=None, frame_batch_size=None)` in `_hals.py` uploads the
-signals of a masknmf demixing state, and `SignalBuffers.from_buffers(...)` creates them from buffers that are already on
-the GPU. Table 12 lists its buffers.
+`SignalBuffers(compression, a, c, b, factorized_ring_term=None, frame_batch_size=None)` in `demix/_buffers.py` uploads
+the signals of a masknmf demixing state, and `SignalBuffers.from_buffers(...)` creates them from buffers that are
+already on the GPU. Table 12 lists its buffers.
 
 **Table 12** Buffers of `SignalBuffers`
 
@@ -1307,8 +1311,8 @@ columns of the largest cell, not with its square.
 masknmf corrects the motion of a raw movie in two steps. First, it computes a template, an image of the field of view,
 and the shift that moves each frame onto the template. Rigid motion correction gives one shift for each frame, and
 piecewise rigid motion correction gives one shift for each patch of each frame. Then masknmf applies the shifts at each
-read of the movie (`RigidRegistrationArray`, `PiecewiseRigidRegistrationArray`). `_motion_correction.py` runs both
-steps on the GPU with masknmf's algorithm, in float32:
+read of the movie (`RigidRegistrationArray`, `PiecewiseRigidRegistrationArray`). The subpackage `motion_correct/` runs
+both steps on the GPU with masknmf's algorithm, in float32:
 
 - `RigidMotionCorrector` and `PiecewiseRigidMotionCorrector` compute the template (`compute_template`) and the shifts
   (`motion_correct`). `motion_correct` returns masknmf's registration array of the raw movie.
@@ -1900,8 +1904,9 @@ so `correct` reads no frame twice.
 
 ## 4. Compression
 
-`Compressor` in `_compressor.py` computes masknmf's compression (`CompressStrategy`, `pmd_decomposition`) with its
-default parameters, without spatial or temporal averaging, pixel or frame weighting or denoisers. With a
+`Compressor` in `compress/_compressor.py` computes masknmf's compression (`CompressStrategy`, `pmd_decomposition`) with
+its default parameters, without spatial or temporal averaging, frame weighting or denoisers. With a pixel weighting
+(`Compressor(pixel_weighting=...)`), it decomposes the blocks as masknmf does with its `pixel_weighting`. With a
 `SplineDetrender` (`Compressor(detrender=...)`), the trace of each pixel is detrended before the blocks are decomposed,
 as masknmf does. This needs a float32 movie, not the int16 values of the GPU motion correction. This section presents
 the math of the compression, its kernels, the Python code that runs them, and the two filters of a compression.
@@ -1911,7 +1916,12 @@ the math of the compression, its kernels, the Python code that runs them, and th
 **Detrending.** With a `SplineDetrender`, masknmf's `MaximinSplineDetrend`, the trace of each pixel is replaced by the
 trace minus its trend. The trend is the least squares fit, by a B-spline basis $B$ over the frames, of the lower
 envelope of the trace: the trace smoothed by a Gaussian, then its rolling minimum and then the rolling maximum of that,
-over `window` frames.
+over `window` frames. With `edge_mode` "mirror", the default, each of the three stages reflects the trace at its ends.
+With `edge_mode` "line", masknmf's choice for its 1p pipeline, the trace is extended once at each end by 2 `half_window`
++ `radius` frames, and the stages run without other extensions. The extension is the point reflection of the trace
+about $a$, the value at the end frame of the least squares line through the last max(2, `half_window`) frames at that
+end: frame $-j$ is $2a - y(j)$. A rising or falling trend then continues past the end, where reflected values would
+bend it.
 
 **Pixel statistics.** For each pixel $x$, masknmf computes the mean $\mu_x$, and an estimate $\sigma_x$ of the standard
 deviation of the noise from the correlation of consecutive frames:
@@ -1930,7 +1940,11 @@ one row for each pixel of the block. masknmf decomposes each block into at most 
 25 random columns:
 
 1. The sketch $S_1 = X\Omega$, where $\Omega$ is a $T$-by-25 matrix of standard normal values, 20 columns and 5 more
-   (`N_OVERSAMPLES`), and $Q$ from the QR decomposition of $S_1$.
+   (`N_OVERSAMPLES`), and $Q$ from the QR decomposition of $S_1$. Then 4 power iterations (`N_POWER_ITERATIONS`,
+   masknmf's `num_power_iters` of `truncated_random_svd`): $Z$ from the QR decomposition of $X^\mathsf{T} Q$, a
+   $T$-by-25 matrix, and $Q$ from the QR decomposition of $X Z$. With each iteration, the span of $Q$ approaches the
+   span of the left singular vectors of the 25 largest singular values of $X$ (Halko, Martinsson and Tropp,
+   Algorithm 4.4). Each iteration costs two more products with the block.
 2. The projection $P_1 = Q^\mathsf{T} X$, a 25-by-$T$ matrix, and its SVD, computed from the Gram matrix
    $P_1 P_1^\mathsf{T}$.
 3. The temporal basis $D$. masknmf projects $P_1$ onto its left singular vectors of the 20 largest singular values,
@@ -1953,8 +1967,15 @@ one row for each pixel of the block. masknmf decomposes each block into at most 
    {\frac{1}{T}\sum_t \lvert z(t) \rvert}
    ```
 
-**Thresholds.** masknmf decomposes 250 blocks of standard normal noise into one component each, in the same way. The
-thresholds are the 5th percentiles (`sim_conf`) of their spatial and temporal roughness.
+**Pixel weighting.** With a pixel weighting, let $W$ be the diagonal matrix of the weights of the pixels of a block.
+masknmf computes steps 1 to 4 for the weighted block $W X$: the sketches $W X \Omega$ and $W X Z$, the projections, $D$,
+and $O$ from the left singular vectors of $W S_2$. Step 5 projects the block without weights, $M = O^\mathsf{T} S_2$, so
+$U_M$ isn't the identity. The pixels of weight 0 get spatial components of 0. masknmf's pipelines weight the
+compression with the shift mask of their motion correction (`construct_moco_template`): 0 on the rows and the columns
+at the edges of the frame into which the shifts move pixels from outside the frame, 1 on the other pixels.
+
+**Thresholds.** masknmf decomposes 250 blocks of standard normal noise into one component each, in the same way, without
+weights. The thresholds are the 5th percentiles (`sim_conf`) of their spatial and temporal roughness.
 
 **Assembly.** $\mathbf{U}$ has the kept spatial components of each block, weighted by masknmf's block weights, which are
 largest at the center of a block, and divided by the sum of the weights at each pixel. The local projector
@@ -1969,11 +1990,11 @@ This part presents the kernels of the compression in the order in which they run
 statistics, the random matrices, the products with the blocks, and the kernels that finish the decomposition of the
 blocks.
 
-**Detrending.** `SplineDetrender.encode` in `_detrend.py` detrends traces in place with three kernels. `maximin.wgsl`
-computes the envelopes. A GEMM of the envelopes with the solve matrix $(B^\mathsf{T} B)^{-1} B^\mathsf{T}$, computed in
-float64, gives the coefficients of the trends. `subtract_trend.wgsl` subtracts the trends, one invocation per value.
-The kernel config can replace the GEMM with `spline_coefficients.wgsl`, and for traces in rows `subtract_trend.wgsl`
-with `subtract_trend_rows.wgsl` (Section 1.8).
+**Detrending.** `SplineDetrender.encode` in `core/_detrend.py` detrends traces in place with three kernels.
+`maximin.wgsl` computes the envelopes. A GEMM of the envelopes with the solve matrix
+$(B^\mathsf{T} B)^{-1} B^\mathsf{T}$, computed in float64, gives the coefficients of the trends. `subtract_trend.wgsl`
+subtracts the trends, one invocation per value. The kernel config can replace the GEMM with `spline_coefficients.wgsl`,
+and for traces in rows `subtract_trend.wgsl` with `subtract_trend_rows.wgsl` (Section 1.8).
 
 `maximin` cuts each trace into segments of equal length, of the length that the kernel config gives (Section 1.8), and
 workgroup (s, n) computes segment s of the envelope of trace n. Without tuned lengths, the segments have at most 1,536
@@ -1981,7 +2002,10 @@ frames. The Gaussian has 2 `radius` + 1 taps, where `radius` is three times its 
 rounded down and at least 1. The rolling windows have 2 `half_window` + 1 frames, where `half_window` is half of
 `window`, rounded down. The rolling minimum and maximum of a segment need the trace from 2 `half_window` + `radius`
 frames before the segment to as many frames after it: the halos of the segment. Figure 52 shows what workgroup (1, n)
-reads and writes.
+reads and writes. With "line" edges (the override `line_edges`), the stages index the trace extended by
+2 `half_window` + `radius` frames at each end, `n_extended` frames, without reflections. A workgroup whose halo reaches
+past an end computes $a$ once, as the sum of the first or last `n_anchor` frames times the weights of the least squares
+line (the buffer `anchor`), and reads $2a - y(j)$ there.
 
 ![A trace in segments, the halos of segment 1, and the envelope that its workgroup writes](figures/maximin_segments.svg)
 
@@ -2027,42 +2051,56 @@ its entry points.
 
 | Entry point | Computes | Invocations |
 |---|---|---|
-| `block_sketch` | The sketches $S_1 = X\Omega$ and $S_2 = X D^\mathsf{T}$, one row for each pixel of a block | One for each pixel |
-| `block_projection` | The projection $P_1 = Q^\mathsf{T} X$, one row for each column of $Q$ and one column for each frame | One for each frame |
+| `block_sketch` | The sketches $S_1 = X\Omega$, $X Z$ of the power iterations and $S_2 = X D^\mathsf{T}$, one row for each pixel of a block | One for each two pixels |
+| `block_projection` | The projection $Q^\mathsf{T} X$, one row for each column of $Q$ and one column for each frame: $(X^\mathsf{T} Q)^\mathsf{T}$ in the power iterations, then $P_1$ | One for each two frames |
 | `noise_projection` | The projections of the noise blocks | One for each two frames |
 
-`block_sketch` computes 256 pixels of a block in each workgroup, one per invocation, so a block of 32-by-32 pixels takes
-4 workgroups. Figure 55 shows them.
+`block_sketch` computes 512 pixels of a block in each workgroup, two per invocation: invocation i computes pixels i and
+i + 256 of the 512. A block of 32-by-32 pixels takes 2 workgroups. Figure 55 shows them.
 
-![The 4 workgroups of block_sketch that compute a block](figures/block_sketch_workgroups.svg)
+![The 2 workgroups of block_sketch that compute a block](figures/block_sketch_workgroups.svg)
 
-**Figure 55** The 4 workgroups of `block_sketch` that compute a block.
+**Figure 55** The 2 workgroups of `block_sketch` that compute a block, and the two pixels of invocation 0.
 
-An invocation loops over the frames in steps of 16. It loads its pixel in the next 16 frames while it multiplies the
-current 16 by the values of $\Omega$ or $D$. These values depend only on the block and the step, so they're the same for
-the whole workgroup, and the GPU reads them with scalar loads. `get_sketch_chunks` orders the workgroups by the rows of
-the frame that their pixels lie in, so that the workgroups that read the same rows of the movie run at about the same
-time. For the noise blocks, the values of $X$ are generated with `random.wgsl`.
+An invocation loops over the frames in steps of 16. It loads its two pixels in the next 16 frames while it multiplies
+the current 16 by the values of $\Omega$ or $D$. These values depend only on the block and the step, so they're the same
+for the whole workgroup, and the GPU reads them with scalar loads. The invocation multiplies each value that it loads
+with both of its pixels. `get_sketch_chunks` orders the workgroups by the rows of the frame that their pixels lie in, so
+that the workgroups that read the same rows of the movie run at about the same time. For the noise blocks, the values
+of $X$ are generated with `random.wgsl`.
 
-`block_projection` computes the projection $P_1$. Workgroup (b, f) computes the frames 256f to 256f + 255 of block b of
-the batch, one per invocation, and an invocation loops over the 32 rows of the block. A row of a block is two tiles, and
-the invocation reads the words of both tiles in its frame, so adjacent invocations read adjacent 32 bytes of the same
-tiles. Figure 56 shows what a workgroup and one of its invocations read.
+`block_projection` computes the projection $P_1$. Workgroup (b, f) computes the frames 512f to 512f + 511 of block b of
+the batch, two per invocation: invocation i computes the frames 512f + i and 512f + 256 + i. An invocation loops over
+the 32 rows of the block. A row of a block is two tiles, and the invocation reads the words of both tiles in its two
+frames, so adjacent invocations read adjacent 32 bytes of the same tiles. Figure 56 shows what a workgroup and one of
+its invocations read.
 
 ![The tiles of a block that a workgroup of block_projection reads](figures/block_projection_reads.svg)
 
 **Figure 56** The tiles of a block that a workgroup of `block_projection` reads.
 
-The values of $Q$ that a pixel multiplies are the same for the whole workgroup. While an invocation multiplies a row of
-the block, it loads the next one. `noise_projection` computes the projections of the noise blocks. Each invocation
-computes two frames, and generates the values of $X$ in registers.
+The values of $Q$ that a pixel multiplies are the same for the whole workgroup, and an invocation multiplies each value
+that it loads with the pixel in both of its frames. While an invocation multiplies a row of the block, it loads the next
+one. `noise_projection` computes the projections of the noise blocks. Each invocation computes two frames, and
+generates the values of $X$ in registers.
 
 **Factorizations, Gram matrices and rows.** These kernels finish the decomposition of the blocks:
 
-- `block_qr.wgsl` computes $Q$ of the QR decomposition of each sketch $S_1$, by classical Gram-Schmidt run twice for
-  each column, so that $Q$ is orthonormal to float32 precision. masknmf's QR decomposition (Householder) gives the same
-  $Q$ up to the signs of its columns. One workgroup computes one block. Each invocation holds 4 rows of the block in
-  registers, and the products of a column with the columns before it are summed over the workgroup at once.
+- `block_qr.wgsl` computes $Q$ of the QR decompositions with Householder reflections, as LAPACK's `sgeqr2` and
+  `sorg2r`, which masknmf's `torch.linalg.qr` runs. Step $j$ reflects column $j$ onto a multiple of the unit vector
+  $e_j$, and $Q$ is the product of the 25 reflections applied to the first 25 columns of the identity, from the last
+  reflection to the first. $Q$ is orthonormal to float32 precision, also for a block of rank less than 25. Its entry
+  point `block_qr` computes $Q$ of each sketch $S_1$ and $X Z$, one workgroup per block. Each invocation holds 4 rows
+  of the block in registers, 8 `vec4` per row, and the products of a column with all columns are summed over the
+  workgroup at once. With a pixel weighting, `block_qr` multiplies each row of the sketch by the weight of its pixel
+  when it loads the row, and writes $W Q$, whose products with $X$ are those of $Q$ with $W X$. The other entry points
+  compute $Z$ from $X^\mathsf{T} Q$, which has one row per frame, by a tree of QR decompositions (TSQR): the frames in
+  leaves of at most 1,024 rows, then the $R$ factors of up to
+  $\lfloor 1024 / 25 \rfloor = 40$ children stacked in each parent, up to one root. `tsqr_leaves` replaces each leaf by
+  its $Q$, and `tsqr_nodes` replaces the $R$ factors of the children of each parent by the blocks of 25 rows of the $Q$
+  of their stack. `tsqr_apply_nodes` and `tsqr_apply_leaves` then multiply each block by the block of its parent, from
+  the root down: $X^\mathsf{T} Q$ is the product of the $Q$ of the leaves, the $Q$ of the parents and the $R$ of the
+  root. For 3,000 frames, the 3 leaves of a block have one parent, the root.
 - `cell_gram.wgsl` computes the Gram matrices $P_1 P_1^\mathsf{T}$ of all blocks of a batch (Section 2.4).
   `_encode_block_gram` gives the rows of $P_1$ of each block to it as if they were the columns of a cell. The 25 rows,
   padded to 28, have 28 submatrices of 4-by-4 values on and above the diagonal, so one workgroup computes the Gram
@@ -2087,7 +2125,12 @@ computes two frames, and generates the values of $X$ in registers.
   descending order of their singular values, and the temporal components are $\Sigma V^\mathsf{T} D$. The pairs of a
   step have no column in common (the circle method), so a step rotates all of them at once. One workgroup computes one
   block, and the products of the columns of `pair_batch` pairs are summed over the workgroup at once: 12, or 9 with
-  32,768 bytes of workgroup memory.
+  32,768 bytes of workgroup memory. With a pixel weighting, the kernel rotates the columns of $W S_2$ and writes $O$.
+  Then it sums $M^\mathsf{T} = S_2^\mathsf{T} O$ over the workgroup and rotates the columns of $M^\mathsf{T}$ in the
+  same way: the rotated columns are $V_M \Sigma_M$, and the product of the rotations is $U_M$. It writes the spatial
+  components $O U_M$ and the coefficients $\Sigma_M V_M^\mathsf{T}$. $M^\mathsf{T}$ has as many columns as $O$, so it
+  gives as many singular values as masknmf's SVD in step 5. The columns of $M$ would give one value for each row of
+  $D$, the extra ones from rounding errors.
 - `row_roughness.wgsl` computes the sums of the temporal roughness and of the standard deviation of each temporal
   component, one workgroup per component.
 - `tile_frames.wgsl` writes float32 frames in tiles (Section 2.1), for a movie that isn't motion corrected on the GPU.
@@ -2103,14 +2146,18 @@ of the stage.
 The following code shows how the `Compressor` is used:
 
 ```python
-compressor = Compressor()                                      # CompressStrategy's defaults: 32 x 32 blocks, 20 components
+shift_mask = construct_moco_template(registration.shifts.cpu().numpy(), registration.shape[1:])  # masknmf's
+compressor = Compressor(pixel_weighting=shift_mask)  # CompressStrategy's defaults: 32 x 32 blocks, 20 components
 compression_array = compressor.compress(registration, seed=0)  # a masknmf CompressionArray
 compression = CompressionBuffers(get_compression(compression_array))
 ```
 
-As shown, `Compressor()` uses the defaults of masknmf's `CompressStrategy`: blocks of 32-by-32 pixels and at most 20
-components per block. With `motion_corrector`, `Compressor.compress(dataset, seed, motion_corrector)` takes a raw movie
-and returns the registration array of the corrector with the compression (Section 3.6). `compress` runs four steps:
+As shown, `Compressor` uses the defaults of masknmf's `CompressStrategy`: blocks of 32-by-32 pixels and at most 20
+components per block. The shift mask is the pixel weighting of masknmf's pipelines after their motion correction. With
+`motion_corrector`, `Compressor.compress(dataset, seed, motion_corrector)` takes a raw movie and returns the
+registration array of the corrector with the compression (Section 3.6). It weights the pixels with the shift mask of
+the shifts that it estimates, times `pixel_weighting` if there is one (`_get_pixel_weighting`). `compress` runs four
+steps:
 
 1. `_decompose_movie` splits the blocks into row groups: groups of consecutive rows of blocks (`get_movie_layout`). A
    row group holds as many rows of blocks as fit in 2 GiB (`MAX_ROW_GROUP_BYTES`). Its columns of blocks are in parts
@@ -2132,23 +2179,25 @@ and returns the registration array of the corrector with the compression (Sectio
    a detrender.
 
 `_decompose_blocks(key, data, rank, seed, first_block=0)` is a generator. Its `yield` returns the command encoder of the
-GPU stage of the batch and the buffers to read after it, and receives their contents. Figure 57 shows the kernels of
-the stage and the work on the CPU after it.
+GPU stage of the batch and the buffers to read after it, and receives their contents. The power iterations run in the
+same stage: `_encode_tsqr` encodes the kernels of the TSQR of each iteration, for the levels of the tree that
+`get_tsqr_levels` gives. Figure 57 shows the kernels of the stage and the work on the CPU after it.
 
 ![The kernels of the GPU stage of a batch of blocks and the work on the CPU after it](figures/compression_stages.svg)
 
 **Figure 57** The kernels of the GPU stage of a batch of blocks and the work on the CPU after it.
 
-`BlockData` holds the inputs of the kernels of a batch: the movie, the pixel statistics, the offsets of the blocks and
-the chunks of 256 pixels of `block_sketch`, in the order of `get_sketch_chunks`. `BlockDecomposition` holds the result
+`BlockData` holds the inputs of the kernels of a batch: the movie, the pixel statistics, the offsets of the blocks, the
+chunks of 512 pixels of `block_sketch`, in the order of `get_sketch_chunks`, and with a pixel weighting the weights of
+the pixels of each block. `BlockDecomposition` holds the result
 of a batch. `_get_block_csr` builds the sparse matrices of `rows_combination`, and `get_spatial_roughness` and
 `get_temporal_roughness` compute masknmf's roughness statistics.
 
 ### Filtered Compression
 
 masknmf's 1p pipeline first demixes a filtered copy of the compression (Section 7). `CompressionFilters` in
-`_filters.py` computes masknmf's two filters of a compression (`masknmf.demixing.filters`). Both change $\mathbf{V}$,
-the mean image and the noise image, and keep $\mathbf{U}$ and $\mathbf{U}_{\mathrm{proj}}$.
+`compress/_filters.py` computes masknmf's two filters of a compression (`masknmf.demixing.filters`). Both change
+$\mathbf{V}$, the mean image and the noise image, and keep $\mathbf{U}$ and $\mathbf{U}_{\mathrm{proj}}$.
 
 **Global signal filter.** masknmf's `filter_global_signal_compression_array` removes the $r_g$ largest components of the
 movie, where $r_g$ = `rank`. A randomized SVD of $\mathbf{U}\mathbf{V}$ with $r_g + 5$ random columns $\Omega$ finds
@@ -2236,11 +2285,11 @@ don't. The global signal filter draws $\Omega$ on the GPU from `seed`, or takes 
 
 ## 5. Initialization
 
-`Demixer.initialize_signals` in `_demixer.py` computes masknmf's superpixel initialization. It finds new signals in the
-residual of the signals of the last pass, or in $\mathbf{U}\mathbf{V}$ before the first pass of the demixing. masknmf
-demixes in passes, and a pass is an initialization of signals, such as this one, followed by one run of `Demixer.demix`
-(Section 6.1). This section presents the math of the initialization, its kernels, the Python code that runs them, and
-the custom initialization, which starts from given signals instead of superpixels.
+`Demixer.initialize_signals` in `demix/_demixer.py` computes masknmf's superpixel initialization. It finds new signals
+in the residual of the signals of the last pass, or in $\mathbf{U}\mathbf{V}$ before the first pass of the demixing.
+masknmf demixes in passes, and a pass is an initialization of signals, such as this one, followed by one run of
+`Demixer.demix` (Section 6.1). This section presents the math of the initialization, its kernels, the Python code that
+runs them, and the custom initialization, which starts from given signals instead of superpixels.
 
 ### Math
 
@@ -2308,8 +2357,8 @@ correlation image, then `local_peaks`, `a_spmv` and `trace_products`. $\eta$ is 
 created, by `CorrelationImages` (Section 6.5): `cell_gram` and `cell_quadratic_form` (Section 2.4) and `row_sums`
 (Section 4) compute the standard deviation of $\mathbf{U}\mathbf{V}$ at each pixel, and the CPU takes the quantile.
 
-**The local correlation image.** `LocalCorrelationImage` in `_local_correlation.py` computes the image one band at a
-time. A band is one row of cells: 16 rows of pixels of the frame. The buffer `traces` holds the residual traces of the
+**The local correlation image.** `LocalCorrelationImage` in `demix/_local_correlation.py` computes the image one band at
+a time. A band is one row of cells: 16 rows of pixels of the frame. The buffer `traces` holds the residual traces of the
 pixels of one band, one row of `n_frames_padded` values for each pixel, the pixels row by row, so its size grows with
 the width of the frame and not with its height. Figure 60 shows the bands of a frame.
 
@@ -2565,18 +2614,25 @@ Then each iteration runs the steps of Figure 67.
 
 As shown, an iteration calls `_update_ring_term`, from iteration `ring_model_start_pt` on, and then `_update_signals`,
 which runs the two HALS updates and deletes the signals whose footprint or trace sums to 0. The temporal update is
-recorded while the spatial update runs, and recorded again if signals were deleted. Every `update_frequency` iterations,
-the iteration ends with `_update_supports`. With `reassign_background`, the last iteration first moves the part of the
+recorded while the spatial update runs, and recorded again if signals were deleted. The temporal update of the last
+iteration is unconstrained, as masknmf's: a trace can then be negative and sum to 0, so `_update_signals` deletes only
+the signals whose trace is 0 in every frame (`_delete_zero_traces`). Every `update_frequency` iterations, the iteration
+ends with `_update_supports`. Each change of the supports gives new `SignalBuffers`, which `_set_signals` gives to
+`HALS` and `FluctuatingBaseline`.
+
+After the last iteration, `demix` runs masknmf's end of the loop. It removes the zeros and the small detached islands
+of each footprint (`_despeckle`, masknmf's `despeckle_spatial`), then updates the ring term, if the ring model runs, and
+the traces once more, unconstrained. Then, with `reassign_background` and a ring term, it moves the part of the
 background that a Laplacian of the footprints attributes to the signals into their traces
-(`FluctuatingBaseline.reassign_background_to_signal`, Section 6.2), when the ring model runs and the signals have a ring
-term, and its update of the supports doesn't merge signals. Each change of the supports gives new `SignalBuffers`, which
-`_set_signals` gives to `HALS` and `FluctuatingBaseline`.
+(`FluctuatingBaseline.reassign_background_to_signal`) and out of the ring term
+(`FluctuatingBaseline.apply_reassignment_background_term`, Section 6.2). Last, it computes the outputs of the pass
+(Section 6.6).
 
 ### 6.2 The Ring Model of the Background
 
 masknmf estimates the background in every iteration with `fluctuating_baseline_update`, and `FluctuatingBaseline` in
-`_background.py` computes it on the GPU. This section presents the math of the ring model, its kernels and its Python
-code.
+`demix/_background.py` computes it on the GPU. This section presents the math of the ring model, its kernels and its
+Python code.
 
 **Math.** $\mathrm{ds}$ denotes the mean over square bins of pixels, whose side is `background_downsampling_factor` of
 `demix`, 20 pixels by default. The bins that don't fit entirely in the frame are dropped. The downsampled residual is
@@ -2635,8 +2691,8 @@ $H = \mathbf{U} Z$.
 
 The QR decomposition of $M\Omega$ and the eigendecompositions of the Gram matrices, of size $(r_q + 5)$-by-$(r_q + 5)$,
 run on the CPU in float64. The browser version runs them on the GPU in float32, with `QR` and `BlockJacobiEigh` of
-`linalg.js`, which `_linalg.py` repeats in Python. `qr.wgsl` computes the Q of the QR by block classical Gram-Schmidt
-run twice, with one dispatch for each panel of 8 rows. `jacobi_eigh.wgsl` computes the eigenvalues and the
+`linalg.js`, which `core/_linalg.py` repeats in Python. `qr.wgsl` computes the Q of the QR by block classical
+Gram-Schmidt run twice, with one dispatch for each panel of 8 rows. `jacobi_eigh.wgsl` computes the eigenvalues and the
 eigenvectors by two-sided block Jacobi, in sweeps of rounds of `jacobi_local` and `jacobi_update`.
 
 **The kernel `ring`.** `ring_wgsl(radius)` generates the WGSL of `ring` for the taps of the ring, the offsets of its
@@ -2670,12 +2726,21 @@ the Laplacian of `apply_laplacian`, it adds $X q_1$ to $\mathbf{C}$, with
 $X = (\mathbf{A}^\mathsf{T} L \mathbf{A})^{-1} \mathbf{A}^\mathsf{T} L \mathbf{U} q_0$, and clips the sum at 0 with
 `c_nonneg`. $\mathbf{A}^\mathsf{T} L$, $\mathbf{A}^\mathsf{T} L \mathbf{A}$ and $X$ are computed in float64 on the CPU,
 and $(\mathbf{U} q_0)^\mathsf{T}$ and $\mathbf{A}^\mathsf{T} L \mathbf{U} q_0$ on the GPU with `gather_columns`,
-`cell_spmm` and `a_spmm_t`. A GEMM computes $X q_1$, and `x_add_y.wgsl` adds it to $\mathbf{C}$.
+`cell_spmm` and `a_spmm_t`. A GEMM computes $X q_1$, and `x_add_y.wgsl` adds it to $\mathbf{C}$. It returns the buffer
+of $X q_1$, masknmf's `c_diff` transposed.
+
+`apply_reassignment_background_term(x_q1)` computes masknmf's `apply_reassignment_background_term`: the part of the
+background that the reassignment moved into the traces leaves the ring term,
+$q_0 \leftarrow q_0 - \mathbf{U}_{\mathrm{proj}}^\mathsf{T} \mathbf{A}\, (X q_1) q_1^\mathsf{T}$. It runs on the GPU: a
+GEMM computes $C' = (X q_1) q_1^\mathsf{T}$, `cell_spmm` with $\mathbf{U}$ times 0 computes
+$(0 - \mathbf{A} C')^\mathsf{T}$, `cell_spmm_t` and `col_reduce` compute
+$\mathbf{U}_{\mathrm{proj}}^\mathsf{T} (0 - \mathbf{A} C')$, and `x_add_y` adds it to $q_0$. masknmf computes
+$(\mathbf{U}_{\mathrm{proj}}^\mathsf{T} \mathbf{A})\, C'$, the same values up to float32 rounding.
 
 ### 6.3 HALS Spatial Update
 
-masknmf's `spatial_update_hals` updates the footprints of the signals, and `HALS.spatial_update` in `_hals.py` computes
-it on the GPU. This section presents the math of the update and its kernels.
+masknmf's `spatial_update_hals` updates the footprints of the signals, and `HALS.spatial_update` in `demix/_hals.py`
+computes it on the GPU. This section presents the math of the update and its kernels.
 
 **Math.** The update sets each entry of $\mathbf{A}$, the value $a_{xi}$ of signal $i$ at a pixel $x$ of its support:
 
@@ -2823,8 +2888,8 @@ overlap, so the entries of the other signals at $x$ don't change during the grou
 
 ### 6.4 HALS Temporal Update
 
-masknmf's `temporal_update_hals` updates the traces of the signals, and `HALS.temporal_update` in `_hals.py` computes it
-on the GPU. This section presents the math of the update and its kernels.
+masknmf's `temporal_update_hals` updates the traces of the signals, and `HALS.temporal_update` in `demix/_hals.py`
+computes it on the GPU. This section presents the math of the update and its kernels.
 
 **Math.** The update sets each value $c_i(t)$ of the trace of signal $i$:
 
@@ -2942,8 +3007,8 @@ hals.temporal_update(c_nonneg=True, command_encoder=encoder)
 device.queue.submit([encoder.finish()])
 ```
 
-As shown, `HALS(compression, signals)` in `_hals.py` loads the HALS kernels, and both updates record their kernels into
-a command encoder. `HALS.set_signals(signals)` builds the structures of the partial sums
+As shown, `HALS(compression, signals)` in `demix/_hals.py` loads the HALS kernels, and both updates record their kernels
+into a command encoder. `HALS.set_signals(signals)` builds the structures of the partial sums
 (`compute_superblock_structures`), the work items of `spatial_hals_diff` (`compute_diff_structures`) and those of
 `spatial_hals` (`compute_spatial_items`), and binds all buffers. It writes the groups as uniforms with one row for each
 group: for `temporal_hals`, the first signal of the group and its number of signals, and for `spatial_hals`, the first
@@ -2955,24 +3020,21 @@ sums of the footprints, and submits it. `a_spmm_t.wgsl` computes these sums: it 
 matrix with one row for each pixel, here a vector of ones, one workgroup per signal. While the GPU runs the spatial
 update, it records the temporal update with the sums of the traces (`row_sums`). It then deletes the signals whose
 footprint sums to 0 with `SignalBuffers.index_select`, and if it deleted any, it records the temporal update again for
-the remaining signals. It submits the temporal update and deletes the signals whose trace sums to 0.
+the remaining signals. It submits the temporal update and deletes the signals whose trace sums to 0, or after the
+unconstrained update of the last iteration, whose trace is 0 in every frame.
 
 ### 6.5 Support Updates
 
 Every `update_frequency` iterations, `Demixer._update_supports` runs masknmf's `merge_signals` and
-`support_update_routine`, which change the supports of the signals. It uses `CorrelationImages` in `_correlation.py` and
-`SignalMerger` in `_merge.py`. This section presents the math of the updates, their kernels and their Python code. The
-code of `_update_supports` is given as follows:
+`support_update_routine`, which change the supports of the signals. It uses `CorrelationImages` in
+`demix/_correlation.py` and `SignalMerger` in `demix/_merge.py`. This section presents the math of the updates, their
+kernels and their Python code. The code of `_update_supports` is given as follows:
 
 ```python
 correlation = self._correlation
 correlation.set_uv_norms(self._signals)
-if merge:
-    pairs = correlation.get_merge_pairs(self._signals, merge_threshold, merge_overlap_threshold)
-    signals, preserved = self._merger.merge(self._signals, pairs)
-else:
-    # no W of get_merge_pairs to reuse, W of all signals
-    signals, preserved = self._signals, np.zeros(0, dtype=np.int64)
+pairs = correlation.get_merge_pairs(self._signals, merge_threshold, merge_overlap_threshold)
+signals, preserved = self._merger.merge(self._signals, pairs)
 correlation.update_residual(signals, preserved)
 keep = correlation.get_signals_to_keep(deletion_threshold, min_brightness)
 # masknmf estimates the background rank again after a deletion test with min_brightness
@@ -2985,8 +3047,7 @@ self._set_signals(correlation.expand_masks(support_threshold, self._frame_batch_
 ```
 
 As shown, an update of the supports merges signals, deletes signals and expands the supports of the remaining ones.
-`merge` is false after `reassign_background` (Section 6.1), and `preserved` holds the old indices of the signals that
-the merge didn't change.
+`preserved` holds the old indices of the signals that the merge didn't change.
 
 **Math.** The updates rely on two kinds of correlation images: the standard correlation images, of
 $\mathbf{U}\mathbf{V}$, and the residual correlation images, of the residual of the signals.
@@ -3246,21 +3307,23 @@ After the last iteration, `demix` computes masknmf's outputs of the pass in thre
 3. `LocalCorrelationImage.compute(noise, 1, sign, signals, detrender)` computes the global residual correlation image
    with the kernels of Section 5.
 
-`Demixer.get_results()` calls `get_demixing_results` in `_results.py`, which reads the outputs back and builds masknmf's
-`DemixingResults`.
+`Demixer.get_results()` calls `get_demixing_results` in `demix/_results.py`, which reads the outputs back and builds
+masknmf's `DemixingResults`.
 
 ---
 
 ## 7. The 1p Pipeline
 
-`OnePhotonPipeline(movie, frame_rate, frame_batch_size=300)` in `_pipeline.py` runs masknmf's one-photon pipeline
-(`OnePhotonCalciumPipeline`) with its `default_configs()` on a motion corrected movie. This section presents the steps
-of the pipeline and the methods that run them. The frame rate converts the windows of the detrenders from seconds to
-frames, and `frame_batch_size` is masknmf's largest number of signals in a group (Section 2.3). The following code shows
-how the pipeline is used:
+`OnePhotonPipeline(movie, frame_rate, frame_batch_size=300)` in `pipeline/_pipeline.py` runs masknmf's one-photon
+pipeline (`OnePhotonCalciumPipeline`) with its `default_configs()` on a raw movie of 8-bit or 16-bit integers. This
+section presents the steps of the pipeline and the methods that run them. The frame rate converts the windows of the
+detrenders from seconds to frames, and `frame_batch_size` is masknmf's number of frames of a batch of the motion
+correction and its largest number of signals in a group (Section 2.3). The following code shows how the pipeline is
+used:
 
 ```python
-pipeline = OnePhotonPipeline(movie, frame_rate=11.0)   # movie [n_frames, height, width], motion corrected
+pipeline = OnePhotonPipeline(movie, frame_rate=10.0)   # movie [n_frames, height, width], raw
+pipeline.motion_correct()                              # without it, compress takes movie as motion corrected
 pipeline.compress()
 for p, iteration in pipeline.demix_filtered():         # (pass, iteration) after each iteration
     ...
@@ -3278,29 +3341,46 @@ and the iteration after each iteration. Figure 86 shows the steps of the pipelin
 
 The methods of `OnePhotonPipeline` perform these steps:
 
-1. `compress(seed=0)` runs the `Compressor` with masknmf's `compress_config` (blocks of 32-by-32 pixels, 20 components,
-   `sim_conf` 5) and the compression detrender, then `filter_global_signal` with `rank` 20 and 5 oversamples and
+1. `motion_correct(exclude_border_radius=0)` runs a `PiecewiseRigidMotionCorrector` with masknmf's
+   `motion_correct_config` (patches of at least 100-by-100 pixels that overlap by 30, rigid shifts of at most 30
+   pixels, deviations of at most 3) and the highpass filter of its `motion_correct_filter_config`
+   (`reference_highpass_sigma` 5): the template and the shifts come from the highpassed frames (Section 3). It keeps
+   the registration array and masknmf's shift mask (`construct_moco_template`): 0 on the rows and the columns at the
+   edges of the frame into which the shifts move pixels from outside the frame, and on `exclude_border_radius` pixels
+   at each edge, 1 on the other pixels.
+2. `compress(seed=0)` runs the `Compressor` with masknmf's `compress_config` (blocks of 32-by-32 pixels, 20 components,
+   `sim_conf` 5) and the compression detrender, on the registration array with the shift mask as the pixel weighting
+   after `motion_correct`. Then it runs `filter_global_signal` with `rank` 20 and 5 oversamples and
    `filter_spatial_highpass` with `filter_sigma` 5 on its result (Section 4). It keeps both compressions.
-2. `demix_filtered()` creates a `Demixer` of the filtered compression and runs the two passes of
+3. `demix_filtered()` creates a `Demixer` of the filtered compression and runs the two passes of
    `filtered_demixing_config`. Each pass is a superpixel initialization (Section 5) followed by `demix` (Section 6),
    without the ring model (`ring_model_start_pt` None).
-3. `demix_unfiltered()` creates a `Demixer` of the compression and runs the two passes of `unfiltered_demixing_config`,
+4. `demix_unfiltered()` creates a `Demixer` of the compression and runs the two passes of `unfiltered_demixing_config`,
    with the ring model from the first iteration, a ring of radius 50 pixels and bins of 50-by-50 pixels. The first pass
    starts from the signals of the filtered passes with the custom initialization (Section 5): their footprints without
    explicit zeros, which masknmf's dense export drops, and their traces. The second pass starts from a superpixel
    initialization on the residual of the first, ring term included (`carry_background`). At the end,
    `Demixer.get_results` builds the `DemixingResults` of the last pass.
-4. `export(path)` writes them to an hdf5 file.
+5. `export(path)` writes them to an hdf5 file.
 
 `_run_passes` is masknmf's `run_multipass`: each pass initializes signals and then demixes, and a pass whose
 initialization finds no signals ends the passes, or raises an error if it's the first. All passes demix with `sign`
 positive, 40 iterations, `update_frequency` 4 and `reassign_background`, which acts only with the ring model.
 `OnePhotonPipeline` gives every initialization and every pass the demixing detrender. The detrenders are those of
-masknmf's run, set in seconds by `get_spline_detrender`: for the compression, a window of 40 s and a knot every 25 s,
-and for the demixing, a window of 20 s and a knot every 20 s, both with a smoothing of 0.3 s.
+masknmf's run, set in seconds by `get_spline_detrender`: windows of 15 s, a knot every 10 s, a smoothing of 0.3 s and
+the edges of `edge_mode` "line" (Section 4). The knots of the demixing detrender are dense at the start: the first
+knot at 0.5 s, each gap 1.5 times the gap before it, at most 10 s (`geometric_knot_positions`).
+`TwoPhotonPipeline` has the detrenders of masknmf's 2p run: for the compression, a window of 40 s and a knot every
+25 s, and for the demixing, a window of 20 s and a knot every 20 s, both with a smoothing of 0.3 s and mirrored edges.
 
-Not ported: the motion correction, the denoised compression (the `Compressor` compresses as `CompressStrategy` does),
-the raw traces (`estimate_temporal_demixed_raw`) and the infill of bad frames.
+`sanity_check_pipeline_1p.py` runs `OnePhotonPipeline` on `data/1p.tif`, a raw movie of 1,000 frames of 128-by-128
+pixels at 10 frames per second, and masknmf's `OnePhotonCalciumPipeline` twice, with other random draws and without
+its denoisers. The shifts, the shift masks and the ranks are the same. 42 to 44 of masknmf's signals match a signal of
+`OnePhotonPipeline` with a cosine similarity of the footprints above 0.8, and 38 or 39 match a signal of masknmf's other
+run.
+
+Not ported: the denoised compression (the `Compressor` compresses as `CompressStrategy` does), the raw traces
+(`estimate_temporal_demixed_raw`), the infill of bad frames and negative indicators (`indicator_polarity`).
 
 ---
 
@@ -3310,7 +3390,7 @@ This section presents the classes that compute frames for display on the GPU, an
 writes its frame into the texture of a fastplotlib `TextureArray` created with `cpu_buffer=False`, and shows it with an
 `ImageGraphic`.
 
-**`DemixingFrames`.** `DemixingFrames(compression)` in `_viewer.py` computes frame $t$ of $\mathbf{U}\mathbf{V}$, of
+**`DemixingFrames`.** `DemixingFrames(compression)` in `demix/_viz.py` computes frame $t$ of $\mathbf{U}\mathbf{V}$, of
 $\mathbf{A}\mathbf{C}$ and of the residual $\mathbf{U}\mathbf{V} - \mathbf{U} q_0 q_1 - \mathbf{A}\mathbf{C} - b$ into
 three textures. `set_signals` sets the signals, and setting `t` computes a frame with the kernels of Figure 87.
 
@@ -3326,30 +3406,32 @@ each of its pixels (`pixel_ptr`, Section 2.3).
 
 **Other viewers.** Three other classes compute frames in the same way:
 
-- `MotionCorrectedFrames(registration)` in `_viewer.py` corrects frame $t$ in float32 with
+- `MotionCorrectedFrames(registration)` in `motion_correct/_viz.py` corrects frame $t$ in float32 with
   `MotionCorrection.correct_frames`, and `frame_texture.wgsl` copies it into a texture, one invocation per pixel.
-- `UVImage(compression)` in `_compression.py` computes frame $t$ of $\mathbf{U}\mathbf{V}$, rescaled with masknmf's
+- `UVImage(compression)` in `compress/_viz.py` computes frame $t$ of $\mathbf{U}\mathbf{V}$, rescaled with masknmf's
   `noise_variance_image` and `mean_image`, with `uv_frame.wgsl`. Like `demixing_frames`, it has one workgroup per cell
   with the values of $\mathbf{V}$ at the cell's columns in workgroup memory, and 4 pixels per invocation.
-- `SpMVImage` in `_spmv.py`, the starting point, computes $\mathbf{A}\mathbf{C}_{:,t}$ with $\mathbf{A}$ in CSR format.
+- `SpMVImage` in `core/_spmv.py`, the starting point, computes $\mathbf{A}\mathbf{C}_{:,t}$ with $\mathbf{A}$ in CSR
+  format.
 
-**Scripts.** `run_compression.py` shows the motion corrected movie (`MotionCorrectedFrames`), and after "compress" the
-compressed movie (`Compressor`, `DemixingFrames`). `run_demixer.py` loads the compression of a masknmf `DemixingResults`
-file, has the buttons "initialize signals" (`Demixer.initialize_signals`) and "demix signals" (one iteration of
-`Demixer.demix` per rendered frame), and shows the frames of $\mathbf{U}\mathbf{V}$, $\mathbf{A}\mathbf{C}$ and the
-residual, and the trace of the selected signal. `run_pipeline.py` does both on a motion corrected movie: "compress",
-then "initialize signals" and "demix signals". `run_1p_pipeline.py` runs the 1p pipeline of Section 7 with one button
-per step, "compress", "demix filtered", "demix unfiltered" and "export", and shows each pass while it runs. The three
-scripts that demix set `OPENBLAS_NUM_THREADS` to 1, if it isn't set, before they import numpy: with numpy's default
-OpenBLAS threads, the small factorizations of the ring model on the CPU run about 10 times slower inside the demixing
-(3.7 s against 0.6 s on msCam). The `sanity_check_*.py` scripts compare each step with masknmf's own functions on the
-same inputs, and the `benchmark_*.py` scripts and `tune_hals.py` measure the kernels.
+**Scripts.** The scripts of `python/scripts/run/` use the viewers. `run_compression.py` shows the motion corrected movie
+(`MotionCorrectedFrames`), and after "compress" the compressed movie (`Compressor`, `DemixingFrames`). `run_demixer.py`
+loads the compression of a masknmf `DemixingResults` file, has the buttons "initialize signals"
+(`Demixer.initialize_signals`) and "demix signals" (one iteration of `Demixer.demix` per rendered frame), and shows the
+frames of $\mathbf{U}\mathbf{V}$, $\mathbf{A}\mathbf{C}$ and the residual, and the trace of the selected signal.
+`run_pipeline.py` does both on a motion corrected movie: "compress", then "initialize signals" and "demix signals".
+`run_1p_pipeline.py` runs the 1p pipeline of Section 7 with one button per step, "compress", "demix filtered", "demix
+unfiltered" and "export", and shows each pass while it runs. The three scripts that demix set `OPENBLAS_NUM_THREADS` to
+1, if it isn't set, before they import numpy: with numpy's default OpenBLAS threads, the small factorizations of the
+ring model on the CPU run about 10 times slower inside the demixing (3.7 s against 0.6 s on msCam). The
+`sanity_check_*.py` scripts of `python/scripts/sanity_checks/` compare each step with masknmf's own functions on the
+same inputs, and the `benchmark_*.py` scripts and `tune_hals.py` of `python/scripts/benchmarks/` measure the kernels.
 
 ---
 
 ## 9. Kernel Index
 
-Table 27 lists the kernels in `project/`, the entry points of the files whose entry points aren't named after the file,
+Table 27 lists the kernels in `kernels/`, the entry points of the files whose entry points aren't named after the file,
 the methods that run the kernels, and the sections that describe them.
 
 **Table 27** The kernels, the methods that run them, and the sections that describe them
@@ -3365,27 +3447,29 @@ the methods that run the kernels, and the sections that describe them.
 | `bitmask_overlaps` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `block_pca` | | `Compressor._encode_block_pca` | 4 |
 | `block_products` | `block_sketch`, `block_projection`, `noise_projection` | `Compressor._encode_block_products` | 4 |
-| `block_qr` | | `Compressor._encode_block_qr` | 4 |
+| `block_qr` | `block_qr`, `tsqr_leaves`, `tsqr_nodes`, `tsqr_apply_nodes`, `tsqr_apply_leaves` | `Compressor._encode_block_qr`, `Compressor._encode_tsqr` | 4 |
 | `block_svd` | | `Compressor._encode_block_svd` | 1.3, 4 |
 | `cell_gram` | | `Compressor._encode_block_gram`, `CorrelationImages._encode_cell_gram` | 2.4, 4, 5, 6.5, 6.6 |
 | `cell_quadratic_form` | | `CorrelationImages._encode_quadratic_form` | 2.4, 5, 6.5, 6.6 |
 | `cell_spmm` | | `FluctuatingBaseline._encode_cell_spmm`, `CompressionFilters._encode_cell_spmm` | 2.4, 4, 6.2 |
 | `cell_spmm_t`, `col_reduce` | | `FluctuatingBaseline._encode_projection`, `CompressionFilters._encode_projection` | 2.4, 4, 6.2 |
 | `cell_spmm_t_unrolled` | `cell_spmm_t` | In place of `cell_spmm_t` if the kernel config gives it | 1.8 |
+| `*_bounds`: `cell_gram_bounds`, `cell_quadratic_form_bounds`, `cell_spmm_bounds`, `cell_spmm_t_bounds`, `cell_spmm_t_unrolled_bounds`, `demixing_frames_bounds`, `neighbor_correlations_bounds`, `residual_image_values_bounds`, `residual_pixels_bounds`, `residual_traces_bounds`, `spatial_hals_bounds`, `standard_image_bitmasks_bounds`, `temporal_hals_w_bounds` | | The browser version's copies of the kernels of the cells, for its cells of 16 x 16 pixels, whose last row and column extend past the field of view (`js/docs/computation.md`); no Python code loads them | |
 | `chunk_mean` | | `RigidMotionCorrector._correct_chunk_mean`, `PiecewiseRigidMotionCorrector._correct_chunk_mean` | 3.2 |
 | `count_differences` | | `BitCheck` of the tuner | 1.8 |
 | `cross_correlation_peaks` | | `RigidMotionCorrector._encode_peaks` | 3.3 |
 | `demixing_frames`, `ring_frame` | | `DemixingFrames` | 8 |
 | `fft_columns` | `fft_columns`, `ifft_columns` | `RigidMotionCorrector._encode_half_spectra`, `_encode_peaks`, `PiecewiseRigidMotionCorrector._estimate_patch_shifts` | 3.3, 3.4 |
-| `frame_texture` | | `MotionCorrectedFrames` | 8 |
-| `gather_columns` | | `CorrelationImages.set_background_images`, `FluctuatingBaseline.reassign_background_to_signal`, `CompressionFilters.filter_spatial_highpass` | 4, 6.2, 6.6 |
+| `frame_texture` | `frame_texture`, and `frame_mean_texture` for the rolling mean of the browser version (`RollingFrames`) | `MotionCorrectedFrames` | 8 |
+| `gather_columns` | | `CorrelationImages.set_background_images`, `FluctuatingBaseline.reassign_background_to_signal`, `FluctuatingBaseline.apply_reassignment_background_term`, `CompressionFilters.filter_spatial_highpass` | 4, 6.2, 6.6 |
 | `gemm_nn` | | `GEMMNN`, for the ring term of `HALS` | 1.5, 6.4 |
 | `gemm_nt` | `gemm_nt`, `gemm_nt_reduce` | `GEMM`, and `Gram` for `gemm_nt_reduce` | Compute Shaders, 1.5 |
 | `gram` | | `Gram`, for the Gram matrices of `FluctuatingBaseline` | 1.5, 6.2 |
 | `hardware_probes` | `read_sweep`, `occupy` | `measure_hardware` of the tuner | 1.8 |
 | `highpass` | `blur_rows`, `highpass` | `CompressionFilters.filter_spatial_highpass` | 4 |
+| `highpass_frames` | | `RigidMotionCorrector._encode_highpass`, for masknmf's highpassed frames of the motion correction of the 1p pipeline | 3, 7 |
 | `integer_shifts` | | `RigidMotionCorrector._estimate_shifts` | 3.3 |
-| `jacobi_eigh` | `jacobi_init`, `jacobi_local`, `jacobi_update`, `jacobi_sort` | `BlockJacobiEigh` of `_linalg.py`, which no Python code calls; the browser version uses it in `FluctuatingBaseline` | 6.2 |
+| `jacobi_eigh` | `jacobi_init`, `jacobi_local`, `jacobi_update`, `jacobi_sort` | `BlockJacobiEigh` of `core/_linalg.py`, which no Python code calls; the browser version uses it in `FluctuatingBaseline` | 6.2 |
 | `local_peaks` | | `Demixer._get_superpixels` | 5 |
 | `maximin`, `subtract_trend` | | `SplineDetrender.encode` | 1.8, 4, 5 |
 | `neighbor_average`, `neighbor_correlations`, `residual_traces`, `subtract_ring`, `trace_statistics` | | `LocalCorrelationImage.compute` | 5, 6.6 |
@@ -3393,9 +3477,10 @@ the methods that run the kernels, and the sections that describe them.
 | `patch_shifts` | `patch_peaks`, `patch_integer_shifts` | `PiecewiseRigidMotionCorrector._estimate_patch_shifts` | 3.4 |
 | `pixel_median` | | `RigidMotionCorrector._encode_median` | 3.2 |
 | `pixel_statistics` | | `Compressor._encode_pixel_statistics` | 4 |
-| `qr` | | `QR` of `_linalg.py`, which no Python code calls; the browser version uses it in `FluctuatingBaseline` | 6.2 |
+| `qr` | | `QR` of `core/_linalg.py`, which no Python code calls; the browser version uses it in `FluctuatingBaseline` | 6.2 |
 | `rank_1_nmf_fit` | | `SignalMerger.merge` | 6.5 |
 | `real_fft_rows` | | `RigidMotionCorrector._encode_half_spectra` | 3.3, 3.4 |
+| `region_traces` | `region_means`, `weighted_rows` | `RegionTraces` of the browser version (`js/src/compress/region_traces.js`), for the traces of a region in its compression tab and the lines of its signal plots; no Python code loads it | |
 | `residual_image_values` | `residual_image_values_x`, `residual_image_values` | `CorrelationImages.expand_masks` | 6.5 |
 | `residual_pixels` | `residual_pixels_x`, `residual_pixels` | `CorrelationImages.update_residual` | 6.5 |
 | `residual_support_values` | | `CorrelationImages.update_residual` | 6.5 |
@@ -3422,7 +3507,7 @@ the methods that run the kernels, and the sections that describe them.
 | `trace_statistics_workgroup_unrolled` | `trace_statistics_workgroup` | In place of `trace_statistics_workgroup` if the kernel config gives it | 1.8 |
 | `transpose` | | `GPUComputation._encode_transpose` | 4, 6.2 |
 | `uv_frame` | | `UVImage` | 8 |
-| `x_add_y` | | `FluctuatingBaseline.reassign_background_to_signal` | 6.2 |
+| `x_add_y` | | `FluctuatingBaseline.reassign_background_to_signal`, `FluctuatingBaseline.apply_reassignment_background_term` | 6.2 |
 | `x_sub_y` | | `GPUComputation._encode_x_sub_y` | Compute Shaders, 6.5 |
 | `reductions`, `random`, `fft` | included by other kernels | `load_shader(..., reductions=True)`, `random=True`, `fft=True` | 1.6, 3.3 |
 | `spmv_csr_scalar`, `spmv_csr_vector` | `spmv_csr` | `SpMVImage`, the starting point | 1.1 |
