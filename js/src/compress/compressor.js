@@ -948,7 +948,15 @@ export class Compressor extends GPUComputation {
             const [firstRow, lastRow] = rowRanges[g];
             const nRows = lastRow - firstRow;
             if (onProgress !== null) {
-                onProgress(g + 1, blockRowGroups.length + 1, `rows ${firstRow} to ${lastRow - 1} of ${height}`);
+                try {
+                    onProgress(g + 1, blockRowGroups.length + 1, `rows ${firstRow} to ${lastRow - 1} of ${height}`);
+                } catch (error) {
+                    // an onProgress that stops the compression (the abort of a run in main.js): the write of this
+                    // row group and the stages that run end first, so that a new run does not destroy their buffers
+                    // while they use them
+                    await pollUntil(Promise.allSettled([writing, ...groups]));
+                    throw error;
+                }
             }
             const waiting = performance.now();
             const parts = await writing;
@@ -1005,22 +1013,29 @@ export class Compressor extends GPUComputation {
             };
             // the detrending of the rows that the group does not share with the one before (whose stage detrended those),
             // the rows shared with the next group, the pixel statistics and the decompositions of the group's blocks in
-            // one stage and all its results read in one round: a round trip to the GPU takes about 100 ms in Firefox
-            const encoder = this._newEncoder();
+            // one stage and all its results read in one round: a round trip to the GPU takes about 100 ms in Firefox.
+            // The detrending in submissions of whole rows of its own (getSubmissionTraces): the driver resets the GPU
+            // when a submission runs for seconds (the Radeon 780M after 10 s)
+            let encoder = this._newEncoder();
             const sharedRows = getSharedRows(g);
             let coefficients = null;
             if (this._detrender !== null) {
                 coefficients = this._buffer("trend_coefficients", 4 * nPartPixels * rank4);
-                parts.forEach((part, p) =>
-                    this._detrender.encode(encoder, part, nRows * partWidth, {
-                        tiledWidth: partWidth,
-                        coefficients,
-                        firstTrace: sharedRows * partWidth,
-                        coefficientsOffset: p * nRows * partWidth,
-                        int16Values: correction !== null,
-                        offset: correction === null ? 0 : correction.offset,
-                    })
-                );
+                const chunkRows = Math.max(1, Math.floor(this._detrender.getSubmissionTraces() / partWidth));
+                parts.forEach((part, p) => {
+                    for (let row = sharedRows; row < nRows; row += chunkRows) {
+                        this._detrender.encode(encoder, part, Math.min(row + chunkRows, nRows) * partWidth, {
+                            tiledWidth: partWidth,
+                            coefficients,
+                            firstTrace: row * partWidth,
+                            coefficientsOffset: p * nRows * partWidth,
+                            int16Values: correction !== null,
+                            offset: correction === null ? 0 : correction.offset,
+                        });
+                        this._submit(encoder);
+                        encoder = this._newEncoder();
+                    }
+                });
             }
             if (g + 1 < blockRowGroups.length && getSharedRows(g + 1) > 0) {
                 const nextSharedRows = getSharedRows(g + 1);

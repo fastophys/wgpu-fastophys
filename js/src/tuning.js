@@ -15,6 +15,7 @@ import {
     getDevice,
     getFittingConstant,
     getTiledWidth,
+    hashShaders,
     loadShader,
     pollUntil,
     readBuffer,
@@ -907,5 +908,6 @@ export async function tuneKernelConfig(onProgress = () => {}) {
             ...shaderMeasurements,
             motionCorrection: motionCorrectionMeasurements,
         },
+        kernelHash: await hashShaders(TUNING_SHADERS),
     });
 }

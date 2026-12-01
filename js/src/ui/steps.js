@@ -26,15 +26,17 @@ export class StepCard {
     /**
      * The card of step (a key of STEP_FIELDS) of pipeline (a key of PIPELINES) at the end of container: number and
      * title in its header, runId the id of its run button, values the first values of its form, getMovie() the movie of
-     * the checks of the step (checkStep) or null, onRun() when the run button is clicked, onChange(values, key) after
-     * each change of a value by the user.
+     * the checks of the step (checkStep) or null, onRun() when the run button is clicked, onAbort() when it is clicked
+     * as the abort button of a running step, onChange(values, key) after each change of a value by the user.
      */
-    constructor(container, { step, pipeline, number, title, runId, values, getMovie, onRun, onChange }) {
+    constructor(container, { step, pipeline, number, title, runId, values, getMovie, onRun, onAbort, onChange }) {
         this.step = step;
         this._pipeline = pipeline;
         this._getMovie = getMovie;
         this._status = "not run";
         this._detail = "";
+        // whether an abort of the run waits for the GPU work that the run submitted
+        this._aborting = false;
         this._chip = create("span", "chip");
         const header = create(
             "div",
@@ -52,7 +54,7 @@ export class StepCard {
         this._progress.hidden = true;
         this._runButton = create("button", "primary", "Run");
         this._runButton.id = runId;
-        this._runButton.addEventListener("click", onRun);
+        this._runButton.addEventListener("click", () => (this._status === "running" ? onAbort() : onRun()));
         const resetButton = create("button", "quiet", "defaults");
         resetButton.title = "set the values of the step to the defaults";
         resetButton.addEventListener("click", () => this._reset());
@@ -99,18 +101,38 @@ export class StepCard {
         this._advanced.hidden = this._advanced.querySelector(".field:not([hidden])") === null;
     }
 
-    /** the status of the step and a detail after it in the chip, for example the seconds of a run */
+    /**
+     * the status of the step and a detail after it in the chip, for example the seconds of a run. A running step has the
+     * red abort button in place of its run button, with a spinner and "Aborting..." once an abort waits (setAborting).
+     */
     setStatus(status, detail = "") {
         this._status = status;
         this._detail = detail;
         this.element.dataset.status = status;
         this._chip.textContent = detail === "" ? status : `${status} · ${detail}`;
-        this._runButton.textContent = status === "done" || status === "out of date" ? "Run again" : "Run";
+        if (status !== "running") {
+            this._aborting = false;
+        }
+        this._runButton.classList.toggle("danger", status === "running");
+        if (this._aborting) {
+            this._runButton.replaceChildren(create("span", "spinner"), "Aborting...");
+        } else if (status === "running") {
+            this._runButton.textContent = "Abort";
+        } else {
+            this._runButton.textContent = status === "done" || status === "out of date" ? "Run again" : "Run";
+        }
     }
 
-    /** whether the run button is enabled */
+    /** whether the run button is enabled; the abort button of a running step is, until an abort waits */
     setRunnable(runnable) {
-        this._runButton.disabled = !runnable;
+        this._runButton.disabled = this._aborting || (!runnable && this._status !== "running");
+    }
+
+    /** the abort of the running step waits for the GPU work that it submitted: a spinner and "Aborting..." */
+    setAborting() {
+        this._aborting = true;
+        this._runButton.disabled = true;
+        this.setStatus(this._status, this._detail);
     }
 
     /** disables or enables the controls of the form and the reset */

@@ -38,7 +38,8 @@ class LocalCorrelationImage(GPUComputation):
     above (neighbor_correlations.wgsl, the row above from the previous band), then the means (neighbor_average.wgsl).
     trace_statistics.wgsl counts through subgroups of at least 32 invocations, trace_statistics_workgroup.wgsl through
     workgroup memory on devices without them. At most 32 frames per invocation of a workgroup: 32768 frames with 1024
-    invocations.
+    invocations. Each band is a submission of its own, and the detrender of a band several
+    (SplineDetrender.get_submission_traces): the driver resets the GPU when a submission runs for seconds.
 
     Parameters
     ----------
@@ -182,15 +183,24 @@ class LocalCorrelationImage(GPUComputation):
         correlations.set_uniform(5, bands)
 
         last_row = (cell_size - 1) * width
+        # a submission per band, and the detrender of a band in submissions of its own (get_submission_traces): the
+        # driver resets the GPU when a submission runs for seconds (the Radeon 780M after 10 s)
+        chunk_traces = n_band_pixels if detrender is None else detrender.get_submission_traces()
         for band in range(n_cells_y):
             traces.encode(encoder, -(-n4 // 8), n_cells_x, uniform_entry=band)
             if detrender is not None:
-                detrender.encode(encoder, self._traces, n_band_pixels)
+                for first in range(0, n_band_pixels, chunk_traces):
+                    last = min(first + chunk_traces, n_band_pixels)
+                    detrender.encode(encoder, self._traces, last, first_trace=first)
+                    self._submit(encoder)
+                    encoder = self._new_encoder()
             statistics.encode(encoder, *dispatch_grid(n_band_pixels))
             correlations.encode(encoder, self._n_groups, n_cells_x, uniform_entry=band)
             # the band's last row for the next band
             encoder.copy_buffer_to_buffer(self._traces, 16 * last_row * n4, self._carry_traces, 0, 16 * width * n4)
             encoder.copy_buffer_to_buffer(self._stats, 16 * last_row, self._carry_stats, 0, 16 * width)
+            self._submit(encoder)
+            encoder = self._new_encoder()
         average = self._shader("neighbor_average")
         set_constants_and_resources(
             average,

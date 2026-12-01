@@ -38,7 +38,8 @@ images and the plots, and 2D canvases for the colorbars.
 | Region plot | `region-plots` | The traces of the region before and after the compression (`LinePlots`), in the tab of the compression after a run. |
 | Signal plots | `signal-plots` | The traces of the chosen signals (`LinePlots`), in the tab of the demixing. At most 3 subplots in view, more in a scroll. |
 | Slider | `slider` | The frame that the images show. As wide as the viewer. |
-| Frame label | `frame` | "frame t", above the slider. |
+| Playback | `step-back`, `play`, `step-forward`, `fps` | Above the slider, for all tabs: a frame back, play or pause, a frame forward, and the frame rate of the playback, an integer from 1 to 1000 with a minus and a plus button. The start dialog sets the frame rate to that of the movie, rounded. The playback shows each frame before the next one, at most at that rate, and the first frame after the last one (`setPlaying`). A step pauses it, and so does a run, which makes the textures of the frames again. |
+| Frame label | `frame` | "frame t", above the slider, after the playback. |
 | Colormap menu | class `colormap-menu`, with class `colormap-item` | The menu of a right click on a colorbar, see `colormap_menu.js`. |
 
 `index.html` loads geotiff.js and ml-matrix as UMD scripts, with the globals `GeoTIFF` and `mlMatrix`. An import map
@@ -60,7 +61,26 @@ steps, in the order of `STEPS`:
 | `demixing` | Demixing | `demix` | `demix` |
 
 A card has a header with its number, title and status, a form with the basic fields and an advanced section, a line
-for messages, a progress bar, its run button, and "defaults", which sets the defaults of the step. `STEP_FIELDS` of
+for messages, a progress bar, its run button, and "defaults", which sets the defaults of the step.
+
+While a step runs, its run button is a red "Abort" button. A click asks for a confirmation (`abort_dialog.js`): "Keep
+running", the default, or "Abort". After "Abort", the button shows a spinner and "Aborting..." until the run stops:
+`showStepProgress`, which every step calls with its progress, throws an `AbortedRunError` at the next report. WebGPU
+cannot stop GPU work that the run submitted before, so the run stops after its current chunk, batch, row group or
+iteration:
+
+| Step | Stops after |
+|---|---|
+| Motion correction | the current chunk of the template, or batch of the shifts |
+| Compression | the current row group, once the write of the next row group and the stages that run end: a new run destroys their buffers |
+| Filters | the global signal filter, or the highpass, which submits all its batches at once |
+| Initialization | the local correlation image and its peaks, or the pure superpixels |
+| Demixing passes | the current iteration; the loop closes the generator of the pass |
+
+The card then shows "aborted", without a result, as after an error: the next run of any step frees the GPU memory
+first. A run whose last progress report came before the abort ends normally.
+
+`STEP_FIELDS` of
 `parameters.js` gives the fields of each step: masknmf's name, default, limits and help text of each value. The help
 text shows over the label. `form.js` makes a control for each type of value:
 
@@ -109,7 +129,7 @@ active tab only (`layoutTab`):
 | Motion correction | The raw movie. After a run also the motion corrected frames, and the template with the template switch. The patches of the motion correction over the raw and the motion corrected movie. | The shift plots, after a run |
 | Compression | The movie that the compression read: the motion corrected frames, or the movie. Then the compressed frames. The region over both. | The plot of the region, after a run |
 | Initialization | The local correlation image with its superpixels. Before it, the compressed frames. | None |
-| Demixing | The compressed, AC and residual frames with the contours of the signals. | The signal plots |
+| Demixing | The compressed, AC, residual and fluctuating background frames that the movie options choose, with the contours of the signals. | The signal plots |
 
 - The tab of the motion correction shows only for a raw movie that does not start with the compression
   (`getFirstTab`). Else the first tab is the compression.
@@ -129,13 +149,19 @@ The row below the tab bar shows the options of the view of the active tab, once 
 | Motion correction | The template switch (`show-template`). The window of the rolling mean (`rolling-window`), an odd number of frames, 1 by default: the raw and the motion corrected movie show the mean of the frames around the frame, see "The rolling mean". An even number becomes the odd number after it. These options show also before the first run. |
 | Compression | The lasso switch (`lasso`): a drag on an image draws a polygon around the pixels of the region, in place of a pan. |
 | Initialization | The radius r of the squares of the superpixels, 0 to 10 pixels, 2 by default: squares of 2 r + 1 pixels. The alpha of their colors, 0 to 1. `drawSuperpixels` draws the squares again at each change. |
-| Demixing | The contour switch (`show-contours`): the contours of the signals over the compressed frames, the demixed reconstruction and the residual, on by default. The overlay switch (`overlay-signals`): the traces of the chosen signals in one subplot with a legend, in place of one subplot each. The compressed switch (`show-compressed`): under each trace, the mean of the compressed movie over the support of the footprint, see "The signal plots". |
+| Demixing | The "movie options" button (`movie-options-button`): it opens a menu with a switch for each image of the demixing tabs (`changeMovieOptions`): compressed, demixed reconstruction, residual and fluctuating background (U q0 q1[:, t], the ring term of the frame, 0 without a ring term). The first three are on by default. The last switch that is on cannot be turned off. Both demixing tabs use the same switches. Escape or a press outside the menu closes it. The contour switch (`show-contours`): the contours of the signals over the images of the tab, on by default. The overlay switch (`overlay-signals`): the traces of the chosen signals in one subplot with a legend, in place of one subplot each. The compressed switch (`show-compressed`): under each trace, the mean of the compressed movie over the support of the footprint, see "The signal plots". |
+
+The crosshair switch (`crosshair`) is at the end of the row in every tab. With it, the pointer over an image draws a
+crosshair in every image of the tab: a horizontal and a vertical line through the center of the pixel under the
+pointer, across the whole image (`drawCrosshair`, three.js line segments). `render` draws it again, so it follows a pan
+or a zoom. It goes when the pointer leaves the images. The image box holds the pixel in its `data-crosshair` attribute,
+"col,row", for the tests.
 
 Each overlay shows in the tab of its step only (`placeImages`): the patches in the tab of the motion correction, the
 region in the tab of the compression, and the contours in the tab of the demixing.
 
 Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 movie), "Motion corrected", "Template",
-"Compressed", "Initialization", "Demixed reconstruction" for the AC frames, and "Residual".
+"Compressed", "Initialization", "Demixed reconstruction" for the AC frames, "Residual", and "Fluctuating background".
 
 ## The state of `main.js`
 

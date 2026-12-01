@@ -94,7 +94,11 @@
                                  many frames, odd -->
                             <label class="tab-option">
                                 rolling mean
-                                <input id="rolling-window" type="number" min="1" max="99" step="2" value="1" />
+                                <span class="stepper">
+                                    <button id="rolling-window-minus" type="button" tabindex="-1">−</button>
+                                    <input id="rolling-window" type="number" min="1" max="99" step="2" value="1" />
+                                    <button id="rolling-window-plus" type="button" tabindex="-1">+</button>
+                                </span>
                                 frames
                             </label>
                         </span>
@@ -119,6 +123,36 @@
                             </label>
                         </span>
                         <span class="tab-options" data-tab="demixing filteredDemixing" hidden>
+                            <!-- the images of the demixing tabs, a switch for each in a menu under the button: the
+                                 compressed, AC, residual and fluctuating background frames, see changeMovieOptions -->
+                            <span class="option-menu-anchor">
+                                <button
+                                    id="movie-options-button"
+                                    type="button"
+                                    aria-haspopup="true"
+                                    aria-expanded="false"
+                                >
+                                    movie options
+                                </button>
+                                <div id="movie-options" class="option-menu" hidden>
+                                    <label class="tab-option">
+                                        compressed
+                                        <input id="movie-compressed" type="checkbox" class="switch" checked />
+                                    </label>
+                                    <label class="tab-option">
+                                        demixed reconstruction
+                                        <input id="movie-ac" type="checkbox" class="switch" checked />
+                                    </label>
+                                    <label class="tab-option">
+                                        residual
+                                        <input id="movie-residual" type="checkbox" class="switch" checked />
+                                    </label>
+                                    <label class="tab-option">
+                                        fluctuating background
+                                        <input id="movie-background" type="checkbox" class="switch" />
+                                    </label>
+                                </div>
+                            </span>
                             <!-- the contours of the signals over the demixed reconstruction and the residual -->
                             <label class="tab-option">
                                 contours
@@ -135,6 +169,12 @@
                                 <input id="show-compressed" type="checkbox" class="switch" />
                             </label>
                         </span>
+                        <!-- in every tab: the crosshair over all images at the pixel under the pointer, see
+                             drawCrosshair -->
+                        <label class="tab-option crosshair-option">
+                            crosshair
+                            <input id="crosshair" type="checkbox" class="switch" />
+                        </label>
                     </div>
                     <!-- the title of each image of the active tab, see placeImages -->
                     <div id="image-titles"></div>
@@ -145,7 +185,22 @@
                     </div>
                     <!-- the frame index above the slider -->
                     <div class="frame-controls">
-                        <span id="frame">frame 0</span>
+                        <!-- the playback of all tabs: a frame back, play or pause at the frame rate of the box (the
+                             frame rate of the movie at its start), a frame forward, see setPlaying -->
+                        <div class="playback">
+                            <button id="step-back" type="button" title="previous frame" disabled>&#x23EE;&#xFE0E;</button>
+                            <button id="play" type="button" title="play" disabled>&#x25B6;&#xFE0E;</button>
+                            <button id="step-forward" type="button" title="next frame" disabled>&#x23ED;&#xFE0E;</button>
+                            <label class="playback-rate">
+                                <span class="stepper">
+                                    <button id="fps-minus" type="button" tabindex="-1" disabled>−</button>
+                                    <input id="fps" type="number" min="1" max="1000" step="1" value="30" disabled />
+                                    <button id="fps-plus" type="button" tabindex="-1" disabled>+</button>
+                                </span>
+                                fps
+                            </label>
+                            <span id="frame">frame 0</span>
+                        </div>
                         <input id="slider" type="range" min="0" max="0" value="0" disabled />
                     </div>
                     <!-- the plots of line_plots.js: the mean shifts of the motion correction and the shifts of the
@@ -162,6 +217,8 @@
         <!-- the default GPU and the advice before the tuning of a GPU without stored parameters, see
              first_visit_dialog.js -->
         <dialog id="first-visit"></dialog>
+        <!-- the confirmation of the abort of a run, see abort_dialog.js and abortStep in main.js -->
+        <dialog id="abort-dialog"></dialog>
         <!-- the tuning of the kernels of the adapters without a stored config, see tuneAdapters in main.js -->
         <div id="tuning-overlay" hidden>
             <div>determining the kernel parameters for the detected GPUs</div>

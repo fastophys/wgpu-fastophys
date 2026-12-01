@@ -24,6 +24,7 @@
     --warning: #e6b45e;
     --warning-soft: rgba(230, 180, 94, 0.13);
     --danger: #f2777a;
+    --danger-strong: #c94a4f;
     --radius: 10px;
     --radius-small: 6px;
 }
@@ -190,6 +191,36 @@ canvas {
     accent-color: var(--accent);
 }
 
+/* the playback above the slider: a frame back, play or pause, a frame forward, the frame rate and the frame index. Its
+   controls are no taller than a line of text, so that the images keep their size */
+.playback {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.playback button,
+.playback input {
+    font-size: 12px;
+    line-height: 15px;
+    padding-top: 1px;
+    padding-bottom: 1px;
+}
+
+.playback > button {
+    min-width: 2.6em;
+    padding-left: 6px;
+    padding-right: 6px;
+}
+
+.playback-rate {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 8px;
+    color: var(--text-muted);
+}
+
 /* the title of each image above it, placed as the images (placeImages) */
 #image-titles {
     position: relative;
@@ -300,6 +331,45 @@ canvas {
 
 .tab-option input[type="range"] {
     width: 90px;
+}
+
+/* the crosshair switch, at the end of the row in every tab */
+.crosshair-option {
+    margin-left: auto;
+}
+
+/* the menu of the movie options of the demixing tabs (movie-options), under its button */
+.option-menu-anchor {
+    position: relative;
+}
+
+.option-menu-anchor > button {
+    padding: 3px 10px;
+}
+
+.option-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    background: var(--card);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-small);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.option-menu[hidden] {
+    display: none;
+}
+
+.option-menu .tab-option {
+    justify-content: space-between;
+    gap: 16px;
+    white-space: nowrap;
 }
 
 .tab-value {
@@ -489,6 +559,42 @@ button.primary {
 button.primary:hover:not(:disabled) {
     background: var(--accent);
     border-color: var(--accent);
+}
+
+/* the abort button of a running step, which stays readable while its abort waits, and that of the abort dialog */
+button.danger {
+    background: var(--danger-strong);
+    border-color: var(--danger-strong);
+    color: #fff;
+    font-weight: 600;
+}
+
+button.danger:hover:not(:disabled) {
+    background: var(--danger);
+    border-color: var(--danger);
+}
+
+button.danger:disabled {
+    opacity: 0.8;
+}
+
+/* the rotating circle of a button that waits, before its text */
+.spinner {
+    display: inline-block;
+    width: 0.9em;
+    height: 0.9em;
+    margin-right: 7px;
+    vertical-align: -0.12em;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+    to {
+        transform: rotate(360deg);
+    }
 }
 
 button.quiet {

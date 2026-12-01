@@ -1,21 +1,26 @@
 """
 The parameters of the kernels that depend on the GPU, in the KernelConfig of the adapter of select_adapter. The tuner
-measures them on an adapter and stores its config in python/configs/tuned/, a yaml file per adapter key. Without a
-stored config, the parameters are the values of the kernels before the tuning, bounded by the limits of the device.
+measures them on an adapter and stores its config in python/configs/tuned/, a yaml file per adapter key. A config holds
+the WGSL files that its tuning ran and their hash (get_kernel_hash): after a change of one of them, load_kernel_config
+does not return it, and select_adapter tunes the adapter again. Without a config, the parameters are the values of the
+kernels before the tuning, bounded by the limits of the device.
 """
 
 import hashlib
 import math
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import wgpu
 import yaml
 
+# the WGSL files of the kernels
+SHADER_DIR = Path(__file__).resolve().parents[3] / "kernels"
 # the tuned configs, in python/configs/tuned/
 TUNED_DIR = Path(__file__).resolve().parents[2] / "configs" / "tuned"
-# part of the adapter key, changed when a kernel or a list of candidates of the tuner changes, so that the configs of
-# older tunings are not used
+# part of the adapter key, changed when the code or a list of candidates of the tuner changes, so that the configs of
+# older tunings are not used; a change of a kernel changes the hash of the kernels instead
 TUNING_VERSION = 4
 # the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 # of 221 and 441 frames
@@ -75,6 +80,9 @@ class KernelConfig:
     hardware: dict = field(default_factory=dict)
     # the times in ms of the candidates that the tuner measured, by parameter, and whether their bits were equal
     measurements: dict = field(default_factory=dict)
+    # the WGSL files that the tuning ran and their hash (get_kernel_hash), None without a tuning
+    kernel_files: tuple[str, ...] = ()
+    kernel_hash: str | None = None
 
     def __post_init__(self):
         if self.subtract_trend_traces_per_invocation not in (1, 4):
@@ -127,23 +135,42 @@ def get_adapter_key(adapter: wgpu.GPUAdapter) -> str:
     return f"{info['vendor_id']:04x}_{info['device_id']:04x}_{hashlib.sha256(text.encode()).hexdigest()[:12]}"
 
 
+def get_kernel_hash(filenames: Iterable[str]) -> str:
+    """
+    the first 12 hex digits of the SHA-256 of the WGSL files filenames of SHADER_DIR: of each name and its text, a line
+    break after each, in the order of the names, as hashShaders of the browser version
+    """
+    text = "".join(f"{name}\n{SHADER_DIR.joinpath(name).read_text()}\n" for name in sorted(filenames))
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
 def load_kernel_config(adapter: wgpu.GPUAdapter) -> KernelConfig | None:
-    """the tuned config of adapter in TUNED_DIR, None if there is none"""
+    """
+    the tuned config of adapter in TUNED_DIR, None if there is none or if a WGSL file of its tuning changed or is gone
+    since then (kernel_files and kernel_hash)
+    """
     path = TUNED_DIR / f"{get_adapter_key(adapter)}.yaml"
     if not path.is_file():
         return None
     sections = yaml.safe_load(path.read_text())
     segments = tuple(TunedSegment(**s) for s in sections.get("maximin_segments", ()))
+    kernel_files = tuple(sections.get("kernel_files", ()))
     try:
-        return KernelConfig(**{**sections, "maximin_segments": segments})
+        config = KernelConfig(**{**sections, "maximin_segments": segments, "kernel_files": kernel_files})
     except TypeError as e:
         raise ValueError(f"{path}: {e}") from e
+    try:
+        current = get_kernel_hash(config.kernel_files)
+    except FileNotFoundError:
+        return None
+    return config if config.kernel_hash == current else None
 
 
 def save_kernel_config(adapter: wgpu.GPUAdapter, config: KernelConfig):
     """stores config as the tuned config of adapter in TUNED_DIR"""
     sections = asdict(config)
     sections["maximin_segments"] = list(sections["maximin_segments"])
+    sections["kernel_files"] = list(sections["kernel_files"])
     TUNED_DIR.mkdir(parents=True, exist_ok=True)
     (TUNED_DIR / f"{get_adapter_key(adapter)}.yaml").write_text(yaml.safe_dump(sections, sort_keys=False))
 

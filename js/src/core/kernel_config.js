@@ -1,11 +1,13 @@
 // The parameters of the kernels that depend on the GPU, in the KernelConfig of the device, as
 // python/w_uphoria/core/_kernel_config.py. The tuner (tuning.js) measures them for each adapter at the first visit of
-// the page and stores the config of each adapter in localStorage, under a key of the adapter. Without a stored config,
-// the parameters are the values of the kernels before the tuning, bounded by the limits of the device.
+// the page and stores the config of each adapter in localStorage, under a key of the adapter. A config holds the hash
+// of the kernels that its tuning ran (hashShaders of TUNING_SHADERS): after a change of one of them, the page does not
+// use it and tunes the adapter again. Without a config, the parameters are the values of the kernels before the
+// tuning, bounded by the limits of the device.
 
-// part of the adapter key, changed when a kernel or a list of candidates of the tuner changes, so that the configs of
-// older tunings are not used. The browser version's is 5 since its kernels of 16 x 16 cells (the *_bounds.wgsl kernels),
-// which the Python version does not run
+// part of the adapter key, changed when the code or a list of candidates of the tuner changes, so that the configs of
+// older tunings are not used; a change of a kernel changes the hash of the kernels instead. The browser version's is 5
+// since its kernels of 16 x 16 cells (the *_bounds.wgsl kernels), which the Python version does not run
 export const TUNING_VERSION = 5;
 // the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 // of 221 and 441 frames
@@ -52,6 +54,8 @@ export class KernelConfig {
         hardware = {},
         // the times in ms of the candidates that the tuner measured, by parameter, and whether their bits were equal
         measurements = {},
+        // the hash of the kernels that the tuning ran (hashShaders of TUNING_SHADERS), null without a tuning
+        kernelHash = null,
     } = {}) {
         if (![1, 4].includes(subtractTrendTracesPerInvocation)) {
             throw new Error(`subtractTrendTracesPerInvocation must be 1 or 4, got ${subtractTrendTracesPerInvocation}`);
@@ -64,6 +68,7 @@ export class KernelConfig {
         this.shaders = shaders;
         this.hardware = hardware;
         this.measurements = measurements;
+        this.kernelHash = kernelHash;
     }
 
     /**
@@ -132,18 +137,29 @@ export function getAdapterKey(powerPreference, adapter) {
 
 // the configs that this page load saved, by key, for a browser that gives no localStorage
 const savedConfigs = new Map();
+// the hash of the kernels of the tuner on this page (hashShaders of TUNING_SHADERS), see setKernelHash
+let kernelHash = null;
 
-/** the stored config of the key of an adapter, or the one that this page load saved, null if there is none */
+/** the hash of the kernels of the tuner on this page: a stored config of other kernels is not loaded */
+export function setKernelHash(hash) {
+    kernelHash = hash;
+}
+
+/**
+ * the stored config of the key of an adapter, or the one that this page load saved, null if there is none or if the
+ * kernels of its tuning changed (setKernelHash)
+ */
 export function loadKernelConfig(key) {
+    let config = savedConfigs.get(key) ?? null;
     try {
         const text = localStorage.getItem(key);
         if (text !== null) {
-            return new KernelConfig(JSON.parse(text));
+            config = new KernelConfig(JSON.parse(text));
         }
     } catch {
         // no localStorage
     }
-    return savedConfigs.get(key) ?? null;
+    return config !== null && config.kernelHash === kernelHash ? config : null;
 }
 
 /** stores config under the key of an adapter, for this page load, and in localStorage if the browser gives it */

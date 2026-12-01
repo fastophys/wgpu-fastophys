@@ -23,6 +23,9 @@ from ._tiles import TILE_WIDTH, get_tiled_width
 SEGMENT_CAPACITY = 8000
 # the max size of the envelope of a batch of traces
 MAX_ENVELOPE_BYTES = 1 << 28
+# the most work of encode in one submission, traces x padded frames x spline rank (get_submission_traces): about 0.15 s
+# on an RTX A1000. A submission that runs for seconds makes the driver reset the GPU (the Radeon 780M after 10 s)
+MAX_SUBMISSION_WORK = 1 << 32
 
 
 def get_maximin_sizes(n_frames: int, window: int, sigma: float, edge_mode: str) -> tuple[int, float, int]:
@@ -180,6 +183,13 @@ class SplineDetrender(GPUComputation):
     def spline_rank(self) -> int:
         return self._basis.shape[1]
 
+    def get_submission_traces(self) -> int:
+        """
+        the traces of a submission of encode: at most MAX_SUBMISSION_WORK of work, at least 64. Its splits of the frames
+        do not depend on the number of traces, so the traces in chunks of it give the values of one call, bit for bit
+        """
+        return max(64, MAX_SUBMISSION_WORK // (self._n_frames_padded * self.spline_rank))
+
     @property
     def basis(self) -> np.ndarray:
         """[n_frames, spline_rank] float32, masknmf's basis"""
@@ -228,10 +238,10 @@ class SplineDetrender(GPUComputation):
             n_bytes += 4 * n_splits * batch * self._rank4
         return n_bytes
 
-    def _get_batches(self, n_traces: int, tiled_width: int | None) -> np.ndarray:
-        """[n, first, 0, 0] for each batch of encode, the uniforms of its kernels"""
-        batch = self._get_batch(n_traces, tiled_width)
-        firsts = range(0, n_traces, batch)
+    def _get_batches(self, n_traces: int, tiled_width: int | None, first_trace: int = 0) -> np.ndarray:
+        """[n, first, 0, 0] for each batch of encode of the traces first_trace to n_traces, the uniforms of its kernels"""
+        batch = self._get_batch(n_traces - first_trace, tiled_width)
+        firsts = range(first_trace, n_traces, batch)
         return np.array([[min(batch, n_traces - first), first, 0, 0] for first in firsts], dtype=np.uint32)
 
     @staticmethod
@@ -302,25 +312,27 @@ class SplineDetrender(GPUComputation):
         coefficients_offset: int = 0,
         int16_values: bool = False,
         offset: float = 0.0,
+        first_trace: int = 0,
     ):
         """
-        Detrends n_traces traces in place, in rows [n_traces, n_frames_padded], or with tiled_width the pixels in
-        row-major order of the rows of a movie in tiles (see TILE_WIDTH) of this width, n_traces a multiple of it.
-        float32 traces, or with int16_values (tiled only) int16 values two per u32 to which offset is added: the
-        detrended values replace them, rounded to int16, with no offset. Writes masknmf's coeffs transposed,
-        [n_traces, round_up(spline_rank, 4)], to coefficients if given, from its row coefficients_offset on. In batches
-        of traces whose envelope fits in MAX_ENVELOPE_BYTES, whole rows of a tiled movie.
+        Detrends the traces first_trace to n_traces in place, in rows [n_traces, n_frames_padded], or with tiled_width
+        the pixels in row-major order of the rows of a movie in tiles (see TILE_WIDTH) of this width, first_trace and
+        n_traces multiples of it. float32 traces, or with int16_values (tiled only) int16 values two per u32 to which
+        offset is added: the detrended values replace them, rounded to int16, with no offset. Writes masknmf's coeffs
+        transposed, [n_traces, round_up(spline_rank, 4)], to coefficients if given, trace i to its row
+        coefficients_offset + i. In batches of traces whose envelope fits in MAX_ENVELOPE_BYTES, whole rows of a tiled
+        movie.
         """
         if int16_values and tiled_width is None:
             raise ValueError("int16 traces must be in tiles, give tiled_width")
         rank4 = self._rank4
         n_frames, n_frames_padded = self._n_frames, self._n_frames_padded
-        batch = self._get_batch(n_traces, tiled_width)
+        batch = self._get_batch(n_traces - first_trace, tiled_width)
         layout = self._get_layout(tiled_width)
         n_batch_values = batch * n_frames_padded
         if tiled_width is not None:
             n_batch_values = batch // tiled_width * layout["n_tiles"] * TILE_WIDTH * n_frames
-        batches = self._get_batches(n_traces, tiled_width)
+        batches = self._get_batches(n_traces, tiled_width, first_trace)
 
         envelope = self._buffer("envelope", 4 * batch * n_frames_padded)
         batch_coefficients = self._buffer("coefficients", 4 * batch * rank4)

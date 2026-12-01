@@ -30,6 +30,9 @@ export const DETRENDER_SHADERS = [
 const SEGMENT_CAPACITY = 8000;
 // the max size of the envelope of a batch of traces
 export const MAX_ENVELOPE_BYTES = 2 ** 28;
+// the most work of encode in one submission, traces x padded frames x spline rank (getSubmissionTraces): about 0.15 s
+// on an RTX A1000. A submission that runs for seconds makes the driver reset the GPU (the Radeon 780M after 10 s)
+const MAX_SUBMISSION_WORK = 2 ** 32;
 
 /**
  * masknmf's B-spline basis (MaximinSplineDetrend._build_basis) at nFrames points from 0 to 1, [nFrames, nBasis]
@@ -268,6 +271,14 @@ export class SplineDetrender extends GPUComputation {
 
     get splineRank() {
         return this._rank;
+    }
+
+    /**
+     * the traces of a submission of encode: at most MAX_SUBMISSION_WORK of work, at least 64. Its splits of the frames
+     * do not depend on the number of traces, so the traces in chunks of it give the values of one call, bit for bit
+     */
+    getSubmissionTraces() {
+        return Math.max(64, Math.floor(MAX_SUBMISSION_WORK / (this._nFramesPadded * this._rank)));
     }
 
     /** [n_frames, spline_rank] float32, masknmf's basis */

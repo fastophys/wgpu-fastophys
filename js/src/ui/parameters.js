@@ -14,6 +14,7 @@
 // - element: the type of the two numbers of a pair, "integer" or "fraction"; pairLabels: the names of the two numbers
 // - defaultValue: the value of a reset, null for a value that the user must give
 // - min, max: the limits of each number; minExclusive: the number must be above min; even: an even whole number
+// - increment: the change of the minus and the plus button of a number; a whole number has them with 1
 // - optional: the label of the switch of a value that can be off, which is then null
 // - unit: the text after the control
 // - advanced: whether the field is in the advanced section of its card
@@ -212,6 +213,7 @@ export const STEP_FIELDS = {
             defaultValue: 5,
             min: 0,
             minExclusive: true,
+            increment: 1,
             unit: "px",
             optional: "highpass",
             id: "reference-highpass-sigma",
@@ -357,6 +359,7 @@ export const STEP_FIELDS = {
             defaultValue: 5,
             min: 0,
             minExclusive: true,
+            increment: 1,
             unit: "px",
             id: "filter-sigma",
             help: "masknmf filter_sigma of SpatialHighpassConfig: the width of the Gaussian of the spatial highpass, " +

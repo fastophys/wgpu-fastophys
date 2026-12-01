@@ -1,9 +1,10 @@
 // The form of the fields of a step (see parameters.js): a control for each type of value, the checks of each value,
-// and its error below it. A whole number has a minus and a plus button, a fraction a slider and its number, a pair two
-// numbers with a link that keeps them equal, a toggle a switch, and a choice a segmented control. An optional value has
-// a switch that turns it off (null). The form keeps the text of each number as the user typed it: a wrong text keeps
-// its error until the user changes it, and the value of its field is null. A value without a default, such as the frame
-// rate, shows "required" in its empty input instead of an error.
+// and its error below it. A whole number and a number with an increment have a minus and a plus button, a fraction a
+// slider and its number, a pair two numbers (rows and columns with a link that keeps them equal), a toggle a switch,
+// and a choice a segmented control. An optional value has a switch that turns it off (null). The form keeps the text
+// of each number as the user typed it: a wrong text keeps its error until the user changes it, and the value of its
+// field is null. A value without a default, such as the frame rate, shows "required" in its empty input instead of an
+// error.
 
 /** the value of the text of a number of a field, or its error: { value, error } */
 function parseNumber(text, element, field) {
@@ -157,7 +158,7 @@ export class Form {
         return entry;
     }
 
-    /** a number, with a minus and a plus button for a whole number */
+    /** a number, with a minus and a plus button for a whole number and for a number with an increment */
     _buildNumber(entry, control, element) {
         const { field } = entry;
         const input = createNumberInput(element);
@@ -177,12 +178,18 @@ export class Form {
             this._changed(entry);
         });
         const buttons = [];
-        if (element === "integer") {
-            // one more or one less, within the limits
+        const increment = element === "integer" ? 1 : field.increment;
+        if (increment !== undefined) {
+            // one increment more or less, within the limits; a value above an exclusive min stays above it
             const step = (delta) => {
                 const current = Number(input.value);
-                const next = Number.isInteger(current) ? current + delta : (field.defaultValue ?? field.min ?? 0);
-                input.value = String(Math.min(Math.max(next, field.min ?? -Infinity), field.max ?? Infinity));
+                const valid = element === "integer" ? Number.isInteger(current) : Number.isFinite(current);
+                let next = valid ? current + delta * increment : (field.defaultValue ?? field.min ?? 0);
+                next = Math.min(next, field.max ?? Infinity);
+                if (field.min !== undefined) {
+                    next = field.minExclusive && next <= field.min ? current : Math.max(next, field.min);
+                }
+                input.value = String(next);
                 parse();
                 this._changed(entry);
             };
@@ -279,10 +286,11 @@ export class Form {
             parse();
             this._changed(entry);
         });
-        const between = create("span", "pair-times", linkable ? "×" : "→");
-        control.append(inputs[0], between, inputs[1]);
+        // rows × columns; the first and the last value of a schedule side by side, their names in their tooltips
         if (linkable) {
-            control.append(link);
+            control.append(inputs[0], create("span", "pair-times", "×"), inputs[1], link);
+        } else {
+            control.append(inputs[0], inputs[1]);
         }
         entry.setControls = (value) => {
             inputs.forEach((input, i) => (input.value = formatNumber(value?.[i])));

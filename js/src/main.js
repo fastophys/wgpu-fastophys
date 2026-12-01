@@ -47,6 +47,7 @@ import {
     createEmptyBuffer,
     createTexture,
     destroyComputations,
+    hashShaders,
     preloadShaders,
     readBuffers,
     setDevice,
@@ -58,6 +59,7 @@ import {
     removeKernelConfig,
     saveKernelConfig,
     setKernelConfig,
+    setKernelHash,
 } from "./core/kernel_config.js";
 import { TUNING_SHADERS, measureUploadBytes, tuneKernelConfig } from "./tuning.js";
 import { showTuning } from "./ui/tuning_panel.js";
@@ -95,6 +97,7 @@ import { PIPELINES, TEMPLATE_PASSES, getDefaults } from "./ui/parameters.js";
 import { StepCard } from "./ui/steps.js";
 import { StartDialog } from "./ui/start_dialog.js";
 import { FirstVisitDialog } from "./ui/first_visit_dialog.js";
+import { AbortDialog } from "./ui/abort_dialog.js";
 
 const power = document.getElementById("power");
 const tuningButton = document.getElementById("tuning");
@@ -112,8 +115,8 @@ const drop = document.getElementById("drop");
 const viewer = document.getElementById("viewer");
 // the bar at the top of the viewer with a tab for each step, and the row below it with the options of the view of each
 // tab: the template switch and the window of the rolling mean of the motion correction, the lasso switch of the
-// compression, the radius and the alpha of the squares of the superpixels, and the contour, overlay and compressed
-// switches of the demixing
+// compression, the radius and the alpha of the squares of the superpixels, the movie options and the contour, overlay
+// and compressed switches of the demixing, and the crosshair switch of all tabs
 const viewerBar = viewer.querySelector(".viewer-bar");
 const tabButtons = [...document.querySelectorAll("#tabs button")];
 const viewOptions = viewer.querySelector(".view-options");
@@ -129,6 +132,12 @@ const superpixelAlphaValue = document.getElementById("superpixel-alpha-value");
 const contourSwitch = document.getElementById("show-contours");
 const overlaySwitch = document.getElementById("overlay-signals");
 const compressedSwitch = document.getElementById("show-compressed");
+// the button of the movie options of the demixing tabs, their menu, and its switches of the PMD, AC, residual and
+// fluctuating background frames, in the order of DEMIXING_IMAGES; the crosshair switch of all tabs
+const movieOptionsButton = document.getElementById("movie-options-button");
+const movieOptions = document.getElementById("movie-options");
+const movieSwitches = [...movieOptions.querySelectorAll("input")];
+const crosshairSwitch = document.getElementById("crosshair");
 // the titles of the images, and the frame index above the slider
 const titlesBox = document.getElementById("image-titles");
 const frameControls = viewer.querySelector(".frame-controls");
@@ -143,17 +152,32 @@ const regionPlotsBox = document.getElementById("region-plots");
 const signalPlotsBox = document.getElementById("signal-plots");
 const slider = document.getElementById("slider");
 const frameText = document.getElementById("frame");
+// the playback above the slider: a frame back, play or pause, a frame forward, and the frame rate with its stepper
+const stepBackButton = document.getElementById("step-back");
+const playButton = document.getElementById("play");
+const stepForwardButton = document.getElementById("step-forward");
+const fpsBox = document.getElementById("fps");
+const playbackControls = [stepBackButton, playButton, stepForwardButton, fpsBox, ...fpsBox.parentElement.children];
 const startDialog = new StartDialog(document.getElementById("start-dialog"));
 const firstVisitDialog = new FirstVisitDialog(document.getElementById("first-visit"));
+const abortDialog = new AbortDialog(document.getElementById("abort-dialog"));
+
+/** the error that stops a run after the user confirmed its abort, see showStepProgress */
+class AbortedRunError extends Error {
+    constructor() {
+        super("aborted");
+        this.name = "AbortedRunError";
+    }
+}
 
 // the images of the active tab in a row (getTabImages), each with its colorbar on its right, COLORBAR_WIDTH CSS pixels
 // wide as in run_pipeline_2p.py
 const COLORBAR_WIDTH = 80;
-// the images of the tab of each demixing by its step, its PMD, AC and residual frames: a double click on them chooses a
-// signal of that demixing
+// the images of the tab of each demixing by its step, its PMD, AC, residual and fluctuating background frames, in the
+// order of the switches of the movie options (movieSwitches): a double click on them chooses a signal of that demixing
 const DEMIXING_IMAGES = {
-    filteredDemixing: ["highpassed", "filteredAc", "filteredResidual"],
-    demixing: ["compressed", "ac", "residual"],
+    filteredDemixing: ["highpassed", "filteredAc", "filteredResidual", "filteredBackground"],
+    demixing: ["compressed", "ac", "residual", "background"],
 };
 // the demixing tab of the signals of the initialization by the pipeline: the initialization reads the compression of
 // that demixing
@@ -182,8 +206,10 @@ const IMAGE_TITLES = {
     initialized: "Initialization",
     ac: "Demixed reconstruction",
     residual: "Residual",
+    background: "Fluctuating background",
     filteredAc: "Demixed reconstruction",
     filteredResidual: "Residual",
+    filteredBackground: "Fluctuating background",
 };
 // the localStorage key of the colormap that the user chose for each image, which the next visit uses again
 const COLORMAPS_KEY = "image-colormaps";
@@ -288,8 +314,11 @@ let pipeline = loadPipeline();
 let stepOrder = PIPELINES[pipeline].steps;
 // the first step of the pipeline for the movie, from the start dialog: "motionCorrection" or "compression"; null before
 let firstStep = null;
-// the step that runs, or null
+// the step that runs, or null; whether the user confirmed the abort of its run (abortStep), and the step whose last run
+// was aborted, whose card shows "aborted" until a step runs again, or null
 let running = null;
+let abortRequested = false;
+let abortedStep = null;
 // the last run of each step by step, { values, detail }: the values of its card at the run and the text after its
 // status; null without a result
 const runs = Object.fromEntries(Object.keys(STEP_CARDS).map((step) => [step, null]));
@@ -311,6 +340,10 @@ let highpassing = null;
 let rolling = null;
 let shiftTraces = null;
 let vectors = null;
+// with the crosshair switch, the lines of the crosshair over the images of the active tab at the pixel under the pointer
+// (drawCrosshair), created at the first use, and the client position [x, y] of the pointer over the canvas, or null
+let crosshair = null;
+let crosshairPointer = null;
 // the plots of the mean shifts and of the shifts of the chosen patches (LinePlots), the chosen patches in the order of
 // their subplots, and the chosen patch under the pointer, or null; a patch is its index in the patch grid
 let shiftPlots = null;
@@ -393,6 +426,9 @@ let localCorrelationTexture = null;
 let t = 0;
 let requestedFrame = null;
 let showing = null;
+// whether the playback plays the frames (setPlaying), and the number of its last loop (play)
+let playing = false;
+let playbackCount = 0;
 // the number of calls of clearImages: an async step that started before a clear stops when it sees another number
 let clearCount = 0;
 // true while loadMovie opens a movie
@@ -465,11 +501,13 @@ function storeDefaultAdapter(powerPreference) {
 }
 
 /**
- * At a visit with adapters without a stored config: the first-visit dialog, whose choice becomes the default adapter
- * and the entry of the device menu; then the tuning of those adapters (tuneAdapters)
+ * At a visit with adapters without a stored config: at the first visit, without a stored default adapter, the
+ * first-visit dialog, whose choice becomes the default adapter and the entry of the device menu; then the tuning of
+ * those adapters (tuneAdapters). A config of kernels that changed since its tuning is not stored (loadKernelConfig),
+ * so a change of the kernels tunes again, with the default adapter of the visit before
  */
 async function prepareTuning(adapters) {
-    if (adapters.some(({ configKey }) => loadKernelConfig(configKey) === null)) {
+    if (loadDefaultAdapter() === null && adapters.some(({ configKey }) => loadKernelConfig(configKey) === null)) {
         power.value = await firstVisitDialog.chooseDefault(adapters, power.value);
         storeDefaultAdapter(power.value);
     }
@@ -511,11 +549,13 @@ async function createDevice(powerPreference) {
 
 /**
  * The tuning of the kernels (tuning.js) for each adapter of adapters, the entries of the device menu, that has no
- * stored config, at the first visit, on a device of its own that it destroys after, with the overlay that shows its
- * progress. A failed tuning stores no config: the kernels of the adapter use the values before the tuning, and the next
- * visit tunes it again.
+ * stored config of the kernels of the page, at the first visit or after a change of the kernels of the tuner, on a
+ * device of its own that it destroys after, with the overlay that shows its progress. A failed tuning stores no config:
+ * the kernels of the adapter use the values before the tuning, and the next visit tunes it again.
  */
 async function tuneAdapters(adapters) {
+    // disabled until the end, also after a reload, at which Firefox gives the button its state on the page before
+    tuningButton.disabled = true;
     const untuned = adapters.filter(({ configKey }) => loadKernelConfig(configKey) === null);
     for (const [index, { powerPreference, label, configKey }] of untuned.entries()) {
         tuningOverlay.hidden = false;
@@ -717,7 +757,64 @@ function placeImages() {
     titlesBox.replaceChildren(...titles);
 }
 
+/**
+ * With the crosshair switch, the crosshair over the images of the active tab at the pixel of the field of view under the
+ * pointer (crosshairPointer): in each image a horizontal and a vertical line through the center of that pixel, across
+ * the whole image, at the pixel of the view after a pan or a zoom. Hidden without the pointer over an image. The pixel
+ * "col,row" in the data-crosshair attribute of the image box, for the tests.
+ */
+function drawCrosshair() {
+    const at =
+        movie === null || crosshairPointer === null
+            ? null
+            : imageAt({ clientX: crosshairPointer[0], clientY: crosshairPointer[1] });
+    if (!crosshairSwitch.checked || at === null || at.fy < 0 || at.fy >= 1) {
+        if (crosshair !== null) {
+            crosshair.visible = false;
+        }
+        delete imagesBox.dataset.crosshair;
+        return;
+    }
+    const n = imageNames.length;
+    if (crosshair === null || crosshair.geometry.attributes.position.count < 4 * n) {
+        if (crosshair !== null) {
+            scene.remove(crosshair);
+            crosshair.geometry.dispose();
+            crosshair.material.dispose();
+        }
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(4 * n * 3), 3));
+        const material = new THREE.LineBasicNodeMaterial({ color: 0xffffff, depthTest: false });
+        crosshair = new THREE.LineSegments(geometry, material);
+        crosshair.renderOrder = 3;
+        crosshair.frustumCulled = false;
+        scene.add(crosshair);
+    }
+    const [col, row] = getViewPixel(at);
+    imagesBox.dataset.crosshair = `${col},${row}`;
+    // the center of the pixel in fractions of the width and the height of the images, in the view
+    const { x, y, z, w } = view.value;
+    const fx = Math.min(Math.max((col + 0.5 - x) / z, 0), 1);
+    const fy = Math.min(Math.max((row + 0.5 - y) / w, 0), 1);
+    const slot = movie.width + colorbarSpan;
+    const positions = crosshair.geometry.attributes.position;
+    for (let i = 0; i < n; i++) {
+        const left = (i - n / 2) * slot;
+        const lineY = (0.5 - fy) * movie.height;
+        const lineX = left + fx * movie.width;
+        // the horizontal line, then the vertical one
+        positions.setXYZ(4 * i, left, lineY, 0);
+        positions.setXYZ(4 * i + 1, left + movie.width, lineY, 0);
+        positions.setXYZ(4 * i + 2, lineX, -movie.height / 2, 0);
+        positions.setXYZ(4 * i + 3, lineX, movie.height / 2, 0);
+    }
+    positions.needsUpdate = true;
+    crosshair.geometry.setDrawRange(0, 4 * n);
+    crosshair.visible = true;
+}
+
 function render() {
+    drawCrosshair();
     if (vectors !== null) {
         vectors.lines.visible = imageNames.includes("movie");
         updateVectors();
@@ -789,11 +886,12 @@ function getFirstTab() {
  * highpassed movie with its switch, after its run the motion corrected frames, and the template with its switch; the
  * compression the movie that it reads and the compressed frames; the filters the compressed frames, those without the
  * global signal and the highpassed ones; the initialization the local correlation image, or the frames that it reads
- * before it; a demixing the PMD, AC and residual frames of its compression (DEMIXING_IMAGES). The movie if none of them
- * exists
+ * before it; a demixing the PMD, AC, residual and fluctuating background frames of its compression (DEMIXING_IMAGES)
+ * whose switches of the movie options are on. The movie if none of them exists
  */
 function getTabImages(step) {
     const input = images.corrected !== undefined ? "corrected" : "movie";
+    const demixingImages = (names) => names.filter((_, i) => movieSwitches[i].checked);
     const names = {
         motionCorrection: ["movie", "highpassedMovie", "corrected", ...(templateSwitch.checked ? ["template"] : [])],
         compression: [input, "compressed"],
@@ -801,7 +899,8 @@ function getTabImages(step) {
         initialization: [
             images.initialized !== undefined ? "initialized" : DEMIXING_IMAGES[INITIALIZED_TAB[pipeline]][0],
         ],
-        ...DEMIXING_IMAGES,
+        filteredDemixing: demixingImages(DEMIXING_IMAGES.filteredDemixing),
+        demixing: demixingImages(DEMIXING_IMAGES.demixing),
     }[step].filter((name) => images[name] !== undefined);
     return names.length > 0 ? names : ["movie"];
 }
@@ -872,6 +971,24 @@ function layoutTab() {
     resize();
     // the outlines of the patches for the new size of the images
     drawPatchOverlay();
+}
+
+/** the menu of the movie options of the demixing tabs open or closed */
+function setMovieOptionsOpen(open) {
+    movieOptions.hidden = !open;
+    movieOptionsButton.setAttribute("aria-expanded", String(open));
+}
+
+/**
+ * a change of a switch of the movie options: the images of the demixing tabs again (layoutTab); the last switch that is
+ * on cannot be turned off
+ */
+function changeMovieOptions() {
+    const on = movieSwitches.filter((movieSwitch) => movieSwitch.checked);
+    for (const movieSwitch of movieSwitches) {
+        movieSwitch.disabled = on.length === 1 && movieSwitch.checked;
+    }
+    layoutTab();
 }
 
 /**
@@ -977,6 +1094,57 @@ async function showRequestedFrames() {
     }
 }
 
+/** the frame rate of the playback: the integer of its box, from 1 to 1000 */
+function getPlaybackRate() {
+    const rate = Math.round(Number(fpsBox.value));
+    return Number.isFinite(rate) ? Math.min(Math.max(rate, 1), 1000) : 1;
+}
+
+/**
+ * The playback plays the frames from the frame shown on, or pauses; the play button shows pause while it plays. It
+ * shows each frame before the next one, at most at the frame rate of its box (less when the frames take longer to
+ * show), and the first frame after the last one.
+ */
+function setPlaying(value) {
+    if (value === playing) {
+        return;
+    }
+    playing = value;
+    playButton.textContent = playing ? "⏸︎" : "▶︎";
+    playButton.title = playing ? "pause" : "play";
+    if (playing) {
+        play(++playbackCount);
+    }
+}
+
+/** the loop of the playback number, see setPlaying: it ends at a pause or at a new playback */
+async function play(number) {
+    while (playing && number === playbackCount && movie !== null) {
+        const start = performance.now();
+        await showFrame((t + 1) % movie.nFrames);
+        const wait = 1000 / getPlaybackRate() - (performance.now() - start);
+        if (wait > 0) {
+            await new Promise((resolve) => setTimeout(resolve, wait));
+        }
+    }
+}
+
+/** the frame delta frames after the one asked for last, within the movie; it pauses the playback */
+function stepFrame(delta) {
+    setPlaying(false);
+    showFrame(Math.min(Math.max((requestedFrame ?? t) + delta, 0), movie.nFrames - 1));
+}
+
+/** the controls of the playback enabled, or disabled and paused without a movie */
+function setPlaybackEnabled(enabled) {
+    if (!enabled) {
+        setPlaying(false);
+    }
+    for (const control of playbackControls) {
+        control.disabled = !enabled;
+    }
+}
+
 /**
  * the cards of the steps of the pipeline in the panel at the left, in place of those of another pipeline, with the
  * values of the last visit (loadStoredValues), and the save button of the motion correction
@@ -1004,6 +1172,7 @@ function createSteps() {
             values: { ...getDefaults(step, pipeline), ...stored[step] },
             getMovie: () => movie,
             onRun: () => runStep(step, runners[step]),
+            onAbort: () => abortStep(step),
             onChange: (values, key) => changeValues(step, values, key),
         });
     });
@@ -1106,6 +1275,8 @@ function updateSteps() {
             card.setStatus("running");
         } else if (step === "motionCorrection" && firstStep === "compression") {
             card.setStatus("skipped");
+        } else if (step === abortedStep) {
+            card.setStatus("aborted");
         } else if (run !== null) {
             const current = JSON.stringify(card.values) === JSON.stringify(run.values);
             card.setStatus(current ? "done" : "out of date", run.detail);
@@ -1159,8 +1330,15 @@ function showMovieInfo() {
     movieInfo.textContent = parts.join(" · ");
 }
 
-/** the progress of a running step: the text in its card and in the status bar, its bar at value of max, or moving */
+/**
+ * the progress of a running step: the text in its card and in the status bar, its bar at value of max, or moving. Each
+ * step reports its progress through it, so after a confirmed abort (abortStep) it stops the run there: it throws an
+ * AbortedRunError at the next report, after the current chunk, row group, batch or iteration of the run
+ */
 function showStepProgress(card, text, value = null, max = 1) {
+    if (abortRequested) {
+        throw new AbortedRunError();
+    }
     card.setMessage(text);
     card.showProgress(value, max);
     showStatus(text);
@@ -1171,11 +1349,14 @@ function showStepProgress(card, text, value = null, max = 1) {
  * active, prepareRun first, then the status and the progress in its card, then the values of the run in runs and the
  * layout of the tab again: the values of the card after the run, as a loaded motion correction sets its kind. run
  * returns { status, detail, message }: the text of the status bar, the text after the status of the card, and the
- * message of the card.
+ * message of the card. A confirmed abort stops the run (abortStep): the card then shows "aborted", without a result.
  */
 async function runStep(step, run) {
     const card = cards[step];
     running = step;
+    abortedStep = null;
+    // a run frees and makes again the textures of the frames: the playback pauses
+    setPlaying(false);
     updateSteps();
     setActiveTab(step);
     card.setMessage();
@@ -1186,22 +1367,48 @@ async function runStep(step, run) {
         card.setMessage(message);
         showStatus(status);
     } catch (error) {
-        // no signals is a result of the values of the step, not an error of the page
-        const noSignals = error instanceof NoSignalsDetectedError;
-        if (noSignals) {
-            console.warn(error);
+        if (error instanceof AbortedRunError) {
+            abortedStep = step;
+            card.setMessage();
+            showStatus(`${STEP_CARDS[step].title} aborted`);
         } else {
-            console.error(error);
+            // no signals is a result of the values of the step, not an error of the page
+            const noSignals = error instanceof NoSignalsDetectedError;
+            if (noSignals) {
+                console.warn(error);
+            } else {
+                console.error(error);
+            }
+            card.setMessage(error.message, true);
+            showStatus(`${noSignals ? "no signals" : "error"}: ${error.message}`);
         }
-        card.setMessage(error.message, true);
-        showStatus(`${noSignals ? "no signals" : "error"}: ${error.message}`);
-        // the failed step can leave a part of its results: the next run of any step frees the GPU memory first
+        // the failed or aborted step can leave a part of its results: the next run of any step frees the GPU memory
+        // first
         gpuStep = stepOrder.length;
     } finally {
+        abortRequested = false;
+        abortDialog.close();
         card.hideProgress();
         running = null;
         updateSteps();
         layoutTab();
+    }
+}
+
+/**
+ * The abort of the run of step, once the user confirms it (AbortDialog), if the step still runs: the next progress
+ * report of the run stops it (showStepProgress). The GPU work that the run submitted cannot stop, so the button of its
+ * card shows a spinner and "Aborting..." until then.
+ */
+async function abortStep(step) {
+    if (running !== step || abortRequested) {
+        return;
+    }
+    const confirmed = await abortDialog.confirm(STEP_CARDS[step].title.toLowerCase());
+    if (confirmed && running === step && !abortRequested) {
+        abortRequested = true;
+        cards[step].setAborting();
+        showStatus("Aborting...");
     }
 }
 
@@ -1381,6 +1588,7 @@ async function loadMovie(name, openMovie) {
         viewer.hidden = false;
         slider.max = movie.nFrames - 1;
         slider.disabled = false;
+        setPlaybackEnabled(true);
         setActiveTab(getFirstTab());
         await showFrame(0);
         showStatus(`${movieName}: ${movie.nFrames} ${movie.dtype} frames of ${movie.height} x ${movie.width} pixels`);
@@ -1419,14 +1627,15 @@ function addMovieImage() {
 }
 
 /**
- * the start dialog of the movie of the file or folder name: the frame rate, in the card of the compression, the
- * pipeline, whose cards the panel shows (setPipeline), and its first step
+ * the start dialog of the movie of the file or folder name: the frame rate, in the card of the compression and as the
+ * frame rate of the playback, the pipeline, whose cards the panel shows (setPipeline), and its first step
  */
 async function chooseStart(name) {
     const { start, frameRate, pipeline: chosen } = await startDialog.chooseStart(name, movie, raw, pipeline);
     setPipeline(chosen);
     firstStep = start;
     cards.compression.setValues({ frameRate });
+    fpsBox.value = String(Math.min(Math.max(Math.round(frameRate), 1), 1000));
     setActiveTab(getFirstTab());
     showStatus(`set the values of the ${start === "motionCorrection" ? "motion correction" : "compression"}, then Run`);
     updateSteps();
@@ -1515,6 +1724,7 @@ async function clearMovie() {
     drop.hidden = false;
     slider.value = 0;
     slider.disabled = true;
+    setPlaybackEnabled(false);
     frameText.textContent = "frame 0";
     updateSteps();
 }
@@ -2216,14 +2426,14 @@ async function showCompression(result) {
 }
 
 /**
- * the tab of the demixing step of a compression on the GPU, its CompressionBuffers buffers and its result: its PMD, AC
- * and residual frames as its images (DEMIXING_IMAGES), with the contrast limits of 10 PMD frames, and the overlay of
- * the contours of its signals over them, in demixingTabs
+ * the tab of the demixing step of a compression on the GPU, its CompressionBuffers buffers and its result: its PMD, AC,
+ * residual and fluctuating background frames as its images (DEMIXING_IMAGES), with the contrast limits of 10 PMD frames,
+ * and the overlay of the contours of its signals over them, in demixingTabs
  */
 async function addDemixingTab(step, buffers, result) {
     const frames = new DemixingFrames(buffers);
     const range = await frames.computeVminVmax();
-    const textures = [frames.pmd, frames.ac, frames.residual];
+    const textures = [frames.pmd, frames.ac, frames.residual, frames.background];
     DEMIXING_IMAGES[step].forEach((name, i) =>
         addImage(name, createImage(textures[i], movie.height, movie.width, "plasma"), range)
     );
@@ -2811,7 +3021,11 @@ async function computeInitialization(values, card) {
     const detrender = getDemixingDetrender();
     let initialSignals;
     try {
-        initialSignals = await demixer.initializeSignals({ ...values, detrender });
+        initialSignals = await demixer.initializeSignals({
+            ...values,
+            detrender,
+            onProgress: (what) => showStepProgress(card, `initializing: ${what}...`),
+        });
     } finally {
         detrender.destroy();
     }
@@ -2833,9 +3047,11 @@ async function runPass(values, card, prefix = "") {
     const detrender = getDemixingDetrender();
     const { frames } = demixingTabs[signalTab];
     let seconds = 0;
+    // the iterations of the pass, closed if an abort or an error stops the loop
+    let iterations = null;
     try {
         card.showProgress(0, values.maxiter);
-        const iterations = demixer.demix(signals, { ...values, detrender });
+        iterations = demixer.demix(signals, { ...values, detrender });
         for (;;) {
             const start = performance.now();
             const { value: iteration, done } = await iterations.next();
@@ -2861,6 +3077,7 @@ async function runPass(values, card, prefix = "") {
             }
         }
     } finally {
+        await iterations?.return();
         detrender.destroy();
     }
     // the despeckled signals and the outputs of the pass, after its last iteration, with their contours
@@ -2888,7 +3105,11 @@ async function initializePass(values, card, prefix) {
     const detrender = getDemixingDetrender();
     let initialized = null;
     try {
-        initialized = await demixer.initializeSignals({ ...values, detrender });
+        initialized = await demixer.initializeSignals({
+            ...values,
+            detrender,
+            onProgress: (what) => showStepProgress(card, `${prefix}initializing: ${what}...`),
+        });
     } catch (error) {
         if (!(error instanceof NoSignalsDetectedError)) {
             throw error;
@@ -3186,10 +3407,14 @@ function hoverImages(event) {
 }
 
 createSteps();
-// the entries of the device menu and the tuning of their adapters, after the first-visit dialog if one has no stored
-// config, which the first drop waits for; a change of the menu sets the default adapter
+// the hash of the kernels of the tuner, which a stored config must have; the entries of the device menu and the tuning
+// of their adapters, after the first-visit dialog if one has no stored config, which the first drop waits for; a
+// change of the menu sets the default adapter
+const kernelsHashed = preloadShaders(TUNING_SHADERS).then(async () =>
+    setKernelHash(await hashShaders(TUNING_SHADERS))
+);
 const adaptersListed = listAdapters();
-const adaptersTuned = adaptersListed.then(prepareTuning);
+const adaptersTuned = Promise.all([adaptersListed, kernelsHashed]).then(([adapters]) => prepareTuning(adapters));
 power.addEventListener("change", () => storeDefaultAdapter(power.value));
 tuningButton.addEventListener("click", async () => showTuning(tuningPanel, await adaptersListed));
 // the stored configs removed, the reload tunes all adapters again
@@ -3226,6 +3451,18 @@ document.addEventListener("drop", (event) => {
     });
 });
 slider.addEventListener("input", () => showFrame(Number(slider.value)));
+// the playback: play or pause, a frame back or forward, and the stepper of the frame rate
+playButton.addEventListener("click", () => setPlaying(!playing));
+stepBackButton.addEventListener("click", () => stepFrame(-1));
+stepForwardButton.addEventListener("click", () => stepFrame(1));
+for (const [id, delta] of [
+    ["fps-minus", -1],
+    ["fps-plus", 1],
+]) {
+    document.getElementById(id).addEventListener("click", () => {
+        fpsBox.value = String(Math.min(Math.max(getPlaybackRate() + delta, 1), 1000));
+    });
+}
 for (const button of tabButtons) {
     button.addEventListener("click", () => setActiveTab(button.dataset.tab));
 }
@@ -3240,15 +3477,50 @@ contourSwitch.addEventListener("change", () => {
 overlaySwitch.addEventListener("change", updateSignalPlots);
 compressedSwitch.addEventListener("change", updateSignalPlots);
 rollingWindow.addEventListener("change", changeRollingWindow);
+// the minus and the plus button of the window of the rolling mean: the odd window 2 frames shorter or longer
+for (const [id, delta] of [
+    ["rolling-window-minus", -2],
+    ["rolling-window-plus", 2],
+]) {
+    document.getElementById(id).addEventListener("click", () => {
+        rollingWindow.value = String(Number(rollingWindow.value) + delta);
+        changeRollingWindow();
+    });
+}
 lassoSwitch.addEventListener("change", layoutTab);
+// the movie options: their button opens or closes their menu, Escape or a press outside the menu closes it
+movieOptionsButton.addEventListener("click", () => setMovieOptionsOpen(movieOptions.hidden));
+document.addEventListener("pointerdown", (event) => {
+    if (!movieOptions.contains(event.target) && !movieOptionsButton.contains(event.target)) {
+        setMovieOptionsOpen(false);
+    }
+});
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+        setMovieOptionsOpen(false);
+    }
+});
+movieSwitches.forEach((movieSwitch) => movieSwitch.addEventListener("change", changeMovieOptions));
+crosshairSwitch.addEventListener("change", render);
 canvas.addEventListener("dblclick", pickSignal);
 canvas.addEventListener("wheel", zoomImages, { passive: false });
 canvas.addEventListener("pointerdown", startPan);
 canvas.addEventListener("pointermove", pan);
 canvas.addEventListener("pointermove", hoverImages);
+// the crosshair follows the pointer over the images
+canvas.addEventListener("pointermove", (event) => {
+    crosshairPointer = [event.clientX, event.clientY];
+    if (crosshairSwitch.checked) {
+        render();
+    }
+});
 canvas.addEventListener("pointerup", endPress);
 canvas.addEventListener("pointerleave", () => {
     hoverPatch(null);
     hoverSignal(null);
+    crosshairPointer = null;
+    if (crosshairSwitch.checked) {
+        render();
+    }
 });
 window.addEventListener("resize", layoutTab);

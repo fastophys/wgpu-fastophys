@@ -91,6 +91,22 @@ function getShaderSource(filename) {
     return source;
 }
 
+/**
+ * the first 12 hex digits of the SHA-256 of the preloaded WGSL files filenames: of each name and its text, a line
+ * break after each, in the order of the names, as get_kernel_hash of the Python version. A kernel config holds that of
+ * the kernels of its tuning, see kernel_config.js
+ */
+export async function hashShaders(filenames) {
+    const text = [...filenames]
+        .sort()
+        .map((filename) => `${filename}\n${getShaderSource(filename)}\n`)
+        .join("");
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0"))
+        .join("")
+        .slice(0, 12);
+}
+
 /** n rounded up to a multiple of m */
 export function roundUp(n, m) {
     return Math.ceil(n / m) * m;

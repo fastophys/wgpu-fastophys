@@ -1,7 +1,8 @@
 """The buffers, the kernels and the dispatches of the computations on the shared device"""
 
 import functools
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -9,11 +10,22 @@ import wgpu
 import pygfx
 
 from ._shader import ComputeShader, get_workgroup_storage_size
-from ._kernel_config import get_kernel_config
+from ._kernel_config import SHADER_DIR, get_kernel_config
+
+# the sets of the WGSL files that load_shader reads, of each active record_kernel_files
+_kernel_records: list[set[str]] = []
 
 
-# the WGSL kernels, in kernels/ at the root of the repository
-SHADER_DIR = Path(__file__).resolve().parents[3] / "kernels"
+@contextmanager
+def record_kernel_files() -> Iterator[set[str]]:
+    """the names of the WGSL files of SHADER_DIR that load_shader reads in the block, in a set"""
+    files = set()
+    _kernel_records.append(files)
+    try:
+        yield files
+    finally:
+        # by identity: two records can hold equal sets
+        _kernel_records[:] = [record for record in _kernel_records if record is not files]
 
 
 def create_empty_buffer(device: wgpu.GPUDevice, nbytes: int) -> wgpu.GPUBuffer:
@@ -82,15 +94,19 @@ def load_shader(
     ComputeShader from a wgsl file of SHADER_DIR, or from the file that the kernel config replaces it with, with the
     entry point of filename, optionally with the workgroup_sum and workgroup_max helpers, with the standard_normal
     generator of random.wgsl and with the FFTs of fft.wgsl. fft.wgsl comes after the kernel, whose declarations it uses:
-    naga 29 panics on an override that a function uses before its declaration.
+    naga 29 panics on an override that a function uses before its declaration. The names of the files go to the sets
+    of record_kernel_files.
     """
-    wgsl = SHADER_DIR.joinpath(get_kernel_config().shaders.get(filename, filename)).read_text()
-    if reductions:
-        wgsl = SHADER_DIR.joinpath("reductions.wgsl").read_text() + wgsl
-    if random:
-        wgsl = SHADER_DIR.joinpath("random.wgsl").read_text() + wgsl
-    if fft:
-        wgsl = wgsl + SHADER_DIR.joinpath("fft.wgsl").read_text()
+    # the files in the order of their text: the helpers before the kernel, then fft.wgsl after it
+    names = [
+        *(["random.wgsl"] if random else []),
+        *(["reductions.wgsl"] if reductions else []),
+        get_kernel_config().shaders.get(filename, filename),
+        *(["fft.wgsl"] if fft else []),
+    ]
+    wgsl = "".join(SHADER_DIR.joinpath(name).read_text() for name in names)
+    for record in _kernel_records:
+        record.update(names)
 
     return ComputeShader(wgsl, entry_point=entry_point or Path(filename).stem, label=label)
 

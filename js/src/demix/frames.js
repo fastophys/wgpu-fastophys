@@ -1,6 +1,7 @@
-// The frames of the demixing viewer, as DemixingFrames of python/w_uphoria/demix/_viz.py: frame t of masknmf's PMD, AC
-// and residual arrays without rescaling, computed by demixing_frames_bounds.wgsl into textures from the cell tiles of U
-// and from V (CompressionBuffers of compression.js) and from the buffers of the signals (SignalBuffers of hals.js).
+// The frames of the demixing viewer, as DemixingFrames of python/w_uphoria/demix/_viz.py: frame t of masknmf's PMD, AC,
+// residual and fluctuating background arrays without rescaling, computed by demixing_frames_bounds.wgsl into textures
+// from the cell tiles of U and from V (CompressionBuffers of compression.js) and from the buffers of the signals
+// (SignalBuffers of hals.js). The Python version has no fluctuating background frame.
 
 import {
     createEmptyBuffer,
@@ -16,16 +17,16 @@ import {
 export const DEMIXING_FRAMES_SHADERS = ["demixing_frames_bounds.wgsl", "ring_frame.wgsl"];
 
 /**
- * Frame t of masknmf's PMD, AC and residual arrays without rescaling, U V[:, t], a c[t] and
- * U V[:, t] - U q0 q1[:, t] - a c[t] - b, computed into the r32float textures pmd, ac and residual, which the viewer
- * shows.
+ * Frame t of masknmf's PMD, AC, residual and fluctuating background arrays without rescaling, U V[:, t], a c[t],
+ * U V[:, t] - U q0 q1[:, t] - a c[t] - b and U q0 q1[:, t], computed into the r32float textures pmd, ac, residual and
+ * background, which the viewer shows.
  */
 export class DemixingFrames {
     /** compression: CompressionBuffers */
     constructor(compression) {
         const [height, width] = compression.fovShape;
         this._compression = compression;
-        [this.pmd, this.ac, this.residual] = [0, 1, 2].map(() =>
+        [this.pmd, this.ac, this.residual, this.background] = [0, 1, 2, 3].map(() =>
             createTexture({
                 size: [width, height],
                 format: "r32float",
@@ -59,6 +60,7 @@ export class DemixingFrames {
                 12: this.pmd,
                 13: this.ac,
                 14: this.residual,
+                15: this.background,
             }
         );
 

@@ -2,7 +2,7 @@
 // per cell (computeCellTiles), the blocks of pixels that support the columns of U (computeBlocks), and V and the images
 // (CompressionBuffers).
 
-import { createBuffer, roundUp } from "../core/gpu.js";
+import { createBuffer, getDevice, roundUp } from "../core/gpu.js";
 import { bincount, getLargestGroup, getPointers } from "../core/arrays.js";
 
 // the side of a cell in pixels, see computeCellTiles: the kernels of the cells (the *_bounds.wgsl kernels) take 4
@@ -126,10 +126,20 @@ export function computeBlocks(u, rank, fovShape) {
 
 /**
  * V [rank, n_frames] row-major on the GPU, [rank, n_frames_padded] with each row padded with zeros to n_frames_padded
- * values, a multiple of 4, so that rows of V can be read with vec4 loads
+ * values, a multiple of 4, so that rows of V can be read with vec4 loads. Throws if V does not fit in one buffer of the
+ * device, whose kernels bind it whole
  */
 export function createTemporalBuffer(v, rank, nFrames) {
     const nFramesPadded = roundUp(nFrames, 4);
+    const { maxBufferSize, maxStorageBufferBindingSize } = getDevice().limits;
+    const [bytes, limit] = [4 * rank * nFramesPadded, Math.min(maxBufferSize, maxStorageBufferBindingSize)];
+    if (bytes > limit) {
+        const gib = (n) => `${(n / 2 ** 30).toFixed(2)} GiB`;
+        throw new Error(
+            `V of rank ${rank} and ${nFrames} frames needs ${gib(bytes)} in one buffer, this browser allows ` +
+                `${gib(limit)}: compress fewer frames or with fewer components`
+        );
+    }
     const padded = new Float32Array(rank * nFramesPadded);
     for (let k = 0; k < rank; k++) {
         padded.set(v.subarray(k * nFrames, (k + 1) * nFrames), k * nFramesPadded);

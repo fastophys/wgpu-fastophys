@@ -1,8 +1,10 @@
 // The UI of the browser version on a movie, in a headed Firefox with WebGPU: the first-visit dialog and the tuning of
-// the kernels, the drop of the movie and the start dialog, the cards of the steps and the checks of their values, the
+// the kernels, the drop of the movie and the start dialog, the playback, the cards of the steps and the checks of their
+// values, the abort of a pass and of a compression of a raw movie (two-photon pipeline), the
 // compression and its steps, the region of the compression with its traces, an initialization without signals, the
-// initialization and the pass with their progress bars, a new initialization, the colorbars, the choice of signals and
-// their plots, pan and zoom, a new run of the pass, and a drop of the movie again, which clears the page. For a raw
+// initialization and the pass with their progress bars, a new initialization, the movie options and the crosshair of
+// the demixing, the colorbars, the choice of signals and their plots, pan and zoom, a new run of the pass, and a drop
+// of the movie again, which clears the page. For a raw
 // movie also its motion correction: its run, the motion corrected image, the shifts, the save of the HDF5 file and its
 // drop in a new Firefox; the compression without a run of the motion correction in another new Firefox, and the
 // compression of the raw movie as it is, a start with the compression, in a third one. The one-photon pipeline also
@@ -222,6 +224,44 @@ const [, nFramesText, dtype, heightText, widthText] = /: (\d+) (\w+) frames of (
 const nFrames = Number(nFramesText);
 const [movieHeight, movieWidth] = [Number(heightText), Number(widthText)];
 const raw = dtype !== "float32";
+// the playback: the frame rate of the movie in its box, a frame forward and back but none before the first, and a play
+// until a pause; then frame 0 again
+const getFrameIndex = async () => Number((await page.textContent("#frame")).replace("frame ", ""));
+const waitForFrame = (index) =>
+    page.waitForFunction((index) => document.getElementById("frame").textContent === `frame ${index}`, index);
+const movieRate = Number(await page.inputValue(`${getField("compression", "frameRate")} input`));
+const playbackRate = Number(await page.inputValue("#fps"));
+await page.click("#step-forward");
+await waitForFrame(1);
+await page.click("#step-back");
+await page.click("#step-back");
+await waitForFrame(0);
+const steppedBack = await getFrameIndex();
+await page.click("#play");
+const playTitle = await page.getAttribute("#play", "title");
+await page.waitForTimeout(1500);
+await page.click("#play");
+const pauseTitle = await page.getAttribute("#play", "title");
+await page.waitForTimeout(300);
+const pausedAt = await getFrameIndex();
+await page.waitForTimeout(500);
+const stillAt = await getFrameIndex();
+check(
+    "the playback has the frame rate of the movie, steps a frame forward and back, and plays until a pause",
+    playbackRate === Math.round(movieRate) &&
+        steppedBack === 0 &&
+        playTitle === "pause" &&
+        pauseTitle === "play" &&
+        pausedAt > 1 &&
+        stillAt === pausedAt,
+    `${playbackRate} fps at ${movieRate} Hz, paused at frame ${pausedAt}, then ${stillAt}`
+);
+await page.evaluate(() => {
+    const slider = document.getElementById("slider");
+    slider.value = "0";
+    slider.dispatchEvent(new Event("input"));
+});
+await waitForFrame(0);
 const startStatuses = await getStatuses();
 check(
     "the start dialog starts a raw movie with the motion correction, else with the compression",
@@ -252,6 +292,12 @@ check(
         highpass.on === onePhoton &&
         highpass.sigma === "5",
     `${Object.keys(startStatuses).join(", ")}; highpass ${highpass.on ? highpass.sigma : "off"}`
+);
+// the first and the last value of the support threshold side by side, without a sign between them
+const supportThreshold = await page.locator(`${getField("demixing", "supportThreshold")} .field-control`);
+check(
+    "the support threshold shows its first and its last value without a sign between them",
+    (await supportThreshold.locator("input").count()) === 2 && (await supportThreshold.textContent()).trim() === ""
 );
 
 // a right click on the colorbar of the movie opens the colormap menu; viridis changes the image and stays for the image
@@ -366,7 +412,28 @@ if (raw) {
             titles,
             { timeout: OPEN_TIMEOUT }
         );
+    // the minus and the plus button of the window of the rolling mean, odd windows
+    await page.click("#rolling-window-plus");
+    const widerWindow = await page.inputValue("#rolling-window");
+    await page.click("#rolling-window-minus");
+    const narrowerWindow = await page.inputValue("#rolling-window");
+    check(
+        "the plus and the minus button of the rolling mean change its window by 2 frames",
+        widerWindow === "3" && narrowerWindow === "1",
+        `${widerWindow}, then ${narrowerWindow}`
+    );
     if (onePhoton) {
+        // the minus and the plus button of the sigma of the highpass, 1 px
+        const sigmaButtons = `${getField("motionCorrection", "referenceHighpassSigma")} .stepper button`;
+        await page.locator(sigmaButtons).last().click();
+        const largerSigma = await page.inputValue("#reference-highpass-sigma");
+        await page.locator(sigmaButtons).first().click();
+        const smallerSigma = await page.inputValue("#reference-highpass-sigma");
+        check(
+            "the plus and the minus button of the highpass sigma change it by 1 px",
+            largerSigma === "6" && smallerSigma === "5",
+            `${largerSigma}, then ${smallerSigma}`
+        );
         await page.click("#show-highpass");
         await waitForTitles("Raw,Highpassed");
         await page.waitForTimeout(300);
@@ -688,10 +755,10 @@ first = (await getLog()).length;
 await page.click("#initialize");
 await waitForLog("^initialized|no signals|error", first, DEMIXING_TIMEOUT);
 const initializedAgain = await getStatus(page);
-// all images: the movie, for a raw movie its motion corrected frames, the compressed, AC and residual frames, the local
-// correlation image of the initialization, and for the one-photon pipeline the frames without the global signal and
-// the highpassed, AC and residual frames of the filtered demixing
-const nImages = (raw ? 6 : 5) + (onePhoton ? 4 : 0);
+// all images: the movie, for a raw movie its motion corrected frames, the compressed, AC, residual and fluctuating
+// background frames, the local correlation image of the initialization, and for the one-photon pipeline the frames
+// without the global signal and the highpassed, AC, residual and fluctuating background frames of the filtered demixing
+const nImages = (raw ? 7 : 6) + (onePhoton ? 5 : 0);
 const nInitialized = await countImages();
 check(
     "a new initialization replaces the last one",
@@ -796,6 +863,66 @@ check(
     "the demixing has its titles, and the contour switch hides the contours, also over the compressed frames",
     demixingTitles.join() === "Compressed,Demixed reconstruction,Residual" && !withoutContours.equals(withContours),
     demixingTitles.join(", ")
+);
+// the movie options: their button opens their menu, whose switches choose the images of the demixing, the fluctuating
+// background after the residual; the last switch that is on cannot be turned off; Escape closes the menu
+const readTitles = () =>
+    page.evaluate(() => [...document.querySelectorAll(".image-title")].map((title) => title.textContent).join());
+await page.click("#movie-options-button");
+const menuOpened = await page.evaluate(() => !document.getElementById("movie-options").hidden);
+await page.click("#movie-background");
+const withBackground = await readTitles();
+for (const id of ["movie-compressed", "movie-ac", "movie-residual"]) {
+    await page.click(`#${id}`);
+}
+const backgroundOnly = await readTitles();
+const lastDisabled = await page.evaluate(() => document.getElementById("movie-background").disabled);
+for (const id of ["movie-compressed", "movie-ac", "movie-residual", "movie-background"]) {
+    await page.click(`#${id}`);
+}
+const restoredTitles = await readTitles();
+await page.keyboard.press("Escape");
+const menuClosed = await page.evaluate(() => document.getElementById("movie-options").hidden);
+check(
+    "the movie options choose the images of the demixing, with the fluctuating background, and keep one",
+    menuOpened &&
+        withBackground === "Compressed,Demixed reconstruction,Residual,Fluctuating background" &&
+        backgroundOnly === "Fluctuating background" &&
+        lastDisabled &&
+        restoredTitles === "Compressed,Demixed reconstruction,Residual" &&
+        menuClosed,
+    `${withBackground}; ${backgroundOnly}; ${restoredTitles}`
+);
+// the crosshair: with its switch, the pointer over an image puts it at the pixel under the pointer in all images, give
+// or take a row and a column where the pointer is coarser than the pixels; it goes when the pointer leaves the images,
+// and without the switch
+const getCrosshair = () => page.evaluate(() => document.getElementById("images").dataset.crosshair ?? "");
+const crossImage = await getImageRect(1);
+const [crossCol, crossRow] = [Math.floor(movieWidth / 3), Math.floor(movieHeight / 4)];
+const moveToCross = () =>
+    page.mouse.move(
+        crossImage.x + ((crossCol + 0.5) / movieWidth) * crossImage.width,
+        crossImage.y + ((crossRow + 0.5) / movieHeight) * crossImage.height
+    );
+await moveToCross();
+const crosshairWithout = await getCrosshair();
+const plainCompressed = await page.screenshot({ clip: await getImageRect(0) });
+await page.click("#crosshair");
+await moveToCross();
+const crosshairPixel = await getCrosshair();
+const crossedCompressed = await page.screenshot({ clip: await getImageRect(0) });
+await page.mouse.move(crossImage.x + crossImage.width / 2, crossImage.y - 30);
+const crosshairLeft = await getCrosshair();
+await page.click("#crosshair");
+const [shownCol, shownRow] = crosshairPixel.split(",").map(Number);
+check(
+    "the crosshair follows the pointer in all images, with its switch only",
+    crosshairWithout === "" &&
+        Math.abs(shownCol - crossCol) <= 1 &&
+        Math.abs(shownRow - crossRow) <= 1 &&
+        !crossedCompressed.equals(plainCompressed) &&
+        crosshairLeft === "",
+    `${crosshairPixel}, expected ${crossCol},${crossRow}`
 );
 const canvas = await page.locator("#canvas").boundingBox();
 // the handles of a colorbar at the ends of the range, before any change
@@ -982,9 +1109,38 @@ for (const tab of expectedTabs.map((entry) => entry.split(" ")[0])) {
 }
 check("each tab shows the images of its step", tabImages.join(", ") === expectedTabs.join(", "), tabImages.join(", "));
 
+// the abort of a pass of the two-photon pipeline (the one-photon test movie is too short): while the pass runs, its
+// button aborts it after a confirmation. Keep running lets it end; a confirmed abort shows "Aborting..." on the button
+// until the GPU work of the iteration ends, then "aborted"
+if (!onePhoton) {
+    first = (await getLog()).length;
+    await page.click("#demix");
+    await page.click("#demix");
+    const abortTitle = await page.textContent("#abort-dialog .dialog-title");
+    await page.click("#keep-running");
+    await waitForLog("^demixed|no signals|error|aborted", first, DEMIXING_TIMEOUT);
+    const keptRunning = await getStatus(page);
+    await page.click("#demix");
+    await page.click("#demix");
+    await page.click("#confirm-abort");
+    const abortingText = await page.textContent("#demix");
+    await waitForStatus(page, "aborted$|^demixed|error", DEMIXING_TIMEOUT);
+    const abortedStatus = await getStatus(page);
+    check(
+        "the button of a running pass aborts it after a confirmation, and keep running lets the pass end",
+        abortTitle === "Abort the demixing?" &&
+            keptRunning === demixed &&
+            abortingText === "Aborting..." &&
+            abortedStatus === "Demixing aborted" &&
+            (await getStatuses()).demixing === "aborted",
+        `${abortTitle}; ${keptRunning}; ${abortingText}; ${abortedStatus}`
+    );
+}
+
 // a new run of the pass frees the GPU memory, shows the steps before it again, initializes again with the values of
-// the last initialization and gives the same signals; the demixing of the one-photon pipeline starts again from the
-// signals of the filtered demixing, and its initialization shows its local correlation image again
+// the last initialization and gives the same signals, also after an abort; the demixing of the one-photon pipeline
+// starts again from the signals of the filtered demixing, and its initialization shows its local correlation image
+// again
 first = (await getLog()).length;
 await page.click("#demix");
 await waitForLog("^demixed|no signals|error", first, DEMIXING_TIMEOUT);
@@ -1077,7 +1233,8 @@ if (raw) {
     const estimatedEnds = /^compressed, rank \d+$/.test(estimated);
     check("the compression without a run of the motion correction ends", estimatedEnds, estimated);
     const nShown = await countImages();
-    check("the motion corrected image shows after the compression", nShown === 5, `${nShown} images`);
+    // the movie, the motion corrected frames, and the compressed, AC, residual and fluctuating background frames
+    check("the motion corrected image shows after the compression", nShown === 6, `${nShown} images`);
     await page.click("#tab-motion-correction");
     const estimatedShifts = await getShiftsPicture();
     const sameShifts = estimatedShifts.equals(correctedShifts);
@@ -1089,6 +1246,19 @@ if (raw) {
     await openNewFirefox();
     await openMovie("compression");
     check("a start with the compression skips the motion correction", (await getCorrectionChip()) === "skipped");
+    if (!onePhoton) {
+        // a confirmed abort stops the compression at its next row group; the card shows "aborted"
+        await page.click("#compress");
+        await page.click("#compress");
+        await page.click("#confirm-abort");
+        await waitForStatus(page, "aborted$|^compressed|error", COMPRESSION_TIMEOUT);
+        const compressionAborted = await getStatus(page);
+        check(
+            "a confirmed abort stops a compression",
+            compressionAborted === "Compression aborted" && (await getStatuses()).compression === "aborted",
+            compressionAborted
+        );
+    }
     await page.click("#compress");
     await waitForStatus(page, "^compressed|error", COMPRESSION_TIMEOUT);
     const asItIs = await getStatus(page);
@@ -1096,7 +1266,7 @@ if (raw) {
     const nWithout = await countImages();
     check(
         "the compression of the raw movie as it is shows no motion correction",
-        nWithout === 4 && (await page.isHidden("#tab-motion-correction")) && (await page.isHidden("#shift-plots")),
+        nWithout === 5 && (await page.isHidden("#tab-motion-correction")) && (await page.isHidden("#shift-plots")),
         `${nWithout} images`
     );
     // the trace before the compression from the raw rows of the file

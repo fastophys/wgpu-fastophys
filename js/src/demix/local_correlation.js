@@ -38,7 +38,8 @@ const SIGNS = { unconstrained: 0, positive: 1, negative: 2 };
  * given, the statistics of each trace (trace_statistics_workgroup.wgsl, which needs no subgroups) and the correlations
  * with the pixels to the left and above (neighbor_correlations_bounds.wgsl, the row above from the previous band), then
  * the means (neighbor_average.wgsl). A band is nCells[1] cells wide, its pixels outside the field of view have traces
- * of 0 and no correlations. At most 32768 frames.
+ * of 0 and no correlations. At most 32768 frames. Each band is a submission of its own, and the detrender of a band
+ * several (SplineDetrender.getSubmissionTraces): the driver resets the GPU when a submission runs for seconds.
  */
 export class LocalCorrelationImage extends GPUComputation {
     /**
@@ -98,7 +99,7 @@ export class LocalCorrelationImage extends GPUComputation {
         const nBandPixels = cellSize * bandWidth;
         const signIndex = madThreshold !== 0 ? SIGNS[sign] : 0;
 
-        const encoder = this._newEncoder();
+        let encoder = this._newEncoder();
         let v = comp.temporalCompressed;
         // the pixel-major view of a, a and c, those of no signals without signals
         const empty = this._noEntries;
@@ -188,16 +189,26 @@ export class LocalCorrelationImage extends GPUComputation {
         correlations.setUniform(5, bands);
 
         const lastRow = (cellSize - 1) * bandWidth;
+        // a submission per band, and the detrender of a band in submissions of its own (getSubmissionTraces): the
+        // driver resets the GPU when a submission runs for seconds (the Radeon 780M after 10 s)
+        const chunkTraces = detrender === null ? nBandPixels : detrender.getSubmissionTraces();
         for (let band = 0; band < nCellsY; band++) {
             traces.encode(encoder, Math.ceil(n4 / 8), nCellsX, 1, band);
             if (detrender !== null) {
-                detrender.encode(encoder, this._traces, nBandPixels);
+                for (let first = 0; first < nBandPixels; first += chunkTraces) {
+                    const last = Math.min(first + chunkTraces, nBandPixels);
+                    detrender.encode(encoder, this._traces, last, { firstTrace: first });
+                    this._submit(encoder);
+                    encoder = this._newEncoder();
+                }
             }
             statistics.encode(encoder, ...dispatchGrid(nBandPixels));
             correlations.encode(encoder, this._nGroups, nCellsX, 1, band);
             // the band's last row for the next band
             encoder.copyBufferToBuffer(this._traces, 16 * lastRow * n4, this._carryTraces, 0, 16 * bandWidth * n4);
             encoder.copyBufferToBuffer(this._stats, 16 * lastRow, this._carryStats, 0, 16 * bandWidth);
+            this._submit(encoder);
+            encoder = this._newEncoder();
         }
         const average = this._shader("neighbor_average");
         setConstantsAndResources(

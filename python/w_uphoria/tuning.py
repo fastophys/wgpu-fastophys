@@ -9,6 +9,7 @@ run at the same time, the L2 size and the read bandwidth. select_adapter runs it
 import math
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 import numpy as np
 import pygfx
@@ -25,12 +26,19 @@ from .core._gpu import (
     get_subgroup_size,
     load_shader,
     read_buffer,
+    record_kernel_files,
     round_up,
     set_constants_and_resources,
 )
 from .core._gemm import GEMM, GEMMNN, Gram
 from .core._detrend import MAX_ENVELOPE_BYTES, SplineDetrender
-from .core._kernel_config import MOTION_CORRECTION_DEFAULTS, KernelConfig, TunedSegment, set_kernel_config
+from .core._kernel_config import (
+    MOTION_CORRECTION_DEFAULTS,
+    KernelConfig,
+    TunedSegment,
+    get_kernel_hash,
+    set_kernel_config,
+)
 from .core._roofline import time_compute_passes
 from .core._tiles import get_tiled_width
 from .motion_correct._correction import MotionCorrection
@@ -698,6 +706,16 @@ def measure_hardware(timer: GPUTimer) -> dict:
 
 
 def tune_kernel_config() -> KernelConfig:
+    """
+    the kernel config of the adapter of select_adapter, measured (measure_kernel_config), with the WGSL files that the
+    tuning ran and their hash: after a change of one of them, load_kernel_config does not return the config
+    """
+    with record_kernel_files() as files:
+        config = measure_kernel_config()
+    return replace(config, kernel_files=tuple(sorted(files)), kernel_hash=get_kernel_hash(files))
+
+
+def measure_kernel_config() -> KernelConfig:
     """the kernel config of the adapter of select_adapter, measured, see the module docstring"""
     start = time.perf_counter()
     timer, bits = GPUTimer(), BitCheck()

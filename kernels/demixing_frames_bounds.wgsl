@@ -1,5 +1,5 @@
-// frame t of masknmf's PMD, AC and residual arrays without rescaling: U V[:, t], a c[t] and
-// U V[:, t] - U x - a c[t] - b, x = q0 q1[:, t] the ring term of the frame on the columns of U (ring_frame.wgsl)
+// frame t of masknmf's PMD, AC, residual and fluctuating background arrays without rescaling: U V[:, t], a c[t],
+// U V[:, t] - U x - a c[t] - b and U x, x = q0 q1[:, t] the ring term of the frame on the columns of U (ring_frame.wgsl)
 //
 // U as in uv_frame.wgsl: one dense tile per cell, the values V[k, t] and x[k] of the columns k that support a cell are
 // loaded once into workgroup memory and shared by every pixel of the cell. One workgroup per cell, each invocation
@@ -43,6 +43,7 @@ var<storage, read> b: array<f32>;
 @group(0) @binding(12) var pmd_texture: texture_storage_2d<r32float, write>;
 @group(0) @binding(13) var ac_texture: texture_storage_2d<r32float, write>;
 @group(0) @binding(14) var residual_texture: texture_storage_2d<r32float, write>;
+@group(0) @binding(15) var background_texture: texture_storage_2d<r32float, write>;
 
 override cell_size: u32;
 // number of cells along the fov width
@@ -98,5 +99,6 @@ fn demixing_frames_bounds(@builtin(workgroup_id) wid: vec3u, @builtin(local_invo
         textureStore(pmd_texture, pixel, vec4f(uv[i], 0.0, 0.0, 0.0));
         textureStore(ac_texture, pixel, vec4f(ac, 0.0, 0.0, 0.0));
         textureStore(residual_texture, pixel, vec4f(uv[i] - ux[i] - ac - b[p], 0.0, 0.0, 0.0));
+        textureStore(background_texture, pixel, vec4f(ux[i], 0.0, 0.0, 0.0));
     }
 }

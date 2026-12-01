@@ -241,7 +241,8 @@ export class Demixer extends GPUComputation {
      * carryBackground change, masknmf ignores a change of sign or detrender. Its peaks above madCorrelationThreshold,
      * the max of their windows of minPeakDistance pixels around them, are one-pixel signals, updated with the signals
      * by one temporal and one spatial HALS update without a ring term. Of them the pure superpixels of each patch of
-     * patchSize [height, width] pixels are selected by successive projection with residualThreshold.
+     * patchSize [height, width] pixels are selected by successive projection with residualThreshold. onProgress(what),
+     * if given, is called once the peaks are found, before the selection of the pure superpixels.
      *
      * Returns the signals, unchanged, followed by the pure superpixels, with the ring term of the signals if
      * carryBackground, as SignalBuffers. The signals of the Demixer do not change. Throws NoSignalsDetectedError
@@ -256,6 +257,7 @@ export class Demixer extends GPUComputation {
         detrender = null,
         sign = "unconstrained",
         carryBackground = false,
+        onProgress = null,
     } = {}) {
         let signals = this._signals;
         if (signals !== null && !carryBackground && signals.ringRank > 0) {
@@ -268,6 +270,7 @@ export class Demixer extends GPUComputation {
         }
 
         const peaks = await this._getSuperpixels(madCorrelationThreshold, minPeakDistance);
+        onProgress?.("the pure superpixels");
         const superpixels = this._updateSuperpixels(signals, peaks);
         const nOld = signals === null ? 0 : signals.nSignals;
         const pure = await this._selectPureSuperpixels(superpixels, nOld, peaks, patchSize, residualThreshold);
