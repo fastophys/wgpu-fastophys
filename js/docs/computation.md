@@ -157,7 +157,7 @@ Each buffer of a part of a batch has at most 512 MiB (`MAX_PART_BYTES`). These b
 and the inverse column FFTs, up to 1.5 GiB in all. `_estimateShifts` sends a batch to the GPU in parts whose raw frames
 and spectra fit in such a buffer. With more than one part, it uploads and transforms the frames of each part twice.
 The first time gives the integer shifts of the batch. The second time gives the subpixel rounds. `_correctChunkMean`
-corrects a chunk in parts of at most 64 frames, with buffers of at most 128 MiB (`MAX_CORRECTION_BYTES`). The first
+corrects a chunk in parts of at most 64 frames, with buffers of at most 64 MiB (`MAX_CORRECTION_BYTES`). The first
 template is the median of bands of rows, which `readRowsPerFrame` reads.
 
 The `UploadPool` of the raw frames holds at most 512 MiB, one part. On the A1000, the pool grew to 2 GiB without this
@@ -275,13 +275,15 @@ The window cuts the tails of the sinc interpolation of the FFT shift. So the rig
 of whole frames, most near the edges of the band. On 1,000 frames of the raw test movie, one band of all rows gave a
 rank of 3,241, and 5 bands a rank of 3,249.
 
-`correct` reads and corrects the raw frames in chunks. Each buffer of a chunk has at most 128 MiB
+`correct` reads and corrects the raw frames in chunks. Each buffer of a chunk has at most 64 MiB
 (`MAX_CORRECTION_BYTES`) and one storage binding. The `UploadPool` of the raw frames holds one chunk at most. The reads
 of the next 4 chunks are in flight while the GPU corrects one (`READS_IN_FLIGHT`). With 4 reads in flight instead of
 1, the compression of the raw test movie took 9 to 14% less time on the three GPUs. `readRowsPerFrame` gives the raw
 frames of a chunk as one array per frame, and the `UploadPool` copies these arrays into its `MAP_WRITE` buffers. With no
 copy of the frames into one array, the compression of the raw test movie took 1.6 to 3.7% less time on the three GPUs.
-The values of a raw movie of 8-bit integers go to the GPU as int16 values (`getRawBytes`).
+The values of a raw movie go to the GPU as they are (`getRawBytes`): 8-bit integers four in each u32, 16-bit integers
+two in each u32. The kernels read them with `raw_bits` (`RAW_FORMATS`). Before, the main thread converted 8-bit values
+to int16: 63 s of the 124 s of the compression of concat_1p (23,711 frames of 600 x 600 pixels) on the RTX A1000.
 
 The shift kernels write the corrected rows of a chunk as int16 values, two in each u32 (`int16_rows`), and
 `tile_frames.wgsl` copies these values into the tiles of the parts. These rows have half the bytes of float32 rows. With
@@ -387,7 +389,13 @@ the first motion correction read, before the first decompositions.
    correction, `MotionCorrection.correct` reads the raw movie once for each motion correction read, at its first row
    group, and writes the rows of all row groups of the read. With `motionCorrector` and one read, this read also gives
    the shifts (`MotionCorrectionWithEstimation`).
-5. One GPU stage per row group detrends the rows, computes the pixel statistics and decomposes the blocks.
+5. One GPU stage per row group detrends the rows, computes the pixel statistics and decomposes the blocks. The stage
+   detrends in submissions of whole rows, as many as take about 1 s from submit to completion at most
+   (`nextSubmissionTraces`, at most `getSubmissionTraces`). It decomposes the blocks in batches of at most 16
+   (`DECOMPOSITION_BLOCKS`), as many as take about 1 s at most, one submission each, which use the same buffers. Thus
+   the stages take less memory, and the motion correction reads hold more rows: 12 reads of concat_1p on the RTX A1000,
+   not 19. Each submission waits while two are in flight (`_submitAndWait`), see "WebGPU constraints". The simulated
+   blocks of the thresholds go in such batches too.
 6. `compress` reads the results of a stage in one readback and keeps the components that pass the thresholds. While
    the GPU runs a stage, the worker reads the rows of the next row group.
 7. It assembles U and V on the CPU.
@@ -419,6 +427,7 @@ The compression uses 40 s, 25 s and 0.3 s. The demixing uses 20 s, 20 s and 0.3 
 
 | Step | Kernel |
 |---|---|
+| Solve matrix (BᵀB)⁻¹Bᵀ, when the detrender is created | `spline_solve.wgsl`, in float32 as masknmf computes it: `band_cholesky` factors the band of BᵀB, which the CPU computes in float64 (`getGramBand`), and `band_solve` solves for each frame. A B-spline basis of degree 3 gives a band of 3 subdiagonals. |
 | Smoothing, rolling minimum and maximum | `maximin.wgsl`, in segments of frames. The kernel config sets the segment length. |
 | Coefficients of the B-spline fit | A GEMM, or `spline_coefficients.wgsl` if `splineTwoPasses` of the kernel config is `true`. |
 | Subtraction of the trend | `subtract_trend.wgsl`. For traces in rows, `subtract_trend_rows.wgsl` if `subtractTrendTracesPerInvocation` of the kernel config is 4. |
@@ -642,6 +651,14 @@ correlation image. The generator then ends without a value.
 | `signals` | The `SignalBuffers` of the current iteration. A new object after each change of the support or of the number of signals. |
 | `backgroundRank` | The rank of the ring term, or `null` until the ring model estimates it. |
 | `getSuperpixels()` | `[image, peaks, purePeaks]` of the last `initializeSignals`: the local correlation image `[height * width]`, and the pixels of the superpixels and of the pure superpixels, row-major. `null` before the first initialization. |
+| `async getResults()` | masknmf's `DemixingResults` of the last pass of `demix`, read back from the GPU: `getDemixingResults` of `results.js`. An error before the end of a pass. |
+
+`results.js` repeats `demix/_results.py`:
+
+| Function | Result |
+|---|---|
+| `async getDemixingResults(compressionResults, signals, correlation, localCorrelation)` | The arguments of masknmf's `DemixingResults` constructor by their names, as `get_demixing_results` gives them: a tensor as `{ values, shape }`, a sparse tensor as `{ rows, cols, values, shape }` with its entries sorted by row, then column. Without a ring term, the factorized ring term is zeros of rank 1. Without a detrender of the compression, there is no trend basis. |
+| `async exportDemixingResults(results)` | The bytes of masknmf's HDF5 file of the results, as the `export` of masknmf's `DemixingResults` writes it: each tensor with the attribute `layout` "strided", each sparse tensor as a group with the attribute `layout` "sparse_coo" and its `indices` (int64), `values` and `size`. h5wasm writes the file in its memory file system, so the page holds the whole file. masknmf's `from_hdf5` reads it. |
 
 ## `SignalBuffers`: `hals.js`
 
@@ -655,6 +672,7 @@ correlation image. The generator then ends without a value.
 | `async getC()` | Readback of the traces: `[n_frames, n_signals]`. |
 | `getTrace(signal)` | A promise of the trace of one signal: `[n_frames]`. A readback. |
 | `getB()` | A promise of the static baseline: `[n_pixels]`. A readback. |
+| `async getFactorizedRingTerm()` | Readback of the ring term: `[q0 [rank, ring_rank], q1 [ring_rank, n_frames]]`, or `null` without a ring term. |
 | `indexSelect(indices)` | New `SignalBuffers` of the signals at the sorted `indices`, with the same baseline and ring term. |
 
 The main index structures:
@@ -687,8 +705,10 @@ The main index structures:
 | `readBuffer(buffer, ArrayType, length, { poll, offset })` | A readback. |
 | `readBuffers(reads, { poll })` | Several readbacks through one buffer. |
 | `pollUntil(promise)` | Waits for `promise` and submits an empty command buffer every 0.2 ms meanwhile. |
-| `GPUComputation` | The base class of the computations: shaders, GEMMs and buffers by name, `destroy()`. |
-| `GEMM`, `Gram` | `out = a b^T` and `out = x x^T` with `gemm_nt.wgsl` and `gram.wgsl`. |
+| `submitCommands(commandBuffers, measure)`, `waitForQueue({ poll })` | `submitCommands` submits at once and keeps the submission in flight until it completes; with `measure`, `[kind, units]`, it records the time per unit of work from its submit to its completion. `waitForQueue` waits until at most `MAX_SUBMISSIONS_IN_FLIGHT` (2) are in flight, see "WebGPU constraints". |
+| `getSubmissionUnits(kind, maxUnits, minUnits)` | The units of work (traces, blocks, frames) of the next submission of a kind: as many as take `SUBMISSION_BUDGET_MS` (1 s) from submit to completion at the measured time per unit, an eighth of `maxUnits` before a measurement. Only for work whose results do not depend on the split. |
+| `GPUComputation` | The base class of the computations: shaders, GEMMs and buffers by name, `destroy()`. `_submit(encoder, measure)` submits with `submitCommands`. `_submitAndWait(encoder, measure)` also returns a promise to await while more than 2 submissions are in flight, or null, so that a loop that need not wait does not yield. |
+| `GEMM`, `Gram` | `out = a b^T` and `out = x x^T` with `gemm_nt.wgsl` and `gram.wgsl`, or its variant `gram_loop.wgsl` that the tuner chooses. |
 | `dispatchGrid(n)` | A 2D grid for more than 65,535 workgroups. |
 
 Each computation module exports the list of its WGSL files:
@@ -696,7 +716,7 @@ Each computation module exports the list of its WGSL files:
 | List | Module | Content |
 |---|---|---|
 | `COMPRESSOR_SHADERS` | `compressor.js` | The kernels of the compression. |
-| `DETRENDER_SHADERS` | `detrender.js` | `maximin.wgsl`, `subtract_trend.wgsl`, `subtract_trend_rows.wgsl`, `spline_coefficients.wgsl`, `gemm_nt.wgsl` |
+| `DETRENDER_SHADERS` | `detrender.js` | `maximin.wgsl`, `subtract_trend.wgsl`, `subtract_trend_rows.wgsl`, `spline_coefficients.wgsl`, `spline_solve.wgsl`, `transpose.wgsl`, `gemm_nt.wgsl` |
 | `DEMIXING_FRAMES_SHADERS` | `demix/frames.js` | `demixing_frames.wgsl`, `ring_frame.wgsl` |
 | `MOTION_CORRECTED_FRAMES_SHADERS` | `motion_correct/frames.js` | `frame_texture.wgsl` and `MOTION_CORRECTION_SHADERS` |
 | `DEMIXER_SHADERS` | `demixer.js` | The kernels of `background.js`, `correlation.js`, `hals.js`, `local_correlation.js`, `merge.js`, `linalg.js`, and some more. |
@@ -723,12 +743,16 @@ readback can take 100 ms.
 | Firefox gave storage bindings of 1 GiB on the development machine. | The compression splits each row group into parts of one binding each. |
 | A pipeline can exceed the workgroup memory of the device. | `ComputeShader` checks the workgroup memory of each pipeline and throws an error above the limit of the device. |
 | Many GPUs give 32 KiB of workgroup memory. | `gemm_nt.wgsl`, `block_svd.wgsl` and `neighbor_correlations.wgsl` choose with `getFittingConstant` how much they stage in workgroup memory at once (`tile_k`, `pair_batch`, `chunk4`). The results are the same. The other kernels need at most 32 KiB. |
-| Chrome gives a kernel at most 16 storage buffers (`maxStorageBuffersPerShaderStage`), Firefox 64. | No kernel binds more than 16. `spatial_hals.wgsl`, `temporal_hals_projection.wgsl`, `residual_pixels.wgsl` and `residual_image_values.wgsl` have two entry points each for this: the first one writes values that the second one reads. The results are the same. |
+| Chrome gives a kernel at most 16 storage buffers (`maxStorageBuffersPerShaderStage`), Firefox 64. On an Apple M4 with macOS 26, Chrome 158 gave 10, Firefox 159 gave 9, and WebKit 27.2, the engine of Safari, gave 44. | No kernel binds more than 16. `spatial_hals.wgsl`, `temporal_hals_projection.wgsl`, `residual_pixels.wgsl` and `residual_image_values.wgsl` have two entry points each for this: the first one writes values that the second one reads. The results are the same. On macOS, only Safari runs the demixing: in Chrome and Firefox, the pipelines of the HALS updates and of the residual are invalid. |
+| A write to a component of a vector may write all of the vector (WGSL 8.5.1.3). Apple GPUs do so for a dynamic component index, `v[i] = x`, in workgroup and storage memory: when invocations wrote different components of the same vec4 at once, all but one write was lost. On an Apple M4, this made the Q of `block_qr.wgsl` and the Gram matrices of `cell_gram_bounds.wgsl` wrong, and with them the compression, the normalizers of the correlation images, the deletion test and the mask expansion. | Each vector in memory is written whole by one invocation. `cell_gram.wgsl` and `cell_gram_bounds.wgsl` load blocks of 4 rows and 4 columns and write them as 4 vec4s, one per column. `block_qr.wgsl` keeps its sums as scalars. The results are the same, bit for bit, on GPUs where no write was lost. |
+| On an Apple M4, `gram.wgsl` gave wrong sums with naga, Tint and WebKit's compiler alike, and `gemm_nt.wgsl` gave the right ones. With the 32 steps of a chunk as a loop, the sums were right. | `gram_loop.wgsl` is `gram.wgsl` with the steps of a chunk as a loop, the same FMAs in the same order. The tuner chooses it where the bits of `gram.wgsl` differ from those of the GEMM, as on the M4, where its bits were equal and it was 1.4 to 2.2 times faster than the GEMM in Chrome. Without a tuning, `gramMaxInvocations` is 0, the GEMM only, see "The parameters". |
 | Chrome's WGSL compiler (Tint) is stricter than Firefox's (naga). It rejects an f32 literal beyond the largest f32, which naga rounds to it, and a barrier after a test of a workgroup value that a plain load read. | The kernels write the largest f32 exactly, 3.4028234663852886e38, and `jacobi_eigh.wgsl` reads the values that its barriers depend on with `workgroupUniformLoad`. |
 | Chrome shares the images of a WebGPU canvas between its compositor and the WebGPU device only on one GPU. With two GPUs, the device of the other GPU is lost at the first image: on RADV with "Requested allocation size ... is smaller than the image requires", on NVIDIA with `VK_ERROR_OUT_OF_DEVICE_MEMORY`. | Nothing. Start Chrome so that its compositor uses the GPU of the device, see `../CLAUDE.md`. |
 | On some GPUs, Firefox puts `MAP_WRITE` buffers and the staging memory of writes into a small memory heap: 96 MiB on an RTX 3080. When they do not fit, Firefox loses the device. | `createBuffer` writes in pieces of 16 MiB. The compression uploads its movie through at most `uploadBytes` of `MAP_WRITE` buffers, which the tuner measures, see "The tuner". The motion correction uploads its raw frames through an `UploadPool` with the same limit. |
 | On the Radeon 780M, a dispatch can read old values of a storage buffer that it writes. | No dispatch reads a storage buffer that it also writes. |
-| The driver resets the GPU when one submission runs for seconds: amdgpu after about 10 s on the Radeon 780M, Windows after 2 s. Firefox then loses the device or crashes. | The local correlation image submits each band on its own. `SplineDetrender.encode` runs in submissions of at most `getSubmissionTraces()` traces, about 0.15 s each on an RTX A1000, in the local correlation image and in the stages of the compression. The results are the same. |
+| The driver resets the GPU when one submission runs for seconds: amdgpu after about 10 s on the Radeon 780M, Windows after 2 s. Firefox then loses the device or crashes. | The loops that submit much work size each submission by measured time, about 1 s from its submit to its completion at most (`getSubmissionUnits`, `SUBMISSION_BUDGET_MS`): the traces of `SplineDetrender.encode` (`nextSubmissionTraces`, at most `getSubmissionTraces()`) in the local correlation image and the stages of the compression, the decomposed and simulated blocks of the compression, and the frames of the motion correction. The local correlation image submits each band on its own. The results are the same, since the traces, blocks and frames are independent. |
+| Safari 27.2 loses the device when a submission waits about 3 s from its submit to its completion, also when the GPU time of each submission is short (measured on an Apple M4: 8 submissions of 0.5 s at once lost the device at 3.05 s; with at most 2 in flight, 12 ran). Chrome and Firefox do not. The local correlation image, which submitted all its bands at once, and the compression lost the device. | Backpressure: those loops wait after each submission until at most `MAX_SUBMISSIONS_IN_FLIGHT` (2) are in flight (`_submitAndWait`, `waitForQueue`), so the GPU runs one while the next waits, and no submission waits behind more than one. With the submissions of the row above, of about 1 s at most from submit to completion, the longest wait measured in Safari's engine on an Apple M4, over the motion correction, the compression, the initialization and a pass of the raw test movie, was 1.1 s. |
+| A submission too small to fill the GPU takes more time per unit of work. With a budget of 100 ms, the decompositions of the compression had one block per submission on an Apple M4, since one block took 0.14 to 0.22 s from submit to completion: `block_sketch` ran in 2 workgroups on its 10 GPU cores, and the compression of the raw test movie took 84 s instead of 31 s. | `SUBMISSION_BUDGET_MS` is 1 s: far below the 3 s of Safari and the 2 s of Windows, and above the time of the batches of 16 blocks, which fill the M4 (batches of 32 were not faster). |
 | naga 29 panics when a function uses an override constant that the module declares after the function. | `loadShader` puts `fft.wgsl` after the kernel whose `line`, `twiddles` and `max_length` it uses. |
 | The NVIDIA compiler simplifies some float expressions, for example `(h + a) - (h + b)` to `a - b`. The result then has a different rounding. | `subpixel_shifts.wgsl` reads the points of its grids from workgroup memory, so that the compiler cannot combine them. |
 | The NVIDIA driver computed the remainder `%` of a negative i32 as the remainder of the u32 with the same bits, for example `(-1) % 54` as 21. The result is correct only when the divisor divides 2^32. | `subpixel_shifts.wgsl` takes remainders of non-negative values only. |
@@ -747,9 +771,9 @@ for bit, as the default value.
 | `maximinSegments` | `[]`: segments of at most 1,536 frames | 1,024, 1,536, 2,048, 3,072 and 4,096 frames, at most what the workgroup memory holds | `SplineDetrender`, when it is created |
 | `subtractTrendTracesPerInvocation` | 1: `subtract_trend.wgsl` | 1, or 4: `subtract_trend_rows.wgsl` | `SplineDetrender`, for traces in rows |
 | `splineTwoPasses` | `false`: the GEMM | `false`, or `true`: `spline_coefficients.wgsl` | `SplineDetrender` |
-| `gramMaxInvocations` | `null`: the device limit | The workgroup sizes of `gram.wgsl` for 128, 192, 256, 320 and 352 rows | `Gram.supports` |
+| `gramMaxInvocations` | 0: the GEMM only, since `gram.wgsl` gave wrong sums on an Apple M4. `null` is the device limit, which the tuner tries | The workgroup sizes of the kernel of the Gram matrices, `gram.wgsl` or `gram_loop.wgsl` (see `shaders`), for 128, 192, 256, 320 and 352 rows | `Gram.supports` |
 | `motionCorrection` | `{}`: the values of `MOTION_CORRECTION_DEFAULTS` | The workgroup sizes and the chunk of the motion correction kernels for each FFT length, see "The parameters of the motion correction" | The motion correction, when it encodes its kernels (`getMotionCorrectionValue`) |
-| `shaders` | `{}` | `cell_spmm_t_unrolled_bounds.wgsl` for `cell_spmm_t_bounds.wgsl`, `trace_statistics_workgroup_unrolled.wgsl` for `trace_statistics_workgroup.wgsl` | `loadShader` |
+| `shaders` | `{}` | `cell_spmm_t_unrolled_bounds.wgsl` for `cell_spmm_t_bounds.wgsl`, `trace_statistics_workgroup_unrolled.wgsl` for `trace_statistics_workgroup.wgsl`, `gram_loop.wgsl` for `gram.wgsl` where the bits of `gram.wgsl` differ from those of the GEMM | `loadShader` |
 
 The tuner measures the segment length of `maximin.wgsl` on a grid: traces in tiles, as the compression has them, with
 windows of 40 s, and traces in rows, as the demixing has them, with windows of 20 s. Each layout has the windows of
@@ -780,12 +804,13 @@ length, it runs the code of the motion correction on generated raw frames of abo
 - `MotionCorrection` of all rows, on frames whose rigid window has this length per side;
 - the patch shifts of `PiecewiseRigidMotionCorrector`, on patches of this length.
 
-Each candidate changes one parameter. 2 rounds time each candidate once, so that a change of the GPU clocks affects
-all of them. The bit check compares the spectra, the peaks and the shifts of the estimation, the int16 rows of
-`MotionCorrection`, and the shifts and the peaks of the patches. `getMotionCorrectionValue(parameter, length)` gives the
-value of the tuned length nearest to the FFT length of a kernel, by ratio. These kernels give the same values for each
-workgroup size and chunk: each FFT does the same butterflies, `patch_peaks` keeps the smaller position of equal maxima,
-and each invocation of `subpixel_shifts.wgsl` sums its values in a fixed order.
+Each candidate changes one parameter. 3 rounds time each candidate once, so that a change of the GPU clocks affects all
+of them, and the median of its times is the time of a candidate. The bit check compares the spectra, the peaks and the
+shifts of the estimation, the int16 rows of `MotionCorrection`, and the shifts and the peaks of the patches.
+`getMotionCorrectionValue(parameter, length)` gives the value of the tuned length nearest to the FFT length of a kernel,
+by ratio. These kernels give the same values for each workgroup size and chunk: each FFT does the same butterflies,
+`patch_peaks` keeps the smaller position of equal maxima, and each invocation of `subpixel_shifts.wgsl` sums its values
+in a fixed order.
 
 With the tuned values, the results stayed equal, bit for bit, in both versions on the three GPUs. On the raw test movie,
 the piecewise rigid shifts took 15% less time on the Radeon 780M and 18% less on the RTX A1000, and their template 5 to
@@ -816,16 +841,20 @@ of candidates changes. The keys then change, and the old configs are not used.
 | Part | What it measures | Seconds in Firefox, Radeon 780M / RTX A1000 |
 |---|---|---|
 | `hardware` | The read bandwidth for sizes from 256 KiB to 64 MiB, the L2 size, the bandwidth of the memory, and the workgroups that run at the same time with the largest workgroup memory (`hardware_probes.wgsl`) | 0.2 / 0.3 |
-| `maximin` | The segment length for each point of the grid, on a batch of 256 MiB of traces | 10.2 / 8.2 |
-| `detrender` | The subtraction and the coefficients of the demixing detrender, for 12,000 frames | 1.5 / 1.4 |
-| `gram` | `gram.wgsl` and the GEMM for each number of rows, with 12,000 columns | 0.3 / 1.1 |
+| `maximin` | The segment length for each point of the grid, on a batch of 256 MiB of traces | 6.5 / 4.2 |
+| `detrender` | The subtraction and the coefficients of the demixing detrender of a long one-photon movie, 23,711 frames at rank 248, on the traces of one submission | 0.6 / 0.4 |
+| `gram` | `gram.wgsl`, `gram_loop.wgsl` and the GEMM for each number of rows, with 12,000 columns. The kernel is the first of `gram.wgsl` and `gram_loop.wgsl` whose bits equal those of the GEMM for all of them. The seconds are those of `gram.wgsl` and the GEMM alone | 0.3 / 1.1 |
 | `shaders` | The variants, on a random compression of 256 x 256 pixels and 6,000 frames | 1.2 / 1.8 |
 | `motionCorrection` | The workgroup sizes and the chunk of the motion correction kernels for each FFT length, see "The parameters of the motion correction" | 3.1 / 2.3, and 8.8 / 10.6 with empty shader caches |
 
-For each candidate, the tuner runs the kernels once, so that they compile, then times 2 runs and keeps the shorter
-time. For the segment lengths and for the motion correction, 2 rounds time each candidate once. The times are the GPU
-times of the compute passes, from timestamp queries. Without the feature `timestamp-query`, they are the times until
-the queue is done.
+For each candidate, the tuner runs the kernels once, so that they compile, then times 3 runs and keeps the median time.
+For the segment lengths and for the motion correction, 3 rounds time each candidate once, and the median is its time.
+The times are the GPU times of the compute passes, from timestamp queries. A timing whose passes take less than half of
+the time from its submit to its readback, less 1 ms, is timed again, 4 times at most: WebKit 27.2 on an Apple M4
+sometimes read passes far shorter than they ran (2 to 7 ms for passes of 23 to 164 ms, whose time from submit to
+completion stayed that of the pass), and with the shorter of 2 times the tuner chose slow candidates. Without the
+feature `timestamp-query`, the times are the times until the queue is done. The seconds in the table above are from 2
+timings and their least; with 3 and their median the whole tuning took 24 s instead of 13 s in WebKit on an Apple M4.
 `count_differences.wgsl` compares the output of each candidate with the output of the default value, on the GPU. The
 tuner keeps the fastest candidate whose bits are equal.
 
@@ -916,6 +945,23 @@ Measured on a Radeon 780M in Firefox, with a movie of 11,796 frames of 512 x 512
 | Local correlation image with the detrender | 2.8 s of GPU time, 4.8 s on an RTX A1000. A pass computes it twice: in the initialization and in the outputs. |
 | Motion correction | The raw movie: 11,796 frames of 512 x 512 int16 pixels, a file of 6.2 GB. The template took 7.2 s and the shifts 8.0 s on the Radeon 780M. The RTX A1000 took 4.9 s and 6.4 s, the RTX 3080 5.0 s and 8.4 s. The read of the file takes most of this time: Firefox read it at 1.2 GB/s in the test container. The Python version takes 3.9 s and 4.3 s on the Radeon 780M. A movie of 1,000 frames of 2,048 x 2,048 pixels took 75 s and 12 s on the Radeon 780M. The RTX A1000 took 44 s and 8.4 s, the RTX 3080 31 s and 5.8 s. The piecewise rigid motion correction of the raw movie took 8.6 s and 12.2 s on the Radeon 780M. The RTX A1000 took 6.5 s and 10.3 s. The Python version takes 5.5 s and 11.3 s on the Radeon 780M. For 1,000 frames of 2,048 x 2,048 pixels, the piecewise rigid motion correction took 96 s and 29 s on the Radeon 780M. The RTX A1000 took 67 s and 26 s. |
 
+On an Apple M4 (10 GPU cores) in WebKit 27.2, the engine of Safari 27.2, with the raw test movie and its rigid motion
+correction, measured with timestamp queries on each compute pass (scratch `ui_profile.mjs`): the motion correction
+took 11 to 14 s, the compression 30.4 to 30.8 s, of it 27 s of GPU time: `block_sketch` 9.7 s, `block_projection`
+5.2 s, `maximin` 4.7 s, `shift_rows` and `shift_columns` 3.4 s. `block_sketch` and `block_projection` reach about a
+tenth of the M4's float32 peak, and 12% and 19% of its memory bandwidth of 120 GB/s. The initialization took 5.1 s and
+a pass 21 to 23 s, mostly `ring` (4.1 s), the GEMMs `phi`, `left_gram` and `psi` (4.9 s) and
+`trace_statistics_workgroup` (1.9 s), with `maximin` at 1.4 s in each (segments of 1,966 frames). On the M4 the time of
+`maximin.wgsl` changes up to 4 times between nearby segment lengths, differently for each window and frame count. For
+the demixing detrender of this movie (a window of 393 frames, 11,796 frames, 4,096 traces), segments of 983 frames took
+97 ms, of 1,000 frames 23 ms, of 1,475 frames 102 ms, of 1,966 frames 23 ms and of 2,949 frames 164 ms (scratch
+`maximin_bench.html`). At the tuner's grid point of a window of 401 frames and 12,000 frames, segments of 1,000 frames
+took 29 ms, of 1,500 frames 32 ms, of 2,000 frames 53 ms and of 3,000 frames 54 ms. So the tuner chooses 1,000 frames,
+which gives this movie equal segments of 983 frames, about as slow as those of 1,475 frames, with which `maximin` took
+6.5 s in the initialization and in a pass. Before the tuner checked its timestamps against the time from submit to
+readback (see "The tuner"), wrong timestamps made it choose 2,000 frames, fast here by chance, or 1,500 or 3,000 frames
+(10.5 s in each).
+
 These points keep the UI fast:
 
 - A readback in the UI between two iterations stops the next iteration until the GPU finishes.
@@ -930,12 +976,12 @@ These points keep the UI fast:
 | QR and eigendecompositions of the ring model | numpy on the CPU | WGSL on the GPU (`linalg.js`) |
 | Statistics of the traces of the local correlation image | `trace_statistics.wgsl`, with subgroups | `trace_statistics_workgroup.wgsl` |
 | Least squares of the reassignment | numpy | ml-matrix, one SVD per group of signals |
-| Solve matrix of the detrender | numpy, float64 | ml-matrix, float64 |
 | Gaussian weights of the detrender | torch, float32 | Computed in float64, then rounded to float32. Some weights differ by 1 float32 step. |
-| Export of the results | `get_results`, masknmf's `DemixingResults` | None |
+| Export of the results | `get_results`, then the `export` of masknmf's `DemixingResults`, with h5py | `getResults`, then `exportDemixingResults`, with h5wasm. The file has the same groups, datasets, types and attributes, without the three ROI averages, which masknmf's constructor computes when `from_hdf5` reads the file. |
 | Custom initialization | Yes | None |
 | Storage of the kernel config | A YAML file per adapter in `python/configs/tuned/` | `localStorage`, one entry per adapter |
 | Kernel of the ring term of HALS | Tuned with subgroups of 64: `gemm_nn.wgsl` or `gemm_nt.wgsl` | `gemm_nt.wgsl` |
+| Timestamps of the tuner | Used as they are | A timing whose passes take less than half of the time from its submit to its readback, less 1 ms, is timed again (WebKit 27.2 on an Apple M4 read some passes far shorter than they ran) |
 | Phase ramps of the motion correction | torch, complex128 | Computed in float64 in JavaScript, then rounded to float32. They gave the same float32 values. |
 | Random selection of the chunks of the template | Python's `random.Random(seed).sample` | `PythonRandom`, which repeats CPython's Mersenne Twister and its `sample`. It gives the same chunks. |
 | Export of the motion correction | The `export` of masknmf's `RigidRegistrationArray` or `PiecewiseRigidRegistrationArray`, with h5py | `exportMotionCorrection`, with h5wasm. The files have the same groups, datasets, types and attributes. |

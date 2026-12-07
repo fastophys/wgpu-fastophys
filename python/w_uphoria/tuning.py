@@ -6,7 +6,7 @@ on the tuning. It also measures hardware values that WebGPU does not give (hardw
 run at the same time, the L2 size and the read bandwidth. select_adapter runs it once per adapter.
 """
 
-import math
+import statistics
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -55,18 +55,23 @@ MAXIMIN_WINDOWS = {True: ((401, 10.0), (801, 20.0), (1601, 40.0)), False: ((201,
 MAXIMIN_FRAME_COUNTS = (12000, 30000)
 MAXIMIN_SEGMENTS = (1024, 1536, 2048, 3072, 4096)
 # rounds of the timings of maximin.wgsl, each times every candidate of a grid point once, so that a change of the GPU
-# clocks affects all of them; the least time of a candidate is its time
-N_ROUNDS = 2
+# clocks affects all of them; the median time of a candidate is its time (see N_RUNS)
+N_ROUNDS = 3
 # the width of the movie of the traces in tiles
 TILED_WIDTH = 512
 # the traces of a measurement of the detrender, a batch of encode divided by this: the number of traces of a batch
 # changes the fastest segment length, as it changes how many workgroups run at the same time
 BATCH_DIVISOR = 1
-# the frames of the other kernels, the detrender of the demixing (a window of 20 s and a knot every 20 s at 19.7 Hz),
-# and the rows of the Gram matrices
+# the frames of the other kernels and the rows of the Gram matrices
 FRAMES = 12000
-DETRENDER = {"num_knots": 30, "window": 393, "sigma": 0.3 * 19.6568}
+# the detrender of tune_detrender_variants, where the paths of the coefficients differ most: the demixing detrender of a
+# long one-photon movie, 23,711 frames at 10 Hz, a knot every 10 s (rank 248), a window of 15 s
+VARIANT_FRAMES = 23711
+VARIANT_DETRENDER = {"num_knots": 244, "window": 150, "sigma": 3.0, "edge_mode": "line"}
 GRAM_ROWS = (128, 192, 256, 320, 352)
+# the kernels of the Gram matrices: gram.wgsl, and its variant for GPUs where the bits of gram.wgsl differ from
+# those of the GEMM, gram_loop.wgsl, with the steps of a chunk as a loop (gram.wgsl gave wrong sums on an Apple M4)
+GRAM_KERNELS = ("gram.wgsl", "gram_loop.wgsl")
 # the ring term: signals, ring rank, frames
 RING_TERM_SHAPE = (256, 240, FRAMES)
 # the FFT lengths at which the tuner measures the parameters of the motion correction kernels, those of the patches of
@@ -84,8 +89,9 @@ MOTION_CORRECTION_CANDIDATES = {
     "shift_rows_workgroup": ((128, 512), ("shift_rows",)),
     "patch_peaks_workgroup": ((32, 128), ("patch_peaks",)),
 }
-# timed runs of a candidate after the run that compiles it, their least time is its time
-N_RUNS = 2
+# timed runs of a candidate after the run that compiles it, their median time is its time: the browser version's
+# WebKit 27.2 on an Apple M4 sometimes read a compute pass far shorter than it ran, which the least of two times kept
+N_RUNS = 3
 # compute passes of one timing at most
 MAX_PASSES = 512
 
@@ -106,7 +112,11 @@ class GPUTimer:
         """ms of the compute passes that encode records, summed by label"""
         if self.timestamps:
             # floats, so that yaml can store them
-            return {label: float(ms) for label, ms in time_compute_passes(encode, MAX_PASSES)[0].items()}
+            times = {label: float(ms) for label, ms in time_compute_passes(encode, MAX_PASSES)[0].items()}
+            if not times or any(ms > 0 for ms in times.values()):
+                return times
+            # timestamps of 0, as wgpu-native gave on an Apple M4: the time until the queue is done from now on
+            self.timestamps = False
         encoder = self._device.create_command_encoder()
         encode(encoder)
         start = time.perf_counter()
@@ -115,9 +125,9 @@ class GPUTimer:
         return {"": 1000 * (time.perf_counter() - start)}
 
     def time_runs(self, encode: Callable[[wgpu.GPUCommandEncoder], None]) -> dict[str, float]:
-        """the least ms by label of N_RUNS timings of encode, after one that compiles its kernels"""
+        """the median ms by label of N_RUNS timings of encode, after one that compiles its kernels"""
         runs = [self.time(encode) for _ in range(N_RUNS + 1)][1:]
-        return {label: min(run[label] for run in runs) for label in runs[0]}
+        return {label: statistics.median(run[label] for run in runs) for label in runs[0]}
 
 
 def sum_labels(times: dict[str, float], prefixes: tuple[str, ...] = ("",)) -> float:
@@ -201,11 +211,12 @@ def tune_maximin(timer: GPUTimer, bits: BitCheck) -> tuple[tuple[TunedSegment, .
                     set_kernel_config(KernelConfig(maximin_segments=segment))
                     detrender = SplineDetrender(n_frames, num_knots=1, window=window, sigma=max(2.0, 0.3 * frame_rate))
                     detrenders.setdefault(detrender.get_segment_frames(tiled), detrender)
-                times, differ = {length: float("inf") for length in detrenders}, []
+                # the times of each length in the rounds, then their median
+                runs, differ = {length: [] for length in detrenders}, []
                 for round_index in range(N_ROUNDS):
                     for length, detrender in detrenders.items():
                         ms = sum_labels(timer.time(lambda e: detrender.encode_maximin(e, traces, n_traces, width)))
-                        times[length] = min(times[length], ms)
+                        runs[length].append(ms)
                         if round_index == 0 and length == next(iter(detrenders)):
                             encoder = device.create_command_encoder()
                             encoder.copy_buffer_to_buffer(detrender.envelope, 0, reference, 0, reference.size)
@@ -214,6 +225,7 @@ def tune_maximin(timer: GPUTimer, bits: BitCheck) -> tuple[tuple[TunedSegment, .
                             differ.append(length)
                         # frees the envelope, a later round creates it again
                         detrender.destroy()
+                times = {length: statistics.median(ms) for length, ms in runs.items()}
                 fastest = get_fastest(times, differ)
                 segments.append(TunedSegment(tiled, window, n_frames, fastest))
                 measurements.append(
@@ -227,12 +239,13 @@ def tune_maximin(timer: GPUTimer, bits: BitCheck) -> tuple[tuple[TunedSegment, .
 def tune_detrender_variants(timer: GPUTimer, bits: BitCheck) -> tuple[int, bool, dict]:
     """
     the traces per invocation of the subtraction of the trends of traces in rows, and two passes or the GEMM for the
-    coefficients, each the faster of the two with traces and coefficients bitwise equal to those of the default, on a
-    part of a batch of traces of the detrender of the demixing
+    coefficients, each the faster of the two with traces and coefficients bitwise equal to those of the default, on the
+    traces of one submission of VARIANT_DETRENDER (SplineDetrender.get_submission_traces)
     """
     device = pygfx.renderers.wgpu.get_shared().device
-    n_frames_padded = round_up(FRAMES, 4)
-    n_traces = MAX_ENVELOPE_BYTES // (4 * n_frames_padded) // BATCH_DIVISOR
+    n_frames_padded = round_up(VARIANT_FRAMES, 4)
+    set_kernel_config(KernelConfig())
+    n_traces = SplineDetrender(VARIANT_FRAMES, **VARIANT_DETRENDER).get_submission_traces()
     source = generate_normal(n_traces * n_frames_padded, 1)
     traces = create_empty_buffer(device, source.size)
     candidates = {
@@ -243,7 +256,7 @@ def tune_detrender_variants(timer: GPUTimer, bits: BitCheck) -> tuple[int, bool,
     times, outputs = {}, {}
     for name, config in candidates.items():
         set_kernel_config(config)
-        detrender = SplineDetrender(FRAMES, **DETRENDER)
+        detrender = SplineDetrender(VARIANT_FRAMES, **VARIANT_DETRENDER)
         coefficients = create_empty_buffer(device, 4 * n_traces * round_up(detrender.spline_rank, 4))
 
         def encode(encoder: wgpu.GPUCommandEncoder):
@@ -274,36 +287,47 @@ def tune_detrender_variants(timer: GPUTimer, bits: BitCheck) -> tuple[int, bool,
     return 4 if rows else 1, two_passes, {"times": times, "differ": differ}
 
 
-def tune_gram(timer: GPUTimer, bits: BitCheck) -> tuple[int, dict]:
+def tune_gram(timer: GPUTimer, bits: BitCheck) -> tuple[int, dict[str, str], dict]:
     """
-    the invocations of a workgroup of gram.wgsl at most: those of the largest Gram matrix of GRAM_ROWS that it computes
-    faster than the GEMM, with equal bits, 0 if none
+    the kernel of the Gram matrices and the invocations of its workgroups at most: the first of GRAM_KERNELS whose bits
+    equal those of the GEMM for each Gram matrix of GRAM_ROWS that the device takes, and the invocations of the largest
+    one that it computes faster than the GEMM, 0 if none or if the bits of each kernel differ. Returns the invocations,
+    the shaders (the entry of gram_loop.wgsl if it is the kernel) and the measurements
     """
     device = pygfx.renderers.wgpu.get_shared().device
-    set_kernel_config(KernelConfig())
     x = generate_normal(max(GRAM_ROWS) * FRAMES, 2)
-    times, differ = {}, []
-    max_invocations = 0
+    times, differ = {}, {kernel: [] for kernel in GRAM_KERNELS}
+
+    def kernel_shaders(kernel: str) -> dict[str, str]:
+        return {} if kernel == "gram.wgsl" else {"gram.wgsl": kernel}
+
     for n_rows in GRAM_ROWS:
+        # gram.wgsl up to the device limit, which the default config does not use
+        set_kernel_config(KernelConfig(gram_max_invocations=None))
         if not Gram.supports(n_rows):
             continue
-        gram_out = create_empty_buffer(device, 4 * n_rows * n_rows)
         gemm_out = create_empty_buffer(device, 4 * n_rows * n_rows)
-        gram, gemm = Gram("tune"), GEMM("tune")
-        gram.set_arguments(x, gram_out, n_rows, FRAMES)
+        gemm = GEMM("tune")
         gemm.set_arguments(x, x, gemm_out, n_rows, n_rows, FRAMES)
-        times[n_rows] = {
-            "gram": sum_labels(timer.time_runs(gram.encode)),
-            "gemm": sum_labels(timer.time_runs(gemm.encode)),
-        }
-        if bits.count(gram_out, gemm_out, n_rows * n_rows) > 0:
-            differ.append(n_rows)
-        elif times[n_rows]["gram"] < times[n_rows]["gemm"]:
-            max_invocations = max(max_invocations, Gram.get_workgroup_size(n_rows))
-        gram_out.destroy()
+        times[n_rows] = {"gemm": sum_labels(timer.time_runs(gemm.encode))}
+        for kernel in GRAM_KERNELS:
+            set_kernel_config(KernelConfig(gram_max_invocations=None, shaders=kernel_shaders(kernel)))
+            gram_out = create_empty_buffer(device, 4 * n_rows * n_rows)
+            gram = Gram("tune")
+            gram.set_arguments(x, gram_out, n_rows, FRAMES)
+            times[n_rows][kernel] = sum_labels(timer.time_runs(gram.encode))
+            if bits.count(gram_out, gemm_out, n_rows * n_rows) > 0:
+                differ[kernel].append(n_rows)
+            gram_out.destroy()
         gemm_out.destroy()
     x.destroy()
-    return max_invocations, {"times": times, "differ": differ}
+    kernel = next((candidate for candidate in GRAM_KERNELS if not differ[candidate]), None)
+    max_invocations = 0
+    for n_rows, row_times in times.items():
+        if kernel is not None and row_times[kernel] < row_times["gemm"]:
+            max_invocations = max(max_invocations, Gram.get_workgroup_size(n_rows))
+    shaders = {} if kernel is None else kernel_shaders(kernel)
+    return max_invocations, shaders, {"times": times, "differ": differ, "kernel": kernel}
 
 
 def tune_ring_term(timer: GPUTimer, bits: BitCheck) -> tuple[str | None, dict]:
@@ -476,7 +500,7 @@ def tune_at_length(
     whose outputs are bitwise equal to those of the defaults: run(encoder) records the kernels on generated data, and
     get_outputs() gives the buffers that they write, (buffer, words) each. Each candidate changes one parameter from
     the defaults. A run of the defaults first creates the buffers; then N_ROUNDS rounds time each config once, so that
-    a change of the GPU clocks affects all of them, and the least ms of a config is its ms. Returns the values by
+    a change of the GPU clocks affects all of them, and the median ms of a config is its ms. Returns the values by
     parameter and the measurements, {length, parameter, times, differ} each.
     """
     # (parameter, value, motion_correction of the KernelConfig) of the defaults, then of each candidate
@@ -488,20 +512,22 @@ def tune_at_length(
     set_kernel_config(KernelConfig())
     timer.time(run)
     references = [(copy_buffer(buffer), n_words) for buffer, n_words in get_outputs()]
-    # the least ms of each config by label, and the configs whose outputs differ from the references
-    config_times = [{} for _ in configs]
+    # the ms of each config by label in the rounds, and the configs whose outputs differ from the references
+    config_runs = [{} for _ in configs]
     differ = set()
     for round_index in range(N_ROUNDS):
         for i, (_, _, motion_correction) in enumerate(configs):
             set_kernel_config(KernelConfig(motion_correction=motion_correction))
             for label, ms in timer.time(run).items():
-                config_times[i][label] = min(config_times[i].get(label, math.inf), ms)
+                config_runs[i].setdefault(label, []).append(ms)
             if round_index == 0 and i > 0:
                 outputs = zip(get_outputs(), references)
                 if sum(bits.count(buffer, reference, n_words) for (buffer, n_words), (reference, _) in outputs) > 0:
                     differ.add(i)
     for buffer, _ in references:
         buffer.destroy()
+    # the median ms of each config by label
+    config_times = [{label: statistics.median(ms) for label, ms in runs.items()} for runs in config_runs]
     values, measurements = {}, []
     for parameter in parameters:
         labels = MOTION_CORRECTION_CANDIDATES[parameter][1]
@@ -676,6 +702,8 @@ def measure_hardware(timer: GPUTimer) -> dict:
         set_constants_and_resources(shader, {"n4": size // 16, "reads": reads, "stride4": stride4}, {0: data, 1: out})
         ms = sum_labels(timer.time_runs(lambda e: shader.encode(e, n_workgroups)))
         bandwidths[size] = n_workgroups * 256 * reads * 16 / ms / 1e6
+    # False if the timestamps of the first timings were 0, see GPUTimer.time
+    values["timestamps"] = timer.timestamps
     values["read_bandwidth_gb_per_s"] = {size >> 10: round(b, 1) for size, b in bandwidths.items()}
     values["memory_bandwidth_gb_per_s"] = round(bandwidths[64 << 20], 1)
     # the size before the largest drop of the bandwidth from one size to the next, twice as large
@@ -731,7 +759,7 @@ def measure_kernel_config() -> KernelConfig:
     hardware = run("hardware", lambda: measure_hardware(timer))
     maximin_segments, maximin = run("maximin", lambda: tune_maximin(timer, bits))
     traces_per_invocation, two_passes, detrender = run("detrender", lambda: tune_detrender_variants(timer, bits))
-    gram_max_invocations, gram = run("gram", lambda: tune_gram(timer, bits))
+    gram_max_invocations, gram_shaders, gram = run("gram", lambda: tune_gram(timer, bits))
     ring_term_kernel, ring_term = run("ring_term", lambda: tune_ring_term(timer, bits))
     shaders, shader_measurements = run("shaders", lambda: tune_shader_variants(timer, bits))
     motion_correction, motion_correction_measurements = run(
@@ -746,7 +774,7 @@ def measure_kernel_config() -> KernelConfig:
         gram_max_invocations=gram_max_invocations,
         ring_term_kernel=ring_term_kernel,
         motion_correction=motion_correction,
-        shaders=shaders,
+        shaders={**shaders, **gram_shaders},
         hardware=hardware,
         measurements={
             "seconds": seconds,

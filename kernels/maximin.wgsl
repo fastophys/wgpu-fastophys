@@ -323,13 +323,17 @@ fn maximin(
     }
     workgroupBarrier();
 
-    // the rolling min from the smoothed trace padded around m_lo:m_hi in a
+    // the rolling min from the smoothed trace padded around m_lo:m_hi: b itself where the segment needs no reflection
+    // (always with line edges, whose pad covers the halo), else a copy of it with the reflection in a
     let n_padded_s = m_hi - m_lo + 2u * half_window;
-    for (var q = lid; q < n_padded_s; q += wg_size) {
-        a[q] = b[reflect(i32(m_lo + q) - i32(half_window)) - s_lo];
+    let in_trace = t0 >= 2u * half_window && t1 + 2u * half_window <= n_extended;
+    if (!in_trace) {
+        for (var q = lid; q < n_padded_s; q += wg_size) {
+            a[q] = b[reflect(i32(m_lo + q) - i32(half_window)) - s_lo];
+        }
+        workgroupBarrier();
     }
-    workgroupBarrier();
-    let min_in_b = doubling(n_padded_s, false, false, lid);
+    let min_in_b = doubling(n_padded_s, in_trace, false, lid);
 
     // the rolling min padded around t0:t1 in the other array, then the rolling max
     let n_padded_m = t1 - t0 + 2u * half_window;

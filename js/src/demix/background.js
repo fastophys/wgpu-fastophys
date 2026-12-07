@@ -39,6 +39,7 @@ export const BACKGROUND_SHADERS = [
     "gather_columns.wgsl",
     "gemm_nt.wgsl",
     "gram.wgsl",
+    "gram_loop.wgsl",
     "normal.wgsl",
     "random.wgsl",
     "ring_weights.wgsl",

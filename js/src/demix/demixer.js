@@ -26,6 +26,7 @@ import { CORRELATION_SHADERS, CorrelationImages } from "./correlation.js";
 import { HALS, HALS_SHADERS, SignalBuffers, computeHalsSchedule, computeOverlapGraph } from "./hals.js";
 import { LOCAL_CORRELATION_SHADERS, LocalCorrelationImage } from "./local_correlation.js";
 import { MERGE_SHADERS, SignalMerger } from "./merge.js";
+import { getDemixingResults } from "./results.js";
 import { getPatchPairs, getPatches, selectPureSuperpixels } from "./superpixels.js";
 
 // the WGSL files of Demixer, for preloadShaders
@@ -193,7 +194,8 @@ export class NoSignalsDetectedError extends Error {
  * masknmf's demixing of a dataset (InitializingState, DemixingState) on the GPU: initializeSignals finds new signals in
  * the residual of the signals by superpixels, initializeSignalsCustom takes given footprints and traces, demix runs a
  * pass from initial signals one iteration at a time, the signals of the current iteration in signals, and computes
- * masknmf's outputs at the end of the pass. Created by create. Not ported: the export of the results.
+ * masknmf's outputs at the end of the pass, which getResults reads back as masknmf's DemixingResults. Created by
+ * create.
  */
 export class Demixer extends GPUComputation {
     /**
@@ -265,7 +267,12 @@ export class Demixer extends GPUComputation {
         }
         const [imageThreshold, imageCarryBackground] = this._initializationImage ?? [];
         if (imageThreshold !== madThreshold || imageCarryBackground !== carryBackground) {
-            this._localCorrelation.compute(this._correlation.robustNoise, { madThreshold, sign, signals, detrender });
+            await this._localCorrelation.compute(this._correlation.robustNoise, {
+                madThreshold,
+                sign,
+                signals,
+                detrender,
+            });
             this._initializationImage = [madThreshold, carryBackground];
         }
 
@@ -858,7 +865,7 @@ export class Demixer extends GPUComputation {
             this._correlation.updateResidual(final, new Uint32Array(0));
         }
         this._correlation.setBackgroundImages(final);
-        this._localCorrelation.compute(this._correlation.robustNoise, {
+        await this._localCorrelation.compute(this._correlation.robustNoise, {
             madThreshold: 1,
             sign,
             signals: final,
@@ -1081,5 +1088,13 @@ export class Demixer extends GPUComputation {
      */
     getSuperpixels() {
         return this._superpixels;
+    }
+
+    /** masknmf's DemixingResults of the last pass of demix, see getDemixingResults */
+    async getResults() {
+        if (!this._passDone) {
+            throw new Error("getResults needs a finished pass of demix");
+        }
+        return getDemixingResults(this._compressionResults, this._signals, this._correlation, this._localCorrelation);
     }
 }

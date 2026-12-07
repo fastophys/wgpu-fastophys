@@ -111,18 +111,21 @@ function getParameterRows(config) {
         ]
     );
 
-    // gram.wgsl and the GEMM for each number of rows that gram.wgsl takes on the device
-    for (const [nRows, { gram: gramMs, gemm: gemmMs }] of Object.entries(gram.times)) {
-        const differs = gram.differ.includes(Number(nRows));
-        const faster = !differs && gramMs < gemmMs ? "gram.wgsl" : "GEMM";
-        const candidates = [
-            ["gram.wgsl", gramMs, differs],
-            ["GEMM", gemmMs, false],
-        ];
+    // gram.wgsl, its variant and the GEMM for each number of rows that gram.wgsl takes on the device: the kernel is the
+    // first one whose bits equal those of the GEMM for all of them, see tuneGram
+    for (const [nRows, rowTimes] of Object.entries(gram.times)) {
+        const faster = gram.kernel !== null && rowTimes[gram.kernel] < rowTimes.gemm ? gram.kernel : "GEMM";
+        const kernels = Object.entries(gram.differ).map(([kernel, differRows]) => [
+            kernel,
+            rowTimes[kernel],
+            differRows.includes(Number(nRows)),
+        ]);
+        const candidates = [...kernels, ["GEMM", rowTimes.gemm, false]];
         rows.push([`Gram matrix of ${nRows} rows`, faster, formatCandidates(candidates, faster)]);
     }
+    const gramKernel = config.shaders["gram.wgsl"] ?? "gram.wgsl";
     rows.push([
-        "invocations of a workgroup of gram.wgsl at most",
+        `invocations of a workgroup of ${gramKernel} at most`,
         config.gramMaxInvocations === 0 ? "0, the GEMM only" : String(config.gramMaxInvocations),
         "",
     ]);

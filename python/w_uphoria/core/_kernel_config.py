@@ -21,7 +21,7 @@ SHADER_DIR = Path(__file__).resolve().parents[3] / "kernels"
 TUNED_DIR = Path(__file__).resolve().parents[2] / "configs" / "tuned"
 # part of the adapter key, changed when the code or a list of candidates of the tuner changes, so that the configs of
 # older tunings are not used; a change of a kernel changes the hash of the kernels instead
-TUNING_VERSION = 4
+TUNING_VERSION = 8
 # the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 # of 221 and 441 frames
 DEFAULT_SEGMENT_FRAMES = 1536
@@ -66,8 +66,10 @@ class KernelConfig:
     subtract_trend_traces_per_invocation: int = 1
     # the coefficients of the spline trends: false for the GEMM, true for the two passes of spline_coefficients.wgsl
     spline_two_passes: bool = False
-    # invocations in a workgroup of gram.wgsl at most, None for the device limit, see Gram.supports
-    gram_max_invocations: int | None = None
+    # invocations in a workgroup of gram.wgsl at most, None for the device limit, see Gram.supports. 0, the GEMM only,
+    # without a tuning: gram.wgsl gave wrong sums on an Apple M4 with each WGSL compiler, and the tuner enables it only
+    # where its bits equal those of the GEMM
+    gram_max_invocations: int | None = 0
     # the kernel of the ring term of HALS, "gemm_nn" (subgroups of 64 only) or "gemm_nt", None for gemm_nn with
     # subgroups of 64
     ring_term_kernel: str | None = None

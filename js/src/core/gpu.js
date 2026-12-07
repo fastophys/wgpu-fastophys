@@ -8,6 +8,9 @@ let device = null;
 /** the device that the computations and three.js share, set once before any computation */
 export function setDevice(value) {
     device = value;
+    // the submissions in flight and the measured times belong to the device before
+    inFlight.length = 0;
+    msPerUnit.clear();
 }
 
 export function getDevice() {
@@ -325,6 +328,84 @@ export async function pollUntil(promise) {
     }
     channel.port1.close();
     return result;
+}
+
+// The backpressure of the queue: a loop that submits much work waits after each submission until at most
+// MAX_SUBMISSIONS_IN_FLIGHT submissions of submitCommands have not completed (waitForQueue). Safari 27.2 lost the
+// device when a submission waited about 3 s from its submit to its completion, which loops that submitted all their
+// work at once reached: the bands of the local correlation image and the stages of the compression. With 2, the GPU
+// runs one submission while the next one waits, so it does not idle, and no submission waits behind more than one.
+export const MAX_SUBMISSIONS_IN_FLIGHT = 2;
+// the time from the submit to the completion that getSubmissionUnits gives a submission, at least its GPU time: far
+// below the about 3 s of Safari 27.2 (the longest measured with it was 1.1 s) and the 2 s of GPU time after which
+// Windows resets the GPU, and above the time of submissions large enough to keep the GPU busy. With 100 ms, the
+// decompositions of the compression had one block per submission on an Apple M4, whose 2 workgroups of block_sketch
+// left most of its 10 GPU cores idle: the compression of the raw test movie took 84 s instead of 31 s.
+export const SUBMISSION_BUDGET_MS = 1000;
+
+// the submissions of submitCommands that have not completed, oldest first
+const inFlight = [];
+// the time per unit of work of each kind of submission, from its submit to its completion, ms (see submitCommands)
+const msPerUnit = new Map();
+
+/**
+ * Submits commandBuffers at once and keeps the submission among those in flight until it completes. The submit is not
+ * deferred, so the queue has the order of the calls. With measure, [kind, units], records the time per unit of work of
+ * the submission for getSubmissionUnits: from its submit to its completion, which is at least its GPU time and at most
+ * that of the submission before it more (WebKit resolved several completions at once, so the time from the completion
+ * before read 0). A slower submission counts at once, a faster one by half.
+ */
+export function submitCommands(commandBuffers, measure = null) {
+    device.queue.submit(commandBuffers);
+    const entry = { submitted: performance.now(), completed: null };
+    entry.completed = device.queue.onSubmittedWorkDone().then(() => {
+        if (measure !== null && measure[1] > 0) {
+            const [kind, units] = measure;
+            const ms = (performance.now() - entry.submitted) / units;
+            const before = msPerUnit.get(kind);
+            msPerUnit.set(kind, before === undefined ? ms : Math.max(ms, (before + ms) / 2));
+        }
+        const index = inFlight.indexOf(entry);
+        if (index >= 0) {
+            inFlight.splice(index, 1);
+        }
+    });
+    inFlight.push(entry);
+}
+
+/**
+ * Waits until at most MAX_SUBMISSIONS_IN_FLIGHT submissions of submitCommands have not completed, polling the device
+ * (see pollUntil) if poll: not while other work runs on the main thread, such as the reads of the movie, whose submits
+ * then resolve the wait.
+ */
+export async function waitForQueue({ poll = true } = {}) {
+    while (inFlight.length > MAX_SUBMISSIONS_IN_FLIGHT) {
+        const oldest = inFlight[0].completed;
+        await (poll ? pollUntil(oldest) : oldest);
+    }
+}
+
+/** the measured time per unit of work of each kind of submission in ms, and the submissions in flight: for tests */
+export function getQueueStats() {
+    return { msPerUnit: Object.fromEntries(msPerUnit), inFlight: inFlight.length };
+}
+
+/**
+ * The units of work (traces, blocks, frames) of the next submission of kind, for work whose results do not depend on
+ * how it is split into submissions: as many as take SUBMISSION_BUDGET_MS at the time per unit that submitCommands
+ * measured for kind, from minUnits to maxUnits. Before a measurement of kind, an eighth of maxUnits, so that also on a
+ * slow GPU the first submission is short. A submission too small to fill the GPU takes more time per unit, so a budget
+ * below the time of the submissions that fill it shrinks them to minUnits.
+ */
+export function getSubmissionUnits(kind, maxUnits, minUnits = 1) {
+    const ms = msPerUnit.get(kind);
+    let units = maxUnits;
+    if (ms === undefined) {
+        units = Math.ceil(maxUnits / 8);
+    } else if (ms > 0) {
+        units = Math.floor(SUBMISSION_BUDGET_MS / ms);
+    }
+    return Math.max(minUnits, Math.min(maxUnits, units));
 }
 
 /**
@@ -786,6 +867,12 @@ export class GEMM {
             this._reduce.encode(encoder, ...this._reduceGrid);
         }
     }
+
+    /** frees the partial products now, instead of when they are collected; setArguments creates them again */
+    destroy() {
+        this._partial?.destroy();
+        this._partial = null;
+    }
 }
 
 /**
@@ -909,10 +996,14 @@ export class GPUComputation {
         return this._buffers.get(name);
     }
 
-    /** frees the buffers by name now, instead of when they are collected; they are created again when used */
+    /**
+     * frees the buffers by name and the partial products of the GEMMs now, instead of when they are collected; they
+     * are created again when used
+     */
     destroy() {
         this._buffers.forEach((buffer) => buffer.destroy());
         this._buffers.clear();
+        this._gemms.forEach((gemm) => gemm.destroy());
     }
 
     /** out = x - y[::yStride] over n entries, see x_sub_y.wgsl */
@@ -942,7 +1033,19 @@ export class GPUComputation {
         return device.createCommandEncoder();
     }
 
-    _submit(encoder) {
-        device.queue.submit([encoder.finish()]);
+    /** submits encoder (submitCommands), with measure [kind, units] if given (see getSubmissionUnits) */
+    _submit(encoder, measure = null) {
+        submitCommands([encoder.finish()], measure);
+    }
+
+    /**
+     * _submit, then a promise that resolves once at most MAX_SUBMISSIONS_IN_FLIGHT submissions are in flight
+     * (waitForQueue), or null if no more are in flight already: the loops that submit much work await it when it is not
+     * null, so that no submission waits seconds behind the others. Null, so that a loop that need not wait does not
+     * yield to the event loop: the tuner records LocalCorrelationImage.compute into one encoder
+     */
+    _submitAndWait(encoder, measure = null, { poll = true } = {}) {
+        this._submit(encoder, measure);
+        return inFlight.length > MAX_SUBMISSIONS_IN_FLIGHT ? waitForQueue({ poll }) : null;
     }
 }

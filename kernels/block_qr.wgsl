@@ -93,8 +93,10 @@ var<workgroup> partials: array<array<vec4<f32>, 9>, half_wg_size>;
 // the sums of a value over the invocations g + n_groups i of a half
 var<workgroup> group_sums: array<array<f32, max_columns>, n_groups>;
 // the sums of sum_products and the row j of step j of the factorization, of the even and the odd reductions: a step
-// reads them after its last barrier, the next but one writes them again
-var<workgroup> sums: array<array<vec4<f32>, 8>, 2>;
+// reads them after its last barrier, the next but one writes them again. The sums are scalars, one per invocation that
+// writes them: a write to a component of a vector may write all of the vector (WGSL 8.5.1.3), and Apple GPUs do so for
+// a dynamic component index, so that invocations that wrote the components of a vec4 of sums lost writes
+var<workgroup> sums: array<array<f32, max_columns>, 2>;
 var<workgroup> pivot_row: array<array<vec4<f32>, 8>, 2>;
 var<workgroup> taus: array<f32, max_columns>;
 
@@ -309,34 +311,40 @@ fn sum_products(lid: u32, x: vec4<f32>, parity: u32) {
     if (lid < n_columns) {
         let s = ((group_sums[0][lid] + group_sums[1][lid]) + (group_sums[2][lid] + group_sums[3][lid]))
             + ((group_sums[4][lid] + group_sums[5][lid]) + (group_sums[6][lid] + group_sums[7][lid]));
-        sums[parity][lid / 4u][lid % 4u] = s;
+        sums[parity][lid] = s;
     }
     workgroupBarrier();
 }
 
+// the vec4 of sums c4:c4 + 4
+fn load_sums4(parity: u32, c4: u32) -> vec4<f32> {
+    let c = 4u * c4;
+    return vec4<f32>(sums[parity][c], sums[parity][c + 1u], sums[parity][c + 2u], sums[parity][c + 3u]);
+}
+
 fn load_sums(parity: u32) -> Row {
     var x = Row();
-    x.c0 = sums[parity][0];
+    x.c0 = load_sums4(parity, 0u);
     if (n_columns4 > 1u) {
-        x.c1 = sums[parity][1];
+        x.c1 = load_sums4(parity, 1u);
     }
     if (n_columns4 > 2u) {
-        x.c2 = sums[parity][2];
+        x.c2 = load_sums4(parity, 2u);
     }
     if (n_columns4 > 3u) {
-        x.c3 = sums[parity][3];
+        x.c3 = load_sums4(parity, 3u);
     }
     if (n_columns4 > 4u) {
-        x.c4 = sums[parity][4];
+        x.c4 = load_sums4(parity, 4u);
     }
     if (n_columns4 > 5u) {
-        x.c5 = sums[parity][5];
+        x.c5 = load_sums4(parity, 5u);
     }
     if (n_columns4 > 6u) {
-        x.c6 = sums[parity][6];
+        x.c6 = load_sums4(parity, 6u);
     }
     if (n_columns4 > 7u) {
-        x.c7 = sums[parity][7];
+        x.c7 = load_sums4(parity, 7u);
     }
     return x;
 }

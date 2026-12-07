@@ -6,9 +6,10 @@
 // tuning, bounded by the limits of the device.
 
 // part of the adapter key, changed when the code or a list of candidates of the tuner changes, so that the configs of
-// older tunings are not used; a change of a kernel changes the hash of the kernels instead. The browser version's is 5
-// since its kernels of 16 x 16 cells (the *_bounds.wgsl kernels), which the Python version does not run
-export const TUNING_VERSION = 5;
+// older tunings are not used; a change of a kernel changes the hash of the kernels instead. The browser version's is one
+// more than the Python version's since its kernels of 16 x 16 cells (the *_bounds.wgsl kernels), which the Python version
+// does not run
+export const TUNING_VERSION = 9;
 // the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 // of 221 and 441 frames
 export const DEFAULT_SEGMENT_FRAMES = 1536;
@@ -43,8 +44,10 @@ export class KernelConfig {
         // the coefficients of the spline trends: false for the GEMM, true for the two passes of
         // spline_coefficients.wgsl
         splineTwoPasses = false,
-        // invocations in a workgroup of gram.wgsl at most, null for the device limit, see Gram.supports
-        gramMaxInvocations = null,
+        // invocations in a workgroup of gram.wgsl at most, null for the device limit, see Gram.supports. 0, the GEMM
+        // only, without a tuning: gram.wgsl gave wrong sums on an Apple M4 with each WGSL compiler, and the tuner
+        // enables it only where its bits equal those of the GEMM
+        gramMaxInvocations = 0,
         // the tuned values of the parameters of MOTION_CORRECTION_DEFAULTS, [FFT length, value] each, by parameter,
         // see getMotionCorrectionValue
         motionCorrection = {},

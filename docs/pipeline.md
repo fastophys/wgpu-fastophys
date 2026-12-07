@@ -887,7 +887,12 @@ in `gemm_nt`, the 32 steps of a chunk are written out instead of a loop, so that
 invocations and 2 `n_tiles` slots of 33 vec4s of workgroup memory. On the Radeon 780M, with at most 1,024 invocations
 and 65,536 bytes of workgroup memory, it takes up to 352 rows. `FluctuatingBaseline._gram_eig` uses `GEMM` above that.
 `wg_size` must also be at most `gram_max_invocations` of the kernel config (Section 1.8), because on some GPUs `GEMM` is
-faster for large Gram matrices.
+faster for large Gram matrices, and on an Apple M4 `gram` gave wrong sums with every WGSL compiler (naga, Tint and
+WebKit's), while `GEMM` gave the right ones. With the 32 steps of a chunk as a loop, the sums were right.
+`gram_loop.wgsl` is this variant: `gram.wgsl` with `chunk_fma` as a loop over the columns of the chunk, the same FMAs
+in the same order, so its bits equal those of `gram` and `GEMM` where these are right. The tuner chooses it where the
+bits of `gram` differ from those of `GEMM` (Section 1.8). On the M4 it took 0.36 ms for 128 rows and 0.69 ms for 192
+rows in Chrome, where `GEMM` took 0.50 ms and 1.56 ms.
 
 ### 1.6 WGSL Includes
 
@@ -946,14 +951,18 @@ outputs have the same bits as the outputs of the default. The kernel config has 
   Traces in tiles always use `subtract_trend`.
 - `spline_two_passes`: `False` for the GEMM that computes the coefficients of the trends, or `True` for the two passes
   of `spline_coefficients`, which add the same products in the same order.
-- `gram_max_invocations`: the largest workgroup of `gram` that `Gram.supports` accepts. By default, it's the limit of
-  the device.
+- `gram_max_invocations`: the largest workgroup of `gram` that `Gram.supports` accepts, `None` for the limit of the
+  device. By default, it's 0: the Gram matrices use `GEMM`. The tuner raises it where the kernel of the Gram matrices
+  is faster than `GEMM`: `gram`, or `gram_loop` where the bits of `gram` differ from those of `GEMM`, as on an Apple M4
+  (Section 1.5).
 - `ring_term_kernel`: `gemm_nn` or `gemm_nt` for the ring term of HALS (Section 6.4). Only GPUs with subgroups of 64
   can run `gemm_nn`.
 - `shaders`: the files that replace kernel files: `cell_spmm_t_unrolled.wgsl` for `cell_spmm_t.wgsl`, and
   `trace_statistics_unrolled.wgsl` for `trace_statistics.wgsl`, or on GPUs without subgroups of 32 or more,
   `trace_statistics_workgroup_unrolled.wgsl` for `trace_statistics_workgroup.wgsl`. Each variant writes out a loop of
-  the original. `load_shader` loads the replacement and keeps the entry point of the original.
+  the original, except `gram_loop.wgsl` for `gram.wgsl`, which writes the steps of `gram` as a loop, where the bits
+  of `gram` differ from those of `GEMM` (Section 1.5). `load_shader` loads the replacement and keeps the entry point
+  of the original.
 
 The classes read the kernel config when they're created. `set_kernel_config(config)` sets it, and
 `get_kernel_config()` returns it.
@@ -979,17 +988,21 @@ steps:
    candidates are 1,024, 1,536, 2,048, 3,072 and 4,096 frames, at most what the workgroup memory holds. For a movie,
    `get_segment_frames` takes the tuned length of the nearest window, then of the nearest number of frames, and then
    the length of equal segments that is nearest to the tuned length.
-3. `tune_detrender_variants` times `subtract_trend_rows` and `spline_coefficients` in the detrender of the demixing,
-   for 12,000 frames.
-4. `tune_gram` times `gram` and `GEMM` for 128 to 352 rows and 12,000 columns.
+3. `tune_detrender_variants` times `subtract_trend_rows` and `spline_coefficients` in the demixing detrender of a
+   long one-photon movie, 23,711 frames at rank 248, on the traces of one submission.
+4. `tune_gram` times `gram`, `gram_loop` and `GEMM` for 128 to 352 rows and 12,000 columns. The kernel of the Gram
+   matrices is the first of `gram` and `gram_loop` whose bits equal those of `GEMM` for all of them.
 5. `tune_ring_term` times `gemm_nn` and `gemm_nt` for the ring term, on GPUs with subgroups of 64.
 6. `tune_shader_variants` times the variants of `cell_spmm_t` and of the trace statistics, on a random compression of
    256 x 256 pixels and 6,000 frames.
 
-For each candidate, the tuner runs the kernels once, so that they compile, and then times two runs with
-`time_compute_passes` and keeps the shorter time. The segment lengths are timed in two rounds instead, each of which
-times every candidate once, so that a change of the clocks of the GPU affects all candidates. `count_differences.wgsl`
-counts the 32-bit words where the output of a candidate differs from the output of the default, on the GPU.
+For each candidate, the tuner runs the kernels once, so that they compile, and then times three runs with
+`time_compute_passes` and keeps the median time. The segment lengths and the parameters of the motion correction are
+timed in three rounds instead, each of which times every candidate once, so that a change of the clocks of the GPU
+affects all candidates, and the median of the times of a candidate is its time. With the shorter of two times, the tuner
+of the browser version chose slow candidates where WebKit 27.2 on an Apple M4 read a compute pass far shorter than it
+ran. `count_differences.wgsl` counts the 32-bit words where the output of a candidate differs from the output of the
+default, on the GPU.
 
 The kernel config also stores what the tuner measured: the hardware values, the time of each candidate, and the
 candidates whose bits differ. The browser version tunes the same parameters, except the kernel of the ring term,
@@ -1290,6 +1303,10 @@ each chunk into groups of as many invocations as submatrices, at most 32 groups.
 invocation `lid` computes submatrix `lid` % 6 over column `lid` / 6 of each chunk. At the end, the groups add their
 partial submatrices through workgroup memory. The compression gives the rows of $P_1$, the projection of a block of the
 movie in Section 4, to `cell_gram` as if they were the columns of a cell, one cell for each block.
+
+Each invocation loads 4 rows and 4 columns of a chunk and writes them to workgroup memory as 4 whole vec4s, one per
+column. A write to one component of a vec4 may write all of it (WGSL 8.5.1.3), and Apple GPUs do so: when 4
+invocations wrote the 4 rows of a vec4 one component each, an Apple M4 kept only one of them.
 
 #### `cell_quadratic_form`
 
@@ -1992,7 +2009,8 @@ blocks.
 
 **Detrending.** `SplineDetrender.encode` in `core/_detrend.py` detrends traces in place with three kernels.
 `maximin.wgsl` computes the envelopes. A GEMM of the envelopes with the solve matrix
-$(B^\mathsf{T} B)^{-1} B^\mathsf{T}$, computed in float64, gives the coefficients of the trends. `subtract_trend.wgsl`
+$(B^\mathsf{T} B)^{-1} B^\mathsf{T}$ gives the coefficients of the trends. `spline_solve.wgsl` computes this matrix in
+float32, as masknmf does, from the Cholesky factorization of the band of $B^\mathsf{T} B$. `subtract_trend.wgsl`
 subtracts the trends, one invocation per value. The kernel config can replace the GEMM with `spline_coefficients.wgsl`,
 and for traces in rows `subtract_trend.wgsl` with `subtract_trend_rows.wgsl` (Section 1.8).
 
@@ -3465,6 +3483,7 @@ the methods that run the kernels, and the sections that describe them.
 | `gemm_nn` | | `GEMMNN`, for the ring term of `HALS` | 1.5, 6.4 |
 | `gemm_nt` | `gemm_nt`, `gemm_nt_reduce` | `GEMM`, and `Gram` for `gemm_nt_reduce` | Compute Shaders, 1.5 |
 | `gram` | | `Gram`, for the Gram matrices of `FluctuatingBaseline` | 1.5, 6.2 |
+| `gram_loop` | `gram` | `Gram`, where the tuner chooses it for `gram.wgsl` | 1.5, 1.8 |
 | `hardware_probes` | `read_sweep`, `occupy` | `measure_hardware` of the tuner | 1.8 |
 | `highpass` | `blur_rows`, `highpass` | `CompressionFilters.filter_spatial_highpass` | 4 |
 | `highpass_frames` | | `RigidMotionCorrector._encode_highpass`, for masknmf's highpassed frames of the motion correction of the 1p pipeline | 3, 7 |
@@ -3493,6 +3512,7 @@ the methods that run the kernels, and the sections that describe them.
 | `spatial_hals` | `spatial_hals_u_diff`, `spatial_hals` | `HALS.spatial_update` | 6.3 |
 | `spatial_hals_diff`, `temporal_gram` | | `HALS.spatial_update` | 6.3 |
 | `spline_coefficients` | `spline_partials`, `spline_sum` | `SplineDetrender.encode` if the kernel config gives two passes | 1.8, 4 |
+| `spline_solve` | `band_cholesky`, `band_solve` | `SplineDetrender.__init__` | 4 |
 | `standard_image_bitmasks` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `standardize` | | `CorrelationImages.get_merge_pairs`, `update_residual` | 6.5 |
 | `subpixel_shifts` | `subpixel_sums`, `subpixel_step` | `RigidMotionCorrector._encode_subpixel` | 3.3, 3.4 |

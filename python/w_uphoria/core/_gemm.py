@@ -101,6 +101,12 @@ class GEMM:
         if self._reduce_grid is not None:
             self._reduce.encode(command_encoder, *self._reduce_grid)
 
+    def destroy(self):
+        """frees the partial products now, instead of when they are collected; ``set_arguments`` creates them again"""
+        if self._partial is not None:
+            self._partial.destroy()
+        self._partial = None
+
 
 class Gram:
     """

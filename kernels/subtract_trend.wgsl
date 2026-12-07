@@ -18,6 +18,10 @@ var<storage, read> basis: array<vec4<f32>>;
 // x: traces of the call, y: its first trace; a uniform since it changes with the calls
 @group(0) @binding(3)
 var<uniform> sizes: vec4<u32>;
+// [n_frames] the vec4s of the basis that are not zero at each frame, [first, last): a B-spline basis of degree 3 has
+// at most 4 functions that are not zero at a frame, so at most 2 vec4s
+@group(0) @binding(4)
+var<storage, read> frame_groups: array<vec2<u32>>;
 
 override n_frames: u32;
 override n_frames_padded: u32;
@@ -59,10 +63,13 @@ fn get_value(e: u32) -> Value {
     return Value(e / n_frames_padded, t, sizes.y * n_frames_padded + e);
 }
 
-// coefficients . basis[t] of a trace
+// coefficients . basis[t] of a trace, as the sum over all vec4s in order: the sum over the vec4s of frame_groups, since
+// the other vec4s of the basis are zero and add +0 or -0 to the sum (finite coefficients). The sum starts at +0, so it
+// is never -0, and adding a zero leaves +0 and every other value as it is
 fn trend(trace: u32, t: u32) -> f32 {
+    let groups = frame_groups[t];
     var sum = 0.0;
-    for (var k = 0u; k < n_vec4; k++) {
+    for (var k = groups.x; k < groups.y; k++) {
         sum += dot(coefficients[trace * n_vec4 + k], basis[k * n_frames + t]);
     }
     return sum;
