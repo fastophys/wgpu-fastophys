@@ -1,10 +1,19 @@
 name: Deploy site
 
-# the browser version, built with build_site.py, uploaded to the web server on every push to main
+# the browser version, built with build_site.py, uploaded to the web server on every push to main,
+# and to ver/<branch>/ on the web server on every push to a pull request
 on:
   push:
     branches:
       - main
+  # by default: when a PR is opened or reopened, and on every push to its branch
+  pull_request:
+
+# one run at a time per branch: a new push to a PR cancels the run still going for its previous push,
+# a push to main waits for the deploy before it to finish
+concurrency:
+  group: deploy-site-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   deploy-site:
@@ -12,6 +21,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # for a PR, build the branch itself rather than GitHub's trial merge of it into main
+          ref: ${{ github.event.pull_request.head.sha }}
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
@@ -29,6 +41,7 @@ jobs:
 
       # upload the site via SCP
       - name: Deploy site
+        if: github.event_name == 'push'
         uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.SERVER }}
@@ -40,3 +53,30 @@ jobs:
           # without strip_components it creates the dir site within public_html_fast-ophys on the server
           strip_components: 1
           target: /home/${{ secrets.WEB_USER }}/public_html_fast-ophys/
+
+      # the branch name as a directory name: / and anything else outside A-Za-z0-9._- becomes -,
+      # so feature/foo -> feature-foo. Branch names are untrusted input, hence the env variable and
+      # the cleanup: the scp action runs mkdir/rm/tar on the server with the target in the command line
+      - name: Name the preview after the branch
+        if: github.event_name == 'pull_request'
+        id: preview
+        env:
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          echo "dir=${BRANCH//[^A-Za-z0-9._-]/-}" >> "$GITHUB_OUTPUT"
+
+      # PRs from forks get no secrets, so only branches of this repository get a preview
+      - name: Deploy the preview to ver/<branch>
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER }}
+          username: ${{ secrets.WEB_USER}}
+          port: ${{ secrets.PORT }}
+          key: ${{ secrets.WEB_KEY }}
+          passphrase: ${{ secrets.WEB_PASS }}
+          source: "site/*"
+          strip_components: 1
+          target: /home/${{ secrets.WEB_USER }}/public_html_fast-ophys/ver/${{ steps.preview.outputs.dir }}/
+          # empty ver/<branch>/ first, so files removed on the branch don't linger in the preview
+          rm: true
