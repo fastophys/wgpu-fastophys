@@ -2,7 +2,8 @@
 // the kernels, the drop of the movie and the start dialog, the playback, the cards of the steps and the checks of their
 // values, the abort of a pass and of a compression of a raw movie (two-photon pipeline), the
 // compression and its steps, the region of the compression with its traces, an initialization without signals, the
-// initialization and the pass with their progress bars, a new initialization, the movie options and the crosshair of
+// initialization and the pass with their progress bars, the save of the HDF5 file of the results of the pass, a new
+// initialization, the movie options and the crosshair of
 // the demixing, the colorbars, the choice of signals and their plots, pan and zoom, a new run of the pass, and a drop
 // of the movie again, which clears the page. For a raw
 // movie also its motion correction: its run, the motion corrected image, the shifts, the save of the HDF5 file and its
@@ -26,7 +27,7 @@
 // URL, the test serves the repository with Python's http.server. With URL, it opens the page there, for example on a
 // site of build_site.py. On Linux without a display, run it with xvfb-run.
 
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -65,6 +66,8 @@ const COMPRESSION_TIMEOUT = 60 * 60 * 1000;
 const DEMIXING_TIMEOUT = 60 * 60 * 1000;
 // the layout of colorbar.js in CSS pixels: padding, line height, handle overhang, bar width
 const [PADDING, LINE_HEIGHT, HANDLE_OVERHANG, BAR_WIDTH] = [8, 17, 3, 16];
+// the first 8 bytes of an HDF5 file
+const HDF5_SIGNATURE = Buffer.from([0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 const { check, report } = createChecks();
 const server = PAGE_URL === undefined ? await serve(REPOSITORY) : null;
@@ -837,6 +840,17 @@ check(
     log.some(({ status }) => /^(pass \d+ of \d+: )?iteration \d+, \d+ signals/.test(status))
 );
 check("the card of the demixing is done", (await getStatuses()).demixing === "done");
+const resultsDownload = page.waitForEvent("download");
+await page.click("#save-demixing");
+const savedResults = await resultsDownload;
+const resultsPath = join(downloads, savedResults.suggestedFilename());
+await savedResults.saveAs(resultsPath);
+check(
+    "save of the demixing downloads masknmf's HDF5 file of its results",
+    resultsPath.endsWith(`_${onePhoton ? "1p" : "2p"}_results.hdf5`) &&
+        readFileSync(resultsPath).subarray(0, 8).equals(HDF5_SIGNATURE),
+    `${savedResults.suggestedFilename()}, ${statSync(resultsPath).size} bytes`
+);
 
 // the tab of the demixing: the compressed, AC and residual frames, each with its colorbar at its right, and the box of
 // the plots of the chosen signals, empty before a choice

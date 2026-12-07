@@ -88,6 +88,7 @@ import { REGION_TRACES_SHADERS, RegionTraces } from "./compress/region_traces.js
 import { DEMIXING_FRAMES_SHADERS, DemixingFrames } from "./demix/frames.js";
 import { DEMIXER_SHADERS, Demixer, NoSignalsDetectedError } from "./demix/demixer.js";
 import { SignalBuffers } from "./demix/hals.js";
+import { exportDemixingResults } from "./demix/results.js";
 import { componentAtPixel } from "./ui/rois.js";
 import { Colorbar } from "./ui/colorbar.js";
 import { LinePlots, SUBPLOT_HEIGHT } from "./ui/line_plots.js";
@@ -306,9 +307,11 @@ let colorbarSpan = 0;
 const view = uniform(new THREE.Vector4(0, 0, 1, 1));
 // the pointer position and the view at the start of a drag that pans the images
 let panStart = null;
-// the cards of the steps by step (see createSteps), and the button of the motion correction that saves it
+// the cards of the steps by step (see createSteps), the button of the motion correction that saves it, and the button
+// of the demixing that saves its results
 const cards = {};
 let saveButton = null;
+let saveResultsButton = null;
 // the pipeline of the cards (a key of PIPELINES), of the last movie or the stored choice, and its steps in their order
 let pipeline = loadPipeline();
 let stepOrder = PIPELINES[pipeline].steps;
@@ -1182,6 +1185,12 @@ function createSteps() {
         onClick: saveMotionCorrection,
     });
     saveButton.title = "download masknmf's HDF5 file of the motion correction";
+    saveResultsButton = cards.demixing.addButton({
+        id: "save-demixing",
+        label: "Save",
+        onClick: saveDemixingResults,
+    });
+    saveResultsButton.title = "download masknmf's HDF5 file of the demixing results";
     patchOption = cards.motionCorrection.addOption({
         id: "show-patches",
         label: "show patches",
@@ -1287,6 +1296,7 @@ function updateSteps() {
         card.setDisabled(step === running || card.status === "skipped");
     }
     saveButton.disabled = running !== null || motionCorrection === null || motionCorrection.template === null;
+    saveResultsButton.disabled = running !== null || runs.demixing === null;
     patchOption.row.hidden = cards.motionCorrection.values.kind !== "piecewise rigid";
     updateTabs();
     showMovieInfo();
@@ -2284,16 +2294,34 @@ function openMotionCorrection(file) {
     });
 }
 
+/** downloads the bytes of an HDF5 file, named as the movie file without its extension, then suffix */
+function downloadHdf5(bytes, suffix) {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([bytes], { type: "application/x-hdf5" }));
+    link.download = `${movie.file.name.replace(/\.[^.]*$/, "")}${suffix}`;
+    link.click();
+    // after the download has the bytes
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
 /** masknmf's HDF5 file of the motion correction (exportMotionCorrection), downloaded */
 async function saveMotionCorrection() {
     try {
-        const bytes = await exportMotionCorrection(motionCorrection);
-        const link = document.createElement("a");
-        link.href = URL.createObjectURL(new Blob([bytes], { type: "application/x-hdf5" }));
-        link.download = `${movie.file.name.replace(/\.[^.]*$/, "")}_motion_correction.hdf5`;
-        link.click();
-        // after the download has the bytes
-        setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+        downloadHdf5(await exportMotionCorrection(motionCorrection), "_motion_correction.hdf5");
+    } catch (error) {
+        console.error(error);
+        showStatus(`error: ${error.message}`);
+    }
+}
+
+/**
+ * masknmf's HDF5 file of the DemixingResults of the last pass (Demixer.getResults, exportDemixingResults),
+ * downloaded with the name of the export of the Python version
+ */
+async function saveDemixingResults() {
+    try {
+        const bytes = await exportDemixingResults(await demixer.getResults());
+        downloadHdf5(bytes, `_${pipeline === "onePhoton" ? "1p" : "2p"}_results.hdf5`);
     } catch (error) {
         console.error(error);
         showStatus(`error: ${error.message}`);

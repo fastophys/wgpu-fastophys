@@ -979,8 +979,8 @@ steps:
    candidates are 1,024, 1,536, 2,048, 3,072 and 4,096 frames, at most what the workgroup memory holds. For a movie,
    `get_segment_frames` takes the tuned length of the nearest window, then of the nearest number of frames, and then
    the length of equal segments that is nearest to the tuned length.
-3. `tune_detrender_variants` times `subtract_trend_rows` and `spline_coefficients` in the detrender of the demixing,
-   for 12,000 frames.
+3. `tune_detrender_variants` times `subtract_trend_rows` and `spline_coefficients` in the demixing detrender of a
+   long one-photon movie, 23,711 frames at rank 248, on the traces of one submission.
 4. `tune_gram` times `gram` and `GEMM` for 128 to 352 rows and 12,000 columns.
 5. `tune_ring_term` times `gemm_nn` and `gemm_nt` for the ring term, on GPUs with subgroups of 64.
 6. `tune_shader_variants` times the variants of `cell_spmm_t` and of the trace statistics, on a random compression of
@@ -1992,7 +1992,8 @@ blocks.
 
 **Detrending.** `SplineDetrender.encode` in `core/_detrend.py` detrends traces in place with three kernels.
 `maximin.wgsl` computes the envelopes. A GEMM of the envelopes with the solve matrix
-$(B^\mathsf{T} B)^{-1} B^\mathsf{T}$, computed in float64, gives the coefficients of the trends. `subtract_trend.wgsl`
+$(B^\mathsf{T} B)^{-1} B^\mathsf{T}$ gives the coefficients of the trends. `spline_solve.wgsl` computes this matrix in
+float32, as masknmf does, from the Cholesky factorization of the band of $B^\mathsf{T} B$. `subtract_trend.wgsl`
 subtracts the trends, one invocation per value. The kernel config can replace the GEMM with `spline_coefficients.wgsl`,
 and for traces in rows `subtract_trend.wgsl` with `subtract_trend_rows.wgsl` (Section 1.8).
 
@@ -3493,6 +3494,7 @@ the methods that run the kernels, and the sections that describe them.
 | `spatial_hals` | `spatial_hals_u_diff`, `spatial_hals` | `HALS.spatial_update` | 6.3 |
 | `spatial_hals_diff`, `temporal_gram` | | `HALS.spatial_update` | 6.3 |
 | `spline_coefficients` | `spline_partials`, `spline_sum` | `SplineDetrender.encode` if the kernel config gives two passes | 1.8, 4 |
+| `spline_solve` | `band_cholesky`, `band_solve` | `SplineDetrender.__init__` | 4 |
 | `standard_image_bitmasks` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `standardize` | | `CorrelationImages.get_merge_pairs`, `update_residual` | 6.5 |
 | `subpixel_shifts` | `subpixel_sums`, `subpixel_step` | `RigidMotionCorrector._encode_subpixel` | 3.3, 3.4 |

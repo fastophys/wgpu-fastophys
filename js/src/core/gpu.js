@@ -786,6 +786,12 @@ export class GEMM {
             this._reduce.encode(encoder, ...this._reduceGrid);
         }
     }
+
+    /** frees the partial products now, instead of when they are collected; setArguments creates them again */
+    destroy() {
+        this._partial?.destroy();
+        this._partial = null;
+    }
 }
 
 /**
@@ -909,10 +915,14 @@ export class GPUComputation {
         return this._buffers.get(name);
     }
 
-    /** frees the buffers by name now, instead of when they are collected; they are created again when used */
+    /**
+     * frees the buffers by name and the partial products of the GEMMs now, instead of when they are collected; they
+     * are created again when used
+     */
     destroy() {
         this._buffers.forEach((buffer) => buffer.destroy());
         this._buffers.clear();
+        this._gemms.forEach((gemm) => gemm.destroy());
     }
 
     /** out = x - y[::yStride] over n entries, see x_sub_y.wgsl */

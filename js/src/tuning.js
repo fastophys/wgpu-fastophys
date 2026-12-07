@@ -65,10 +65,12 @@ const MAXIMIN_SEGMENTS = [1024, 1536, 2048, 3072, 4096];
 const N_ROUNDS = 2;
 // the width of the movie of the traces in tiles
 const TILED_WIDTH = 512;
-// the frames of the other kernels, the detrender of the demixing (a window of 20 s and a knot every 20 s at 19.7 Hz),
-// and the rows of the Gram matrices
+// the frames of the other kernels and the rows of the Gram matrices
 const FRAMES = 12000;
-const DETRENDER = { numKnots: 30, window: 393, sigma: 0.3 * 19.6568 };
+// the detrender of tuneDetrenderVariants, where the paths of the coefficients differ most: the demixing detrender of a
+// long one-photon movie, 23,711 frames at 10 Hz, a knot every 10 s (rank 248), a window of 15 s
+const VARIANT_FRAMES = 23711;
+const VARIANT_DETRENDER = { numKnots: 244, window: 150, sigma: 3, edgeMode: "line" };
 const GRAM_ROWS = [128, 192, 256, 320, 352];
 // the FFT lengths at which the tuner measures the parameters of the motion correction kernels, those of the patches of
 // patch_peaks, and the pixels of the frames of a measurement, as many frames of each length as hold them
@@ -315,12 +317,15 @@ async function tuneMaximin(timer, bits) {
 
 /**
  * the traces per invocation of the subtraction of the trends of traces in rows, and two passes or the GEMM for the
- * coefficients, each the faster of the two with traces and coefficients bitwise equal to those of the default, on a
- * batch of traces of the detrender of the demixing
+ * coefficients, each the faster of the two with traces and coefficients bitwise equal to those of the default, on the
+ * traces of one submission of VARIANT_DETRENDER (SplineDetrender.getSubmissionTraces)
  */
 async function tuneDetrenderVariants(timer, bits) {
-    const nFramesPadded = roundUp(FRAMES, 4);
-    const nTraces = Math.floor(MAX_ENVELOPE_BYTES / (4 * nFramesPadded));
+    const nFramesPadded = roundUp(VARIANT_FRAMES, 4);
+    setKernelConfig(new KernelConfig());
+    const first = new SplineDetrender(VARIANT_FRAMES, VARIANT_DETRENDER);
+    const nTraces = first.getSubmissionTraces();
+    first.destroy();
     const source = generateNormal(nTraces * nFramesPadded, 1);
     const traces = createEmptyBuffer(source.size);
     const candidates = new Map([
@@ -332,7 +337,7 @@ async function tuneDetrenderVariants(timer, bits) {
     const outputs = new Map();
     for (const [name, config] of candidates) {
         setKernelConfig(config);
-        const detrender = new SplineDetrender(FRAMES, DETRENDER);
+        const detrender = new SplineDetrender(VARIANT_FRAMES, VARIANT_DETRENDER);
         const coefficients = createEmptyBuffer(4 * nTraces * roundUp(detrender.splineRank, 4));
         const labelTimes = await timer.timeRuns((encoder) => {
             encoder.copyBufferToBuffer(source, 0, traces, 0, source.size);

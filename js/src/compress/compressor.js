@@ -54,6 +54,10 @@ export const QR_MAX_ROWS = 1024;
 export const MAX_COMPONENTS = 4 * 7 - N_OVERSAMPLES;
 // the bindings of the parts of a row group that block_products.wgsl reads
 const MAX_MOVIE_PARTS = 8;
+// the blocks of a row group decomposed at once (_submitBlockDecompositions): the buffers over the frames of a block are
+// the most of a stage, so that a stage and two row groups of a motion correction read fit on a GPU of 6 GB (concat_1p
+// on the RTX A1000)
+const DECOMPOSITION_BLOCKS = 16;
 // masknmf's GB of device_memory_gb
 const GIGABYTE = 2 ** 30;
 // the bytes of a row group of more than one row of blocks: the first read and the last stage of a movie do not overlap
@@ -208,6 +212,19 @@ export function getDecompositionBytes(nBlocks, nPixels, rank, nFramesPadded) {
         2 +
         nSketch * kp * nEntries;
     return 4 * (nBlocks * perBlock + nFramesPadded);
+}
+
+/**
+ * the bytes of the GPU buffers of Compressor._submitBlockDecompositions for nBlocks blocks: those of
+ * _encodeDecomposition for a batch of DECOMPOSITION_BLOCKS blocks at most, and with more blocks the buffers of all
+ * blocks that the batches copy their results into: the temporal and spatial components, their number and their
+ * roughness sums
+ */
+export function getBatchedDecompositionBytes(nBlocks, nPixels, rank, nFramesPadded) {
+    const batch = Math.min(nBlocks, DECOMPOSITION_BLOCKS);
+    const rp = 4 * Math.ceil(rank / 4);
+    const results = nBlocks > batch ? nBlocks * (rp * nFramesPadded + nPixels * rp + 1 + 4 * rp) : 0;
+    return getDecompositionBytes(batch, nPixels, rank, nFramesPadded) + 4 * results;
 }
 
 /**
@@ -525,18 +542,25 @@ export class Compressor extends GPUComputation {
 
     /**
      * The bytes of the GPU buffers of a stage of nBlocks blocks of the movie in nParts parts of nRows rows and partWidth
-     * columns, besides the movie: those of _encodeDecomposition and of the pixel statistics, and with a detrender the
-     * trend coefficients and those of its encode (see getMovieLayout)
+     * columns, besides the movie: those of _submitBlockDecompositions and of the pixel statistics, and with a detrender
+     * the trend coefficients and those of its encode for the rows of one submission (see getMovieLayout)
      */
     _getStageBytes(nBlocks, nRows, nParts, partWidth) {
         const nPartPixels = nParts * nRows * partWidth;
         const rank = Math.min(this._maxComponents, this._nFrames);
-        let stageBytes = getDecompositionBytes(nBlocks, this._nPixels, rank, this._nFramesPadded) + 8 * nPartPixels;
+        let stageBytes =
+            getBatchedDecompositionBytes(nBlocks, this._nPixels, rank, this._nFramesPadded) + 8 * nPartPixels;
         if (this._detrender !== null) {
             stageBytes += 4 * nPartPixels * roundUp(this._detrender.splineRank, 4);
-            stageBytes += this._detrender.getEncodeBytes(nRows * partWidth, partWidth);
+            const submissionRows = Math.min(nRows, this._getDetrenderSubmissionRows(partWidth));
+            stageBytes += this._detrender.getEncodeBytes(submissionRows * partWidth, partWidth);
         }
         return stageBytes;
+    }
+
+    /** the rows of a part of partWidth columns in one submission of the detrender, see getSubmissionTraces */
+    _getDetrenderSubmissionRows(partWidth) {
+        return Math.max(1, Math.floor(this._detrender.getSubmissionTraces() / partWidth));
     }
 
     /** frees the GPU buffers of the compression now, see GPUComputation.destroy */
@@ -981,9 +1005,10 @@ export class Compressor extends GPUComputation {
                     })
                 )
             );
+            let blockWeights = null;
             let weights = null;
             if (pixelWeighting !== null) {
-                const blockWeights = new Float32Array(offsets.length * blockHeight * blockWidth);
+                blockWeights = new Float32Array(offsets.length * blockHeight * blockWidth);
                 let first = 0;
                 for (const k of blockRows) {
                     for (const col of colStarts) {
@@ -1021,7 +1046,7 @@ export class Compressor extends GPUComputation {
             let coefficients = null;
             if (this._detrender !== null) {
                 coefficients = this._buffer("trend_coefficients", 4 * nPartPixels * rank4);
-                const chunkRows = Math.max(1, Math.floor(this._detrender.getSubmissionTraces() / partWidth));
+                const chunkRows = this._getDetrenderSubmissionRows(partWidth);
                 parts.forEach((part, p) => {
                     for (let row = sharedRows; row < nRows; row += chunkRows) {
                         this._detrender.encode(encoder, part, Math.min(row + chunkRows, nRows) * partWidth, {
@@ -1046,10 +1071,11 @@ export class Compressor extends GPUComputation {
                 );
             }
             this._encodePixelStatistics(encoder, data);
-            const decomposition = this._encodeDecomposition(
+            const decomposition = this._submitBlockDecompositions(
                 encoder,
-                "movie",
                 data,
+                offsets,
+                blockWeights,
                 maxComponents,
                 blocksSeed,
                 blockRows[0] * colStarts.length
@@ -1064,7 +1090,6 @@ export class Compressor extends GPUComputation {
             if (coefficients !== null) {
                 reads.push([coefficients, Float32Array, nPartPixels * rank4]);
             }
-            this._submit(encoder);
             const nDecompositionReads = decomposition.reads.length;
             // not polled: the rows of the next group are read meanwhile, and their uploads submit
             groups.push(
@@ -1249,6 +1274,63 @@ export class Compressor extends GPUComputation {
             getSpatialRoughness(spatial, nColumns, this._blockShape),
             getTemporalRoughness(sums, nColumns, this._nFrames),
         ];
+    }
+
+    /**
+     * _encodeDecomposition of the blocks of a row group of the movie, data with the block offsets offsets and the
+     * weights blockWeights of the pixels of each block (or null), into encoder, which this submits. In batches of
+     * DECOMPOSITION_BLOCKS blocks that use the same buffers, each batch copying its results into buffers of all blocks
+     * and submitted on its own: its kernels take uniforms and a row of ones that queue writes set, which take effect
+     * before the submission. The same values as one call, since the decomposition of a block does not use the other
+     * blocks, and the random matrix of block i comes from seed and firstBlock + i. Returns what _encodeDecomposition
+     * returns.
+     */
+    _submitBlockDecompositions(encoder, data, offsets, blockWeights, rank, seed, firstBlock) {
+        const n = data.nBlocks;
+        if (n <= DECOMPOSITION_BLOCKS) {
+            const decomposition = this._encodeDecomposition(encoder, "movie", data, rank, seed, firstBlock);
+            this._submit(encoder);
+            return decomposition;
+        }
+        const [nPixels, nFramesPadded] = [this._nPixels, this._nFramesPadded];
+        const rp = 4 * Math.ceil(rank / 4);
+        const temporal = this._buffer("temporal all", 4 * n * rp * nFramesPadded);
+        const spatial = this._buffer("spatial all", 4 * n * nPixels * rp);
+        const nComponents = this._buffer("n_components all", 4 * n);
+        const roughness = this._buffer("roughness all", 16 * n * rp);
+        let batch = null;
+        for (let first = 0; first < n; first += DECOMPOSITION_BLOCKS) {
+            if (first > 0) {
+                encoder = this._newEncoder();
+            }
+            const last = Math.min(first + DECOMPOSITION_BLOCKS, n);
+            const batchOffsets = offsets.subarray(first, last);
+            const batchData = {
+                ...data,
+                nBlocks: last - first,
+                blockOffsets: createBuffer(batchOffsets),
+                chunks: createBuffer(getSketchChunks(batchOffsets, data.frameWidth, this._blockShape, false)),
+                weights:
+                    blockWeights === null
+                        ? null
+                        : createBuffer(blockWeights.subarray(first * nPixels, last * nPixels)),
+            };
+            batch = this._encodeDecomposition(encoder, "movie", batchData, rank, seed, firstBlock + first);
+            const [[batchSpatial], [batchComponents], [batchRoughness]] = batch.reads;
+            const copy = (source, destination, blockBytes) =>
+                encoder.copyBufferToBuffer(source, 0, destination, first * blockBytes, (last - first) * blockBytes);
+            copy(batch.temporal, temporal, 4 * rp * nFramesPadded);
+            copy(batchSpatial, spatial, 4 * nPixels * rp);
+            copy(batchComponents, nComponents, 4);
+            copy(batchRoughness, roughness, 16 * rp);
+            this._submit(encoder);
+        }
+        const reads = [
+            [spatial, Float32Array, n * nPixels * rp],
+            [nComponents, Uint32Array, n],
+            [roughness, Float32Array, 4 * n * rp],
+        ];
+        return { temporal, rowsPerBlock: rp, reads, finish: batch.finish };
     }
 
     /**

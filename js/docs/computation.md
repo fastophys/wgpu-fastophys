@@ -157,7 +157,7 @@ Each buffer of a part of a batch has at most 512 MiB (`MAX_PART_BYTES`). These b
 and the inverse column FFTs, up to 1.5 GiB in all. `_estimateShifts` sends a batch to the GPU in parts whose raw frames
 and spectra fit in such a buffer. With more than one part, it uploads and transforms the frames of each part twice.
 The first time gives the integer shifts of the batch. The second time gives the subpixel rounds. `_correctChunkMean`
-corrects a chunk in parts of at most 64 frames, with buffers of at most 128 MiB (`MAX_CORRECTION_BYTES`). The first
+corrects a chunk in parts of at most 64 frames, with buffers of at most 64 MiB (`MAX_CORRECTION_BYTES`). The first
 template is the median of bands of rows, which `readRowsPerFrame` reads.
 
 The `UploadPool` of the raw frames holds at most 512 MiB, one part. On the A1000, the pool grew to 2 GiB without this
@@ -275,13 +275,15 @@ The window cuts the tails of the sinc interpolation of the FFT shift. So the rig
 of whole frames, most near the edges of the band. On 1,000 frames of the raw test movie, one band of all rows gave a
 rank of 3,241, and 5 bands a rank of 3,249.
 
-`correct` reads and corrects the raw frames in chunks. Each buffer of a chunk has at most 128 MiB
+`correct` reads and corrects the raw frames in chunks. Each buffer of a chunk has at most 64 MiB
 (`MAX_CORRECTION_BYTES`) and one storage binding. The `UploadPool` of the raw frames holds one chunk at most. The reads
 of the next 4 chunks are in flight while the GPU corrects one (`READS_IN_FLIGHT`). With 4 reads in flight instead of
 1, the compression of the raw test movie took 9 to 14% less time on the three GPUs. `readRowsPerFrame` gives the raw
 frames of a chunk as one array per frame, and the `UploadPool` copies these arrays into its `MAP_WRITE` buffers. With no
 copy of the frames into one array, the compression of the raw test movie took 1.6 to 3.7% less time on the three GPUs.
-The values of a raw movie of 8-bit integers go to the GPU as int16 values (`getRawBytes`).
+The values of a raw movie go to the GPU as they are (`getRawBytes`): 8-bit integers four in each u32, 16-bit integers
+two in each u32. The kernels read them with `raw_bits` (`RAW_FORMATS`). Before, the main thread converted 8-bit values
+to int16: 63 s of the 124 s of the compression of concat_1p (23,711 frames of 600 x 600 pixels) on the RTX A1000.
 
 The shift kernels write the corrected rows of a chunk as int16 values, two in each u32 (`int16_rows`), and
 `tile_frames.wgsl` copies these values into the tiles of the parts. These rows have half the bytes of float32 rows. With
@@ -387,7 +389,10 @@ the first motion correction read, before the first decompositions.
    correction, `MotionCorrection.correct` reads the raw movie once for each motion correction read, at its first row
    group, and writes the rows of all row groups of the read. With `motionCorrector` and one read, this read also gives
    the shifts (`MotionCorrectionWithEstimation`).
-5. One GPU stage per row group detrends the rows, computes the pixel statistics and decomposes the blocks.
+5. One GPU stage per row group detrends the rows, computes the pixel statistics and decomposes the blocks. The stage
+   detrends in submissions of whole rows (`getSubmissionTraces`). It decomposes the blocks in batches of 16
+   (`DECOMPOSITION_BLOCKS`), one submission each, which use the same buffers. Thus the stages take less memory, and the
+   motion correction reads hold more rows: 12 reads of concat_1p on the RTX A1000, not 19.
 6. `compress` reads the results of a stage in one readback and keeps the components that pass the thresholds. While
    the GPU runs a stage, the worker reads the rows of the next row group.
 7. It assembles U and V on the CPU.
@@ -419,6 +424,7 @@ The compression uses 40 s, 25 s and 0.3 s. The demixing uses 20 s, 20 s and 0.3 
 
 | Step | Kernel |
 |---|---|
+| Solve matrix (BᵀB)⁻¹Bᵀ, when the detrender is created | `spline_solve.wgsl`, in float32 as masknmf computes it: `band_cholesky` factors the band of BᵀB, which the CPU computes in float64 (`getGramBand`), and `band_solve` solves for each frame. A B-spline basis of degree 3 gives a band of 3 subdiagonals. |
 | Smoothing, rolling minimum and maximum | `maximin.wgsl`, in segments of frames. The kernel config sets the segment length. |
 | Coefficients of the B-spline fit | A GEMM, or `spline_coefficients.wgsl` if `splineTwoPasses` of the kernel config is `true`. |
 | Subtraction of the trend | `subtract_trend.wgsl`. For traces in rows, `subtract_trend_rows.wgsl` if `subtractTrendTracesPerInvocation` of the kernel config is 4. |
@@ -642,6 +648,14 @@ correlation image. The generator then ends without a value.
 | `signals` | The `SignalBuffers` of the current iteration. A new object after each change of the support or of the number of signals. |
 | `backgroundRank` | The rank of the ring term, or `null` until the ring model estimates it. |
 | `getSuperpixels()` | `[image, peaks, purePeaks]` of the last `initializeSignals`: the local correlation image `[height * width]`, and the pixels of the superpixels and of the pure superpixels, row-major. `null` before the first initialization. |
+| `async getResults()` | masknmf's `DemixingResults` of the last pass of `demix`, read back from the GPU: `getDemixingResults` of `results.js`. An error before the end of a pass. |
+
+`results.js` repeats `demix/_results.py`:
+
+| Function | Result |
+|---|---|
+| `async getDemixingResults(compressionResults, signals, correlation, localCorrelation)` | The arguments of masknmf's `DemixingResults` constructor by their names, as `get_demixing_results` gives them: a tensor as `{ values, shape }`, a sparse tensor as `{ rows, cols, values, shape }` with its entries sorted by row, then column. Without a ring term, the factorized ring term is zeros of rank 1. Without a detrender of the compression, there is no trend basis. |
+| `async exportDemixingResults(results)` | The bytes of masknmf's HDF5 file of the results, as the `export` of masknmf's `DemixingResults` writes it: each tensor with the attribute `layout` "strided", each sparse tensor as a group with the attribute `layout` "sparse_coo" and its `indices` (int64), `values` and `size`. h5wasm writes the file in its memory file system, so the page holds the whole file. masknmf's `from_hdf5` reads it. |
 
 ## `SignalBuffers`: `hals.js`
 
@@ -655,6 +669,7 @@ correlation image. The generator then ends without a value.
 | `async getC()` | Readback of the traces: `[n_frames, n_signals]`. |
 | `getTrace(signal)` | A promise of the trace of one signal: `[n_frames]`. A readback. |
 | `getB()` | A promise of the static baseline: `[n_pixels]`. A readback. |
+| `async getFactorizedRingTerm()` | Readback of the ring term: `[q0 [rank, ring_rank], q1 [ring_rank, n_frames]]`, or `null` without a ring term. |
 | `indexSelect(indices)` | New `SignalBuffers` of the signals at the sorted `indices`, with the same baseline and ring term. |
 
 The main index structures:
@@ -696,7 +711,7 @@ Each computation module exports the list of its WGSL files:
 | List | Module | Content |
 |---|---|---|
 | `COMPRESSOR_SHADERS` | `compressor.js` | The kernels of the compression. |
-| `DETRENDER_SHADERS` | `detrender.js` | `maximin.wgsl`, `subtract_trend.wgsl`, `subtract_trend_rows.wgsl`, `spline_coefficients.wgsl`, `gemm_nt.wgsl` |
+| `DETRENDER_SHADERS` | `detrender.js` | `maximin.wgsl`, `subtract_trend.wgsl`, `subtract_trend_rows.wgsl`, `spline_coefficients.wgsl`, `spline_solve.wgsl`, `transpose.wgsl`, `gemm_nt.wgsl` |
 | `DEMIXING_FRAMES_SHADERS` | `demix/frames.js` | `demixing_frames.wgsl`, `ring_frame.wgsl` |
 | `MOTION_CORRECTED_FRAMES_SHADERS` | `motion_correct/frames.js` | `frame_texture.wgsl` and `MOTION_CORRECTION_SHADERS` |
 | `DEMIXER_SHADERS` | `demixer.js` | The kernels of `background.js`, `correlation.js`, `hals.js`, `local_correlation.js`, `merge.js`, `linalg.js`, and some more. |
@@ -816,8 +831,8 @@ of candidates changes. The keys then change, and the old configs are not used.
 | Part | What it measures | Seconds in Firefox, Radeon 780M / RTX A1000 |
 |---|---|---|
 | `hardware` | The read bandwidth for sizes from 256 KiB to 64 MiB, the L2 size, the bandwidth of the memory, and the workgroups that run at the same time with the largest workgroup memory (`hardware_probes.wgsl`) | 0.2 / 0.3 |
-| `maximin` | The segment length for each point of the grid, on a batch of 256 MiB of traces | 10.2 / 8.2 |
-| `detrender` | The subtraction and the coefficients of the demixing detrender, for 12,000 frames | 1.5 / 1.4 |
+| `maximin` | The segment length for each point of the grid, on a batch of 256 MiB of traces | 6.5 / 4.2 |
+| `detrender` | The subtraction and the coefficients of the demixing detrender of a long one-photon movie, 23,711 frames at rank 248, on the traces of one submission | 0.6 / 0.4 |
 | `gram` | `gram.wgsl` and the GEMM for each number of rows, with 12,000 columns | 0.3 / 1.1 |
 | `shaders` | The variants, on a random compression of 256 x 256 pixels and 6,000 frames | 1.2 / 1.8 |
 | `motionCorrection` | The workgroup sizes and the chunk of the motion correction kernels for each FFT length, see "The parameters of the motion correction" | 3.1 / 2.3, and 8.8 / 10.6 with empty shader caches |
@@ -930,9 +945,8 @@ These points keep the UI fast:
 | QR and eigendecompositions of the ring model | numpy on the CPU | WGSL on the GPU (`linalg.js`) |
 | Statistics of the traces of the local correlation image | `trace_statistics.wgsl`, with subgroups | `trace_statistics_workgroup.wgsl` |
 | Least squares of the reassignment | numpy | ml-matrix, one SVD per group of signals |
-| Solve matrix of the detrender | numpy, float64 | ml-matrix, float64 |
 | Gaussian weights of the detrender | torch, float32 | Computed in float64, then rounded to float32. Some weights differ by 1 float32 step. |
-| Export of the results | `get_results`, masknmf's `DemixingResults` | None |
+| Export of the results | `get_results`, then the `export` of masknmf's `DemixingResults`, with h5py | `getResults`, then `exportDemixingResults`, with h5wasm. The file has the same groups, datasets, types and attributes, without the three ROI averages, which masknmf's constructor computes when `from_hdf5` reads the file. |
 | Custom initialization | Yes | None |
 | Storage of the kernel config | A YAML file per adapter in `python/configs/tuned/` | `localStorage`, one entry per adapter |
 | Kernel of the ring term of HALS | Tuned with subgroups of 64: `gemm_nn.wgsl` or `gemm_nt.wgsl` | `gemm_nt.wgsl` |

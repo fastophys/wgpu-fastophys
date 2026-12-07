@@ -787,6 +787,30 @@ export class SignalBuffers {
         const [height, width] = this._compression.fovShape;
         return readBuffer(this._buffers.b, Float32Array, height * width);
     }
+
+    /**
+     * the factorized ring term [q0 [rank, ring_rank], q1 [ring_rank, n_frames]], row-major, copied back from the GPU,
+     * or null if there is no ring term
+     */
+    async getFactorizedRingTerm() {
+        if (this._ringRank === 0) {
+            return null;
+        }
+        const { rank, nFrames, nFramesPadded } = this._compression;
+        const ringRank = this._ringRank;
+        const rrp = this.ringRankPadded;
+        const q0Padded = await readBuffer(this._buffers.ringLeft, Float32Array, rank * rrp);
+        const q1Padded = await readBuffer(this._buffers.ringRight, Float32Array, rrp * nFramesPadded);
+        const q0 = new Float32Array(rank * ringRank);
+        for (let k = 0; k < rank; k++) {
+            q0.set(q0Padded.subarray(k * rrp, k * rrp + ringRank), k * ringRank);
+        }
+        const q1 = new Float32Array(ringRank * nFrames);
+        for (let r = 0; r < ringRank; r++) {
+            q1.set(q1Padded.subarray(r * nFramesPadded, r * nFramesPadded + nFrames), r * nFrames);
+        }
+        return [q0, q1];
+    }
 }
 
 /** Spatial and temporal HALS updates of masknmf's localNMF on the GPU */

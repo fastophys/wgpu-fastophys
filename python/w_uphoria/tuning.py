@@ -62,10 +62,12 @@ TILED_WIDTH = 512
 # the traces of a measurement of the detrender, a batch of encode divided by this: the number of traces of a batch
 # changes the fastest segment length, as it changes how many workgroups run at the same time
 BATCH_DIVISOR = 1
-# the frames of the other kernels, the detrender of the demixing (a window of 20 s and a knot every 20 s at 19.7 Hz),
-# and the rows of the Gram matrices
+# the frames of the other kernels and the rows of the Gram matrices
 FRAMES = 12000
-DETRENDER = {"num_knots": 30, "window": 393, "sigma": 0.3 * 19.6568}
+# the detrender of tune_detrender_variants, where the paths of the coefficients differ most: the demixing detrender of a
+# long one-photon movie, 23,711 frames at 10 Hz, a knot every 10 s (rank 248), a window of 15 s
+VARIANT_FRAMES = 23711
+VARIANT_DETRENDER = {"num_knots": 244, "window": 150, "sigma": 3.0, "edge_mode": "line"}
 GRAM_ROWS = (128, 192, 256, 320, 352)
 # the ring term: signals, ring rank, frames
 RING_TERM_SHAPE = (256, 240, FRAMES)
@@ -227,12 +229,13 @@ def tune_maximin(timer: GPUTimer, bits: BitCheck) -> tuple[tuple[TunedSegment, .
 def tune_detrender_variants(timer: GPUTimer, bits: BitCheck) -> tuple[int, bool, dict]:
     """
     the traces per invocation of the subtraction of the trends of traces in rows, and two passes or the GEMM for the
-    coefficients, each the faster of the two with traces and coefficients bitwise equal to those of the default, on a
-    part of a batch of traces of the detrender of the demixing
+    coefficients, each the faster of the two with traces and coefficients bitwise equal to those of the default, on the
+    traces of one submission of VARIANT_DETRENDER (SplineDetrender.get_submission_traces)
     """
     device = pygfx.renderers.wgpu.get_shared().device
-    n_frames_padded = round_up(FRAMES, 4)
-    n_traces = MAX_ENVELOPE_BYTES // (4 * n_frames_padded) // BATCH_DIVISOR
+    n_frames_padded = round_up(VARIANT_FRAMES, 4)
+    set_kernel_config(KernelConfig())
+    n_traces = SplineDetrender(VARIANT_FRAMES, **VARIANT_DETRENDER).get_submission_traces()
     source = generate_normal(n_traces * n_frames_padded, 1)
     traces = create_empty_buffer(device, source.size)
     candidates = {
@@ -243,7 +246,7 @@ def tune_detrender_variants(timer: GPUTimer, bits: BitCheck) -> tuple[int, bool,
     times, outputs = {}, {}
     for name, config in candidates.items():
         set_kernel_config(config)
-        detrender = SplineDetrender(FRAMES, **DETRENDER)
+        detrender = SplineDetrender(VARIANT_FRAMES, **VARIANT_DETRENDER)
         coefficients = create_empty_buffer(device, 4 * n_traces * round_up(detrender.spline_rank, 4))
 
         def encode(encoder: wgpu.GPUCommandEncoder):

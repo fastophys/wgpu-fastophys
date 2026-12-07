@@ -16,7 +16,13 @@ import {
     setConstantsAndResources,
     writeBuffer,
 } from "../core/gpu.js";
-import { MOTION_CORRECTION_SHADERS, MotionCorrection, getHighpassTaps, getRawBytes } from "./motion_correction.js";
+import {
+    MOTION_CORRECTION_SHADERS,
+    MotionCorrection,
+    RAW_FORMATS,
+    getHighpassTaps,
+    getRawBytes,
+} from "./motion_correction.js";
 
 // the WGSL files of MotionCorrectedFrames, HighpassedFrames and RollingFrames, with those of their MotionCorrection,
 // for preloadShaders
@@ -113,7 +119,8 @@ export class HighpassedFrames {
         this._movie = movie;
         this.sigma = sigma;
         // the raw frame as the GPU reads it (getRawBytes), the taps of the kernel, and the highpassed values
-        this._raw = createEmptyBuffer(2 * height * width);
+        const [bits, signed] = RAW_FORMATS[dtype];
+        this._raw = createEmptyBuffer((bits / 8) * height * width);
         this._taps = createBuffer(taps);
         this.values = createEmptyBuffer(4 * height * width);
         this._highpass = loadShader("highpass_frames.wgsl");
@@ -122,7 +129,8 @@ export class HighpassedFrames {
             {
                 height,
                 width,
-                raw_unsigned: dtype === "uint16",
+                raw_unsigned: !signed,
+                raw_bits: bits,
                 radius,
                 n_taps: taps.length / 4,
             },

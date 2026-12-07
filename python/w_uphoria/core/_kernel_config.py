@@ -21,7 +21,7 @@ SHADER_DIR = Path(__file__).resolve().parents[3] / "kernels"
 TUNED_DIR = Path(__file__).resolve().parents[2] / "configs" / "tuned"
 # part of the adapter key, changed when the code or a list of candidates of the tuner changes, so that the configs of
 # older tunings are not used; a change of a kernel changes the hash of the kernels instead
-TUNING_VERSION = 4
+TUNING_VERSION = 6
 # the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 # of 221 and 441 frames
 DEFAULT_SEGMENT_FRAMES = 1536

@@ -58,10 +58,15 @@ class GPUComputation:
         return self._buffers[name]
 
     def destroy(self):
-        """frees the buffers by name now, instead of when they are collected; they are created again when used"""
+        """
+        frees the buffers by name and the partial products of the GEMMs now, instead of when they are collected; they
+        are created again when used
+        """
         for buffer in self._buffers.values():
             buffer.destroy()
         self._buffers.clear()
+        for gemm in self._gemms.values():
+            gemm.destroy()
 
     def _encode_x_sub_y(
         self,

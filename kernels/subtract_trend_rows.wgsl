@@ -20,6 +20,9 @@ var<storage, read> basis: array<vec4<f32>>;
 // x: traces of the call, y: its first trace; a uniform since it changes with the calls
 @group(0) @binding(3)
 var<uniform> sizes: vec4<u32>;
+// [n_frames] the vec4s of the basis that are not zero at each frame, [first, last), as in subtract_trend.wgsl
+@group(0) @binding(4)
+var<storage, read> frame_groups: array<vec2<u32>>;
 
 override n_frames: u32;
 override n_frames_padded: u32;
@@ -55,11 +58,13 @@ fn subtract_trend_rows(
     let c1 = select(c0, c0 + n_vec4, trace0 + 1u < sizes.x);
     let c2 = select(c0, c0 + 2u * n_vec4, trace0 + 2u < sizes.x);
     let c3 = select(c0, c0 + 3u * n_vec4, trace0 + 3u < sizes.x);
+    // the sums over the vec4s of frame_groups: the sums over all vec4s, see trend of subtract_trend.wgsl
+    let groups = frame_groups[t];
     var trend0 = 0.0;
     var trend1 = 0.0;
     var trend2 = 0.0;
     var trend3 = 0.0;
-    for (var k = 0u; k < n_vec4; k++) {
+    for (var k = groups.x; k < groups.y; k++) {
         let b = basis[k * n_frames + t];
         trend0 += dot(coefficients[c0 + k], b);
         trend1 += dot(coefficients[c1 + k], b);

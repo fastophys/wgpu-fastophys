@@ -37,9 +37,9 @@ export const MOTION_CORRECTION_SHADERS = [
     "highpass_frames.wgsl",
 ];
 
-// [bits, signed] of the values of the raw movies on the GPU, by the dtype of ScanImageTiff: 8-bit values are uploaded
-// as int16 (see _upload)
-const RAW_FORMATS = { uint8: [16, true], int8: [16, true], uint16: [16, false], int16: [16, true] };
+// [bits, signed] of the values of the raw movies on the GPU, by the dtype of ScanImageTiff: the values are uploaded as
+// they are (see getRawBytes), and the kernels widen them
+export const RAW_FORMATS = { uint8: [8, false], int8: [8, true], uint16: [16, false], int16: [16, true] };
 // masknmf's limit of the frames of the first template (compute_template)
 const TEMPLATE_FRAMES = 500;
 // the frames of the inverse column FFTs at once, see cross_correlation_peaks.wgsl
@@ -49,9 +49,10 @@ const PEAK_FRAMES = 32;
 const MAX_PART_BYTES = 2 ** 29;
 // the frames of a chunk of the template corrected at once, 8 bytes per pixel and frame in apply_rigid_shifts.wgsl, and
 // the most bytes of each buffer of a part of a chunk of the template or of a chunk of MotionCorrection: the buffers of
-// the template exist together with the buffers of the shifts of the batches
+// the template exist together with the buffers of the shifts of the batches. 64 MiB, so that a stage of the compression
+// with two row groups of a motion correction read fits on a GPU of 6 GB (concat_1p on the RTX A1000)
 const PART_FRAMES = 64;
-export const MAX_CORRECTION_BYTES = 2 ** 27;
+export const MAX_CORRECTION_BYTES = 2 ** 26;
 // the reads of chunks of raw frames in flight in a motion correction read: 4 made the compression of the raw test
 // movie 9 to 14% faster than 1 on the Radeon 780M, the RTX A1000 and the RTX 3080 in Firefox; a raw chunk has at most
 // MAX_CORRECTION_BYTES
@@ -165,14 +166,13 @@ export async function loadMotionCorrection(bytes) {
 
 /**
  * the bytes of raw frames (a typed array, or one per frame as readRowsPerFrame gives them) as the GPU reads them,
- * 16-bit integers (8-bit values as int16) two per u32 from the low bits on, padded to a multiple of 4 bytes: a list of
- * Uint8Arrays, one after the other, views of the frames where they are 16-bit
+ * 16-bit integers two per u32 or 8-bit integers four per u32, from the low bits on (see RAW_FORMATS), padded to a
+ * multiple of 4 bytes: a list of Uint8Arrays, one after the other, views of the frames
  */
 export function getRawBytes(frames) {
-    const pieces = (ArrayBuffer.isView(frames) ? [frames] : frames).map((piece) => {
-        const values = piece.BYTES_PER_ELEMENT === 1 ? Int16Array.from(piece) : piece;
-        return new Uint8Array(values.buffer, values.byteOffset, values.byteLength);
-    });
+    const pieces = (ArrayBuffer.isView(frames) ? [frames] : frames).map(
+        (piece) => new Uint8Array(piece.buffer, piece.byteOffset, piece.byteLength)
+    );
     const nBytes = pieces.reduce((total, piece) => total + piece.length, 0);
     if (nBytes % 4 !== 0) {
         pieces.push(new Uint8Array(4 - (nBytes % 4)));
@@ -761,10 +761,10 @@ export class RigidMotionCorrector extends GPUComputation {
         if (n > this._spectrumFrames) {
             return null;
         }
-        const [height, width] = this._movieFormat;
+        const [height, width, bits] = this._movieFormat;
         const [paddedHeight, paddedWidth] = this._frameWindows.lengths;
         const spectrumBytes = 8 * paddedHeight * (Math.floor(paddedWidth / 2) + 1);
-        const rawBytes = 4 * Math.ceil((n * height * width) / 2);
+        const rawBytes = 4 * Math.ceil((n * height * width * bits) / 32);
         const weighted = this._pixelWeighting !== null;
         // with a pixel weighting: the template spectra of w^2 template and of w^2 and the copy of the second, the
         // spectra of the squared frames, and the weights; with the highpass filter the reference frames
@@ -967,7 +967,7 @@ export class RigidMotionCorrector extends GPUComputation {
      * the rows within the radius of the kernel from the output rows
      */
     _encodeHighpass(encoder, key, raw, n, rawFirstRow, rawRows, firstRow, nRows, out) {
-        const [height, width, , signed] = this._movieFormat;
+        const [height, width, bits, signed] = this._movieFormat;
         const { taps, radius, nTaps } = this._highpass;
         const shader = this._shader("highpass_frames", key);
         const constants = {
@@ -976,6 +976,7 @@ export class RigidMotionCorrector extends GPUComputation {
             raw_first_row: rawFirstRow,
             raw_rows: rawRows,
             raw_unsigned: !signed,
+            raw_bits: bits,
             radius,
             n_taps: nTaps,
         };
@@ -1334,7 +1335,7 @@ export class RigidMotionCorrector extends GPUComputation {
      * RigidRegistrationArray.
      */
     async _correctChunkMean(read, n, means, index) {
-        const [height, width, , signed] = this._movieFormat;
+        const [height, width, bits, signed] = this._movieFormat;
         const [paddedHeight, paddedWidth] = this._frameWindows.lengths;
         const shifts = this._buffer("chunk_shifts", 8 * n);
         let uploaded = null;
@@ -1361,6 +1362,7 @@ export class RigidMotionCorrector extends GPUComputation {
             height,
             width,
             raw_unsigned: !signed,
+            raw_bits: bits,
             raw_float: this._highpass !== null,
             n_window_rows: paddedHeight,
             n_window_cols: paddedWidth,
@@ -1866,7 +1868,7 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
      * buffer each, see apply_pwrigid_shifts.wgsl
      */
     async _correctChunkMean(read, n, means, index) {
-        const [height, width, , signed] = this._movieFormat;
+        const [height, width, bits, signed] = this._movieFormat;
         const [nPatchRows, nPatchCols] = this._patchGrid;
         const shifts = this._buffer("chunk_patch_shifts", 8 * n * nPatchRows * nPatchCols);
         const rigidShifts = this._buffer("rigid_shifts", 8 * Math.min(n, this._batchSize));
@@ -1897,6 +1899,7 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
             first_row: 0,
             n_rows: height,
             raw_unsigned: !signed,
+            raw_bits: bits,
             raw_float: this._highpass !== null,
             n_out_frames: partFrames,
         };
@@ -1965,7 +1968,7 @@ export class MotionCorrection extends GPUComputation {
         }
         this._movie = movie;
         this._shape = [nFrames, height, width];
-        this._unsigned = !format[1];
+        [this._bits, this._unsigned] = [format[0], !format[1]];
         this._shifts = shifts;
         this._shiftsPerFrame = shiftsPerFrame;
         // the most bytes of a buffer of a chunk; a binding takes all of a buffer
@@ -1993,9 +1996,9 @@ export class MotionCorrection extends GPUComputation {
         this._setLargestShifts(largest);
     }
 
-    /** subtracted from the corrected values before they are rounded to int16 */
+    /** subtracted from the corrected values before they are rounded to int16: 32768 for uint16 movies, else 0 */
     get offset() {
-        return this._unsigned ? 32768 : 0;
+        return this._unsigned && this._bits === 16 ? 32768 : 0;
     }
 
     /** frees the buffers by name, the twiddles, the grids and the buffers of the uploads now */
@@ -2042,7 +2045,7 @@ export class MotionCorrection extends GPUComputation {
     async correctRawFrame(rawFrame, t, out) {
         const [, height, width] = this._shape;
         const band = this._prepareBand(0, height, [t, t + 1], out, null);
-        const raw = this._chunkBuffer("raw", 2 * height * width, 1, 1);
+        const raw = this._chunkBuffer("raw", (this._bits / 8) * height * width, 1, 1);
         await this._uploads.write(raw, getRawBytes(rawFrame));
         band.correctChunk(raw, 0, t, t + 1);
     }
@@ -2146,7 +2149,7 @@ export class MotionCorrection extends GPUComputation {
         const { chunkFrames } = band;
         const raw = this._chunkBuffer(
             "raw",
-            2 * (rawLast - rawFirst) * this._shape[2],
+            (this._bits / 8) * (rawLast - rawFirst) * this._shape[2],
             chunkFrames,
             frameStop - frameStart
         );
@@ -2195,6 +2198,7 @@ export class MotionCorrection extends GPUComputation {
             first_row: firstRow,
             n_rows: nRows,
             raw_unsigned: this._unsigned,
+            raw_bits: this._bits,
             int16_rows: !tiled,
             offset: this.offset,
         };
@@ -2235,7 +2239,8 @@ export class MotionCorrection extends GPUComputation {
             Object.assign(constants, { n_patch_rows: this._patchGrid[0], n_patch_cols: this._patchGrid[1] });
         }
         Object.assign(constants, { raw_first_row: rawFirst, raw_rows: rawLast - rawFirst });
-        frameBytes = Math.max(frameBytes, 2 * (rawLast - rawFirst) * width, tiled ? 0 : 4 * nRows * wordsPerRow);
+        const rawFrameBytes = (this._bits / 8) * (rawLast - rawFirst) * width;
+        frameBytes = Math.max(frameBytes, rawFrameBytes, tiled ? 0 : 4 * nRows * wordsPerRow);
         const chunkFrames = Math.max(1, Math.min(nOut, Math.floor(this._maxChunkBytes / frameBytes)));
         constants.n_out_frames = tiled ? nOut : chunkFrames;
         if (!tiled) {

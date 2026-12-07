@@ -28,10 +28,12 @@
 //     shift_rows_forward:    the FFT of one row of window_rows into spectra [n_frames of the chunk, n_rows, n_window_cols]
 //     shift_rows_inverse:    two rows of spectra times the column ramp, their inverse FFT into out
 //
-// The raw frames of a chunk are the rows raw_first_row:raw_first_row + raw_rows of each frame, 16-bit integers two per
-// u32 (the one of the even index in the low 16 bits), unsigned if raw_unsigned; they hold the rows of the window in the
-// frame. The ramps include the 1 / n of each pair of transforms. The FFTs are those of fft.wgsl, of one line by all
-// wg_size invocations of a workgroup or of two lines by half of them each.
+// The raw frames of a chunk are the rows raw_first_row:raw_first_row + raw_rows of each frame, integers of raw_bits
+// bits, unsigned if raw_unsigned: 16-bit integers two per u32 (the one of the even index in the low 16 bits), or 8-bit
+// integers four per u32 (the first 8 bits are the value of the index that is a multiple of 4, the next 8 bits the value
+// after it, and so on); they hold the rows of the window in the frame. The ramps include the 1 / n of each pair of
+// transforms. The FFTs are those of fft.wgsl, of one line by all wg_size invocations of a workgroup or of two lines by
+// half of them each.
 
 @group(0) @binding(0)
 var<storage, read> raw: array<u32>;
@@ -66,7 +68,9 @@ override n_rows: u32;
 override raw_first_row: u32 = 0u;
 override raw_rows: u32 = height;
 override raw_unsigned: bool;
-// raw holds float32 frames instead of 16-bit integers: the highpassed reference frames of highpass_frames.wgsl
+// 16 or 8
+override raw_bits: u32 = 16u;
+// raw holds float32 frames instead of integers: the highpassed reference frames of highpass_frames.wgsl
 override raw_float: bool = false;
 // out row by row in int16 values, else in tiles of float32 values
 override int16_rows: bool = false;
@@ -94,6 +98,13 @@ fn raw_value(t: u32, y: u32, x: u32) -> f32 {
     let index = (t * raw_rows + y - raw_first_row) * width + x;
     if (raw_float) {
         return bitcast<f32>(raw[index]);
+    }
+    if (raw_bits == 8u) {
+        let byte = (raw[index / 4u] >> ((index % 4u) * 8u)) & 0xffu;
+        if (raw_unsigned) {
+            return f32(byte);
+        }
+        return f32(i32(byte << 24u) >> 24u);
     }
     let word = raw[index / 2u];
     let half = select(word & 0xffffu, word >> 16u, (index & 1u) == 1u);

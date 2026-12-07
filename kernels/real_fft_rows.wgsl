@@ -7,9 +7,9 @@
 // spectrum[((t n_windows + w) padded_height + y) n_half + k] for row y of window w of frame t, frame frames.x + t of
 // the input.
 //
-// The input is raw frames, 16-bit integers (raw_bits 16) two per u32 from the low bits on, signed if raw_signed, or
-// float32 frames (raw_bits 0), [frames, height, width]. One workgroup per two rows, window and frame, the FFT of
-// fft.wgsl by all wg_size invocations.
+// The input is raw frames, 16-bit integers (raw_bits 16) two per u32 or 8-bit integers (raw_bits 8) four per u32, from
+// the low bits on, signed if raw_signed, or float32 frames (raw_bits 0), [frames, height, width]. One workgroup per two
+// rows, window and frame, the FFT of fft.wgsl by all wg_size invocations.
 //
 // With masknmf's pixel weighting w of the motion correction (weights, [height, width]), the terms of its weighted
 // objective: weighting 1 transforms the squares of the values (fft2 of the squared frames), 2 the values times the
@@ -51,6 +51,10 @@ fn pixel_value(t: u32, y: u32, x: u32) -> f32 {
     let index = (t * height + min(y, height - 1u)) * width + min(x, width - 1u);
     if (raw_bits == 0u) {
         return bitcast<f32>(input[index]);
+    }
+    if (raw_bits == 8u) {
+        let byte = (input[index >> 2u] >> ((index & 3u) * 8u)) & 0xffu;
+        return select(f32(byte), f32(i32(byte << 24u) >> 24u), raw_signed);
     }
     let half = (input[index >> 1u] >> ((index & 1u) * 16u)) & 0xffffu;
     return select(f32(half), f32(i32(half << 16u) >> 16u), raw_signed);

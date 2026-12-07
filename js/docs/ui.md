@@ -58,7 +58,7 @@ steps, in the order of `STEPS`:
 | `motionCorrection` | Motion correction | `motion-correct`, and the save button `save-motion-correction` | `motionCorrect` |
 | `compression` | Compression | `compress` | `compress` |
 | `initialization` | Initialization | `initialize` | `initialize` |
-| `demixing` | Demixing | `demix` | `demix` |
+| `demixing` | Demixing | `demix`, and the save button `save-demixing` | `demix` |
 
 A card has a header with its number, title and status, a form with the basic fields and an advanced section, a line
 for messages, a progress bar, its run button, and "defaults", which sets the defaults of the step.
@@ -176,7 +176,7 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `opening` | `true` while `loadMovie` opens a movie. | `loadMovie` |
 | `raw`, `imageNames` | Whether the movie is a raw movie, of 8-bit or 16-bit integers. The names of the images of the row: `RAW_IMAGE_NAMES` for a raw movie, else `IMAGE_NAMES`. | `loadMovie` |
 | `movieTexture`, `movieRange` | The `r32float` texture of the movie frame that the movie image shows, and the contrast range of the movie image. | `addMovieImage`, `loadMovie`. `showFrame` writes the texture. |
-| `cards`, `saveButton` | The `StepCard` of each step by step, and the save button of the card of the motion correction. | `createSteps` |
+| `cards`, `saveButton`, `saveResultsButton` | The `StepCard` of each step by step, the save button of the card of the motion correction, and the save button of the card of the demixing. | `createSteps` |
 | `firstStep` | The first step of the start dialog: `"motionCorrection"` or `"compression"`, or `null` before the dialog. | `chooseStart` |
 | `running` | The step that runs, or `null`. | `runStep` |
 | `runs` | The last run of each step by step: `{ values, detail }`, the values of the card at the run and the text after the status. `null` without a result. | `runStep`, `prepareRun`, and `compress` for the shifts that it estimates |
@@ -488,6 +488,13 @@ demixing runs the pass again from the same initialization, see "A run of a step"
 
 `demixer.signals` is a new object after each change of the support of the footprints or of the number of signals:
 merges, deletions, mask expansions and despeckle. The values of `a` and `c` change in place in the other iterations.
+
+### Save of the demixing results: `saveDemixingResults()`
+
+`demixer.getResults()` reads back masknmf's `DemixingResults` of the last pass, and `exportDemixingResults` gives the
+bytes of its HDF5 file. The page downloads them as `<movie name>_2p_results.hdf5`, or `<movie name>_1p_results.hdf5`
+with the one-photon pipeline: the names of the export of the Python version. `updateSteps` disables the save button
+while a step runs and without a run of the demixing.
 
 ### A new frame: `showFrame(t)`
 

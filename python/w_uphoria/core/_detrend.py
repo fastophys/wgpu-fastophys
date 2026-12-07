@@ -13,7 +13,14 @@ from masknmf.compression.preprocessing import MaximinSplineDetrend
 
 from ._shader import ComputeShader
 from ._kernel_config import KernelConfig, get_kernel_config
-from ._gpu import create_buffer, dispatch_grid, load_shader, round_up, set_constants_and_resources
+from ._gpu import (
+    create_buffer,
+    create_empty_buffer,
+    dispatch_grid,
+    load_shader,
+    round_up,
+    set_constants_and_resources,
+)
 from ._gemm import compute_split_k
 from ._computation import GPUComputation
 from ._tiles import TILE_WIDTH, get_tiled_width
@@ -88,12 +95,37 @@ def get_line_anchor(n: int) -> np.ndarray:
     return ((s2 - s * s1) / (n * s2 - s1 * s1)).astype(np.float32)
 
 
+def get_gram_band(basis: np.ndarray) -> np.ndarray:
+    """
+    [rank, 4] the band of B^T B for spline_solve.wgsl, of the basis [n_frames, rank] (float64, degree 3): row i is
+    (B^T B)[i][i], [i][i - 1], [i][i - 2], [i][i - 3], 0 beyond the matrix, summed in float64 over the frames in order
+    (np.add.at), then rounded to float32, as getGramBand of js/src/core/detrender.js. At most 4 consecutive functions of
+    the basis are not zero at a frame
+    """
+    n_frames, rank = basis.shape
+    nonzero = basis != 0
+    first = np.where(nonzero.any(axis=1), nonzero.argmax(axis=1), rank)
+    frames = np.arange(n_frames)
+    # the pairs of functions first + a and first + a - d at each frame, frame after frame
+    pairs = [(a, d) for a in range(4) for d in range(a + 1)]
+    rows = np.stack([first + a for a, _ in pairs], axis=1)
+    columns = np.stack([first + a - d for a, d in pairs], axis=1)
+    offsets = np.broadcast_to(np.array([d for _, d in pairs]), rows.shape)
+    valid = rows < rank
+    row_values = basis[frames[:, None], np.minimum(rows, rank - 1)]
+    products = row_values * basis[frames[:, None], np.minimum(columns, rank - 1)]
+    band = np.zeros((rank, 4))
+    np.add.at(band, (rows[valid], offsets[valid]), products[valid])
+    return band.astype(np.float32)
+
+
 class SplineDetrender(GPUComputation):
     """
     masknmf's MaximinSplineDetrend on the GPU: each trace minus the least squares fit of its lower envelope by a
     B-spline basis, the envelope the rolling max of the rolling min over ``window`` frames of the trace smoothed by a
     Gaussian of width sigma (maximin.wgsl). The Gaussian and the basis are masknmf's, the solve matrix (B^T B)^-1 B^T
-    is computed in float64 (masknmf: float32). The coefficients are a GEMM of the envelope with the solve matrix,
+    is computed in float32 as masknmf computes it, by a Cholesky factorization of the band of B^T B on the GPU
+    (spline_solve.wgsl). The coefficients are a GEMM of the envelope with the solve matrix,
     subtract_trend.wgsl subtracts the trend. The kernel config at its creation sets the segment length of maximin.wgsl,
     and selects the variants spline_coefficients.wgsl and subtract_trend_rows.wgsl (see _kernel_config.py).
 
@@ -127,6 +159,8 @@ class SplineDetrender(GPUComputation):
             raise ValueError(f'edge_mode must be "mirror" or "line", got {edge_mode!r}')
         if n_frames < 4:
             raise ValueError(f"MaximinSplineDetrend needs at least 4 frames, got {n_frames}")
+        if degree != 3:
+            raise ValueError(f"spline_solve.wgsl takes a basis of degree 3, got {degree}")
         window, sigma, self._radius = get_maximin_sizes(n_frames, window, sigma, edge_mode)
         self.window = window
         self.edge_mode = edge_mode
@@ -170,14 +204,36 @@ class SplineDetrender(GPUComputation):
         basis4 = np.zeros((n_frames, self._rank4), dtype=np.float32)
         basis4[:, :rank] = basis
         self._basis4 = create_buffer(device, basis4.reshape(n_frames, self._rank4 // 4, 4).transpose(1, 0, 2).copy())
-        solve = np.zeros((self._rank4, self._n_frames_padded), dtype=np.float32)
-        solve[:rank, :n_frames] = np.linalg.solve(basis.T @ basis, basis.T)
-        self._solve = create_buffer(device, solve)
+        # the vec4s of the basis that are not zero at each frame, [first, last), see subtract_trend.wgsl: [0, 0) for a
+        # frame without one
+        nonzero = (basis4.reshape(n_frames, self._rank4 // 4, 4) != 0).any(axis=2)
+        found = nonzero.any(axis=1)
+        first = np.where(found, nonzero.argmax(axis=1), 0)
+        last = np.where(found, nonzero.shape[1] - nonzero[:, ::-1].argmax(axis=1), 0)
+        self._frame_groups = create_buffer(device, np.stack([first, last], axis=1).astype(np.uint32))
+        # the solve matrix from the Cholesky factorization of the band of B^T B in float32 on the GPU, as masknmf
+        # computes it in float32 (spline_solve.wgsl), and for spline_coefficients.wgsl transposed, [n_frames_padded,
+        # rank4]
+        gram_band = create_buffer(device, get_gram_band(basis))
+        factor = create_empty_buffer(device, 16 * rank)
+        rank4, n_frames_padded = self._rank4, self._n_frames_padded
+        self._solve = create_empty_buffer(device, 4 * rank4 * n_frames_padded)
+        constants = {"rank": rank, "n_frames": n_frames, "n_frames_padded": n_frames_padded}
+        cholesky = self._shader("spline_solve", entry_point="band_cholesky")
+        set_constants_and_resources(cholesky, constants, {0: gram_band, 1: factor})
+        solve = self._shader("spline_solve", entry_point="band_solve")
+        set_constants_and_resources(
+            solve, constants, {1: factor, 2: self._basis4, 3: self._frame_groups, 4: self._solve}
+        )
+        encoder = self._new_encoder()
+        cholesky.encode(encoder, 1)
+        solve.encode(encoder, *dispatch_grid(-(-n_frames // 256)))
         if self._coefficients_two_passes:
-            # the solve matrix transposed, [n_frames_padded, rank4]
-            self._solve_t = create_buffer(device, np.ascontiguousarray(solve.T))
+            self._solve_t = create_empty_buffer(device, 4 * n_frames_padded * rank4)
+            self._encode_transpose(encoder, "solve", self._solve, rank4, n_frames_padded, self._solve_t, rank4)
             self._spline_partials = load_shader("spline_coefficients.wgsl", entry_point="spline_partials")
             self._spline_sum = load_shader("spline_coefficients.wgsl", entry_point="spline_sum")
+        self._submit(encoder)
 
     @property
     def spline_rank(self) -> int:
@@ -228,15 +284,12 @@ class SplineDetrender(GPUComputation):
     def get_encode_bytes(self, n_traces: int, tiled_width: int | None = None) -> int:
         """
         the bytes of the GPU buffers of encode for n_traces traces: the envelope and the coefficients of a batch, and
-        the partial coefficients of its splits with spline_coefficients.wgsl
+        the partial coefficients of its splits, of spline_coefficients.wgsl or of the GEMM
         """
         batch = self._get_batch(n_traces, tiled_width)
-        n_bytes = 4 * batch * (self._n_frames_padded + self._rank4)
-        if self._coefficients_two_passes:
-            n_frames_padded = self._n_frames_padded
-            n_splits, _ = compute_split_k(batch, self._rank4, n_frames_padded, n_splits=n_frames_padded // 256)
-            n_bytes += 4 * n_splits * batch * self._rank4
-        return n_bytes
+        n_frames_padded = self._n_frames_padded
+        n_splits, _ = compute_split_k(batch, self._rank4, n_frames_padded, n_splits=n_frames_padded // 256)
+        return 4 * batch * (n_frames_padded + self._rank4) + 4 * n_splits * batch * self._rank4
 
     def _get_batches(self, n_traces: int, tiled_width: int | None, first_trace: int = 0) -> np.ndarray:
         """[n, first, 0, 0] for each batch of encode of the traces first_trace to n_traces, the uniforms of its kernels"""
@@ -357,7 +410,10 @@ class SplineDetrender(GPUComputation):
             self._spline_partials.set_uniform(4, batches)
             self._spline_sum.set_uniform(4, batches)
         else:
-            g = self._gemm("coefficients", n_splits=n_frames_padded // 256, accumulate_splits=True)
+            # all splits in one dispatch and their sums by gemm_nt_reduce, the sums of accumulate_splits in the same
+            # order: one dispatch per split had a few workgroups each, 92 dispatches of 12 at 23,712 frames, rank 246
+            # and 736 traces
+            g = self._gemm("coefficients", n_splits=n_frames_padded // 256)
             g.set_arguments(envelope, self._solve, batch_coefficients, batch, rank4, n_frames_padded)
         constants = {"n_frames": n_frames, "n_frames_padded": n_frames_padded, "n_vec4": rank4 // 4}
         rows = tiled_width is None and self._subtract_rows
@@ -366,7 +422,9 @@ class SplineDetrender(GPUComputation):
         else:
             subtract = self._shader("subtract_trend", (tiled_width, int16_values))
             constants |= {**layout, "int16_values": int16_values, "offset": offset}
-        set_constants_and_resources(subtract, constants, {0: traces, 1: batch_coefficients, 2: self._basis4})
+        set_constants_and_resources(
+            subtract, constants, {0: traces, 1: batch_coefficients, 2: self._basis4, 4: self._frame_groups}
+        )
         subtract.set_uniform(3, batches)
 
         n_segments = -(-n_frames // self._segments[tiled_width is not None][0])
