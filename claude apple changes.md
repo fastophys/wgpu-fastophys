@@ -21,6 +21,8 @@ this work. "Merging" at the end lists which files hold both.
 | 7 | The submission budget of row 4, 100 ms, was below the time of one block's decomposition on the M4 | The compression of the raw test movie took 84-86 s instead of 31 s: one block per decomposition submission, whose `block_sketch` ran in 2 workgroups on 10 GPU cores | `SUBMISSION_BUDGET_MS` = 1 s |
 | 8 | WebKit 27.2 on the M4 sometimes reads a compute pass far shorter than it ran, and the tuner kept the least of 2 timings | Tunings chose slow segment lengths of `maximin.wgsl` at random: the demixing's `maximin` took 1.4, 6.5 or 10.5 s per step | The median of 3 timings, and timings far below the time from submit to readback timed again; the tuned lengths transfer again after section 9 |
 | 9 | WebKit zeroes each workgroup variable of a workgroup with a loop over its bytes, whose time depends much on the byte size | `maximin.wgsl` took up to 7 times as long for some segment lengths (its arrays of `capacity` floats) | `capacity` rounded up to a multiple of 8 floats (32 bytes) |
+| 11 | The ring kernel of the background took 4 times as long as needed on the M4: its time grew with the statements of its tile of 64 x 16 | A pass of the demixing took 20.7 s | The tile a tuned parameter (`ringTile`, `ring_tile`): 32 x 2 on the M4, and the pass took 17.8 s |
+| 12 | `gemm_nt.wgsl` reaches about a fifth of the M4's float32 peak | The GEMMs took about 5.4 s of a pass | None: a variant without the register prefetch was 5-10% faster in WebKit with the same bits, not worth it, and was removed |
 
 ## 1. Vector component writes in workgroup memory (race)
 
@@ -393,6 +395,104 @@ transfer (section 8).
 **Not checked.** 58 kernels have workgroup variables, and WebKit zeroes each of them per workgroup. Variables of bad
 sizes, or large ones in kernels of many workgroups (the GEMM tiles, `ring`), may cost time in Safari too.
 
+## 10. Findings without changes: the demixing on the M4, and Safari's memory limit
+
+**The demixing.** On the M4 in WebKit, the initialization took 5.1 s and a pass 20.7 s
+(`logs/profile_capacity_fix.log`), about 15.5 s for both on the Radeon 780M (`js/docs/computation.md`, "Performance").
+The GPU time of the pass, 20.5 s:
+
+- GEMMs (`gemm_nt`), 6.55 s, of it about 1.1 s counted twice: the GPU runs `psi` beside `phi`, which do not depend on
+  each other, and the timestamps of `psi` span most of `phi` (alone `psi` took 3 ms, beside `phi` 45-51 ms, the
+  submission 49-52 ms; `web/gemm_bench.html?pair=1`). Alone, `phi` (6,373 x 304 x 11,796) took 45 ms, 1 TFLOP/s,
+  and `left_gram` (304 x 304 x 262,144) 62 ms, 0.8 TFLOP/s, about a fifth of the M4's float32 peak; through
+  wgpu-native the same GEMMs took 52 and 67-69 ms (`gemm_bench_py.py`), so not WebKit's code but `gemm_nt.wgsl` on
+  this GPU: tiles of 128 x 128, 8 x 8 per invocation, and its chunks of 32 along k need 33 KB of workgroup memory,
+  more than the M4's 32 KB, so they are 16 there.
+- The local correlation image, 4.9 s, and 5.0 s in the initialization (2.8 s on the 780M): `trace_statistics_workgroup`
+  1.85 s, `maximin` 1.44 s, the coefficients of the detrender 0.87 s, the residual traces and the correlations.
+- `ring`, 4.07 s, 41 calls of about 100 ms. Its WGSL is generated with a statement per row and tap of a tile of 64
+  columns and 16 rows. On the M4 its time grows with the tile, not with the work (`web/ring_bench.html`, 224 images of
+  512 x 512, radius 10): 64 x 16 took 103 ms, 64 x 8 52 ms, 64 x 2 29 ms, 32 x 2 26 ms, with the same bits of the
+  output for every tile, since each pixel adds its taps in the same order. Through wgpu-native, 64 x 16 took 105 ms
+  (`ring_bench_py.py`), so not WebKit's code. Tiles of 32 x 2 would save about 3 s per pass on the M4; the AMD GPU for
+  which the tile was made may prefer it as it is, so it would be a tuned parameter: section 11.
+- The rest, 3.5 s.
+
+**Safari's memory limit** (WebKit's `Source/WTF/wtf/MemoryPressureHandler.cpp`, main branch, read by a helper, not
+checked against Safari's own build): the web content process of a page in the foreground is killed when its memory
+footprint reaches 15 GB + 1 GB per page in the process on a Mac with more than 16 GB of RAM (7 GB + 1 GB per page
+otherwise), so 16 GB for one tab on any Mac Studio; in the background, the less of 3 GB + 1 GB per page and 90% of the
+RAM. The free memory of the machine plays no part. The check runs every 30 s; over the limit, WebKit first releases what
+it can and measures again, then kills the process, and Safari reloads the page. Measured in Playwright's WebKit 27.2
+with footprint(1) (`web/memory_attribution.mjs`): 3 GiB of WebGPU buffers added 3 GB to the GPU process and nothing to
+the web content process; 1 GiB of ArrayBuffers added 1 GB to the web content process; 1 GiB of mapped, written
+`MAP_WRITE` buffers added 1 GB to both while mapped (the app's pool of them is at most 2 GiB, `MAX_UPLOAD_BYTES` of
+`upload_bytes_worker.js`). So the limit applies to the memory of the page and its workers, not to its GPU buffers. The
+reloads at about 37 GB on a Mac Studio are not explained here: the footprint can grow far past 16 GB in the 30 s between
+two checks, or the 37 GB may include the GPU process; Console.app's message "Terminating WebProcess because it has
+exceeded the active memory limit" at the time of a reload would confirm the cause.
+
+## 11. The tile of the ring kernel: a tuned parameter
+
+**Change.**
+
+- `js/src/core/kernel_config.js`: `ringTile`, the [columns, rows] of a tile of the ring kernel, [64, 16] by default (the
+  tile before), checked to be two positive integers; `TUNING_VERSION` 10.
+- `js/src/demix/background.js`: `ringWgsl(radius, [tileWidth, tileHeight])`, its workgroup size and the dispatch from
+  the tile (`FluctuatingBaseline._ringTile`, from the kernel config when the background is made); `RING_TILE_HEIGHT`
+  removed. With [64, 16] the WGSL is the same as before, character for character.
+- `js/src/tuning.js`: `tuneRing`, a part of the tuning ("ring", `N_PARTS` 7). It times `RING_TILES` (64 x 16, 64 x 8,
+  64 x 4, 64 x 2, 32 x 8, 32 x 4, 32 x 2, 32 x 1, 128 x 2) on 32 images of 512 x 512 normal values with a ring of radius
+  10, the default of the demixing, and chooses the fastest whose output has the bits of 64 x 16; the measurements go to
+  `measurements.ring`.
+- `js/src/ui/tuning_panel.js`: a row with the tile and the times of the candidates.
+- Python, the same: `ring_tile` in `_kernel_config.py` (a list in the YAML, `TUNING_VERSION` 9),
+  `ring_wgsl(radius, tile)` in `demix/_background.py` (the same WGSL as before for (64, 16) at radii 5, 10 and 15),
+  `tune_ring` in `tuning.py`.
+- Docs: `js/docs/computation.md` (the parameter, the part of the tuner, the M4 under "Performance"), `docs/pipeline.md`
+  (the kernel `ring` in section 6.2, `ring_tile`, `tune_ring`).
+
+**Verification.**
+
+- The tuner in WebKit (`logs/tune_repeat_ring.log`): two tunings chose 32 x 2, 3.6 ms against 14.2-14.6 ms for 64 x 16
+  at its size, every tile with the bits of 64 x 16. The part took 0.3-0.6 s, the whole tuning 15.6-15.7 s.
+- The Python tuner on the M4: it chose 32 x 1, 5.18 ms (32 x 2 within 0.001 ms), against 16.6 ms for 64 x 16, every
+  tile with the bits of 64 x 16.
+- The app in WebKit (`logs/profile_ring_tile.log`): `ring` took 1.02 s in a pass instead of 4.07 s, and the pass 17.8 s
+  instead of 20.7 s, with the same rank, checksums and signals (338 and 296) as before.
+- The demixing harness on the reference compression with `ringTile` [64, 16] and [32, 2] (`?config=default&override=`):
+  the exported results have the same bits in all 29 datasets (`bits_equal_h5.py`, `logs/bits_equal_ring.log`); the pass
+  took 23.8 s and 21.3 s.
+
+## 12. A GEMM variant for the M4 (a prototype, removed)
+
+**Why.** `gemm_nt.wgsl` reaches about a fifth of the M4's float32 peak (section 10), the same through wgpu-native, so it
+is the kernel on this GPU, not WebKit's code. On the M4, with 32 KiB of workgroup memory, its padded chunks of 32
+(33 KiB) do not fit, so tile_k is 16, and each invocation holds in registers its 64 sums, the current chunk and the
+prefetched next chunk.
+
+**Tried**, with the splits and the grid of `GEMM`, the bits compared with those of `gemm_nt.wgsl` with tile_k 16
+(`web/gemm_variant_bench.html` in WebKit, `gemm_variant_py.py` through wgpu-native; WebKit / wgpu-native):
+
+| Kernel | `psi` 300 x 304 x 11,796 | `phi` 6,373 x 304 x 11,796 | `left_gram` 304 x 304 x 262,144 | 2,048 x 2,048 x 2,048 | Bits |
+|---|---|---|---|---|---|
+| `gemm_nt.wgsl`, tile_k 16 | 4 / 6.5 ms | 46 / 52 ms | 62.5 / 69 ms | 14.5 / 16.6 ms | the reference |
+| `gemm_nt_noprefetch.wgsl`, tile_k 16 | 4 / 5.2 ms | 43.5 / 43.2 ms | 56.5 / 57 ms | 13.5 / 14.0 ms | the same |
+| swizzled, tile_k 16 | 4.5 ms | 49 ms | 65 ms | 14.5 ms | the same |
+
+- `gemm_nt_noprefetch.wgsl`: each chunk is loaded at the start of its iteration instead of during the products
+  of the chunk before, so that an invocation holds one chunk of A and B in registers, not two. The same FMAs in the same
+  order, so the same bits. 5-10% faster in WebKit, 15-20% through wgpu-native. `gemm_nt.wgsl` prefetches so that the
+  loads of a chunk are in flight during the products (RADV), so this variant may be slower on AMD; not measured there.
+- Swizzled (`data/m4_debug/variants/gemm_nt_swizzled.wgsl`, not in `kernels/`): chunks without the vec4 of padding,
+  their columns permuted by `c ^ ((k / 4) % 8)` against bank conflicts, so that the chunks of tile_k 32 take exactly 32
+  KiB. With tile_k 16 it gives the same bits and no gain. With tile_k 32 WebKit hung (no result within 2 minutes) and
+  wgpu-native gave other values in every output, so this does not work on the M4; whether from the 32 KiB or from the
+  32 written-out steps was not checked.
+
+**State.** Removed at the user's decision: a gain of 5-10% in WebKit is not worth a variant of `gemm_nt.wgsl`. No kernel
+file of this section remains in `kernels/`; the numbers above are the record.
+
 ## Other documentation changes
 
 - `js/CLAUDE.md`: a rule against writing different components of the same vector from different invocations; the
@@ -416,11 +516,18 @@ lengths of `maximin.wgsl` of repeated tunings, and the tuner's timings of them),
 `frames`, `sigma`, `knots`, `traces` for other detrenders; `length:capacity` sets the capacity too),
 `web/zero_init_bench.html` (workgroup memory alone, per array size), `maximin_bench_py.py` (`maximin.wgsl` through
 wgpu-native), `py_tune_maximin.py` (the Python tuner's segment lengths), the variants in `variants/` and the logs
-`logs/profile_*.log`, `logs/tune_repeat_*.log`, `logs/zero_init_sweep4.log`.
+`logs/profile_*.log`, `logs/tune_repeat_*.log`, `logs/zero_init_sweep4.log`. For section 10: `web/ring_bench.html`
+(tiles of `ring`), `ring_bench_py.py`, `web/gemm_bench.html` (`pair=1` for GEMMs in one submission), `gemm_bench_py.py`,
+`web/memory_attribution.mjs` with `web/gpu_alloc.html` (the footprints of the web content and GPU processes). For
+sections 11 and 12: `bits_equal_h5.py` (two HDF5 files compared bit for bit), `logs/tune_repeat_ring.log`,
+`web/gemm_variant_bench.html` (GEMM kernels compiled with an explicit tile_k, bits compared), `gemm_variant_py.py` (the
+same through wgpu-native), `variants/gemm_nt_swizzled.wgsl`, `logs/gemm_variant_bench.log`, `logs/gemm_variant_py.log`.
 
 ## Merging
 
-The changes are uncommitted, in a working tree on `f1ec607` that also had uncommitted changes before this work.
+Sections 1 to 8 are in commit `18e4d62` and section 9 in `0d47b8a` of the branch `apple-fixes` (on `f1ec607`), committed
+by the user; sections 10 to 12 are uncommitted at the time of writing (the files of section 11 and this file). The lists
+below describe the working tree on `f1ec607` before those commits.
 
 - Files changed only for this log: `kernels/block_qr.wgsl`, `kernels/cell_gram.wgsl`, `kernels/cell_gram_bounds.wgsl`,
   `js/src/demix/correlation.js`, `js/src/demix/background.js`, `js/src/demix/local_correlation.js`,
@@ -434,8 +541,9 @@ The changes are uncommitted, in a working tree on `f1ec607` that also had uncomm
 
 Where a branch with other changes touches the same lines:
 
-- `TUNING_VERSION`: raised by two here in `kernel_config.js` (7 to 9) and `_kernel_config.py` (6 to 8), sections 2
-  and 8; after the merge, use a value above those of both branches, so that all stored configs are tuned again.
+- `TUNING_VERSION`: raised by three here in `kernel_config.js` (7 to 10) and `_kernel_config.py` (6 to 9), sections
+  2, 8 and 11; after the merge, use a value above those of both branches, so that all stored configs are tuned again.
+- `ringWgsl` / `ring_wgsl` take the tile now (section 11), and the kernel config has `ringTile` / `ring_tile`.
 - `tuning.js` / `tuning.py`: `tuneGram` / `tune_gram` return 3 values now (invocations, shaders, measurements); the
   callers merge the shaders into the config's `shaders`.
 - `compressor.js`: section 4 builds on `_submitBlockDecompositions`, `DECOMPOSITION_BLOCKS` and the loop of the

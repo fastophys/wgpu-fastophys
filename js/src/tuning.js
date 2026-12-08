@@ -7,6 +7,7 @@
 // main.js runs it once per adapter, at the first visit of the page.
 
 import {
+    ComputeShader,
     GEMM,
     Gram,
     createBuffer,
@@ -27,6 +28,7 @@ import { CompressionBuffers } from "./compress/compression.js";
 import { DETRENDER_SHADERS, MAX_ENVELOPE_BYTES, SplineDetrender } from "./core/detrender.js";
 import { KernelConfig, MOTION_CORRECTION_DEFAULTS, setKernelConfig } from "./core/kernel_config.js";
 import { LOCAL_CORRELATION_SHADERS, LocalCorrelationImage } from "./demix/local_correlation.js";
+import { ringWgsl } from "./demix/background.js";
 import {
     MOTION_CORRECTION_SHADERS,
     MotionCorrection,
@@ -103,7 +105,22 @@ const MAX_TIMING_ATTEMPTS = 4;
 // compute passes of one timing at most
 const MAX_PASSES = 512;
 // the parts of tuneKernelConfig, for onProgress
-const N_PARTS = 6;
+const N_PARTS = 7;
+// the tiles of the ring kernel of the background (ringWgsl), [columns, rows], the default first, whose output is the
+// reference; timed on RING_IMAGES images of 512 x 512 pixels with the default ring radius of the demixing
+const RING_TILES = [
+    [64, 16],
+    [64, 8],
+    [64, 4],
+    [64, 2],
+    [32, 8],
+    [32, 4],
+    [32, 2],
+    [32, 1],
+    [128, 2],
+];
+const RING_IMAGES = 32;
+const RING_RADIUS = 10;
 
 /** a command encoder whose compute passes write timestamps at their beginning and end, labels: those of the passes */
 class TimedEncoder {
@@ -912,6 +929,43 @@ export async function measureUploadBytes(powerPreference) {
 }
 
 /**
+ * the tile of the ring kernel of the background (ringWgsl), [columns, rows]: the fastest of RING_TILES whose output has
+ * the bits of the default's, on RING_IMAGES images of normal values. Each pixel adds its taps in the same order for
+ * every tile, so the bits differ only where a GPU gets that wrong. Returns [tile, measurements]
+ */
+async function tuneRing(timer, bits) {
+    const { limits } = getDevice();
+    const [height, width] = [512, 512];
+    const nValues = RING_IMAGES * height * width;
+    const x = generateNormal(nValues, 8);
+    const reference = createEmptyBuffer(4 * nValues);
+    const wx = createEmptyBuffer(4 * nValues);
+    const times = {};
+    const differ = [];
+    for (const [i, tile] of RING_TILES.entries()) {
+        if (tile[0] > limits.maxComputeWorkgroupSizeX || tile[0] > limits.maxComputeInvocationsPerWorkgroup) {
+            continue;
+        }
+        const name = `${tile[0]}x${tile[1]}`;
+        const shader = new ComputeShader(ringWgsl(RING_RADIUS, tile), { entryPoint: "ring", label: "ring" });
+        const out = i === 0 ? reference : wx;
+        setConstantsAndResources(shader, { height, width, image_stride: height * width }, { 0: x, 1: out });
+        const grid = [Math.ceil(width / tile[0]), Math.ceil(height / tile[1]), RING_IMAGES];
+        times[name] = sumLabels(await timer.timeRuns((encoder) => shader.encode(encoder, ...grid)));
+        if (i > 0 && (await bits.count(wx, reference, nValues)) > 0) {
+            differ.push(name);
+        }
+    }
+    for (const buffer of [x, reference, wx]) {
+        buffer.destroy();
+    }
+    const fastest = Object.keys(times)
+        .filter((name) => !differ.includes(name))
+        .reduce((best, name) => (times[name] < times[best] ? name : best));
+    return [fastest.split("x").map(Number), { times, differ, tile: fastest }];
+}
+
+/**
  * the kernel config of the device of gpu.js, measured, see the comment at the top of this file. Calls
  * onProgress(part, nParts, description) at the start of each part
  */
@@ -941,6 +995,7 @@ export async function tuneKernelConfig(onProgress = () => {}) {
     const [gramMaxInvocations, gramShaders, gram] = await run("gram", "gram.wgsl and its variant", () =>
         tuneGram(timer, bits)
     );
+    const [ringTile, ring] = await run("ring", "the tile of the ring kernel", () => tuneRing(timer, bits));
     const [shaders, shaderMeasurements] = await run("shaders", "the shader variants", () =>
         tuneShaderVariants(timer, bits)
     );
@@ -956,6 +1011,7 @@ export async function tuneKernelConfig(onProgress = () => {}) {
         subtractTrendTracesPerInvocation: tracesPerInvocation,
         splineTwoPasses: twoPasses,
         gramMaxInvocations,
+        ringTile,
         motionCorrection,
         shaders: { ...shaders, ...gramShaders },
         hardware,
@@ -964,6 +1020,7 @@ export async function tuneKernelConfig(onProgress = () => {}) {
             maximin,
             detrender,
             gram,
+            ring,
             ...shaderMeasurements,
             motionCorrection: motionCorrectionMeasurements,
         },

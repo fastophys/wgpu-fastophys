@@ -130,6 +130,18 @@ function getParameterRows(config) {
         "",
     ]);
 
+    // the tile of the ring kernel of the background, columns x rows, see tuneRing
+    const ringTile = `${config.ringTile[0]}x${config.ringTile[1]}`;
+    const ring = config.measurements.ring;
+    const ringCandidates =
+        ring === undefined
+            ? ""
+            : formatCandidates(
+                  Object.entries(ring.times).map(([name, ms]) => [name, ms, ring.differ.includes(name)]),
+                  ringTile
+              );
+    rows.push(["tile of the ring kernel of the background, columns x rows", ringTile, ringCandidates]);
+
     for (const [original, measurement] of [
         ["cell_spmm_t.wgsl", cellSpmmT],
         ["trace_statistics_workgroup.wgsl", traceStatistics],

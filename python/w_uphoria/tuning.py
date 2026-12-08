@@ -44,6 +44,8 @@ from .core._tiles import get_tiled_width
 from .motion_correct._correction import MotionCorrection
 from .motion_correct._correctors import SINC_MARGIN, PiecewiseRigidMotionCorrector, RigidMotionCorrector
 from .compress._buffers import CompressionBuffers
+from .core._shader import ComputeShader
+from .demix._background import ring_wgsl
 from .demix._local_correlation import LocalCorrelationImage
 
 # the grid of maximin.wgsl: the windows in tiles, of the compression, are 40 s, and in rows, of the demixing, 20 s, for
@@ -74,6 +76,11 @@ GRAM_ROWS = (128, 192, 256, 320, 352)
 GRAM_KERNELS = ("gram.wgsl", "gram_loop.wgsl")
 # the ring term: signals, ring rank, frames
 RING_TERM_SHAPE = (256, 240, FRAMES)
+# the tiles of the ring kernel of the background (ring_wgsl), (columns, rows), the default first, whose output is the
+# reference; timed on RING_IMAGES images of 512 x 512 pixels with the default ring radius of the demixing
+RING_TILES = ((64, 16), (64, 8), (64, 4), (64, 2), (32, 8), (32, 4), (32, 2), (32, 1), (128, 2))
+RING_IMAGES = 32
+RING_RADIUS = 10
 # the FFT lengths at which the tuner measures the parameters of the motion correction kernels, those of the patches of
 # patch_peaks, and the pixels of the frames of a measurement, as many frames of each length as hold them
 MOTION_CORRECTION_LENGTHS = (64, 128, 256, 512, 1024, 2048)
@@ -356,6 +363,36 @@ def tune_ring_term(timer: GPUTimer, bits: BitCheck) -> tuple[str | None, dict]:
         buffer.destroy()
     kernel = None if differ or times["gemm_nn"] <= times["gemm_nt"] else "gemm_nt"
     return kernel, {"times": times, "differ": ["gemm_nt"] if differ else []}
+
+
+def tune_ring(timer: GPUTimer, bits: BitCheck) -> tuple[tuple[int, int], dict]:
+    """
+    the tile of the ring kernel of the background (ring_wgsl), (columns, rows): the fastest of RING_TILES whose output
+    has the bits of the default's, on RING_IMAGES images of normal values. Each pixel adds its taps in the same order
+    for every tile, so the bits differ only where a GPU gets that wrong. Returns the tile and the measurements
+    """
+    device = pygfx.renderers.wgpu.get_shared().device
+    limits = device.limits
+    height = width = 512
+    n_values = RING_IMAGES * height * width
+    x = generate_normal(n_values, 8)
+    reference, wx = create_empty_buffer(device, 4 * n_values), create_empty_buffer(device, 4 * n_values)
+    times, differ = {}, []
+    for i, tile in enumerate(RING_TILES):
+        if tile[0] > min(limits["max-compute-workgroup-size-x"], limits["max-compute-invocations-per-workgroup"]):
+            continue
+        name = f"{tile[0]}x{tile[1]}"
+        shader = ComputeShader(ring_wgsl(RING_RADIUS, tile), entry_point="ring", label="ring")
+        out = reference if i == 0 else wx
+        set_constants_and_resources(shader, {"height": height, "width": width}, {0: x, 1: out})
+        grid = (-(-width // tile[0]), -(-height // tile[1]), RING_IMAGES)
+        times[name] = sum_labels(timer.time_runs(lambda e: shader.encode(e, *grid)))
+        if i > 0 and bits.count(wx, reference, n_values) > 0:
+            differ.append(name)
+    for buffer in (x, reference, wx):
+        buffer.destroy()
+    fastest = min((name for name in times if name not in differ), key=lambda name: times[name])
+    return (int(fastest.split("x")[0]), int(fastest.split("x")[1])), {"times": times, "differ": differ, "tile": fastest}
 
 
 def make_compression(
@@ -761,6 +798,7 @@ def measure_kernel_config() -> KernelConfig:
     traces_per_invocation, two_passes, detrender = run("detrender", lambda: tune_detrender_variants(timer, bits))
     gram_max_invocations, gram_shaders, gram = run("gram", lambda: tune_gram(timer, bits))
     ring_term_kernel, ring_term = run("ring_term", lambda: tune_ring_term(timer, bits))
+    ring_tile, ring = run("ring", lambda: tune_ring(timer, bits))
     shaders, shader_measurements = run("shaders", lambda: tune_shader_variants(timer, bits))
     motion_correction, motion_correction_measurements = run(
         "motion_correction", lambda: tune_motion_correction(timer, bits)
@@ -773,6 +811,7 @@ def measure_kernel_config() -> KernelConfig:
         spline_two_passes=two_passes,
         gram_max_invocations=gram_max_invocations,
         ring_term_kernel=ring_term_kernel,
+        ring_tile=ring_tile,
         motion_correction=motion_correction,
         shaders={**shaders, **gram_shaders},
         hardware=hardware,
@@ -782,6 +821,7 @@ def measure_kernel_config() -> KernelConfig:
             "detrender": detrender,
             "gram": gram,
             "ring_term": ring_term,
+            "ring": ring,
             **shader_measurements,
             "motion_correction": motion_correction_measurements,
         },

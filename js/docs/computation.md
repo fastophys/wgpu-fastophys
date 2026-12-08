@@ -773,6 +773,7 @@ for bit, as the default value.
 | `subtractTrendTracesPerInvocation` | 1: `subtract_trend.wgsl` | 1, or 4: `subtract_trend_rows.wgsl` | `SplineDetrender`, for traces in rows |
 | `splineTwoPasses` | `false`: the GEMM | `false`, or `true`: `spline_coefficients.wgsl` | `SplineDetrender` |
 | `gramMaxInvocations` | 0: the GEMM only, since `gram.wgsl` gave wrong sums on an Apple M4. `null` is the device limit, which the tuner tries | The workgroup sizes of the kernel of the Gram matrices, `gram.wgsl` or `gram_loop.wgsl` (see `shaders`), for 128, 192, 256, 320 and 352 rows | `Gram.supports` |
+| `ringTile` | `[64, 16]`, a single wave of an AMD GPU | `[64, 16]`, `[64, 8]`, `[64, 4]`, `[64, 2]`, `[32, 8]`, `[32, 4]`, `[32, 2]`, `[32, 1]`, `[128, 2]`: the columns and rows of a tile of the ring kernel of the background | `FluctuatingBaseline`, `ringWgsl` |
 | `motionCorrection` | `{}`: the values of `MOTION_CORRECTION_DEFAULTS` | The workgroup sizes and the chunk of the motion correction kernels for each FFT length, see "The parameters of the motion correction" | The motion correction, when it encodes its kernels (`getMotionCorrectionValue`) |
 | `shaders` | `{}` | `cell_spmm_t_unrolled_bounds.wgsl` for `cell_spmm_t_bounds.wgsl`, `trace_statistics_workgroup_unrolled.wgsl` for `trace_statistics_workgroup.wgsl`, `gram_loop.wgsl` for `gram.wgsl` where the bits of `gram.wgsl` differ from those of the GEMM | `loadShader` |
 
@@ -845,6 +846,7 @@ of candidates changes. The keys then change, and the old configs are not used.
 | `maximin` | The segment length for each point of the grid, on a batch of 256 MiB of traces | 6.5 / 4.2 |
 | `detrender` | The subtraction and the coefficients of the demixing detrender of a long one-photon movie, 23,711 frames at rank 248, on the traces of one submission | 0.6 / 0.4 |
 | `gram` | `gram.wgsl`, `gram_loop.wgsl` and the GEMM for each number of rows, with 12,000 columns. The kernel is the first of `gram.wgsl` and `gram_loop.wgsl` whose bits equal those of the GEMM for all of them. The seconds are those of `gram.wgsl` and the GEMM alone | 0.3 / 1.1 |
+| `ring` | The tiles of the ring kernel, on 32 images of 512 x 512 pixels with a ring of radius 10; the fastest whose output has the bits of the default | not measured; 0.3 to 0.6 in WebKit on an Apple M4 |
 | `shaders` | The variants, on a random compression of 256 x 256 pixels and 6,000 frames | 1.2 / 1.8 |
 | `motionCorrection` | The workgroup sizes and the chunk of the motion correction kernels for each FFT length, see "The parameters of the motion correction" | 3.1 / 2.3, and 8.8 / 10.6 with empty shader caches |
 
@@ -951,12 +953,13 @@ correction, measured with timestamp queries on each compute pass (scratch `ui_pr
 11 to 14 s, the compression 26.8 to 28.4 s, of it 25 s of GPU time: `block_sketch` 9.6 s, `block_projection` 5.2 s,
 `shift_rows` and `shift_columns` 3.5 s, `maximin` 2.8 s. `block_sketch` and `block_projection` reach about a tenth of
 the M4's float32 peak, and 12% and 19% of its memory bandwidth of 120 GB/s. The initialization took 5.1 s and a pass
-20.7 s, mostly `ring` (4.1 s), the GEMMs `phi`, `left_gram` and `psi` (4.9 s), `trace_statistics_workgroup` (1.9 s) and
-`maximin` (1.4 s). Before the arrays of `maximin.wgsl` had a multiple of 8 floats (see "WebGPU constraints"), its time
-changed up to 7 times between nearby segment lengths, differently for each window and frame count: the compression took
-30.4 to 30.8 s (`maximin` 4.7 to 6 s), and with the segment lengths that a tuning chose, `maximin` took 1.4 s, 6.5 s or
-10.5 s in the initialization and in a pass, which then took up to 14.3 s and 29.7 s. Wrong timestamps made the tuner
-choose some of these lengths, see "The tuner".
+17.8 s, mostly the GEMMs `phi`, `left_gram` and `psi` (4.9 s), `trace_statistics_workgroup` (1.9 s), `maximin` (1.4 s)
+and `ring` (1.0 s with the tuned tile of 32 x 2; with 64 x 16 it took 4.1 s and the pass 20.7 s). Before the arrays of
+`maximin.wgsl` had a multiple of 8 floats (see "WebGPU constraints"), its time changed up to 7 times between nearby
+segment lengths, differently for each window and frame count: the compression took 30.4 to 30.8 s (`maximin` 4.7 to 6
+s), and with the segment lengths that a tuning chose, `maximin` took 1.4 s, 6.5 s or 10.5 s in the initialization and in
+a pass, which then took up to 14.3 s and 29.7 s. Wrong timestamps made the tuner choose some of these lengths, see "The
+tuner".
 
 These points keep the UI fast:
 

@@ -9,7 +9,7 @@
 // older tunings are not used; a change of a kernel changes the hash of the kernels instead. The browser version's is one
 // more than the Python version's since its kernels of 16 x 16 cells (the *_bounds.wgsl kernels), which the Python version
 // does not run
-export const TUNING_VERSION = 9;
+export const TUNING_VERSION = 10;
 // the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 // of 221 and 441 frames
 export const DEFAULT_SEGMENT_FRAMES = 1536;
@@ -48,6 +48,9 @@ export class KernelConfig {
         // only, without a tuning: gram.wgsl gave wrong sums on an Apple M4 with each WGSL compiler, and the tuner
         // enables it only where its bits equal those of the GEMM
         gramMaxInvocations = 0,
+        // the tile of the ring kernel of the background of the demixing, [columns, rows] (ringWgsl): 64 x 16 without a
+        // tuning, a single wave of an AMD GPU
+        ringTile = [64, 16],
         // the tuned values of the parameters of MOTION_CORRECTION_DEFAULTS, [FFT length, value] each, by parameter,
         // see getMotionCorrectionValue
         motionCorrection = {},
@@ -63,10 +66,14 @@ export class KernelConfig {
         if (![1, 4].includes(subtractTrendTracesPerInvocation)) {
             throw new Error(`subtractTrendTracesPerInvocation must be 1 or 4, got ${subtractTrendTracesPerInvocation}`);
         }
+        if (ringTile.length !== 2 || !ringTile.every((size) => Number.isInteger(size) && size >= 1)) {
+            throw new Error(`ringTile must be [columns, rows] of positive integers, got ${JSON.stringify(ringTile)}`);
+        }
         this.maximinSegments = maximinSegments;
         this.subtractTrendTracesPerInvocation = subtractTrendTracesPerInvocation;
         this.splineTwoPasses = splineTwoPasses;
         this.gramMaxInvocations = gramMaxInvocations;
+        this.ringTile = ringTile;
         this.motionCorrection = motionCorrection;
         this.shaders = shaders;
         this.hardware = hardware;

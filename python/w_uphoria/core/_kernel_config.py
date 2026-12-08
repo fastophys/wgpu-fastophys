@@ -21,7 +21,7 @@ SHADER_DIR = Path(__file__).resolve().parents[3] / "kernels"
 TUNED_DIR = Path(__file__).resolve().parents[2] / "configs" / "tuned"
 # part of the adapter key, changed when the code or a list of candidates of the tuner changes, so that the configs of
 # older tunings are not used; a change of a kernel changes the hash of the kernels instead
-TUNING_VERSION = 8
+TUNING_VERSION = 9
 # the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 # of 221 and 441 frames
 DEFAULT_SEGMENT_FRAMES = 1536
@@ -73,6 +73,9 @@ class KernelConfig:
     # the kernel of the ring term of HALS, "gemm_nn" (subgroups of 64 only) or "gemm_nt", None for gemm_nn with
     # subgroups of 64
     ring_term_kernel: str | None = None
+    # the tile of the ring kernel of the background of the demixing, (columns, rows) (ring_wgsl): 64 x 16 without a
+    # tuning, a single wave of an AMD GPU
+    ring_tile: tuple[int, int] = (64, 16)
     # the tuned values of the parameters of MOTION_CORRECTION_DEFAULTS, [FFT length, value] each, by parameter, see
     # get_motion_correction_value
     motion_correction: dict[str, list[list[int]]] = field(default_factory=dict)
@@ -93,6 +96,8 @@ class KernelConfig:
             )
         if self.ring_term_kernel not in (None, "gemm_nn", "gemm_nt"):
             raise ValueError(f"ring_term_kernel must be None, gemm_nn or gemm_nt, got {self.ring_term_kernel}")
+        if len(self.ring_tile) != 2 or not all(isinstance(size, int) and size >= 1 for size in self.ring_tile):
+            raise ValueError(f"ring_tile must be (columns, rows) of positive integers, got {self.ring_tile}")
 
     def get_segment_frames(self, tiled: bool, window: int, n_frames: int, max_frames: int) -> int:
         """
@@ -157,8 +162,11 @@ def load_kernel_config(adapter: wgpu.GPUAdapter) -> KernelConfig | None:
     sections = yaml.safe_load(path.read_text())
     segments = tuple(TunedSegment(**s) for s in sections.get("maximin_segments", ()))
     kernel_files = tuple(sections.get("kernel_files", ()))
+    ring_tile = tuple(sections.get("ring_tile", KernelConfig.ring_tile))
     try:
-        config = KernelConfig(**{**sections, "maximin_segments": segments, "kernel_files": kernel_files})
+        config = KernelConfig(
+            **{**sections, "maximin_segments": segments, "kernel_files": kernel_files, "ring_tile": ring_tile}
+        )
     except TypeError as e:
         raise ValueError(f"{path}: {e}") from e
     try:
@@ -173,6 +181,7 @@ def save_kernel_config(adapter: wgpu.GPUAdapter, config: KernelConfig):
     sections = asdict(config)
     sections["maximin_segments"] = list(sections["maximin_segments"])
     sections["kernel_files"] = list(sections["kernel_files"])
+    sections["ring_tile"] = list(sections["ring_tile"])
     TUNED_DIR.mkdir(parents=True, exist_ok=True)
     (TUNED_DIR / f"{get_adapter_key(adapter)}.yaml").write_text(yaml.safe_dump(sections, sort_keys=False))
 

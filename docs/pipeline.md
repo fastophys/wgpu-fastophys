@@ -957,6 +957,7 @@ outputs have the same bits as the outputs of the default. The kernel config has 
   (Section 1.5).
 - `ring_term_kernel`: `gemm_nn` or `gemm_nt` for the ring term of HALS (Section 6.4). Only GPUs with subgroups of 64
   can run `gemm_nn`.
+- `ring_tile`: the rectangle of the kernel `ring`, (columns, rows) (Section 6.2). By default, it's (64, 16).
 - `shaders`: the files that replace kernel files: `cell_spmm_t_unrolled.wgsl` for `cell_spmm_t.wgsl`, and
   `trace_statistics_unrolled.wgsl` for `trace_statistics.wgsl`, or on GPUs without subgroups of 32 or more,
   `trace_statistics_workgroup_unrolled.wgsl` for `trace_statistics_workgroup.wgsl`. Each variant writes out a loop of
@@ -993,7 +994,9 @@ steps:
 4. `tune_gram` times `gram`, `gram_loop` and `GEMM` for 128 to 352 rows and 12,000 columns. The kernel of the Gram
    matrices is the first of `gram` and `gram_loop` whose bits equal those of `GEMM` for all of them.
 5. `tune_ring_term` times `gemm_nn` and `gemm_nt` for the ring term, on GPUs with subgroups of 64.
-6. `tune_shader_variants` times the variants of `cell_spmm_t` and of the trace statistics, on a random compression of
+6. `tune_ring` times `ring` for the rectangles of `RING_TILES`, on 32 images of 512 x 512 normal values with a ring of
+   radius 10, and keeps the fastest whose output has the bits of (64, 16).
+7. `tune_shader_variants` times the variants of `cell_spmm_t` and of the trace statistics, on a random compression of
    256 x 256 pixels and 6,000 frames.
 
 For each candidate, the tuner runs the kernels once, so that they compile, and then times three runs with
@@ -2716,20 +2719,24 @@ run on the CPU in float64. The browser version runs them on the GPU in float32, 
 Gram-Schmidt run twice, with one dispatch for each panel of 8 rows. `jacobi_eigh.wgsl` computes the eigenvalues and the
 eigenvectors by two-sided block Jacobi, in sweeps of rounds of `jacobi_local` and `jacobi_update`.
 
-**The kernel `ring`.** `ring_wgsl(radius)` generates the WGSL of `ring` for the taps of the ring, the offsets of its
-pixels from the center. The generated code adds each tap from a constant offset, since in a loop over the taps, most of
-the instructions would load the taps and run the loop. The kernel treats each column j of $H$ as an image, and splits
-the image into rectangles of 16 rows and 64 columns of pixels. Workgroup (x, y, j) has 64 invocations, one subgroup on
-the Radeon 780M, and computes the rectangle in column x and row y of the rectangles of image j, one column of 16 pixels
-of the rectangle per invocation. The rings of the rectangle's pixels reach `radius` rows above and below the rectangle
-and `radius` columns to its left and right. Figure 70 shows the pixels that a workgroup reads.
+**The kernel `ring`.** `ring_wgsl(radius, tile)` generates the WGSL of `ring` for the taps of the ring, the offsets of
+its pixels from the center. The generated code adds each tap from a constant offset, since in a loop over the taps, most
+of the instructions would load the taps and run the loop. The kernel treats each column j of $H$ as an image, and splits
+the image into rectangles of `tile` = (columns, rows) of pixels, `ring_tile` of the kernel config: 64 columns and 16
+rows without a tuning. Workgroup (x, y, j) has one invocation per column, 64 by default, one subgroup on the Radeon
+780M, and computes the rectangle in column x and row y of the rectangles of image j, one column of the rectangle's
+pixels per invocation. The rings of the rectangle's pixels reach `radius` rows above and below the rectangle and
+`radius` columns to its left and right. Figure 70 shows the pixels that a workgroup reads. Each pixel adds its taps in
+the same order for every rectangle, so the rectangle does not change the values. On an Apple M4 the time of `ring` grew
+with the statements of a rectangle, not with its work: in the browser version, 224 images of 512 x 512 pixels took 103
+ms with rectangles of 64 x 16 and 26 ms with 32 x 2, so the tuner chooses the rectangle (Section 1.8).
 
 ![The pixels that a workgroup of ring reads, and the two rows in workgroup memory](figures/ring_region.svg)
 
 **Figure 70** The pixels that a workgroup of `ring` reads, and the two rows in workgroup memory.
 
 The workgroup stages these rows in the workgroup variable `rows` one at a time, alternating between two arrays of one
-row, with the pixels outside the frame stored as 0. After a `workgroupBarrier`, each invocation adds, for each of its 16
+row, with the pixels outside the frame stored as 0. After a `workgroupBarrier`, each invocation adds, for each of its
 pixels whose ring crosses the staged row, the taps of the ring in that row. Because the rows alternate between two
 arrays, the invocations can write the next row while others still read the current one, so one `workgroupBarrier` per
 row is enough.
@@ -2739,7 +2746,7 @@ the compression and masknmf's $\mathbf{U}$ as a sparse tensor. `set_signals(sign
 signals of $\mathrm{ds}(\mathbf{A})$ with `downsample_bins`. `update(background_rank, seed)` runs steps 1 to 4, writes
 $q_0$, $q_1$ and $q_1^\mathsf{T}$ into the ring term buffers of the signals with `set_ring_term_buffers`, and returns
 $r_q$. `_svd` runs steps 1 and 2, `ring_taps(radius)` returns the offsets of the pixels of the ring, and
-`ring_wgsl(radius)` returns the kernel `ring` for them. `Demixer._update_ring_term` calls `update`, and calls
+`ring_wgsl(radius, tile)` returns the kernel `ring` for them. `Demixer._update_ring_term` calls `update`, and calls
 `HALS.set_signals` when the padded rank changed.
 
 `reassign_background_to_signal(laplacian_offset, c_nonneg)` computes masknmf's `reassign_background_to_signal`. With $L$
