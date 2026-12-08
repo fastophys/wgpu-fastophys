@@ -19,7 +19,8 @@ this work. "Merging" at the end lists which files hold both.
 | 5 | Chrome (10) and Firefox (9) give fewer than 16 storage buffers per shader stage on macOS | The demixing kernels are invalid there | Documented only: only Safari can run the demixing on a Mac |
 | 6 | Safari 26.6 failed to create about 500 pipelines (override expressions, Metal library creation) | Nothing ran correctly in Safari 26 | None: Safari 27.2 creates all of them |
 | 7 | The submission budget of row 4, 100 ms, was below the time of one block's decomposition on the M4 | The compression of the raw test movie took 84-86 s instead of 31 s: one block per decomposition submission, whose `block_sketch` ran in 2 workgroups on 10 GPU cores | `SUBMISSION_BUDGET_MS` = 1 s |
-| 8 | WebKit 27.2 on the M4 sometimes reads a compute pass far shorter than it ran, and the tuner kept the least of 2 timings | Tunings chose slow segment lengths of `maximin.wgsl` at random: the demixing's `maximin` took 1.4, 6.5 or 10.5 s per step | The median of 3 timings, and timings far below the time from submit to readback timed again. Open: the tuned length is slow for this movie (section 8) |
+| 8 | WebKit 27.2 on the M4 sometimes reads a compute pass far shorter than it ran, and the tuner kept the least of 2 timings | Tunings chose slow segment lengths of `maximin.wgsl` at random: the demixing's `maximin` took 1.4, 6.5 or 10.5 s per step | The median of 3 timings, and timings far below the time from submit to readback timed again; the tuned lengths transfer again after section 9 |
+| 9 | WebKit zeroes each workgroup variable of a workgroup with a loop over its bytes, whose time depends much on the byte size | `maximin.wgsl` took up to 7 times as long for some segment lengths (its arrays of `capacity` floats) | `capacity` rounded up to a multiple of 8 floats (32 bytes) |
 
 ## 1. Vector component writes in workgroup memory (race)
 
@@ -313,7 +314,7 @@ the same length, 1,000 frames, for the grid point of rows, a window of 401 frame
 readings of 28.6 ms for 2,000 frames were wrong too (`maximin_bench.html` with the wall clock: 53 ms). The Python tuner
 completes on the M4 (31 s, `logs/py_tune_median.log`); its wall-clock times of this grid point are 34.5-39.4 ms for all
 four lengths, without the jumps of WebKit, and it chose 1,500 frames. The whole tuning in WebKit took 24.4 s instead of
-about 13 s.
+about 13 s, and 15 s after section 9, whose slow candidates had made the timings of `maximin.wgsl` long.
 
 **Open: the tuned length is slow for this movie.** On the M4 in WebKit, the time of `maximin.wgsl` changes up to 4
 times between nearby segment lengths, and the pattern changes with the window and the frame count. On the 11,796-frame
@@ -324,9 +325,73 @@ frames. The time does not depend on the number of traces (5,592 traces gave the 
 the tuner's grid point, 1,000 frames took 29 ms and 2,000 frames 53 ms; `getSegmentFrames` gives this movie the equal
 segments nearest to the tuned length, 983 frames for 1,000, which are slow here. So with the corrected tuner, the
 demixing of the test movie takes about 97 ms per submission of `maximin` instead of 23 ms with 1,966 frames, 6.2 s
-per step instead of 1.4 s, every time instead of at random. Not solved: the cause of the jumps is not known; ways
-forward are tuning the segment length for the window and the frame count of the movie when its detrender is made, or
-finding the cause in the kernel.
+per step instead of 1.4 s, every time instead of at random. The cause of the jumps, and their fix: section 9.
+
+## 9. The cause of the jumps of `maximin.wgsl`: WebKit's zeroing of workgroup memory
+
+**Cause.** WGSL zero-initializes workgroup variables. WebKit 27.2 does it at the start of each workgroup with
+`__wgslZeroWorkgroupVar`, whose Metal source is among the strings of `WebGPU.framework`:
+
+```cpp
+static void __wgslZeroWorkgroupVar(threadgroup T& v)
+{
+    threadgroup char* p = (threadgroup char*)(&v);
+    for (uint i = 0u; i < sizeof(T); i++)
+        p[i] = 0;
+}
+```
+
+a loop over the bytes of the variable. The names next to it (`RewriteGlobalVariables::storeInitialValue`,
+`__localInvocationIndex`, `workgroupBarrier`) suggest one invocation runs it while the others wait at a barrier; this is
+inferred from the strings, not from WebKit's source. How long the loop takes depends on the byte size of the variable,
+not smoothly. A kernel with only two override-sized arrays of n floats and 49,152 workgroups (`zero_init_bench.html`,
+the grid of `maximin.wgsl` on the demixing detrender) took 88 ms for n = 1,801 and 11 ms for 1,832, 137 ms for 2,293 and
+17 ms for 2,296, 449 ms for 3,767 and 37 ms for 3,768. Over all multiples of 4 floats from 1,024 to 4,096
+(`logs/zero_init_sweep4.log`), those of 16 or 48 bytes mod 64 took about twice as long as their neighbors, multiples of
+32 bytes. Sizes that are not multiples of 16 bytes took 4 to 12 times as long.
+
+`maximin.wgsl` has two arrays of `capacity` floats, `capacity` = the segment length + 4 half windows + 2 Gaussian radii
+(at least), so the slow segment lengths were those whose `capacity` was a bad size. Changing only `capacity`, segments
+of 983 frames took 97 ms with 1,801 floats and 23 ms with 1,832 (`maximin_bench.html`, `segments=983:1832`). Through
+wgpu-native, whose MSL comes from naga, the same pairs took 19-24 ms on the same M4 (`maximin_bench_py.py`), so it is
+WebKit's generated code, not the GPU or Metal's compiler alone. The tuner's grid point and the demixing of the test
+movie have other windows and Gaussians, so other lengths were slow for each: this is why a tuned length did not
+transfer (section 8).
+
+**Change.**
+
+- `js/src/core/detrender.js`: `CAPACITY_MULTIPLE` = 8; `_getSegments` rounds `capacity` up to a multiple of it, at
+  most the capacity that the workgroup memory holds (`_maxCapacity`, stored by the constructor), at least the extent
+  that the segment needs. The arrays only get larger, so the values do not change.
+- `python/w_uphoria/core/_detrend.py`: the same in `_get_segments`, so that both versions have the same arrays
+  (naga's code was not slow).
+- Docs: `js/docs/computation.md` (a WebGPU constraints row, the M4 under "Performance", the time of the tuning),
+  `docs/pipeline.md` (the arrays of `maximin`), `js/CLAUDE.md` (a rule: byte sizes of workgroup variables in multiples
+  of 32).
+- `TUNING_VERSION` not raised again: it is 9 and 8 since section 8, uncommitted, and a stored length is no longer
+  slow.
+
+**Verification.**
+
+- `maximin_bench.html` through the config (no capacity set by hand), the demixing detrender of the test movie, 4,096
+  traces: the tuned lengths 800 to 3,000, segments of 787 to 2,949 frames, took 21-29 ms (before: 21-164 ms), and the
+  envelope had the same bits for every length and capacity, the old capacities included (a hash of all its words).
+- `maximin_bench_py.py`: Python's default capacity in rows is now 2,296 instead of 2,293; the envelopes of all
+  lengths and of the old and new capacities have the same bits; the times did not change (19-25 ms).
+- The app in WebKit (`ui_profile.mjs`, `logs/profile_capacity_fix*.log`): the compression took 28.4 s instead of
+  30.4-30.8 s (its `maximin` 2.8 s instead of 4.7-6 s: the tiles of the compression detrender had a slow capacity
+  too), the initialization 5.1 s and a pass 20.7 s (`maximin` 1.44 s in each), with rank 6373, the same checksums
+  and 338 and 296 signals. With the length of the slow run pinned (3,000), the initialization took 5.5 s and a pass
+  21.4 s (`maximin` 1.83 s) instead of 14.1 s and 30.1 s (10.45 s). The longest wait from submit to completion was
+  0.91 s.
+- The tuner in WebKit (`logs/tune_repeat_capacity_fix.log`): two tunings chose the same lengths for all six entries
+  in rows; at the grid point of the demixing it timed 31.4-31.8 ms for 1,000 frames, 40.7-40.8 for 1,500, 30.3-30.9
+  for 2,000 and 34.7-35.1 for 3,000, and chose 2,000. The tuning took 14.9-15.5 s.
+- Seen on the way: the first timing after a change of configuration sometimes read 37-43 ms where its time from
+  submit to completion was 23-25 ms, wrong timestamps the other way; the median of three discards one.
+
+**Not checked.** 58 kernels have workgroup variables, and WebKit zeroes each of them per workgroup. Variables of bad
+sizes, or large ones in kernels of many workgroups (the GEMM tiles, `ring`), may cost time in Safari too.
 
 ## Other documentation changes
 
@@ -348,8 +413,10 @@ For section 7: `web/ui_profile.mjs` (the UI flow with the app's timings, `--rout
 `web/latency_tracer.js` (the longest waits from submit to completion), `web/tune_repeat.mjs` (the tuned segment
 lengths of `maximin.wgsl` of repeated tunings, and the tuner's timings of them), `web/maximin_bench.html` (the time of
 `maximin.wgsl` per tuned or, with `raw=1`, exact segment length, with the time from submit to completion; `window`,
-`frames`, `sigma`, `knots`, `traces` for other detrenders), `py_tune_maximin.py` (the Python tuner's segment
-lengths), the variants in `variants/` and the logs `logs/profile_*.log`, `logs/tune_repeat_*.log`.
+`frames`, `sigma`, `knots`, `traces` for other detrenders; `length:capacity` sets the capacity too),
+`web/zero_init_bench.html` (workgroup memory alone, per array size), `maximin_bench_py.py` (`maximin.wgsl` through
+wgpu-native), `py_tune_maximin.py` (the Python tuner's segment lengths), the variants in `variants/` and the logs
+`logs/profile_*.log`, `logs/tune_repeat_*.log`, `logs/zero_init_sweep4.log`.
 
 ## Merging
 

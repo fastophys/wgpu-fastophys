@@ -752,6 +752,7 @@ readback can take 100 ms.
 | On the Radeon 780M, a dispatch can read old values of a storage buffer that it writes. | No dispatch reads a storage buffer that it also writes. |
 | The driver resets the GPU when one submission runs for seconds: amdgpu after about 10 s on the Radeon 780M, Windows after 2 s. Firefox then loses the device or crashes. | The loops that submit much work size each submission by measured time, about 1 s from its submit to its completion at most (`getSubmissionUnits`, `SUBMISSION_BUDGET_MS`): the traces of `SplineDetrender.encode` (`nextSubmissionTraces`, at most `getSubmissionTraces()`) in the local correlation image and the stages of the compression, the decomposed and simulated blocks of the compression, and the frames of the motion correction. The local correlation image submits each band on its own. The results are the same, since the traces, blocks and frames are independent. |
 | Safari 27.2 loses the device when a submission waits about 3 s from its submit to its completion, also when the GPU time of each submission is short (measured on an Apple M4: 8 submissions of 0.5 s at once lost the device at 3.05 s; with at most 2 in flight, 12 ran). Chrome and Firefox do not. The local correlation image, which submitted all its bands at once, and the compression lost the device. | Backpressure: those loops wait after each submission until at most `MAX_SUBMISSIONS_IN_FLIGHT` (2) are in flight (`_submitAndWait`, `waitForQueue`), so the GPU runs one while the next waits, and no submission waits behind more than one. With the submissions of the row above, of about 1 s at most from submit to completion, the longest wait measured in Safari's engine on an Apple M4, over the motion correction, the compression, the initialization and a pass of the raw test movie, was 1.1 s. |
+| WebKit 27.2 zeroes each workgroup variable at the start of each workgroup with a loop over its bytes (`__wgslZeroWorkgroupVar`, in the strings of its `WebGPU.framework`). On an Apple M4 its time depends on the byte size: for two arrays of n floats in 49,152 workgroups, n = 1,801 took 88 ms and 1,832 took 11 ms, 3,767 took 449 ms and 3,768 took 37 ms; multiples of 32 bytes were the fastest, other multiples of 16 bytes took about twice as long, other sizes 4 to 12 times. | The two arrays of `maximin.wgsl` have a multiple of 8 floats (`CAPACITY_MULTIPLE`, `SplineDetrender._getSegments`): before, some segment lengths made it up to 7 times as slow (164 ms instead of 29 ms), and the jumps differed between the tuner's grid points and a movie. The workgroup variables of the other kernels are not checked. |
 | A submission too small to fill the GPU takes more time per unit of work. With a budget of 100 ms, the decompositions of the compression had one block per submission on an Apple M4, since one block took 0.14 to 0.22 s from submit to completion: `block_sketch` ran in 2 workgroups on its 10 GPU cores, and the compression of the raw test movie took 84 s instead of 31 s. | `SUBMISSION_BUDGET_MS` is 1 s: far below the 3 s of Safari and the 2 s of Windows, and above the time of the batches of 16 blocks, which fill the M4 (batches of 32 were not faster). |
 | naga 29 panics when a function uses an override constant that the module declares after the function. | `loadShader` puts `fft.wgsl` after the kernel whose `line`, `twiddles` and `max_length` it uses. |
 | The NVIDIA compiler simplifies some float expressions, for example `(h + a) - (h + b)` to `a - b`. The result then has a different rounding. | `subpixel_shifts.wgsl` reads the points of its grids from workgroup memory, so that the compiler cannot combine them. |
@@ -854,7 +855,7 @@ the time from its submit to its readback, less 1 ms, is timed again, 4 times at 
 sometimes read passes far shorter than they ran (2 to 7 ms for passes of 23 to 164 ms, whose time from submit to
 completion stayed that of the pass), and with the shorter of 2 times the tuner chose slow candidates. Without the
 feature `timestamp-query`, the times are the times until the queue is done. The seconds in the table above are from 2
-timings and their least; with 3 and their median the whole tuning took 24 s instead of 13 s in WebKit on an Apple M4.
+timings and their least; with 3 and their median the whole tuning took 15 s instead of 13 s in WebKit on an Apple M4.
 `count_differences.wgsl` compares the output of each candidate with the output of the default value, on the GPU. The
 tuner keeps the fastest candidate whose bits are equal.
 
@@ -946,21 +947,16 @@ Measured on a Radeon 780M in Firefox, with a movie of 11,796 frames of 512 x 512
 | Motion correction | The raw movie: 11,796 frames of 512 x 512 int16 pixels, a file of 6.2 GB. The template took 7.2 s and the shifts 8.0 s on the Radeon 780M. The RTX A1000 took 4.9 s and 6.4 s, the RTX 3080 5.0 s and 8.4 s. The read of the file takes most of this time: Firefox read it at 1.2 GB/s in the test container. The Python version takes 3.9 s and 4.3 s on the Radeon 780M. A movie of 1,000 frames of 2,048 x 2,048 pixels took 75 s and 12 s on the Radeon 780M. The RTX A1000 took 44 s and 8.4 s, the RTX 3080 31 s and 5.8 s. The piecewise rigid motion correction of the raw movie took 8.6 s and 12.2 s on the Radeon 780M. The RTX A1000 took 6.5 s and 10.3 s. The Python version takes 5.5 s and 11.3 s on the Radeon 780M. For 1,000 frames of 2,048 x 2,048 pixels, the piecewise rigid motion correction took 96 s and 29 s on the Radeon 780M. The RTX A1000 took 67 s and 26 s. |
 
 On an Apple M4 (10 GPU cores) in WebKit 27.2, the engine of Safari 27.2, with the raw test movie and its rigid motion
-correction, measured with timestamp queries on each compute pass (scratch `ui_profile.mjs`): the motion correction
-took 11 to 14 s, the compression 30.4 to 30.8 s, of it 27 s of GPU time: `block_sketch` 9.7 s, `block_projection`
-5.2 s, `maximin` 4.7 s, `shift_rows` and `shift_columns` 3.4 s. `block_sketch` and `block_projection` reach about a
-tenth of the M4's float32 peak, and 12% and 19% of its memory bandwidth of 120 GB/s. The initialization took 5.1 s and
-a pass 21 to 23 s, mostly `ring` (4.1 s), the GEMMs `phi`, `left_gram` and `psi` (4.9 s) and
-`trace_statistics_workgroup` (1.9 s), with `maximin` at 1.4 s in each (segments of 1,966 frames). On the M4 the time of
-`maximin.wgsl` changes up to 4 times between nearby segment lengths, differently for each window and frame count. For
-the demixing detrender of this movie (a window of 393 frames, 11,796 frames, 4,096 traces), segments of 983 frames took
-97 ms, of 1,000 frames 23 ms, of 1,475 frames 102 ms, of 1,966 frames 23 ms and of 2,949 frames 164 ms (scratch
-`maximin_bench.html`). At the tuner's grid point of a window of 401 frames and 12,000 frames, segments of 1,000 frames
-took 29 ms, of 1,500 frames 32 ms, of 2,000 frames 53 ms and of 3,000 frames 54 ms. So the tuner chooses 1,000 frames,
-which gives this movie equal segments of 983 frames, about as slow as those of 1,475 frames, with which `maximin` took
-6.5 s in the initialization and in a pass. Before the tuner checked its timestamps against the time from submit to
-readback (see "The tuner"), wrong timestamps made it choose 2,000 frames, fast here by chance, or 1,500 or 3,000 frames
-(10.5 s in each).
+correction, measured with timestamp queries on each compute pass (scratch `ui_profile.mjs`): the motion correction took
+11 to 14 s, the compression 26.8 to 28.4 s, of it 25 s of GPU time: `block_sketch` 9.6 s, `block_projection` 5.2 s,
+`shift_rows` and `shift_columns` 3.5 s, `maximin` 2.8 s. `block_sketch` and `block_projection` reach about a tenth of
+the M4's float32 peak, and 12% and 19% of its memory bandwidth of 120 GB/s. The initialization took 5.1 s and a pass
+20.7 s, mostly `ring` (4.1 s), the GEMMs `phi`, `left_gram` and `psi` (4.9 s), `trace_statistics_workgroup` (1.9 s) and
+`maximin` (1.4 s). Before the arrays of `maximin.wgsl` had a multiple of 8 floats (see "WebGPU constraints"), its time
+changed up to 7 times between nearby segment lengths, differently for each window and frame count: the compression took
+30.4 to 30.8 s (`maximin` 4.7 to 6 s), and with the segment lengths that a tuning chose, `maximin` took 1.4 s, 6.5 s or
+10.5 s in the initialization and in a pass, which then took up to 14.3 s and 29.7 s. Wrong timestamps made the tuner
+choose some of these lengths, see "The tuner".
 
 These points keep the UI fast:
 

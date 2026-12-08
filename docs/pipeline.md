@@ -2030,7 +2030,10 @@ line (the buffer `anchor`), and reads $2a - y(j)$ there.
 **Figure 52** A trace in segments, the halos of segment 1, and the envelope that its workgroup writes.
 
 The workgroup computes each stage in workgroup memory, in two arrays `a` and `b` of at most 8,000 floats, and moves the
-values between them. Figure 53 shows the stages.
+values between them. Their length `capacity` is the largest extent of the stages, rounded up to a multiple of 8 floats
+(`CAPACITY_MULTIPLE`) where the workgroup memory holds it: the browser version's WebKit 27.2 zeroes each workgroup
+variable at the start of each workgroup with a loop over its bytes, which took up to 12 times as long on an Apple M4 for
+sizes that are not multiples of 32 bytes. Figure 53 shows the stages.
 
 ![The stages of a workgroup of maximin](figures/maximin_stages.svg)
 

@@ -311,6 +311,9 @@ only when it collects the objects of the page.
   `lds[i][lid % 4u] = x` does. A write to a component may write all of the vector (WGSL 8.5.1.3), and Apple GPUs do
   so: the other writes are lost. Write whole vectors from one invocation, as `store_block` of `cell_gram.wgsl` does, or
   keep the values in an array of scalars, as `sums` of `block_qr.wgsl` does.
+- Give workgroup variables byte sizes that are multiples of 32, also those whose size is an override: round the
+  override up, as `CAPACITY_MULTIPLE` of `detrender.js` does. WebKit 27.2 zeroes each workgroup variable at the start of
+  each workgroup with a loop over its bytes, which took up to 12 times as long on an Apple M4 for other sizes.
 - Create GPU buffers and textures with the helpers of `gpu.js`: `createEmptyBuffer`, `createBuffer`,
   `createUploadBuffer` and `createTexture`. `destroyComputations` destroys only what these helpers created, when a new
   movie opens.
