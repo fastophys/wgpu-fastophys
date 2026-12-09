@@ -2198,11 +2198,11 @@ export class MotionCorrection extends GPUComputation {
      * in tiles (see TILE_WIDTH), float32, the frames of frames; or without out into the buffer rows [frames of the
      * chunk, rows of the band, ceil(width / 2)] u32, the values rounded to int16 minus offset two per u32 (int16_rows
      * of apply_rigid_shifts.wgsl), and encodeOutput(encoder, rows, start, stop) stores those of the frames start:stop.
-     * Returns { rawRows, chunkFrames, correctChunk }: the rows [first, last) of the raw frames that the band reads, the
-     * most frames of a chunk, the kind of its submissions (getSubmissionUnits), and correctChunk(raw, rawFrame, start,
-     * stop), which corrects the frames start:stop, at
-     * most chunkFrames, from the frames rawFrame: of the buffer raw, whose frames hold the rows rawRows, submits the
-     * work, and returns what _submitAndWait returns: a promise to await while two submissions are in flight, or null.
+     * Returns { rawRows, chunkFrames, kind, correctChunk }: the rows [first, last) of the raw frames that the band
+     * reads, the most frames of a chunk, the kind of its submissions (getSubmissionUnits), and correctChunk(raw,
+     * rawFrame, start, stop), which corrects the frames start:stop, at most chunkFrames, from the frames rawFrame: of
+     * the buffer raw, whose frames hold the rows rawRows, submits the work, and returns what _submitAndWait returns: a
+     * promise to await while two submissions are in flight in Safari, or null.
      */
     _prepareBand(firstRow, lastRow, [frameStart, frameStop], out, encodeOutput) {
         const [, height, width] = this._shape;

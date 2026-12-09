@@ -1278,7 +1278,7 @@ export class Compressor extends GPUComputation {
     /**
      * masknmf's threshold_heuristic up to its percentiles: the spatial and temporal roughness statistics of the rank 1
      * decompositions of N_SIMULATIONS blocks of standard normal noise of all frames, from the seeds of getSeeds, their
-     * GPU stage submitted before the first await.
+     * GPU stage submitted in the batches of _submitBlockDecompositions, the first one before the first await.
      */
     async _getRoughnessStatistics(seed) {
         const [, omegaSeed, noiseSeeds] = getSeeds(seed);
