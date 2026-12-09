@@ -39,7 +39,9 @@ const SIGNS = { unconstrained: 0, positive: 1, negative: 2 };
  * with the pixels to the left and above (neighbor_correlations_bounds.wgsl, the row above from the previous band), then
  * the means (neighbor_average.wgsl). A band is nCells[1] cells wide, its pixels outside the field of view have traces
  * of 0 and no correlations. At most 32768 frames. Each band is a submission of its own, and the detrender of a band
- * several (SplineDetrender.getSubmissionTraces): the driver resets the GPU when a submission runs for seconds.
+ * several, of the traces of the measured time (SplineDetrender.nextSubmissionTraces), and in Safari each
+ * submission waits until at most two are in flight (_submitAndWait): Windows resets the GPU when a submission runs for
+ * 2 s, and Safari 27.2 lost the device when a submission waited 3 s behind the bands before it.
  */
 export class LocalCorrelationImage extends GPUComputation {
     /**
@@ -78,17 +80,15 @@ export class LocalCorrelationImage extends GPUComputation {
      * The local correlation image of the residual U V - a c^T - U q0 q1 of signals (SignalBuffers) with their ring
      * term, or of U V without signals, with masknmf's robust noise term noise (CorrelationImages.robustNoise), the
      * residual traces detrended by detrender (SplineDetrender) if given. A madThreshold of 0 keeps all frames whatever
-     * the sign, as masknmf does.
+     * the sign, as masknmf does. Resolves once the last band is submitted.
      */
-    compute(noise, { madThreshold = 1, sign = "unconstrained", signals = null, detrender = null } = {}) {
+    async compute(noise, { madThreshold = 1, sign = "unconstrained", signals = null, detrender = null } = {}) {
         const comp = this._compression;
         if (!(sign in SIGNS)) {
             throw new Error(`sign must be one of ${Object.keys(SIGNS).join(", ")}, got: ${sign}`);
         }
-        if (detrender !== null && detrender.basis.length / detrender.splineRank !== comp.nFrames) {
-            throw new Error(
-                `the detrender is for ${detrender.basis.length / detrender.splineRank} frames, not ${comp.nFrames}`
-            );
+        if (detrender !== null && detrender.nFrames !== comp.nFrames) {
+            throw new Error(`the detrender is for ${detrender.nFrames} frames, not ${comp.nFrames}`);
         }
         const tiles = comp.spatialCompressed;
         const [height, width] = comp.fovShape;
@@ -189,17 +189,21 @@ export class LocalCorrelationImage extends GPUComputation {
         correlations.setUniform(5, bands);
 
         const lastRow = (cellSize - 1) * bandWidth;
-        // a submission per band, and the detrender of a band in submissions of its own (getSubmissionTraces): the
-        // driver resets the GPU when a submission runs for seconds (the Radeon 780M after 10 s)
-        const chunkTraces = detrender === null ? nBandPixels : detrender.getSubmissionTraces();
+        // a submission per band, and the detrender of a band in submissions of its own of the measured time
+        // (nextSubmissionTraces), in Safari each waiting until at most two are in flight: the driver resets the GPU
+        // when a submission runs for seconds (the Radeon 780M after 10 s), Safari 27.2 when one waits about 3 s
         for (let band = 0; band < nCellsY; band++) {
             traces.encode(encoder, Math.ceil(n4 / 8), nCellsX, 1, band);
             if (detrender !== null) {
-                for (let first = 0; first < nBandPixels; first += chunkTraces) {
-                    const last = Math.min(first + chunkTraces, nBandPixels);
+                for (let first = 0; first < nBandPixels; ) {
+                    const last = Math.min(first + detrender.nextSubmissionTraces(), nBandPixels);
                     detrender.encode(encoder, this._traces, last, { firstTrace: first });
-                    this._submit(encoder);
+                    const waiting = this._submitAndWait(encoder, detrender.getSubmissionMeasure(last - first));
+                    if (waiting !== null) {
+                        await waiting;
+                    }
                     encoder = this._newEncoder();
+                    first = last;
                 }
             }
             statistics.encode(encoder, ...dispatchGrid(nBandPixels));
@@ -207,7 +211,10 @@ export class LocalCorrelationImage extends GPUComputation {
             // the band's last row for the next band
             encoder.copyBufferToBuffer(this._traces, 16 * lastRow * n4, this._carryTraces, 0, 16 * bandWidth * n4);
             encoder.copyBufferToBuffer(this._stats, 16 * lastRow, this._carryStats, 0, 16 * bandWidth);
-            this._submit(encoder);
+            const waiting = this._submitAndWait(encoder);
+            if (waiting !== null) {
+                await waiting;
+            }
             encoder = this._newEncoder();
         }
         const average = this._shader("neighbor_average");

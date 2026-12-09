@@ -887,7 +887,12 @@ in `gemm_nt`, the 32 steps of a chunk are written out instead of a loop, so that
 invocations and 2 `n_tiles` slots of 33 vec4s of workgroup memory. On the Radeon 780M, with at most 1,024 invocations
 and 65,536 bytes of workgroup memory, it takes up to 352 rows. `FluctuatingBaseline._gram_eig` uses `GEMM` above that.
 `wg_size` must also be at most `gram_max_invocations` of the kernel config (Section 1.8), because on some GPUs `GEMM` is
-faster for large Gram matrices.
+faster for large Gram matrices, and on an Apple M4 `gram` gave wrong sums with every WGSL compiler (naga, Tint and
+WebKit's), while `GEMM` gave the right ones. With the 32 steps of a chunk as a loop, the sums were right.
+`gram_loop.wgsl` is this variant: `gram.wgsl` with `chunk_fma` as a loop over the columns of the chunk, the same FMAs
+in the same order, so its bits equal those of `gram` and `GEMM` where these are right. The tuner chooses it where the
+bits of `gram` differ from those of `GEMM` (Section 1.8). On the M4 it took 0.36 ms for 128 rows and 0.69 ms for 192
+rows in Chrome, where `GEMM` took 0.50 ms and 1.56 ms.
 
 ### 1.6 WGSL Includes
 
@@ -944,16 +949,24 @@ outputs have the same bits as the outputs of the default. The kernel config has 
   Without tuned lengths, the segments have at most 1,536 frames.
 - `subtract_trend_traces_per_invocation`: 1 for `subtract_trend`, or 4 for `subtract_trend_rows`, for traces in rows.
   Traces in tiles always use `subtract_trend`.
-- `spline_two_passes`: `False` for the GEMM that computes the coefficients of the trends, or `True` for the two passes
-  of `spline_coefficients`, which add the same products in the same order.
-- `gram_max_invocations`: the largest workgroup of `gram` that `Gram.supports` accepts. By default, it's the limit of
-  the device.
+- `gram_max_invocations`: the largest workgroup of `gram` that `Gram.supports` accepts, `None` for the limit of the
+  device. By default, it's 0: the Gram matrices use `GEMM`. The tuner raises it where the kernel of the Gram matrices
+  is faster than `GEMM`: `gram`, or `gram_loop` where the bits of `gram` differ from those of `GEMM`, as on an Apple M4
+  (Section 1.5).
+- `block_sketch_prefetch`: whether `block_sketch` loads its two pixels in the next 16 frames while it multiplies the
+  current 16 (Section 4). By default it does. The RTX A1000 is faster with these loads, the Radeon 780M without them.
+- `block_projection_prefetch`: whether `block_projection` loads the next row of the block in its two frames while it
+  multiplies the current row (Section 4). By default it does. The RTX A1000 is faster with these loads, the Radeon 780M
+  without them.
 - `ring_term_kernel`: `gemm_nn` or `gemm_nt` for the ring term of HALS (Section 6.4). Only GPUs with subgroups of 64
   can run `gemm_nn`.
+- `ring_tile`: the rectangle of the kernel `ring`, (columns, rows) (Section 6.2). By default, it's (64, 16).
 - `shaders`: the files that replace kernel files: `cell_spmm_t_unrolled.wgsl` for `cell_spmm_t.wgsl`, and
   `trace_statistics_unrolled.wgsl` for `trace_statistics.wgsl`, or on GPUs without subgroups of 32 or more,
   `trace_statistics_workgroup_unrolled.wgsl` for `trace_statistics_workgroup.wgsl`. Each variant writes out a loop of
-  the original. `load_shader` loads the replacement and keeps the entry point of the original.
+  the original, except `gram_loop.wgsl` for `gram.wgsl`, which writes the steps of `gram` as a loop, where the bits
+  of `gram` differ from those of `GEMM` (Section 1.5). `load_shader` loads the replacement and keeps the entry point
+  of the original.
 
 The classes read the kernel config when they're created. `set_kernel_config(config)` sets it, and
 `get_kernel_config()` returns it.
@@ -964,8 +977,7 @@ So a new driver or a new version of wgpu gives a new name, and the config is mea
 `tune=True`, `select_adapter` calls `tune_kernel_config()` and stores its result. When a tuned kernel or a list of
 candidates changes, `TUNING_VERSION` must increase.
 
-`tune_kernel_config` took 9.6 s on the Radeon 780M, 8.3 s on the RTX A1000 and 4.7 s on the RTX 3080. It does these
-steps:
+`tune_kernel_config` took 19.0 s on the Radeon 780M and 12.7 s on the RTX A1000. It does these steps:
 
 1. `measure_hardware` measures values that WebGPU doesn't give, with `hardware_probes.wgsl`. `read_sweep` reads 512 MiB
    from the first n bytes of a buffer, for n from 256 KiB to 64 MiB. Its read bandwidth drops when the n bytes no longer
@@ -979,17 +991,26 @@ steps:
    candidates are 1,024, 1,536, 2,048, 3,072 and 4,096 frames, at most what the workgroup memory holds. For a movie,
    `get_segment_frames` takes the tuned length of the nearest window, then of the nearest number of frames, and then
    the length of equal segments that is nearest to the tuned length.
-3. `tune_detrender_variants` times `subtract_trend_rows` and `spline_coefficients` in the detrender of the demixing,
-   for 12,000 frames.
-4. `tune_gram` times `gram` and `GEMM` for 128 to 352 rows and 12,000 columns.
-5. `tune_ring_term` times `gemm_nn` and `gemm_nt` for the ring term, on GPUs with subgroups of 64.
-6. `tune_shader_variants` times the variants of `cell_spmm_t` and of the trace statistics, on a random compression of
+3. `tune_detrender_variants` times `subtract_trend_rows` in the demixing detrender of a long one-photon movie, 23,711
+   frames at rank 248, on the traces of one submission.
+4. `tune_gram` times `gram`, `gram_loop` and `GEMM` for 128 to 352 rows and 12,000 columns. The kernel of the Gram
+   matrices is the first of `gram` and `gram_loop` whose bits equal those of `GEMM` for all of them.
+5. `tune_block_products` times `block_sketch` with and without the loads of the next 16 frames, and `block_projection`
+   with and without the loads of the next row, on a row of 16 blocks of a movie of random int16 values of 12,000
+   frames, with 28 columns.
+6. `tune_ring_term` times `gemm_nn` and `gemm_nt` for the ring term, on GPUs with subgroups of 64.
+7. `tune_ring` times `ring` for the rectangles of `RING_TILES`, on 32 images of 512 x 512 normal values with a ring of
+   radius 10, and keeps the fastest whose output has the bits of (64, 16).
+8. `tune_shader_variants` times the variants of `cell_spmm_t` and of the trace statistics, on a random compression of
    256 x 256 pixels and 6,000 frames.
 
-For each candidate, the tuner runs the kernels once, so that they compile, and then times two runs with
-`time_compute_passes` and keeps the shorter time. The segment lengths are timed in two rounds instead, each of which
-times every candidate once, so that a change of the clocks of the GPU affects all candidates. `count_differences.wgsl`
-counts the 32-bit words where the output of a candidate differs from the output of the default, on the GPU.
+For each candidate, the tuner runs the kernels once, so that they compile, and then times three runs with
+`time_compute_passes` and keeps the median time. The segment lengths and the parameters of the motion correction are
+timed in three rounds instead, each of which times every candidate once, so that a change of the clocks of the GPU
+affects all candidates, and the median of the times of a candidate is its time. With the shorter of two times, the tuner
+of the browser version chose slow candidates where WebKit 27.2 on an Apple M4 read a compute pass far shorter than it
+ran. `count_differences.wgsl` counts the 32-bit words where the output of a candidate differs from the output of the
+default, on the GPU.
 
 The kernel config also stores what the tuner measured: the hardware values, the time of each candidate, and the
 candidates whose bits differ. The browser version tunes the same parameters, except the kernel of the ring term,
@@ -1290,6 +1311,10 @@ each chunk into groups of as many invocations as submatrices, at most 32 groups.
 invocation `lid` computes submatrix `lid` % 6 over column `lid` / 6 of each chunk. At the end, the groups add their
 partial submatrices through workgroup memory. The compression gives the rows of $P_1$, the projection of a block of the
 movie in Section 4, to `cell_gram` as if they were the columns of a cell, one cell for each block.
+
+Each invocation loads 4 rows and 4 columns of a chunk and writes them to workgroup memory as 4 whole vec4s, one per
+column. A write to one component of a vec4 may write all of it (WGSL 8.5.1.3), and Apple GPUs do so: when 4
+invocations wrote the 4 rows of a vec4 one component each, an Apple M4 kept only one of them.
 
 #### `cell_quadratic_form`
 
@@ -1990,11 +2015,22 @@ This part presents the kernels of the compression in the order in which they run
 statistics, the random matrices, the products with the blocks, and the kernels that finish the decomposition of the
 blocks.
 
-**Detrending.** `SplineDetrender.encode` in `core/_detrend.py` detrends traces in place with three kernels.
-`maximin.wgsl` computes the envelopes. A GEMM of the envelopes with the solve matrix
-$(B^\mathsf{T} B)^{-1} B^\mathsf{T}$, computed in float64, gives the coefficients of the trends. `subtract_trend.wgsl`
-subtracts the trends, one invocation per value. The kernel config can replace the GEMM with `spline_coefficients.wgsl`,
-and for traces in rows `subtract_trend.wgsl` with `subtract_trend_rows.wgsl` (Section 1.8).
+**Detrending.** `SplineDetrender.encode` in `core/_detrend.py` detrends traces in place. `maximin.wgsl` computes the
+envelope $y$ of each trace. The coefficients of its trend are $c = (B^\mathsf{T} B)^{-1} B^\mathsf{T} y$, which masknmf
+computes as the product of the solve matrix $(B^\mathsf{T} B)^{-1} B^\mathsf{T}$ with $y$. The kernels compute them
+from the values of $B$ that can be nonzero: at each frame, 4 consecutive functions of the basis.
+
+1. `block_products` of `spline_coefficients.wgsl` sums $B_{ti} y_t$ over each block of 64 frames for the functions $i$
+   of the block, one invocation per function, trace and block. `block_sums` adds the sums of the blocks of each
+   function into $r = B^\mathsf{T} y$. Function $i$ can be nonzero on about 4 knot intervals.
+2. `band_solve_traces` of `spline_solve.wgsl` solves $L L^\mathsf{T} c = r$. $L$ is the Cholesky factor of the band of
+   $B^\mathsf{T} B$, which `band_cholesky` computes in float32 when the detrender is created.
+3. `subtract_trend.wgsl` replaces each envelope with $y - B c$. Then `block_products` and `block_sums` compute
+   $B^\mathsf{T} (y - B c)$, and `band_solve_corrections` solves for the correction and adds it to $c$: one step of
+   iterative refinement. Without it, the coefficients had up to 4 times the error of masknmf's float32 product with
+   the solve matrix, with it at most 0.8 times (`sanity_check_detrend.py`).
+4. `subtract_trend.wgsl` subtracts the trends $B c$, one invocation per value. For traces in rows, the kernel config
+   can replace it with `subtract_trend_rows.wgsl` (Section 1.8).
 
 `maximin` cuts each trace into segments of equal length, of the length that the kernel config gives (Section 1.8), and
 workgroup (s, n) computes segment s of the envelope of trace n. Without tuned lengths, the segments have at most 1,536
@@ -2012,7 +2048,10 @@ line (the buffer `anchor`), and reads $2a - y(j)$ there.
 **Figure 52** A trace in segments, the halos of segment 1, and the envelope that its workgroup writes.
 
 The workgroup computes each stage in workgroup memory, in two arrays `a` and `b` of at most 8,000 floats, and moves the
-values between them. Figure 53 shows the stages.
+values between them. Their length `capacity` is the largest extent of the stages, rounded up to a multiple of 8 floats
+(`CAPACITY_MULTIPLE`) where the workgroup memory holds it: the browser version's WebKit 27.2 zeroes each workgroup
+variable at the start of each workgroup with a loop over its bytes, which took up to 12 times as long on an Apple M4 for
+sizes that are not multiples of 32 bytes. Figure 53 shows the stages.
 
 ![The stages of a workgroup of maximin](figures/maximin_stages.svg)
 
@@ -2044,30 +2083,40 @@ $\Omega^\mathsf{T}$ for all blocks of a batch with `random.wgsl`, one invocation
 of one larger matrix, so the values of a block don't depend on the batch.
 
 **Products with the blocks.** `block_products.wgsl` multiplies all blocks of a batch with small matrices, in one
-dispatch per product. It reads the movie in tiles (Section 2.1) and normalizes each value as it reads it. Table 19 lists
+dispatch per product, or for `block_sketch` in one or more dispatches, each followed by `sketch_split_sums`. It reads
+the movie in tiles (Section 2.1) and normalizes each value as it reads it. Table 19 lists
 its entry points.
 
 **Table 19** Entry points of `block_products.wgsl`
 
 | Entry point | Computes | Invocations |
 |---|---|---|
-| `block_sketch` | The sketches $S_1 = X\Omega$, $X Z$ of the power iterations and $S_2 = X D^\mathsf{T}$, one row for each pixel of a block | One for each two pixels |
+| `block_sketch` | The sums of the sketches $S_1 = X\Omega$, $X Z$ of the power iterations and $S_2 = X D^\mathsf{T}$ over each split of 1,024 frames, one row for each pixel of a block | One for each two pixels and split |
+| `sketch_split_sums` | The sketches, the sums of the splits of `block_sketch` in order | One for each 4 columns of a pixel |
 | `block_projection` | The projection $Q^\mathsf{T} X$, one row for each column of $Q$ and one column for each frame: $(X^\mathsf{T} Q)^\mathsf{T}$ in the power iterations, then $P_1$ | One for each two frames |
 | `noise_projection` | The projections of the noise blocks | One for each two frames |
 
-`block_sketch` computes 512 pixels of a block in each workgroup, two per invocation: invocation i computes pixels i and
-i + 256 of the 512. A block of 32-by-32 pixels takes 2 workgroups. Figure 55 shows them.
+`block_sketch` divides the frames into splits of 1,024 frames, as a GEMM divides its sum (split-K). Workgroup (c, s)
+computes chunk c of 512 pixels of a block over split s, two pixels per invocation: invocation i computes pixels i and
+i + 256 of the 512. A block of 32-by-32 pixels takes 2 workgroups in each split. Figure 55 shows them.
 
 ![The 2 workgroups of block_sketch that compute a block](figures/block_sketch_workgroups.svg)
 
-**Figure 55** The 2 workgroups of `block_sketch` that compute a block, and the two pixels of invocation 0.
+**Figure 55** The 2 workgroups of `block_sketch` that compute a block in a split, and the two pixels of invocation 0.
 
-An invocation loops over the frames in steps of 16. It loads its two pixels in the next 16 frames while it multiplies
-the current 16 by the values of $\Omega$ or $D$. These values depend only on the block and the step, so they're the same
-for the whole workgroup, and the GPU reads them with scalar loads. The invocation multiplies each value that it loads
-with both of its pixels. `get_sketch_chunks` orders the workgroups by the rows of the frame that their pixels lie in, so
-that the workgroups that read the same rows of the movie run at about the same time. For the noise blocks, the values
-of $X$ are generated with `random.wgsl`.
+An invocation loops over the 1,024 frames of its split in steps of 16. With `prefetch_words`, it loads its two pixels
+in the next 16 frames while it multiplies the current 16 by the values of $\Omega$ or $D$ (`block_sketch_prefetch` of
+the kernel config). These values depend only on the block and the step, so they're the same for the whole workgroup,
+and the GPU reads them with scalar loads. The invocation multiplies each value that it loads with both of its pixels.
+It sums over 64 frames, then the 16 sums of 64 frames of its split, and writes these sums to `split_sums`.
+`sketch_split_sums` then adds the splits of each value in order. These are the same sums in the same order as one loop
+over all frames with sums over 64 frames, over 1,024 frames and in total, so the sketches have the same bits. With the
+splits, a dispatch of 16 blocks has 32 workgroups for each 1,024 frames instead of 32 in total, and an invocation holds
+two levels of sums instead of three. On a movie of 192 x 192 pixels and 6,000 frames in dispatches of 16 blocks,
+`block_sketch` took 44% less time on the RTX A1000 and 22% less on the Radeon 780M. A dispatch has as many chunks as
+their split sums fit in 64 MiB (`get_sketch_dispatches`). `get_sketch_chunks` orders the chunks by the rows of the
+frame that their pixels lie in, so that the workgroups that read the same rows of the movie run at about the same time.
+For the noise blocks, the values of $X$ are generated with `random.wgsl`.
 
 `block_projection` computes the projection $P_1$. Workgroup (b, f) computes the frames 512f to 512f + 511 of block b of
 the batch, two per invocation: invocation i computes the frames 512f + i and 512f + 256 + i. An invocation loops over
@@ -2080,9 +2129,11 @@ its invocations read.
 **Figure 56** The tiles of a block that a workgroup of `block_projection` reads.
 
 The values of $Q$ that a pixel multiplies are the same for the whole workgroup, and an invocation multiplies each value
-that it loads with the pixel in both of its frames. While an invocation multiplies a row of the block, it loads the next
-one. `noise_projection` computes the projections of the noise blocks. Each invocation computes two frames, and
-generates the values of $X$ in registers.
+that it loads with the pixel in both of its frames. With `prefetch_rows` (`block_projection_prefetch` of the kernel
+config), an invocation loads the next row of the block while it multiplies the current row. `noise_projection` computes
+the projections of the noise blocks. Each invocation computes two frames, generates the values of $X$ in registers, and
+holds its sums in registers, as `block_projection` does. With the sums in arrays that its loops indexed, it took 28
+times longer on the RTX A1000 and 1.7 times longer on the Radeon 780M, with the same values.
 
 **Factorizations, Gram matrices and rows.** These kernels finish the decomposition of the blocks:
 
@@ -2188,10 +2239,10 @@ same stage: `_encode_tsqr` encodes the kernels of the TSQR of each iteration, fo
 **Figure 57** The kernels of the GPU stage of a batch of blocks and the work on the CPU after it.
 
 `BlockData` holds the inputs of the kernels of a batch: the movie, the pixel statistics, the offsets of the blocks, the
-chunks of 512 pixels of `block_sketch`, in the order of `get_sketch_chunks`, and with a pixel weighting the weights of
-the pixels of each block. `BlockDecomposition` holds the result
-of a batch. `_get_block_csr` builds the sparse matrices of `rows_combination`, and `get_spatial_roughness` and
-`get_temporal_roughness` compute masknmf's roughness statistics.
+chunks of 512 pixels of `block_sketch` in the order of `get_sketch_chunks`, in one buffer for each dispatch
+(`get_sketch_dispatches`), and with a pixel weighting the weights of the pixels of each block. `BlockDecomposition`
+holds the result of a batch. `_get_block_csr` builds the sparse matrices of `rows_combination`, and
+`get_spatial_roughness` and `get_temporal_roughness` compute masknmf's roughness statistics.
 
 ### Filtered Compression
 
@@ -2695,20 +2746,24 @@ run on the CPU in float64. The browser version runs them on the GPU in float32, 
 Gram-Schmidt run twice, with one dispatch for each panel of 8 rows. `jacobi_eigh.wgsl` computes the eigenvalues and the
 eigenvectors by two-sided block Jacobi, in sweeps of rounds of `jacobi_local` and `jacobi_update`.
 
-**The kernel `ring`.** `ring_wgsl(radius)` generates the WGSL of `ring` for the taps of the ring, the offsets of its
-pixels from the center. The generated code adds each tap from a constant offset, since in a loop over the taps, most of
-the instructions would load the taps and run the loop. The kernel treats each column j of $H$ as an image, and splits
-the image into rectangles of 16 rows and 64 columns of pixels. Workgroup (x, y, j) has 64 invocations, one subgroup on
-the Radeon 780M, and computes the rectangle in column x and row y of the rectangles of image j, one column of 16 pixels
-of the rectangle per invocation. The rings of the rectangle's pixels reach `radius` rows above and below the rectangle
-and `radius` columns to its left and right. Figure 70 shows the pixels that a workgroup reads.
+**The kernel `ring`.** `ring_wgsl(radius, tile)` generates the WGSL of `ring` for the taps of the ring, the offsets of
+its pixels from the center. The generated code adds each tap from a constant offset, since in a loop over the taps, most
+of the instructions would load the taps and run the loop. The kernel treats each column j of $H$ as an image, and splits
+the image into rectangles of `tile` = (columns, rows) of pixels, `ring_tile` of the kernel config: 64 columns and 16
+rows without a tuning. Workgroup (x, y, j) has one invocation per column, 64 by default, one subgroup on the Radeon
+780M, and computes the rectangle in column x and row y of the rectangles of image j, one column of the rectangle's
+pixels per invocation. The rings of the rectangle's pixels reach `radius` rows above and below the rectangle and
+`radius` columns to its left and right. Figure 70 shows the pixels that a workgroup reads. Each pixel adds its taps in
+the same order for every rectangle, so the rectangle does not change the values. On an Apple M4 the time of `ring` grew
+with the statements of a rectangle, not with its work: in the browser version, 224 images of 512 x 512 pixels took 103
+ms with rectangles of 64 x 16 and 26 ms with 32 x 2, so the tuner chooses the rectangle (Section 1.8).
 
 ![The pixels that a workgroup of ring reads, and the two rows in workgroup memory](figures/ring_region.svg)
 
 **Figure 70** The pixels that a workgroup of `ring` reads, and the two rows in workgroup memory.
 
 The workgroup stages these rows in the workgroup variable `rows` one at a time, alternating between two arrays of one
-row, with the pixels outside the frame stored as 0. After a `workgroupBarrier`, each invocation adds, for each of its 16
+row, with the pixels outside the frame stored as 0. After a `workgroupBarrier`, each invocation adds, for each of its
 pixels whose ring crosses the staged row, the taps of the ring in that row. Because the rows alternate between two
 arrays, the invocations can write the next row while others still read the current one, so one `workgroupBarrier` per
 row is enough.
@@ -2718,7 +2773,7 @@ the compression and masknmf's $\mathbf{U}$ as a sparse tensor. `set_signals(sign
 signals of $\mathrm{ds}(\mathbf{A})$ with `downsample_bins`. `update(background_rank, seed)` runs steps 1 to 4, writes
 $q_0$, $q_1$ and $q_1^\mathsf{T}$ into the ring term buffers of the signals with `set_ring_term_buffers`, and returns
 $r_q$. `_svd` runs steps 1 and 2, `ring_taps(radius)` returns the offsets of the pixels of the ring, and
-`ring_wgsl(radius)` returns the kernel `ring` for them. `Demixer._update_ring_term` calls `update`, and calls
+`ring_wgsl(radius, tile)` returns the kernel `ring` for them. `Demixer._update_ring_term` calls `update`, and calls
 `HALS.set_signals` when the padded rank changed.
 
 `reassign_background_to_signal(laplacian_offset, c_nonneg)` computes masknmf's `reassign_background_to_signal`. With $L$
@@ -3446,7 +3501,7 @@ the methods that run the kernels, and the sections that describe them.
 | `assemble_columns` | | `CorrelationImages.update_residual` | 6.5 |
 | `bitmask_overlaps` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `block_pca` | | `Compressor._encode_block_pca` | 4 |
-| `block_products` | `block_sketch`, `block_projection`, `noise_projection` | `Compressor._encode_block_products` | 4 |
+| `block_products` | `block_sketch`, `sketch_split_sums`, `block_projection`, `noise_projection` | `Compressor._encode_block_products`, `tune_block_products` | 1.8, 4 |
 | `block_qr` | `block_qr`, `tsqr_leaves`, `tsqr_nodes`, `tsqr_apply_nodes`, `tsqr_apply_leaves` | `Compressor._encode_block_qr`, `Compressor._encode_tsqr` | 4 |
 | `block_svd` | | `Compressor._encode_block_svd` | 1.3, 4 |
 | `cell_gram` | | `Compressor._encode_block_gram`, `CorrelationImages._encode_cell_gram` | 2.4, 4, 5, 6.5, 6.6 |
@@ -3465,6 +3520,7 @@ the methods that run the kernels, and the sections that describe them.
 | `gemm_nn` | | `GEMMNN`, for the ring term of `HALS` | 1.5, 6.4 |
 | `gemm_nt` | `gemm_nt`, `gemm_nt_reduce` | `GEMM`, and `Gram` for `gemm_nt_reduce` | Compute Shaders, 1.5 |
 | `gram` | | `Gram`, for the Gram matrices of `FluctuatingBaseline` | 1.5, 6.2 |
+| `gram_loop` | `gram` | `Gram`, where the tuner chooses it for `gram.wgsl` | 1.5, 1.8 |
 | `hardware_probes` | `read_sweep`, `occupy` | `measure_hardware` of the tuner | 1.8 |
 | `highpass` | `blur_rows`, `highpass` | `CompressionFilters.filter_spatial_highpass` | 4 |
 | `highpass_frames` | | `RigidMotionCorrector._encode_highpass`, for masknmf's highpassed frames of the motion correction of the 1p pipeline | 3, 7 |
@@ -3492,7 +3548,8 @@ the methods that run the kernels, and the sections that describe them.
 | `scatter` | | `CorrelationImages.expand_masks` | 6.5 |
 | `spatial_hals` | `spatial_hals_u_diff`, `spatial_hals` | `HALS.spatial_update` | 6.3 |
 | `spatial_hals_diff`, `temporal_gram` | | `HALS.spatial_update` | 6.3 |
-| `spline_coefficients` | `spline_partials`, `spline_sum` | `SplineDetrender.encode` if the kernel config gives two passes | 1.8, 4 |
+| `spline_coefficients` | `block_products`, `block_sums` | `SplineDetrender.encode` | 4 |
+| `spline_solve` | `band_cholesky`, `band_solve_traces`, `band_solve_corrections` | `SplineDetrender.__init__`, `SplineDetrender.encode` | 4 |
 | `standard_image_bitmasks` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `standardize` | | `CorrelationImages.get_merge_pairs`, `update_residual` | 6.5 |
 | `subpixel_shifts` | `subpixel_sums`, `subpixel_step` | `RigidMotionCorrector._encode_subpixel` | 3.3, 3.4 |

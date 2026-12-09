@@ -2,8 +2,10 @@
 // from the shifts of the patches at masknmf's normalized pixel centers grid_y, grid_x (grid_sample bilinear,
 // align_corners=False, border padding), and the raw frame is sampled at the pixel minus its shift with grid_sample's
 // bicubic interpolation (align_corners=False, border padding: the taps are clamped to the frame). The raw frames of a
-// chunk are the rows raw_first_row:raw_first_row + raw_rows of each frame, 16-bit integers two per u32 (the one of the
-// even index in the low 16 bits), unsigned if raw_unsigned; they hold the taps of the rows first_row:first_row + n_rows.
+// chunk are the rows raw_first_row:raw_first_row + raw_rows of each frame, integers of raw_bits bits, unsigned if
+// raw_unsigned: 16-bit integers two per u32 (the one of the even index in the low 16 bits), or 8-bit integers four per
+// u32 (the first 8 bits are the value of the index that is a multiple of 4, the next 8 bits the value after it, and so
+// on); they hold the taps of the rows first_row:first_row + n_rows.
 // Output: these rows of each frame in out, float32 in tiles, the rows of each frame in tiles of tile_width pixels, the
 // frames of each tile of a row contiguous, pixel (r, c) of frame t at ((r n_tiles + c / tile_width) n_out_frames + t)
 // tile_width + c % tile_width, one invocation per pixel; or with int16_rows rounded to int16 minus offset, row by row,
@@ -35,6 +37,8 @@ override n_rows: u32;
 override raw_first_row: u32 = 0u;
 override raw_rows: u32 = height;
 override raw_unsigned: bool;
+// 16 or 8
+override raw_bits: u32 = 16u;
 // out row by row in int16 values, else in tiles of float32 values
 override int16_rows: bool = false;
 // subtracted from the values before they are rounded to int16, 32768 for uint16 movies
@@ -58,6 +62,13 @@ fn raw_value(t: u32, y: u32, x: u32) -> f32 {
     let index = ((chunk.w + t) * raw_rows + y - raw_first_row) * width + x;
     if (raw_float) {
         return bitcast<f32>(raw[index]);
+    }
+    if (raw_bits == 8u) {
+        let byte = (raw[index / 4u] >> ((index % 4u) * 8u)) & 0xffu;
+        if (raw_unsigned) {
+            return f32(byte);
+        }
+        return f32(i32(byte << 24u) >> 24u);
     }
     let word = raw[index / 2u];
     let half = select(word & 0xffffu, word >> 16u, (index & 1u) == 1u);

@@ -69,7 +69,7 @@ function getHardwareRows({ hardware }) {
 
 /** the rows of the parameters of config: the parameter, its value, the times of its candidates */
 function getParameterRows(config) {
-    const { maximin, detrender, gram, cellSpmmT, traceStatistics } = config.measurements;
+    const { maximin, detrender, gram, blockSketch, blockProjection, cellSpmmT, traceStatistics } = config.measurements;
     const rows = maximin.map(({ tiled, window, nFrames, times, differ }) => {
         const { segmentFrames } = config.maximinSegments.find(
             (segment) => segment.tiled === tiled && segment.window === window && segment.nFrames === nFrames
@@ -85,47 +85,69 @@ function getParameterRows(config) {
 
     const { times, differ } = detrender;
     const tracesPerInvocation = String(config.subtractTrendTracesPerInvocation);
-    const coefficients = config.splineTwoPasses ? "two passes" : "GEMM";
-    rows.push(
-        [
-            "traces per invocation of the subtraction of the trends of traces in rows",
-            tracesPerInvocation,
-            formatCandidates(
-                [
-                    ["1", times.default.subtract, false],
-                    ["4", times["4 traces per invocation"].subtract, differ.includes("4 traces per invocation")],
-                ],
-                tracesPerInvocation
-            ),
-        ],
-        [
-            "coefficients of the spline trends",
-            coefficients,
-            formatCandidates(
-                [
-                    ["GEMM", times.default.coefficients, false],
-                    ["two passes", times["two passes"].coefficients, differ.includes("two passes")],
-                ],
-                coefficients
-            ),
-        ]
-    );
+    rows.push([
+        "traces per invocation of the subtraction of the trends of traces in rows",
+        tracesPerInvocation,
+        formatCandidates(
+            [
+                ["1", times.default.subtract, false],
+                ["4", times["4 traces per invocation"].subtract, differ.includes("4 traces per invocation")],
+            ],
+            tracesPerInvocation
+        ),
+    ]);
 
-    // gram.wgsl and the GEMM for each number of rows that gram.wgsl takes on the device
-    for (const [nRows, { gram: gramMs, gemm: gemmMs }] of Object.entries(gram.times)) {
-        const differs = gram.differ.includes(Number(nRows));
-        const faster = !differs && gramMs < gemmMs ? "gram.wgsl" : "GEMM";
-        const candidates = [
-            ["gram.wgsl", gramMs, differs],
-            ["GEMM", gemmMs, false],
-        ];
+    // gram.wgsl, its variant and the GEMM for each number of rows that gram.wgsl takes on the device: the kernel is the
+    // first one whose bits equal those of the GEMM for all of them, see tuneGram
+    for (const [nRows, rowTimes] of Object.entries(gram.times)) {
+        const faster = gram.kernel !== null && rowTimes[gram.kernel] < rowTimes.gemm ? gram.kernel : "GEMM";
+        const kernels = Object.entries(gram.differ).map(([kernel, differRows]) => [
+            kernel,
+            rowTimes[kernel],
+            differRows.includes(Number(nRows)),
+        ]);
+        const candidates = [...kernels, ["GEMM", rowTimes.gemm, false]];
         rows.push([`Gram matrix of ${nRows} rows`, faster, formatCandidates(candidates, faster)]);
     }
+    const gramKernel = config.shaders["gram.wgsl"] ?? "gram.wgsl";
     rows.push([
-        "invocations of a workgroup of gram.wgsl at most",
+        `invocations of a workgroup of ${gramKernel} at most`,
         config.gramMaxInvocations === 0 ? "0, the GEMM only" : String(config.gramMaxInvocations),
         "",
     ]);
+
+    // the loads of the next words during the products of block_products.wgsl
+    for (const [description, { times, differ }, value] of [
+        [
+            "block_sketch loads the words of the next step of frames during the products of a step",
+            blockSketch,
+            config.blockSketchPrefetch,
+        ],
+        [
+            "block_projection loads the words of the next row of a block during the products of a row",
+            blockProjection,
+            config.blockProjectionPrefetch,
+        ],
+    ]) {
+        const prefetch = value ? "yes" : "no";
+        const candidates = [
+            ["yes", times.default, false],
+            ["no", times["no prefetch"], differ.includes("no prefetch")],
+        ];
+        rows.push([description, prefetch, formatCandidates(candidates, prefetch)]);
+    }
+
+    // the tile of the ring kernel of the background, columns x rows, see tuneRing
+    const ringTile = `${config.ringTile[0]}x${config.ringTile[1]}`;
+    const ring = config.measurements.ring;
+    const ringCandidates =
+        ring === undefined
+            ? ""
+            : formatCandidates(
+                  Object.entries(ring.times).map(([name, ms]) => [name, ms, ring.differ.includes(name)]),
+                  ringTile
+              );
+    rows.push(["tile of the ring kernel of the background, columns x rows", ringTile, ringCandidates]);
 
     for (const [original, measurement] of [
         ["cell_spmm_t.wgsl", cellSpmmT],

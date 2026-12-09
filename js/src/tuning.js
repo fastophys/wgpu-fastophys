@@ -7,6 +7,7 @@
 // main.js runs it once per adapter, at the first visit of the page.
 
 import {
+    ComputeShader,
     GEMM,
     Gram,
     createBuffer,
@@ -24,9 +25,11 @@ import {
     writeBuffer,
 } from "./core/gpu.js";
 import { CompressionBuffers } from "./compress/compression.js";
+import { Compressor, getSketchChunks } from "./compress/compressor.js";
 import { DETRENDER_SHADERS, MAX_ENVELOPE_BYTES, SplineDetrender } from "./core/detrender.js";
 import { KernelConfig, MOTION_CORRECTION_DEFAULTS, setKernelConfig } from "./core/kernel_config.js";
 import { LOCAL_CORRELATION_SHADERS, LocalCorrelationImage } from "./demix/local_correlation.js";
+import { ringWgsl } from "./demix/background.js";
 import {
     MOTION_CORRECTION_SHADERS,
     MotionCorrection,
@@ -40,11 +43,13 @@ export const TUNING_SHADERS = [
         ...DETRENDER_SHADERS,
         ...LOCAL_CORRELATION_SHADERS,
         ...MOTION_CORRECTION_SHADERS,
+        "block_products.wgsl",
         "cell_spmm_t_bounds.wgsl",
         "cell_spmm_t_unrolled_bounds.wgsl",
         "count_differences.wgsl",
         "gemm_nt.wgsl",
         "gram.wgsl",
+        "gram_loop.wgsl",
         "hardware_probes.wgsl",
         "normal.wgsl",
         "random.wgsl",
@@ -61,15 +66,23 @@ const MAXIMIN_WINDOWS = new Map([
 const MAXIMIN_FRAME_COUNTS = [12000, 30000];
 const MAXIMIN_SEGMENTS = [1024, 1536, 2048, 3072, 4096];
 // rounds of the timings of maximin.wgsl, each times every candidate of a grid point once, so that a change of the GPU
-// clocks affects all of them; the least time of a candidate is its time
-const N_ROUNDS = 2;
+// clocks affects all of them; the median time of a candidate is its time (see N_RUNS)
+const N_ROUNDS = 3;
 // the width of the movie of the traces in tiles
 const TILED_WIDTH = 512;
-// the frames of the other kernels, the detrender of the demixing (a window of 20 s and a knot every 20 s at 19.7 Hz),
-// and the rows of the Gram matrices
+// the frames of the other kernels and the rows of the Gram matrices
 const FRAMES = 12000;
-const DETRENDER = { numKnots: 30, window: 393, sigma: 0.3 * 19.6568 };
+// the detrender of tuneDetrenderVariants: the demixing detrender of a long one-photon movie, 23,711 frames at 10 Hz, a
+// knot every 10 s (rank 248), a window of 15 s
+const VARIANT_FRAMES = 23711;
+const VARIANT_DETRENDER = { numKnots: 244, window: 150, sigma: 3, edgeMode: "line" };
 const GRAM_ROWS = [128, 192, 256, 320, 352];
+// the blocks of tuneBlockProducts, a row of blocks of 32 x 32 pixels every 16 pixels, as many as a batch of the
+// compressor (DECOMPOSITION_BLOCKS of compressor.js)
+const PRODUCT_BLOCKS = 16;
+// the kernels of the Gram matrices: gram.wgsl, and its variant for GPUs where the bits of gram.wgsl differ from
+// those of the GEMM, gram_loop.wgsl, with the steps of a chunk as a loop (gram.wgsl gave wrong sums on an Apple M4)
+const GRAM_KERNELS = ["gram.wgsl", "gram_loop.wgsl"];
 // the FFT lengths at which the tuner measures the parameters of the motion correction kernels, those of the patches of
 // patch_peaks, and the pixels of the frames of a measurement, as many frames of each length as hold them
 const MOTION_CORRECTION_LENGTHS = [64, 128, 256, 512, 1024, 2048];
@@ -87,12 +100,32 @@ const MOTION_CORRECTION_CANDIDATES = {
 };
 // masknmf's sinc_margin, the rows and columns of the rigid window beyond those of the frame with shifts of 0
 const SINC_MARGIN = 12;
-// timed runs of a candidate after the run that compiles it, their least time is its time
-const N_RUNS = 2;
+// timed runs of a candidate after the run that compiles it, their median time is its time: WebKit 27.2 on an Apple M4
+// sometimes read a compute pass far shorter than it ran (1.99 ms for 53 ms of maximin.wgsl), which the least of two
+// times kept, so that the tuner chose a slow candidate. See also MAX_TIMING_ATTEMPTS
+const N_RUNS = 3;
+// the timings of encode in GPUTimer.time at most, until the timestamps of its passes are not far below the time from
+// its submit to its readback
+const MAX_TIMING_ATTEMPTS = 4;
 // compute passes of one timing at most
 const MAX_PASSES = 512;
 // the parts of tuneKernelConfig, for onProgress
-const N_PARTS = 6;
+const N_PARTS = 8;
+// the tiles of the ring kernel of the background (ringWgsl), [columns, rows], the default first, whose output is the
+// reference; timed on RING_IMAGES images of 512 x 512 pixels with the default ring radius of the demixing
+const RING_TILES = [
+    [64, 16],
+    [64, 8],
+    [64, 4],
+    [64, 2],
+    [32, 8],
+    [32, 4],
+    [32, 2],
+    [32, 1],
+    [128, 2],
+];
+const RING_IMAGES = 32;
+const RING_RADIUS = 10;
 
 /** a command encoder whose compute passes write timestamps at their beginning and end, labels: those of the passes */
 class TimedEncoder {
@@ -144,42 +177,65 @@ class GPUTimer {
         }
     }
 
-    /** ms of the compute passes that encode records, summed by label; encode can return a promise */
+    /**
+     * ms of the compute passes that encode records, summed by label; encode can return a promise. With timestamps, a
+     * timing whose passes take less than half of the time from its submit to its readback, less 1 ms, is timed again,
+     * MAX_TIMING_ATTEMPTS times at most: WebKit 27.2 on an Apple M4 sometimes read passes of maximin.wgsl of 23 to 164
+     * ms as 2 to 7 ms, while the time from submit to completion stayed that of the pass. The GPU runs nothing else
+     * during a timing, so this time bounds that of the passes from above.
+     */
     async time(encode) {
         const device = getDevice();
-        const encoder = device.createCommandEncoder();
         if (!this.timestamps) {
+            const encoder = device.createCommandEncoder();
             await encode(encoder);
             const start = performance.now();
             device.queue.submit([encoder.finish()]);
             await pollUntil(device.queue.onSubmittedWorkDone());
             return { "": performance.now() - start };
         }
-        const timed = new TimedEncoder(encoder, this._querySet);
-        await encode(timed);
-        const n = timed.labels.length;
-        encoder.resolveQuerySet(this._querySet, 0, 2 * n, this._resolved, 0);
-        device.queue.submit([encoder.finish()]);
-        // in ns
-        const ticks = await readBuffer(this._resolved, BigUint64Array, 2 * n);
-        const times = {};
-        timed.labels.forEach((label, i) => {
-            times[label] = (times[label] ?? 0) + Number(ticks[2 * i + 1] - ticks[2 * i]) / 1e6;
-        });
+        let times = null;
+        for (let attempt = 0; attempt < MAX_TIMING_ATTEMPTS; attempt++) {
+            const encoder = device.createCommandEncoder();
+            const timed = new TimedEncoder(encoder, this._querySet);
+            await encode(timed);
+            const n = timed.labels.length;
+            encoder.resolveQuerySet(this._querySet, 0, 2 * n, this._resolved, 0);
+            const start = performance.now();
+            device.queue.submit([encoder.finish()]);
+            // in ns
+            const ticks = await readBuffer(this._resolved, BigUint64Array, 2 * n);
+            const wallMs = performance.now() - start;
+            times = {};
+            let total = 0;
+            timed.labels.forEach((label, i) => {
+                const ms = Number(ticks[2 * i + 1] - ticks[2 * i]) / 1e6;
+                times[label] = (times[label] ?? 0) + ms;
+                total += ms;
+            });
+            if (total >= wallMs / 2 - 1) {
+                break;
+            }
+        }
         return times;
     }
 
-    /** the least ms by label of N_RUNS timings of encode, after one that compiles its kernels */
+    /** the median ms by label of N_RUNS timings of encode, after one that compiles its kernels */
     async timeRuns(encode) {
         const runs = [];
         for (let run = 0; run <= N_RUNS; run++) {
             runs.push(await this.time(encode));
         }
         runs.shift();
-        return Object.fromEntries(
-            Object.keys(runs[0]).map((label) => [label, Math.min(...runs.map((run) => run[label]))])
-        );
+        return Object.fromEntries(Object.keys(runs[0]).map((label) => [label, median(runs.map((run) => run[label]))]));
     }
+}
+
+/** the median of values; of an even count of values, the mean of the two in the middle */
+function median(values) {
+    const sorted = [...values].sort((a, b) => a - b);
+    const middle = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
 /** the ms of the labels of times that start with one of prefixes, the total of a timing without timestamps */
@@ -284,12 +340,13 @@ async function tuneMaximin(timer, bits) {
                     }
                 }
                 const defaultLength = detrenders.keys().next().value;
-                const times = new Map([...detrenders.keys()].map((length) => [length, Infinity]));
+                // the times of each length in the rounds, then their median
+                const runs = new Map([...detrenders.keys()].map((length) => [length, []]));
                 const differ = [];
                 for (let round = 0; round < N_ROUNDS; round++) {
                     for (const [length, detrender] of detrenders) {
                         const encode = (encoder) => detrender.encodeMaximin(encoder, traces, nTraces, { tiledWidth });
-                        times.set(length, Math.min(times.get(length), sumLabels(await timer.time(encode))));
+                        runs.get(length).push(sumLabels(await timer.time(encode)));
                         if (round === 0 && length === defaultLength) {
                             const encoder = device.createCommandEncoder();
                             encoder.copyBufferToBuffer(detrender.envelope, 0, reference, 0, reference.size);
@@ -303,6 +360,7 @@ async function tuneMaximin(timer, bits) {
                         detrender.destroy();
                     }
                 }
+                const times = new Map([...runs].map(([length, ms]) => [length, median(ms)]));
                 segments.push({ tiled, window, nFrames, segmentFrames: getFastest(times, differ) });
                 measurements.push({ tiled, window, nFrames, times: Object.fromEntries(times), differ });
             }
@@ -314,34 +372,33 @@ async function tuneMaximin(timer, bits) {
 }
 
 /**
- * the traces per invocation of the subtraction of the trends of traces in rows, and two passes or the GEMM for the
- * coefficients, each the faster of the two with traces and coefficients bitwise equal to those of the default, on a
- * batch of traces of the detrender of the demixing
+ * the traces per invocation of the subtraction of the trends of traces in rows, the faster of the two with traces and
+ * coefficients bitwise equal to those of the default, on the traces of one submission of VARIANT_DETRENDER
+ * (SplineDetrender.getSubmissionTraces)
  */
 async function tuneDetrenderVariants(timer, bits) {
-    const nFramesPadded = roundUp(FRAMES, 4);
-    const nTraces = Math.floor(MAX_ENVELOPE_BYTES / (4 * nFramesPadded));
+    const nFramesPadded = roundUp(VARIANT_FRAMES, 4);
+    setKernelConfig(new KernelConfig());
+    const first = new SplineDetrender(VARIANT_FRAMES, VARIANT_DETRENDER);
+    const nTraces = first.getSubmissionTraces();
+    first.destroy();
     const source = generateNormal(nTraces * nFramesPadded, 1);
     const traces = createEmptyBuffer(source.size);
     const candidates = new Map([
         ["default", new KernelConfig()],
         ["4 traces per invocation", new KernelConfig({ subtractTrendTracesPerInvocation: 4 })],
-        ["two passes", new KernelConfig({ splineTwoPasses: true })],
     ]);
     const times = {};
     const outputs = new Map();
     for (const [name, config] of candidates) {
         setKernelConfig(config);
-        const detrender = new SplineDetrender(FRAMES, DETRENDER);
+        const detrender = new SplineDetrender(VARIANT_FRAMES, VARIANT_DETRENDER);
         const coefficients = createEmptyBuffer(4 * nTraces * roundUp(detrender.splineRank, 4));
         const labelTimes = await timer.timeRuns((encoder) => {
             encoder.copyBufferToBuffer(source, 0, traces, 0, source.size);
             detrender.encode(encoder, traces, nTraces, { coefficients });
         });
-        times[name] = {
-            subtract: sumLabels(labelTimes, ["subtract_trend"]),
-            coefficients: sumLabels(labelTimes, ["gemm_nt coefficients", "gemm_nt_reduce coefficients", "spline_"]),
-        };
+        times[name] = { subtract: sumLabels(labelTimes, ["subtract_trend"]) };
         outputs.set(name, [copyBuffer(traces), coefficients]);
         detrender.destroy();
     }
@@ -361,44 +418,134 @@ async function tuneDetrenderVariants(timer, bits) {
     const rows =
         !differ.includes("4 traces per invocation") &&
         times["4 traces per invocation"].subtract < times.default.subtract;
-    const twoPasses = !differ.includes("two passes") && times["two passes"].coefficients < times.default.coefficients;
-    return [rows ? 4 : 1, twoPasses, { times, differ }];
+    return [rows ? 4 : 1, { times, differ }];
 }
 
 /**
- * the invocations of a workgroup of gram.wgsl at most: those of the largest Gram matrix of GRAM_ROWS that it computes
- * faster than the GEMM, with equal bits, 0 if none
+ * the kernel of the Gram matrices and the invocations of its workgroups at most: the first of GRAM_KERNELS whose bits
+ * equal those of the GEMM for each Gram matrix of GRAM_ROWS that the device takes, and the invocations of the largest
+ * one that it computes faster than the GEMM, 0 if none or if the bits of each kernel differ. Returns [maxInvocations,
+ * shaders, measurements], shaders the entry of gram_loop.wgsl if it is the kernel
  */
 async function tuneGram(timer, bits) {
-    setKernelConfig(new KernelConfig());
     const x = generateNormal(Math.max(...GRAM_ROWS) * FRAMES, 2);
     const times = {};
-    const differ = [];
-    let maxInvocations = 0;
+    const differ = Object.fromEntries(GRAM_KERNELS.map((kernel) => [kernel, []]));
+    const kernelShaders = (kernel) => (kernel === "gram.wgsl" ? {} : { "gram.wgsl": kernel });
     for (const nRows of GRAM_ROWS) {
+        // gram.wgsl up to the device limit, which the default config does not use
+        setKernelConfig(new KernelConfig({ gramMaxInvocations: null }));
         if (!Gram.supports(nRows)) {
             continue;
         }
-        const gramOut = createEmptyBuffer(4 * nRows * nRows);
         const gemmOut = createEmptyBuffer(4 * nRows * nRows);
-        const gram = new Gram("tune");
         const gemm = new GEMM("tune");
-        gram.setArguments(x, gramOut, nRows, FRAMES);
         gemm.setArguments(x, x, gemmOut, nRows, nRows, FRAMES);
-        times[nRows] = {
-            gram: sumLabels(await timer.timeRuns((encoder) => gram.encode(encoder))),
-            gemm: sumLabels(await timer.timeRuns((encoder) => gemm.encode(encoder))),
-        };
-        if ((await bits.count(gramOut, gemmOut, nRows * nRows)) > 0) {
-            differ.push(nRows);
-        } else if (times[nRows].gram < times[nRows].gemm) {
-            maxInvocations = Math.max(maxInvocations, Gram.getWorkgroupSize(nRows));
+        times[nRows] = { gemm: sumLabels(await timer.timeRuns((encoder) => gemm.encode(encoder))) };
+        for (const kernel of GRAM_KERNELS) {
+            setKernelConfig(new KernelConfig({ gramMaxInvocations: null, shaders: kernelShaders(kernel) }));
+            const gramOut = createEmptyBuffer(4 * nRows * nRows);
+            const gram = new Gram("tune");
+            gram.setArguments(x, gramOut, nRows, FRAMES);
+            times[nRows][kernel] = sumLabels(await timer.timeRuns((encoder) => gram.encode(encoder)));
+            if ((await bits.count(gramOut, gemmOut, nRows * nRows)) > 0) {
+                differ[kernel].push(nRows);
+            }
+            gramOut.destroy();
         }
-        gramOut.destroy();
         gemmOut.destroy();
     }
     x.destroy();
-    return [maxInvocations, { times, differ }];
+    const kernel = GRAM_KERNELS.find((candidate) => differ[candidate].length === 0) ?? null;
+    let maxInvocations = 0;
+    for (const [nRows, rowTimes] of Object.entries(times)) {
+        if (kernel !== null && rowTimes[kernel] < rowTimes.gemm) {
+            maxInvocations = Math.max(maxInvocations, Gram.getWorkgroupSize(Number(nRows)));
+        }
+    }
+    return [maxInvocations, kernel === null ? {} : kernelShaders(kernel), { times, differ, kernel }];
+}
+
+/**
+ * whether block_sketch and block_projection of block_products.wgsl load the words of the next step of frames or of the
+ * next row of a block during the products of the current one (blockSketchPrefetch, blockProjectionPrefetch): for each
+ * kernel the faster of the two with outputs bitwise equal to those of the default, on a row of PRODUCT_BLOCKS blocks of
+ * a movie of random int16 values of FRAMES frames, with the most columns, 7 vec4s
+ */
+async function tuneBlockProducts(timer, bits) {
+    setKernelConfig(new KernelConfig());
+    const width = 16 * (PRODUCT_BLOCKS + 1);
+    const nFramesPadded = roundUp(FRAMES, 4);
+    const compressor = new Compressor();
+    compressor._setMovieShape(FRAMES, [32, width]);
+    // random bits as the int16 values of the movie in tiles, two per word
+    const words = generateNormal((32 * getTiledWidth(width) * FRAMES) / 2, 4);
+    const offsets = Uint32Array.from({ length: PRODUCT_BLOCKS }, (_, i) => 16 * i);
+    const data = {
+        nBlocks: PRODUCT_BLOCKS,
+        noise: false,
+        blockOffsets: createBuffer(offsets),
+        chunks: compressor._createSketchDispatches(getSketchChunks(offsets, width, [32, 32], false)),
+        movie: [words],
+        pixelMean: createBuffer(new Float32Array(32 * width)),
+        pixelNoiseStd: createBuffer(new Float32Array(32 * width).fill(1)),
+        frameWidth: width,
+        nRows: 32,
+        int16Values: true,
+    };
+    // the parameter of each kernel, its w and the values of its output: the sketches of the pixels, the projections of
+    // the frames
+    const kernels = new Map([
+        [
+            "block_sketch",
+            ["blockSketchPrefetch", generateNormal(PRODUCT_BLOCKS * 28 * nFramesPadded, 5), PRODUCT_BLOCKS * 1024 * 28],
+        ],
+        [
+            "block_projection",
+            [
+                "blockProjectionPrefetch",
+                generateNormal(PRODUCT_BLOCKS * 1024 * 28, 6),
+                PRODUCT_BLOCKS * 28 * nFramesPadded,
+            ],
+        ],
+    ]);
+    const prefetch = {};
+    const measurements = {};
+    for (const [kernel, [parameter, w, nOut]] of kernels) {
+        const candidates = new Map([
+            ["default", new KernelConfig()],
+            ["no prefetch", new KernelConfig({ [parameter]: false })],
+        ]);
+        const times = {};
+        const outputs = new Map();
+        for (const [name, config] of candidates) {
+            setKernelConfig(config);
+            const out = createEmptyBuffer(4 * nOut);
+            const labelTimes = await timer.timeRuns((encoder) =>
+                compressor._encodeBlockProducts(encoder, kernel, name, data, w, 7, out)
+            );
+            times[name] = sumLabels(labelTimes);
+            outputs.set(name, out);
+        }
+        const differ = [];
+        for (const [name, out] of outputs) {
+            if ((await bits.count(out, outputs.get("default"), nOut)) > 0) {
+                differ.push(name);
+            }
+        }
+        for (const buffer of [...outputs.values(), w]) {
+            buffer.destroy();
+        }
+        prefetch[kernel] = differ.includes("no prefetch") || times.default <= times["no prefetch"];
+        measurements[kernel] = { times, differ };
+    }
+    const chunks = data.chunks.map(([buffer]) => buffer);
+    for (const buffer of [words, data.blockOffsets, data.pixelMean, data.pixelNoiseStd, ...chunks]) {
+        buffer.destroy();
+    }
+    compressor.destroy();
+    setKernelConfig(new KernelConfig());
+    return [prefetch.block_sketch, prefetch.block_projection, measurements];
 }
 
 /**
@@ -458,6 +605,11 @@ class RecordingLocalCorrelationImage extends LocalCorrelationImage {
     }
 
     _submit() {}
+
+    // no wait, so that compute records all its bands into the encoder before it returns
+    _submitAndWait() {
+        return null;
+    }
 }
 
 /**
@@ -588,7 +740,7 @@ function fitsDevice(parameter, value) {
  * whose outputs are bitwise equal to those of the defaults: run(encoder) records the kernels on generated data, and
  * getOutputs() gives the buffers that they write, [buffer, words] each. Each candidate changes one parameter from the
  * defaults. A run of the defaults first creates the buffers; then N_ROUNDS rounds time each config once, so that a
- * change of the GPU clocks affects all of them, and the least ms of a config is its ms. Returns the values by
+ * change of the GPU clocks affects all of them, and the median ms of a config is its ms. Returns the values by
  * parameter and the measurements, { length, parameter, times, differ } each.
  */
 async function tuneAtLength(timer, bits, length, parameters, run, getOutputs) {
@@ -604,14 +756,14 @@ async function tuneAtLength(timer, bits, length, parameters, run, getOutputs) {
     setKernelConfig(new KernelConfig());
     await timer.time(run);
     const references = getOutputs().map(([buffer, nWords]) => [copyBuffer(buffer), nWords]);
-    // the least ms of each config by label, and the configs whose outputs differ from the references
-    const configTimes = configs.map(() => ({}));
+    // the ms of each config by label in the rounds, and the configs whose outputs differ from the references
+    const configRuns = configs.map(() => ({}));
     const differ = new Set();
     for (let round = 0; round < N_ROUNDS; round++) {
         for (const [i, [, , motionCorrection]] of configs.entries()) {
             setKernelConfig(new KernelConfig({ motionCorrection }));
             for (const [label, ms] of Object.entries(await timer.time(run))) {
-                configTimes[i][label] = Math.min(configTimes[i][label] ?? Infinity, ms);
+                (configRuns[i][label] ??= []).push(ms);
             }
             if (round === 0 && i > 0) {
                 let count = 0;
@@ -625,6 +777,10 @@ async function tuneAtLength(timer, bits, length, parameters, run, getOutputs) {
         }
     }
     references.forEach(([buffer]) => buffer.destroy());
+    // the median ms of each config by label
+    const configTimes = configRuns.map((runs) =>
+        Object.fromEntries(Object.entries(runs).map(([label, ms]) => [label, median(ms)]))
+    );
     const values = {};
     const measurements = [];
     for (const parameter of parameters) {
@@ -855,6 +1011,43 @@ export async function measureUploadBytes(powerPreference) {
 }
 
 /**
+ * the tile of the ring kernel of the background (ringWgsl), [columns, rows]: the fastest of RING_TILES whose output has
+ * the bits of the default's, on RING_IMAGES images of normal values. Each pixel adds its taps in the same order for
+ * every tile, so the bits differ only where a GPU gets that wrong. Returns [tile, measurements]
+ */
+async function tuneRing(timer, bits) {
+    const { limits } = getDevice();
+    const [height, width] = [512, 512];
+    const nValues = RING_IMAGES * height * width;
+    const x = generateNormal(nValues, 8);
+    const reference = createEmptyBuffer(4 * nValues);
+    const wx = createEmptyBuffer(4 * nValues);
+    const times = {};
+    const differ = [];
+    for (const [i, tile] of RING_TILES.entries()) {
+        if (tile[0] > limits.maxComputeWorkgroupSizeX || tile[0] > limits.maxComputeInvocationsPerWorkgroup) {
+            continue;
+        }
+        const name = `${tile[0]}x${tile[1]}`;
+        const shader = new ComputeShader(ringWgsl(RING_RADIUS, tile), { entryPoint: "ring", label: "ring" });
+        const out = i === 0 ? reference : wx;
+        setConstantsAndResources(shader, { height, width, image_stride: height * width }, { 0: x, 1: out });
+        const grid = [Math.ceil(width / tile[0]), Math.ceil(height / tile[1]), RING_IMAGES];
+        times[name] = sumLabels(await timer.timeRuns((encoder) => shader.encode(encoder, ...grid)));
+        if (i > 0 && (await bits.count(wx, reference, nValues)) > 0) {
+            differ.push(name);
+        }
+    }
+    for (const buffer of [x, reference, wx]) {
+        buffer.destroy();
+    }
+    const fastest = Object.keys(times)
+        .filter((name) => !differ.includes(name))
+        .reduce((best, name) => (times[name] < times[best] ? name : best));
+    return [fastest.split("x").map(Number), { times, differ, tile: fastest }];
+}
+
+/**
  * the kernel config of the device of gpu.js, measured, see the comment at the top of this file. Calls
  * onProgress(part, nParts, description) at the start of each part
  */
@@ -878,10 +1071,18 @@ export async function tuneKernelConfig(onProgress = () => {}) {
     const [maximinSegments, maximin] = await run("maximin", "the segment lengths of maximin.wgsl", () =>
         tuneMaximin(timer, bits)
     );
-    const [tracesPerInvocation, twoPasses, detrender] = await run("detrender", "the kernels of the detrender", () =>
+    const [tracesPerInvocation, detrender] = await run("detrender", "the kernels of the detrender", () =>
         tuneDetrenderVariants(timer, bits)
     );
-    const [gramMaxInvocations, gram] = await run("gram", "gram.wgsl", () => tuneGram(timer, bits));
+    const [gramMaxInvocations, gramShaders, gram] = await run("gram", "gram.wgsl and its variant", () =>
+        tuneGram(timer, bits)
+    );
+    const [blockSketchPrefetch, blockProjectionPrefetch, blockProducts] = await run(
+        "blockProducts",
+        "block_sketch and block_projection",
+        () => tuneBlockProducts(timer, bits)
+    );
+    const [ringTile, ring] = await run("ring", "the tile of the ring kernel", () => tuneRing(timer, bits));
     const [shaders, shaderMeasurements] = await run("shaders", "the shader variants", () =>
         tuneShaderVariants(timer, bits)
     );
@@ -895,16 +1096,21 @@ export async function tuneKernelConfig(onProgress = () => {}) {
     return new KernelConfig({
         maximinSegments,
         subtractTrendTracesPerInvocation: tracesPerInvocation,
-        splineTwoPasses: twoPasses,
         gramMaxInvocations,
+        blockSketchPrefetch,
+        blockProjectionPrefetch,
+        ringTile,
         motionCorrection,
-        shaders,
+        shaders: { ...shaders, ...gramShaders },
         hardware,
         measurements: {
             seconds,
             maximin,
             detrender,
             gram,
+            blockSketch: blockProducts.block_sketch,
+            blockProjection: blockProducts.block_projection,
+            ring,
             ...shaderMeasurements,
             motionCorrection: motionCorrectionMeasurements,
         },

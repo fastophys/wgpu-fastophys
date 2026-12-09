@@ -20,6 +20,7 @@ from ..core._gpu import (
     round_up,
 )
 from ..core._gemm import Gram
+from ..core._kernel_config import get_kernel_config
 from ..core._computation import GPUComputation
 from ..compress._buffers import CompressionBuffers
 from ._buffers import SignalBuffers
@@ -34,34 +35,37 @@ def ring_taps(radius: int) -> np.ndarray:
     return np.stack([dy[ring], dx[ring]], axis=1).astype(np.int32)
 
 
-# rows of a tile of the ring kernel of ring_wgsl
-RING_TILE_HEIGHT = 16
-
-
-def ring_wgsl(radius: int) -> str:
+def ring_wgsl(radius: int, tile: tuple[int, int]) -> str:
     """
     WGSL of masknmf's ring model with unit weights and support (RingModel.forward) for the taps of ring_taps(radius):
     wx[j, p] is the sum of x[j] over the ring of pixels around p, zero outside the field of view, for x and wx
     [n_j, height * width], a row-major image per row.
 
-    One workgroup, a single wave, per tile of 64 columns and RING_TILE_HEIGHT rows of image j = workgroup z, each
+    One workgroup per tile of tile = (columns, rows) of image j = workgroup z (the kernel config's ring_tile), each
     invocation the pixels of one column. The rows of x that the rings of the tile cross, the tile's columns and radius
     columns on each side, zero outside the field of view, are staged one at a time through two alternating buffers of
     workgroup memory, from which each pixel whose ring crosses the row adds its taps, in the order of the taps (by dy,
-    then dx). The statements are generated per row and tap, with the taps at constant offsets: in a loop over the taps
-    most of the instructions load the taps and run the loop. A loop over j would keep the masks and addresses of all
-    the rows in registers, the weights of lowrank_ring_update are computed by ring_weights.wgsl.
+    then dx), so that each tile gives the same values. The statements are generated per row and tap, with the taps at
+    constant offsets: in a loop over the taps most of the instructions load the taps and run the loop. A loop over j
+    would keep the masks and addresses of all the rows in registers, the weights of lowrank_ring_update are computed by
+    ring_weights.wgsl. The default tile, 64 x 16, is a single wave of an AMD GPU; on an Apple M4 the time grew with the
+    statements of a tile in the browser version, and 32 x 2 was 4 times as fast, so the tuner chooses the tile
+    (tune_ring in tuning.py).
     """
+    tile_width, tile_height = tile
     taps = ring_taps(radius)
-    # the staged columns from x0 - radius: the tile's 64 columns and radius on each side, n_loads per invocation
-    n_loads = -(-(64 + 2 * radius) // 64)
-    span = 64 * n_loads
+    # the staged columns from x0 - radius: the tile's columns and radius on each side, n_loads per invocation
+    n_loads = -(-(tile_width + 2 * radius) // tile_width)
+    span = tile_width * n_loads
 
     lines = []
     for i in range(n_loads):
-        lines += [f"let xx_{i} = i32(x0 + l) + {64 * i - radius};", f"let col_ok_{i} = u32(xx_{i}) < width;"]
-    lines += [f"var s_{m} = 0.0;" for m in range(RING_TILE_HEIGHT)]
-    for k in range(RING_TILE_HEIGHT + 2 * radius):
+        lines += [
+            f"let xx_{i} = i32(x0 + l) + {tile_width * i - radius};",
+            f"let col_ok_{i} = u32(xx_{i}) < width;",
+        ]
+    lines += [f"var s_{m} = 0.0;" for m in range(tile_height)]
+    for k in range(tile_height + 2 * radius):
         buffer = (k % 2) * span
         block = [
             f"let yy = i32(y0) + {k - radius};",
@@ -69,15 +73,15 @@ def ring_wgsl(radius: int) -> str:
             "let row_ok = u32(yy) < height;",
         ]
         block += [
-            f"rows[{buffer + 64 * i}u + l] = select(0.0, x[base + u32(xx_{i})], row_ok && col_ok_{i});"
+            f"rows[{buffer + tile_width * i}u + l] = select(0.0, x[base + u32(xx_{i})], row_ok && col_ok_{i});"
             for i in range(n_loads)
         ]
         block.append("workgroupBarrier();")
         # pixel row m of the tile crosses the row at dy = k - radius - m
-        for m in range(RING_TILE_HEIGHT):
+        for m in range(tile_height):
             block += [f"s_{m} += rows[{buffer + radius + dx}u + l];" for dx in taps[taps[:, 0] == k - radius - m, 1]]
         lines += ["{", *(f"    {s}" for s in block), "}"]
-    for m in range(RING_TILE_HEIGHT):
+    for m in range(tile_height):
         lines += [
             f"if (y0 + {m}u < height && col < width) {{",
             f"    wx[image + (y0 + {m}u) * width + col] = s_{m};",
@@ -95,11 +99,11 @@ override width: u32;
 // two buffers of one staged row
 var<workgroup> rows: array<f32, {2 * span}>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size({tile_width})
 fn ring(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l: u32) {{
     let image = wid.z * height * width;
-    let x0 = wid.x * 64u;
-    let y0 = wid.y * {RING_TILE_HEIGHT}u;
+    let x0 = wid.x * {tile_width}u;
+    let y0 = wid.y * {tile_height}u;
     let col = x0 + l;
 {body}
 }}
@@ -227,7 +231,9 @@ class FluctuatingBaseline(GPUComputation):
         self._col_tile_ptr = create_buffer(device, col_tile_ptr.astype(np.uint32))
         self._n_tile_cols = cell_cols.size
 
-        self._ring = ComputeShader(ring_wgsl(ring_radius), entry_point="ring", label="ring")
+        # the tile of the ring kernel, (columns, rows), see ring_wgsl
+        self._ring_tile = get_kernel_config().ring_tile
+        self._ring = ComputeShader(ring_wgsl(ring_radius, self._ring_tile), entry_point="ring", label="ring")
 
         self._ones = create_buffer(device, np.ones(height * width, dtype=np.float32))
         self._seed = device.create_buffer(size=16, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST)
@@ -520,7 +526,8 @@ class FluctuatingBaseline(GPUComputation):
         weights = self._buffer("weights", 4 * n_pixels)
         height, width = comp.fov_shape
         set_constants_and_resources(self._ring, {"height": height, "width": width}, {0: x_t, 1: wx_t})
-        self._ring.encode(encoder, -(-width // 64), -(-height // RING_TILE_HEIGHT), r8)
+        tile_width, tile_height = self._ring_tile
+        self._ring.encode(encoder, -(-width // tile_width), -(-height // tile_height), r8)
         shader = self._shader("ring_weights", r8)
         set_constants_and_resources(shader, {"n_pixels": n_pixels, "n_j": r8}, {0: x_t, 1: wx_t, 2: weights})
         shader.encode(encoder, *dispatch_grid(-(-n_pixels // 256)))

@@ -92,8 +92,8 @@ class LocalCorrelationImage(GPUComputation):
         """
         device = pygfx.renderers.wgpu.get_shared().device
         comp = self._compression
-        if detrender is not None and detrender.basis.shape[0] != comp.n_frames:
-            raise ValueError(f"the detrender is for {detrender.basis.shape[0]} frames, not {comp.n_frames}")
+        if detrender is not None and detrender.n_frames != comp.n_frames:
+            raise ValueError(f"the detrender is for {detrender.n_frames} frames, not {comp.n_frames}")
         tiles = comp.spatial_compressed
         height, width = comp.fov_shape
         cell_size = comp.cell_size

@@ -26,6 +26,7 @@ import {
     sortedUnique,
 } from "../core/arrays.js";
 import { BlockJacobiEigh, LINALG_SHADERS, QR } from "../core/linalg.js";
+import { getKernelConfig } from "../core/kernel_config.js";
 
 // the WGSL files of FluctuatingBaseline, for preloadShaders; the kernel of the ring model is generated, see ringWgsl
 export const BACKGROUND_SHADERS = [
@@ -39,6 +40,7 @@ export const BACKGROUND_SHADERS = [
     "gather_columns.wgsl",
     "gemm_nt.wgsl",
     "gram.wgsl",
+    "gram_loop.wgsl",
     "normal.wgsl",
     "random.wgsl",
     "ring_weights.wgsl",
@@ -66,36 +68,36 @@ export function ringTaps(radius) {
     return Int32Array.from(taps);
 }
 
-// rows of a tile of the ring kernel of ringWgsl
-export const RING_TILE_HEIGHT = 16;
-
 /**
  * WGSL of masknmf's ring model with unit weights and support (RingModel.forward) for the taps of ringTaps(radius):
  * wx[j, p] is the sum of x[j] over the ring of pixels around p, zero outside the field of view, for x and wx
  * [n_j, image_stride], a row-major image of height * width pixels at the start of each row.
  *
- * One workgroup, a single wave, per tile of 64 columns and RING_TILE_HEIGHT rows of image j = workgroup z, each
- * invocation the pixels of one column. The rows of x that the rings of the tile cross, the tile's columns and radius
- * columns on each side, zero outside the field of view, are staged one at a time through two alternating buffers of
- * workgroup memory, from which each pixel whose ring crosses the row adds its taps, in the order of the taps (by dy,
- * then dx). The statements are generated per row and tap, with the taps at constant offsets: in a loop over the taps
- * most of the instructions load the taps and run the loop. A loop over j would keep the masks and addresses of all the
- * rows in registers, the weights of lowrank_ring_update are computed by ring_weights.wgsl.
+ * One workgroup per tile of tileWidth columns and tileHeight rows of image j = workgroup z (the kernel config's
+ * ringTile), each invocation the pixels of one column. The rows of x that the rings of the tile cross, the tile's
+ * columns and radius columns on each side, zero outside the field of view, are staged one at a time through two
+ * alternating buffers of workgroup memory, from which each pixel whose ring crosses the row adds its taps, in the order
+ * of the taps (by dy, then dx), so that each tile gives the same values. The statements are generated per row and tap,
+ * with the taps at constant offsets: in a loop over the taps most of the instructions load the taps and run the loop.
+ * A loop over j would keep the masks and addresses of all the rows in registers, the weights of lowrank_ring_update
+ * are computed by ring_weights.wgsl. The default tile, 64 x 16, is a single wave of an AMD GPU; on an Apple M4 the
+ * time grew with the statements of a tile, and 32 x 2 was 4 times as fast, so the tuner chooses the tile (tuneRing in
+ * tuning.js).
  */
-export function ringWgsl(radius) {
+export function ringWgsl(radius, [tileWidth, tileHeight]) {
     const taps = ringTaps(radius);
-    // the staged columns from x0 - radius: the tile's 64 columns and radius on each side, nLoads per invocation
-    const nLoads = Math.ceil((64 + 2 * radius) / 64);
-    const span = 64 * nLoads;
+    // the staged columns from x0 - radius: the tile's columns and radius on each side, nLoads per invocation
+    const nLoads = Math.ceil((tileWidth + 2 * radius) / tileWidth);
+    const span = tileWidth * nLoads;
 
     const lines = [];
     for (let i = 0; i < nLoads; i++) {
-        lines.push(`let xx_${i} = i32(x0 + l) + ${64 * i - radius};`, `let col_ok_${i} = u32(xx_${i}) < width;`);
+        lines.push(`let xx_${i} = i32(x0 + l) + ${tileWidth * i - radius};`, `let col_ok_${i} = u32(xx_${i}) < width;`);
     }
-    for (let m = 0; m < RING_TILE_HEIGHT; m++) {
+    for (let m = 0; m < tileHeight; m++) {
         lines.push(`var s_${m} = 0.0;`);
     }
-    for (let k = 0; k < RING_TILE_HEIGHT + 2 * radius; k++) {
+    for (let k = 0; k < tileHeight + 2 * radius; k++) {
         const buffer = (k % 2) * span;
         const block = [
             `let yy = i32(y0) + ${k - radius};`,
@@ -104,12 +106,12 @@ export function ringWgsl(radius) {
         ];
         for (let i = 0; i < nLoads; i++) {
             block.push(
-                `rows[${buffer + 64 * i}u + l] = select(0.0, x[base + u32(xx_${i})], row_ok && col_ok_${i});`
+                `rows[${buffer + tileWidth * i}u + l] = select(0.0, x[base + u32(xx_${i})], row_ok && col_ok_${i});`
             );
         }
         block.push("workgroupBarrier();");
         // pixel row m of the tile crosses the row at dy = k - radius - m
-        for (let m = 0; m < RING_TILE_HEIGHT; m++) {
+        for (let m = 0; m < tileHeight; m++) {
             for (let t = 0; t < taps.length / 2; t++) {
                 if (taps[2 * t] === k - radius - m) {
                     block.push(`s_${m} += rows[${buffer + radius + taps[2 * t + 1]}u + l];`);
@@ -118,7 +120,7 @@ export function ringWgsl(radius) {
         }
         lines.push("{", ...block.map((statement) => `    ${statement}`), "}");
     }
-    for (let m = 0; m < RING_TILE_HEIGHT; m++) {
+    for (let m = 0; m < tileHeight; m++) {
         lines.push(
             `if (y0 + ${m}u < height && col < width) {`,
             `    wx[image + (y0 + ${m}u) * width + col] = s_${m};`,
@@ -138,11 +140,11 @@ override image_stride: u32;
 // two buffers of one staged row
 var<workgroup> rows: array<f32, ${2 * span}>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(${tileWidth})
 fn ring(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l: u32) {
     let image = wid.z * image_stride;
-    let x0 = wid.x * 64u;
-    let y0 = wid.y * ${RING_TILE_HEIGHT}u;
+    let x0 = wid.x * ${tileWidth}u;
+    let y0 = wid.y * ${tileHeight}u;
     let col = x0 + l;
 ${body}
 }
@@ -398,7 +400,9 @@ export class FluctuatingBaseline extends GPUComputation {
         this._colTilePtr = createBuffer(getPointers(bincount(cellCols, compression.rank)));
         this._nTileCols = cellCols.length;
 
-        this._ring = new ComputeShader(ringWgsl(ringRadius), { entryPoint: "ring", label: "ring" });
+        // the tile of the ring kernel, [columns, rows], see ringWgsl
+        this._ringTile = getKernelConfig().ringTile;
+        this._ring = new ComputeShader(ringWgsl(ringRadius, this._ringTile), { entryPoint: "ring", label: "ring" });
         this._ones = createBuffer(new Float32Array(nPixels).fill(1));
         this._qr = new QR("ring_model qr");
         this._eighs = new Map();
@@ -759,7 +763,8 @@ export class FluctuatingBaseline extends GPUComputation {
         const wxT = this._buffer("wx_t", 4 * r8 * nPixels);
         const weights = this._buffer("weights", 4 * nPixels);
         setConstantsAndResources(this._ring, { height, width, image_stride: nPixels }, { 0: xT, 1: wxT });
-        this._ring.encode(encoder, Math.ceil(width / 64), Math.ceil(height / RING_TILE_HEIGHT), r8);
+        const [tileWidth, tileHeight] = this._ringTile;
+        this._ring.encode(encoder, Math.ceil(width / tileWidth), Math.ceil(height / tileHeight), r8);
         const shader = this._shader("ring_weights", r8);
         setConstantsAndResources(shader, { n_pixels: nPixels, n_j: r8 }, { 0: xT, 1: wxT, 2: weights });
         shader.encode(encoder, ...dispatchGrid(Math.ceil(nPixels / 256)));

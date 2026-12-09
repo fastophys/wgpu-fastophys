@@ -1,16 +1,15 @@
 // masknmf's maximin spline detrending (MaximinSplineDetrend) on the GPU, see SplineDetrender, as
-// python/w_uphoria/core/_detrend.py. The solve matrix is computed with ml-matrix, loaded by index.html as the global
-// mlMatrix.
+// python/w_uphoria/core/_detrend.py.
 
 import {
     GPUComputation,
     TILE_WIDTH,
-    computeSplitK,
     createBuffer,
+    createEmptyBuffer,
     dispatchGrid,
     getDevice,
+    getSubmissionUnits,
     getTiledWidth,
-    loadShader,
     roundUp,
     setConstantsAndResources,
 } from "./gpu.js";
@@ -22,27 +21,35 @@ export const DETRENDER_SHADERS = [
     "subtract_trend.wgsl",
     "subtract_trend_rows.wgsl",
     "spline_coefficients.wgsl",
-    "gemm_nt.wgsl",
+    "spline_solve.wgsl",
 ];
 
 // the floats of each of the two arrays of workgroup memory of maximin.wgsl at most, and at most what the workgroup
 // memory of the device holds
 const SEGMENT_CAPACITY = 8000;
+// the floats of each of these arrays are a multiple of this, 32 bytes: WebKit 27.2 zeroes each workgroup variable at
+// the start of each workgroup with a loop over its bytes, which took up to 12 times as long on an Apple M4 for sizes
+// that are not multiples of 32 bytes, and maximin.wgsl up to 7 times as long (164 ms instead of 29 ms)
+const CAPACITY_MULTIPLE = 8;
 // the max size of the envelope of a batch of traces
 export const MAX_ENVELOPE_BYTES = 2 ** 28;
-// the most work of encode in one submission, traces x padded frames x spline rank (getSubmissionTraces): about 0.15 s
-// on an RTX A1000. A submission that runs for seconds makes the driver reset the GPU (the Radeon 780M after 10 s)
-const MAX_SUBMISSION_WORK = 2 ** 32;
+// the most work of encode in one submission, traces x padded frames (getSubmissionTraces): 707 traces of 23,711 frames
+// take 12.5 ms on the RTX A1000 and 18.4 ms on the Radeon 780M in the Python version. A submission that runs for seconds
+// makes the driver reset the GPU (the Radeon 780M after 10 s)
+const MAX_SUBMISSION_WORK = 2 ** 24;
 
 /**
- * masknmf's B-spline basis (MaximinSplineDetrend._build_basis) at nFrames points from 0 to 1, [nFrames, nBasis]
- * row-major, as scipy's BSpline evaluates it (its interval search and _deBoor_D)
+ * masknmf's B-spline basis (MaximinSplineDetrend._build_basis) at nFrames points from 0 to 1 by the functions that can
+ * be nonzero at each frame, as scipy's BSpline evaluates them (its interval search and _deBoor_D) and as
+ * get_spline_basis of the Python version: the first of them at each frame (first [nFrames]), their degree + 1 values
+ * (values [nFrames, degree + 1], float64), and the number of functions nBasis
  */
 export function buildBasis(nFrames, interiorKnots, degree) {
     const k = degree;
     const knots = [...Array(k + 1).fill(0), ...interiorKnots, ...Array(k + 1).fill(1)];
     const nBasis = knots.length - k - 1;
-    const basis = new Float64Array(nFrames * nBasis);
+    const first = new Uint32Array(nFrames);
+    const values = new Float64Array(nFrames * (k + 1));
     // np.linspace(0, 1, nFrames)
     const step = 1 / (nFrames - 1);
     const h = new Float64Array(k + 1);
@@ -71,11 +78,10 @@ export function buildBasis(nFrames, interiorKnots, degree) {
                 h[n] = w * (x - xa);
             }
         }
-        for (let n = 0; n <= k; n++) {
-            basis[j * nBasis + interval - k + n] = h[n];
-        }
+        first[j] = interval - k;
+        values.set(h, j * (k + 1));
     }
-    return { basis, nBasis };
+    return { first, values, nBasis };
 }
 
 /**
@@ -163,12 +169,31 @@ export function getGeometricKnotPositions(nFrames, frameRate, firstSeconds, grow
 }
 
 /**
+ * the band of B^T B for spline_solve.wgsl, of the basis by the functions that can be nonzero at each frame (buildBasis,
+ * degree 3): row i is (B^T B)[i][i], [i][i - 1], [i][i - 2], [i][i - 3], 0 beyond the matrix, summed in float64 over
+ * the frames in order, then rounded to float32, as get_gram_band of the Python version
+ */
+function getGramBand(first, values, rank) {
+    const band = new Float64Array(4 * rank);
+    for (let t = 0; t < first.length; t++) {
+        for (let a = 0; a < 4; a++) {
+            for (let d = 0; d <= a; d++) {
+                band[4 * (first[t] + a) + d] += values[4 * t + a] * values[4 * t + a - d];
+            }
+        }
+    }
+    return Float32Array.from(band);
+}
+
+/**
  * masknmf's MaximinSplineDetrend on the GPU: each trace minus the least squares fit of its lower envelope by a
  * B-spline basis, the envelope the rolling max of the rolling min over window frames of the trace smoothed by a
- * Gaussian of width sigma (maximin.wgsl). The Gaussian and the basis are masknmf's, the solve matrix (B^T B)^-1 B^T
- * is computed in float64 (masknmf: float32). The coefficients are a GEMM of the envelope with the solve matrix,
- * subtract_trend.wgsl subtracts the trend. The kernel config at its creation sets the segment length of maximin.wgsl,
- * and selects the variants spline_coefficients.wgsl and subtract_trend_rows.wgsl (see kernel_config.js).
+ * Gaussian of width sigma (maximin.wgsl). The Gaussian and the basis are masknmf's. The coefficients (B^T B)^-1 B^T y
+ * of each envelope y are computed in float32 from the basis by its nonzero values: B^T y (spline_coefficients.wgsl),
+ * then the two triangular solves with the Cholesky factor of the band of B^T B (spline_solve.wgsl), and one step of
+ * iterative refinement, where masknmf multiplies y by the solve matrix (B^T B)^-1 B^T. subtract_trend.wgsl subtracts
+ * the trend. The kernel config at its creation sets the segment length of maximin.wgsl, and selects the variant
+ * subtract_trend_rows.wgsl (see kernel_config.js).
  */
 export class SplineDetrender extends GPUComputation {
     /**
@@ -196,6 +221,9 @@ export class SplineDetrender extends GPUComputation {
         if (nFrames < 4) {
             throw new Error(`MaximinSplineDetrend needs at least 4 frames, got ${nFrames}`);
         }
+        if (degree !== 3) {
+            throw new Error(`spline_solve.wgsl takes a basis of degree 3, got ${degree}`);
+        }
         [window, sigma, this._radius] = getMaximinSizes(nFrames, window, sigma, edgeMode);
         this.window = window;
         this.edgeMode = edgeMode;
@@ -205,6 +233,7 @@ export class SplineDetrender extends GPUComputation {
         this._nAnchor = edgeMode === "line" ? Math.max(1, Math.min(Math.max(2, this._halfWindow), nFrames)) : 1;
         this._anchor = createBuffer(getLineAnchor(this._nAnchor));
         const capacity = Math.min(SEGMENT_CAPACITY, Math.floor(getDevice().limits.maxComputeWorkgroupStorageSize / 8));
+        this._maxCapacity = capacity;
         // the frames of a segment at most, the halos are 4 half windows and 2 Gaussian radii
         this._maxSegmentFrames = capacity - 4 * this._halfWindow - 2 * this._radius;
         if (this._maxSegmentFrames < 1) {
@@ -220,8 +249,6 @@ export class SplineDetrender extends GPUComputation {
         this._segments = new Map([false, true].map((tiled) => [tiled, this._getSegments(config, tiled)]));
         // traces in rows with 4 traces per invocation use subtract_trend_rows.wgsl, see encode
         this._subtractRows = config.subtractTrendTracesPerInvocation === 4;
-        // the coefficients with spline_coefficients.wgsl instead of the GEMM, see encode
-        this._coefficientsTwoPasses = config.splineTwoPasses;
 
         // masknmf's Gaussian in float32, computed in float64 (torch: float32), so up to float32 rounding
         const gauss = Float32Array.from(
@@ -231,62 +258,107 @@ export class SplineDetrender extends GPUComputation {
         const total = gauss.reduce((sum, value) => Math.fround(sum + value), 0);
         this._weights = createBuffer(gauss.map((value) => value / total));
 
-        // masknmf's basis and the solve matrix [rank4, n_frames_padded], zero beyond the basis. The basis as the vec4s
-        // of subtract_trend.wgsl [rank4 / 4, n_frames, 4]: those of a vec4 index for consecutive frames next to each
-        // other
+        // masknmf's basis by the 4 functions that can be nonzero at each frame (de Boor's algorithm), from first on
         const interiorKnots = knotPositions ?? Array.from({ length: numKnots }, (_, i) => (i + 1) * (1 / (numKnots + 1)));
-        const { basis, nBasis: rank } = buildBasis(nFrames, interiorKnots, degree);
-        this._basis = Float32Array.from(basis);
+        const { first, values, nBasis: rank } = buildBasis(nFrames, interiorKnots, degree);
+        this._first = first;
+        this._values = values;
         this._rank = rank;
         this._rank4 = roundUp(rank, 4);
-        const basis4 = new Float32Array(nFrames * this._rank4);
+        // the vec4 groups of the 4 functions of each frame, [first, last), and the basis at each frame in them, the
+        // group first and the next one, 0 beyond the 4 functions: [n_frames, 2] vec4s, see subtract_trend.wgsl
+        const frameGroups = new Uint32Array(2 * nFrames);
+        const basis = new Float32Array(8 * nFrames);
         for (let t = 0; t < nFrames; t++) {
-            for (let i = 0; i < rank; i++) {
-                basis4[(Math.floor(i / 4) * nFrames + t) * 4 + (i % 4)] = this._basis[t * rank + i];
+            frameGroups[2 * t] = Math.floor(first[t] / 4);
+            frameGroups[2 * t + 1] = Math.floor((first[t] + 3) / 4) + 1;
+            for (let a = 0; a < 4; a++) {
+                basis[8 * t + (first[t] % 4) + a] = values[4 * t + a];
             }
         }
-        this._basis4 = createBuffer(basis4);
-        const { Matrix, solve } = globalThis.mlMatrix;
-        const b = Matrix.from1DArray(nFrames, rank, basis);
-        const bt = b.transpose();
-        const solveMatrix = solve(bt.mmul(b), bt);
-        const solve4 = new Float32Array(this._rank4 * this._nFramesPadded);
-        for (let i = 0; i < rank; i++) {
-            solve4.set(solveMatrix.getRow(i), i * this._nFramesPadded);
-        }
-        this._solve = createBuffer(solve4);
-        if (this._coefficientsTwoPasses) {
-            // the solve matrix transposed, [n_frames_padded, rank4]
-            const solveT = new Float32Array(this._nFramesPadded * this._rank4);
-            for (let i = 0; i < this._rank4; i++) {
-                for (let t = 0; t < this._nFramesPadded; t++) {
-                    solveT[t * this._rank4 + i] = solve4[i * this._nFramesPadded + t];
-                }
+        this._frameGroups = createBuffer(frameGroups);
+        this._basis = createBuffer(basis);
+        // the support of each function, its first frame and the frame after its last, see spline_coefficients.wgsl
+        const supports = new Uint32Array(2 * rank);
+        for (let i = 0, start = 0, end = 0; i < rank; i++) {
+            while (start < nFrames && first[start] + 3 < i) {
+                start++;
             }
-            this._solveT = createBuffer(solveT);
-            this._splinePartials = loadShader("spline_coefficients.wgsl", { entryPoint: "spline_partials" });
-            this._splineSum = loadShader("spline_coefficients.wgsl", { entryPoint: "spline_sum" });
+            while (end < nFrames && first[end] <= i) {
+                end++;
+            }
+            supports[2 * i] = start;
+            supports[2 * i + 1] = end;
         }
+        this._supports = createBuffer(supports);
+        // the blocks of 64 frames of spline_coefficients.wgsl, and the functions of a block at most, from the first of
+        // the vec4 group of its first frame on
+        this._nBlocks = Math.ceil(nFrames / 64);
+        this._nSlots = 0;
+        for (let b = 0; b < this._nBlocks; b++) {
+            const end = Math.min(64 * b + 63, nFrames - 1);
+            this._nSlots = Math.max(this._nSlots, first[end] + 4 - 4 * Math.floor(first[64 * b] / 4));
+        }
+        // the Cholesky factor of the band of B^T B in float32 on the GPU (spline_solve.wgsl), the band in float64
+        const gramBand = createBuffer(getGramBand(first, values, rank));
+        this._factor = createEmptyBuffer(16 * rank);
+        const cholesky = this._shader("spline_solve", null, { entryPoint: "band_cholesky" });
+        setConstantsAndResources(cholesky, { rank }, { 0: gramBand, 1: this._factor });
+        const encoder = this._newEncoder();
+        cholesky.encode(encoder, 1);
+        this._submit(encoder);
+        // freed once the GPU has run the commands that use it
+        gramBand.destroy();
     }
 
     get splineRank() {
         return this._rank;
     }
 
+    get nFrames() {
+        return this._nFrames;
+    }
+
     /**
-     * the traces of a submission of encode: at most MAX_SUBMISSION_WORK of work, at least 64. Its splits of the frames
-     * do not depend on the number of traces, so the traces in chunks of it give the values of one call, bit for bit
+     * the traces of a submission of encode: at most MAX_SUBMISSION_WORK of work, at least 64. The values of a trace do
+     * not depend on the other traces, so the traces in chunks of it give the values of one call, bit for bit
      */
     getSubmissionTraces() {
-        return Math.max(64, Math.floor(MAX_SUBMISSION_WORK / (this._nFramesPadded * this._rank)));
+        return Math.max(64, Math.floor(MAX_SUBMISSION_WORK / this._nFramesPadded));
     }
 
-    /** [n_frames, spline_rank] float32, masknmf's basis */
-    get basis() {
-        return this._basis;
+    /**
+     * the traces of the next submission of encode: in Safari as many as take SUBMISSION_BUDGET_MS from submit to
+     * completion at the time per unit of work measured for the submissions of the detrender (getSubmissionUnits,
+     * getSubmissionMeasure), at least 64, at most getSubmissionTraces, which the other browsers take. Chunks of any
+     * size give the values of one call, see getSubmissionTraces
+     */
+    nextSubmissionTraces() {
+        const work = this._nFramesPadded;
+        const units = getSubmissionUnits("detrender", this.getSubmissionTraces() * work, 64 * work);
+        return Math.max(64, Math.floor(units / work));
     }
 
-    /** the envelopes of the last batch of encode or encodeMaximin, [batch, n_frames_padded] */
+    /** the measure of a submission of nTraces traces of encode for submitCommands: traces x padded frames */
+    getSubmissionMeasure(nTraces) {
+        return ["detrender", nTraces * this._nFramesPadded];
+    }
+
+    /** [n_frames, spline_rank] float32 row-major, masknmf's basis, from the values of the functions of each frame */
+    getBasis() {
+        const basis = new Float32Array(this._nFrames * this._rank);
+        for (let t = 0; t < this._nFrames; t++) {
+            for (let a = 0; a < 4; a++) {
+                basis[t * this._rank + this._first[t] + a] = this._values[4 * t + a];
+            }
+        }
+        return basis;
+    }
+
+    /**
+     * the envelopes of the last batch of encodeMaximin, [batch, n_frames_padded]; encode replaces them with their
+     * residuals from the trend of the first solve
+     */
     get envelope() {
         return this._buffers.get("envelope");
     }
@@ -297,18 +369,19 @@ export class SplineDetrender extends GPUComputation {
     }
 
     /**
-     * the segment length of maximin.wgsl in a layout, see KernelConfig.getSegmentFrames, and the largest extent of the
-     * stages of a segment: the trace, the smoothed trace and the padded rolling min, in the trace extended by the pads
-     * of "line" edges
+     * the segment length of maximin.wgsl in a layout, see KernelConfig.getSegmentFrames, and the floats of its arrays:
+     * the largest extent of the stages of a segment (the trace, the smoothed trace and the padded rolling min, in the
+     * trace extended by the pads of "line" edges), rounded up to a multiple of CAPACITY_MULTIPLE where the workgroup
+     * memory holds it. Larger arrays give the same values
      */
     _getSegments(config, tiled) {
         const segmentFrames = config.getSegmentFrames(tiled, this.window, this._nFrames, this._maxSegmentFrames);
         const nExtended = this._nFrames + 2 * this._padding;
-        const capacity = Math.max(
+        const extent = Math.max(
             Math.min(nExtended, segmentFrames + 4 * this._halfWindow + 2 * this._radius),
             Math.min(nExtended, segmentFrames + 2 * this._halfWindow) + 2 * this._halfWindow
         );
-        return [segmentFrames, capacity];
+        return [segmentFrames, Math.max(extent, Math.min(this._maxCapacity, roundUp(extent, CAPACITY_MULTIPLE)))];
     }
 
     /** the traces of a batch of encode: as many as their envelope fits in MAX_ENVELOPE_BYTES, whole rows when tiled */
@@ -318,18 +391,12 @@ export class SplineDetrender extends GPUComputation {
     }
 
     /**
-     * the bytes of the GPU buffers of encode for nTraces traces: the envelope and the coefficients of a batch, and the
-     * partial coefficients of its splits with spline_coefficients.wgsl
+     * the bytes of the GPU buffers of encode for nTraces traces: the envelope, the coefficients, their corrections and
+     * the partial sums of the blocks of a batch
      */
     getEncodeBytes(nTraces, tiledWidth = null) {
-        const batch = this._getBatch(nTraces, tiledWidth);
-        let nBytes = 4 * batch * (this._nFramesPadded + this._rank4);
-        if (this._coefficientsTwoPasses) {
-            const nFramesPadded = this._nFramesPadded;
-            const [nSplits] = computeSplitK(batch, this._rank4, nFramesPadded, 512, Math.floor(nFramesPadded / 256));
-            nBytes += 4 * nSplits * batch * this._rank4;
-        }
-        return nBytes;
+        const perTrace = this._nFramesPadded + 2 * this._rank4 + this._nBlocks * this._nSlots;
+        return 4 * this._getBatch(nTraces, tiledWidth) * perTrace;
     }
 
     /** [n, first, 0, 0] for each batch of encode of the traces firstTrace:nTraces, the uniforms of its kernels */
@@ -432,35 +499,44 @@ export class SplineDetrender extends GPUComputation {
         const envelope = this._buffer("envelope", 4 * batch * nFramesPadded);
         const batchCoefficients = this._buffer("coefficients", 4 * batch * rank4);
         const maximin = this._setMaximin(traces, tiledWidth, batches, int16Values, offset);
-        // the shortest splits of the frames that the GEMM takes, sums of 256 frames or more: the solve matrix's rows
-        // change sign, the sums cancel
-        let gemm = null;
-        let nSplits = 0;
-        if (this._coefficientsTwoPasses) {
-            // spline_coefficients.wgsl with the splits of the GEMM: the partial values of all splits, then their sums
-            let kPerSplit;
-            [nSplits, kPerSplit] = computeSplitK(batch, rank4, nFramesPadded, 512, Math.floor(nFramesPadded / 256));
-            const partial = this._buffer("coefficient_partials", 4 * nSplits * batch * rank4);
-            const coefficientConstants = {
-                K: nFramesPadded,
-                lda: nFramesPadded,
-                n4: rank4 / 4,
-                k_per_split: kPerSplit,
-                n_splits: nSplits,
-            };
-            setConstantsAndResources(this._splinePartials, coefficientConstants, {
-                0: envelope,
-                1: this._solveT,
-                2: partial,
-            });
-            setConstantsAndResources(this._splineSum, coefficientConstants, { 2: partial, 3: batchCoefficients });
-            this._splinePartials.setUniform(4, batches);
-            this._splineSum.setUniform(4, batches);
-        } else {
-            gemm = this._gemm("coefficients", { nSplits: Math.floor(nFramesPadded / 256), accumulateSplits: true });
-            gemm.setArguments(envelope, this._solve, batchCoefficients, batch, rank4, nFramesPadded);
+        // the coefficients: B^T y of each envelope by blocks of 64 frames and the solves in place, then one step of
+        // iterative refinement: each envelope replaced with y - B c, B^T (y - B c) in the same way, and the solutions
+        // added to the coefficients (spline_coefficients.wgsl, subtract_trend.wgsl, spline_solve.wgsl)
+        const corrections = this._buffer("corrections", 4 * batch * rank4);
+        const partials = this._buffer("partials", 4 * batch * this._nBlocks * this._nSlots);
+        const productConstants = {
+            rank: this._rank,
+            rank4,
+            n_frames: nFrames,
+            n_frames_padded: nFramesPadded,
+            n_slots: this._nSlots,
+        };
+        const productResources = { 0: envelope, 1: this._basis, 2: this._frameGroups, 6: partials };
+        const products = this._shader("spline_coefficients", null, { entryPoint: "block_products" });
+        setConstantsAndResources(products, productConstants, productResources);
+        const sumResources = { 2: this._frameGroups, 3: this._supports, 6: partials };
+        const sums = this._shader("spline_coefficients", "coefficients", { entryPoint: "block_sums" });
+        setConstantsAndResources(sums, productConstants, { ...sumResources, 5: batchCoefficients });
+        const correctionSums = this._shader("spline_coefficients", "corrections", { entryPoint: "block_sums" });
+        setConstantsAndResources(correctionSums, productConstants, { ...sumResources, 5: corrections });
+        const solveConstants = { rank: this._rank, rank4 };
+        const solve = this._shader("spline_solve", null, { entryPoint: "band_solve_traces" });
+        setConstantsAndResources(solve, solveConstants, { 1: this._factor, 2: batchCoefficients });
+        const correct = this._shader("spline_solve", null, { entryPoint: "band_solve_corrections" });
+        setConstantsAndResources(correct, solveConstants, { 1: this._factor, 2: corrections, 4: batchCoefficients });
+        for (const shader of [products, sums, correctionSums]) {
+            shader.setUniform(4, batches);
+        }
+        for (const shader of [solve, correct]) {
+            shader.setUniform(3, batches);
         }
         const constants = { n_frames: nFrames, n_frames_padded: nFramesPadded, n_vec4: rank4 / 4 };
+        const trendResources = { 1: batchCoefficients, 2: this._basis, 4: this._frameGroups };
+        // y - B c of the envelopes, in rows from the first row of the buffer envelope: [n, 0, 0, 0] for each batch
+        const residuals = this._shader(this._subtractRows ? "subtract_trend_rows" : "subtract_trend", "envelope");
+        const residualConstants = this._subtractRows ? constants : { ...constants, tiled: false };
+        setConstantsAndResources(residuals, residualConstants, { 0: envelope, ...trendResources });
+        residuals.setUniform(3, batches.map(([n]) => new Uint32Array([n, 0, 0, 0])));
         const rows = tiledWidth === null && this._subtractRows;
         const subtract = rows
             ? this._shader("subtract_trend_rows")
@@ -468,20 +544,26 @@ export class SplineDetrender extends GPUComputation {
         setConstantsAndResources(
             subtract,
             rows ? constants : { ...constants, ...layout, int16_values: int16Values, offset },
-            { 0: traces, 1: batchCoefficients, 2: this._basis4 }
+            { 0: traces, ...trendResources }
         );
         subtract.setUniform(3, batches);
 
         const nSegments = Math.ceil(nFrames / this.getSegmentFrames(tiledWidth !== null));
         batches.forEach(([n, first], i) => {
             maximin.encode(encoder, nSegments, ...dispatchGrid(n), i);
-            if (this._coefficientsTwoPasses) {
-                const nValues = (n * rank4) / 4;
-                this._splinePartials.encode(encoder, ...dispatchGrid(Math.ceil((nSplits * nValues) / 256)), 1, i);
-                this._splineSum.encode(encoder, ...dispatchGrid(Math.ceil(nValues / 256)), 1, i);
-            } else {
-                gemm.encode(encoder);
-            }
+            const blockGrid = dispatchGrid(Math.ceil((n * this._nBlocks * this._nSlots) / 256));
+            const sumGrid = dispatchGrid(Math.ceil((n * rank4) / 256));
+            // workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values
+            const nResidualGroups = this._subtractRows
+                ? Math.ceil(n / 16) * Math.ceil(nFrames / 64)
+                : Math.ceil((n * nFramesPadded) / 256);
+            products.encode(encoder, ...blockGrid, 1, i);
+            sums.encode(encoder, ...sumGrid, 1, i);
+            solve.encode(encoder, ...dispatchGrid(Math.ceil(n / 256)), 1, i);
+            residuals.encode(encoder, ...dispatchGrid(nResidualGroups), 1, i);
+            products.encode(encoder, ...blockGrid, 1, i);
+            correctionSums.encode(encoder, ...sumGrid, 1, i);
+            correct.encode(encoder, ...dispatchGrid(Math.ceil(n / 256)), 1, i);
             // workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values, or of 256 pairs of
             // int16 values
             const nGroups = rows

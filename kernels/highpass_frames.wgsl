@@ -3,11 +3,13 @@
 // with torch's reflect padding at the edges of the frame (row -1 is row 1, row height is row height - 2), then its
 // values below 0 set to 0. The template and the shifts come from these frames, and the shifts apply to the raw frames.
 //
-// The input is the rows raw_first_row:raw_first_row + raw_rows of each raw frame, 16-bit integers two per u32 (the one
-// of the even index in the low 16 bits), unsigned if raw_unsigned; they hold the rows within radius of the output
-// rows. The output is the rows rows.y:rows.y + rows.z of each frame in float32, [rows.x frames, rows.z, width]. One
-// workgroup per tile of 16 x 16 pixels of a frame: it loads the raw values of the tile and of the radius pixels around
-// it into workgroup memory, then each invocation sums the taps of one pixel.
+// The input is the rows raw_first_row:raw_first_row + raw_rows of each raw frame, integers of raw_bits bits, unsigned
+// if raw_unsigned: 16-bit integers two per u32 (the one of the even index in the low 16 bits), or 8-bit integers four
+// per u32 (the first 8 bits are the value of the index that is a multiple of 4, the next 8 bits the value after it, and
+// so on); they hold the rows within radius of the output rows. The output is the rows rows.y:rows.y + rows.z of each
+// frame in float32, [rows.x frames, rows.z, width]. One workgroup per tile of 16 x 16 pixels of a frame: it loads the
+// raw values of the tile and of the radius pixels around it into workgroup memory, then each invocation sums the taps
+// of one pixel.
 
 @group(0) @binding(0)
 var<storage, read> raw: array<u32>;
@@ -25,6 +27,8 @@ override width: u32;
 override raw_first_row: u32 = 0u;
 override raw_rows: u32 = height;
 override raw_unsigned: bool;
+// 16 or 8
+override raw_bits: u32 = 16u;
 // the half side of the kernel, and its nonzero taps
 override radius: u32;
 override n_taps: u32;
@@ -50,6 +54,13 @@ fn reflect(i: i32, n: u32) -> u32 {
 fn raw_value(t: u32, y: u32, x: u32) -> f32 {
     let row = clamp(y, raw_first_row, raw_first_row + raw_rows - 1u);
     let index = (t * raw_rows + row - raw_first_row) * width + x;
+    if (raw_bits == 8u) {
+        let byte = (raw[index / 4u] >> ((index % 4u) * 8u)) & 0xffu;
+        if (raw_unsigned) {
+            return f32(byte);
+        }
+        return f32(i32(byte << 24u) >> 24u);
+    }
     let word = raw[index / 2u];
     let half = select(word & 0xffffu, word >> 16u, (index & 1u) == 1u);
     if (raw_unsigned) {
