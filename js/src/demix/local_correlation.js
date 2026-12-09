@@ -85,10 +85,8 @@ export class LocalCorrelationImage extends GPUComputation {
         if (!(sign in SIGNS)) {
             throw new Error(`sign must be one of ${Object.keys(SIGNS).join(", ")}, got: ${sign}`);
         }
-        if (detrender !== null && detrender.basis.length / detrender.splineRank !== comp.nFrames) {
-            throw new Error(
-                `the detrender is for ${detrender.basis.length / detrender.splineRank} frames, not ${comp.nFrames}`
-            );
+        if (detrender !== null && detrender.nFrames !== comp.nFrames) {
+            throw new Error(`the detrender is for ${detrender.nFrames} frames, not ${comp.nFrames}`);
         }
         const tiles = comp.spatialCompressed;
         const [height, width] = comp.fovShape;

@@ -21,7 +21,7 @@ SHADER_DIR = Path(__file__).resolve().parents[3] / "kernels"
 TUNED_DIR = Path(__file__).resolve().parents[2] / "configs" / "tuned"
 # part of the adapter key, changed when the code or a list of candidates of the tuner changes, so that the configs of
 # older tunings are not used; a change of a kernel changes the hash of the kernels instead
-TUNING_VERSION = 6
+TUNING_VERSION = 9
 # the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 # of 221 and 441 frames
 DEFAULT_SEGMENT_FRAMES = 1536
@@ -64,13 +64,17 @@ class KernelConfig:
     # traces of an invocation of the kernel that subtracts the spline trends from traces in rows: 1 for
     # subtract_trend.wgsl, 4 for subtract_trend_rows.wgsl. Traces in tiles always use subtract_trend.wgsl
     subtract_trend_traces_per_invocation: int = 1
-    # the coefficients of the spline trends: false for the GEMM, true for the two passes of spline_coefficients.wgsl
-    spline_two_passes: bool = False
     # invocations in a workgroup of gram.wgsl at most, None for the device limit, see Gram.supports
     gram_max_invocations: int | None = None
     # the kernel of the ring term of HALS, "gemm_nn" (subgroups of 64 only) or "gemm_nt", None for gemm_nn with
     # subgroups of 64
     ring_term_kernel: str | None = None
+    # whether block_sketch of block_products.wgsl loads the words of the next step of frames during the products of a
+    # step (prefetch_words): the faster on some GPUs only, the same values either way
+    block_sketch_prefetch: bool = True
+    # whether block_projection of block_products.wgsl loads the words of the next row of a block during the products of
+    # a row (prefetch_rows): the faster on some GPUs only, the same values either way
+    block_projection_prefetch: bool = True
     # the tuned values of the parameters of MOTION_CORRECTION_DEFAULTS, [FFT length, value] each, by parameter, see
     # get_motion_correction_value
     motion_correction: dict[str, list[list[int]]] = field(default_factory=dict)

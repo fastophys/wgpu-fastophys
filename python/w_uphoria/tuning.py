@@ -44,6 +44,7 @@ from .core._tiles import get_tiled_width
 from .motion_correct._correction import MotionCorrection
 from .motion_correct._correctors import SINC_MARGIN, PiecewiseRigidMotionCorrector, RigidMotionCorrector
 from .compress._buffers import CompressionBuffers
+from .compress._compressor import BlockData, Compressor, get_sketch_chunks
 from .demix._local_correlation import LocalCorrelationImage
 
 # the grid of maximin.wgsl: the windows in tiles, of the compression, are 40 s, and in rows, of the demixing, 20 s, for
@@ -64,11 +65,14 @@ TILED_WIDTH = 512
 BATCH_DIVISOR = 1
 # the frames of the other kernels and the rows of the Gram matrices
 FRAMES = 12000
-# the detrender of tune_detrender_variants, where the paths of the coefficients differ most: the demixing detrender of a
-# long one-photon movie, 23,711 frames at 10 Hz, a knot every 10 s (rank 248), a window of 15 s
+# the detrender of tune_detrender_variants: the demixing detrender of a long one-photon movie, 23,711 frames at 10 Hz, a
+# knot every 10 s (rank 248), a window of 15 s
 VARIANT_FRAMES = 23711
 VARIANT_DETRENDER = {"num_knots": 244, "window": 150, "sigma": 3.0, "edge_mode": "line"}
 GRAM_ROWS = (128, 192, 256, 320, 352)
+# the blocks of tune_block_products, a row of blocks of 32 x 32 pixels every 16 pixels, as many as a batch of the
+# browser's compressor (DECOMPOSITION_BLOCKS of compressor.js)
+PRODUCT_BLOCKS = 16
 # the ring term: signals, ring rank, frames
 RING_TERM_SHAPE = (256, 240, FRAMES)
 # the FFT lengths at which the tuner measures the parameters of the motion correction kernels, those of the patches of
@@ -226,11 +230,11 @@ def tune_maximin(timer: GPUTimer, bits: BitCheck) -> tuple[tuple[TunedSegment, .
     return tuple(segments), measurements
 
 
-def tune_detrender_variants(timer: GPUTimer, bits: BitCheck) -> tuple[int, bool, dict]:
+def tune_detrender_variants(timer: GPUTimer, bits: BitCheck) -> tuple[int, dict]:
     """
-    the traces per invocation of the subtraction of the trends of traces in rows, and two passes or the GEMM for the
-    coefficients, each the faster of the two with traces and coefficients bitwise equal to those of the default, on the
-    traces of one submission of VARIANT_DETRENDER (SplineDetrender.get_submission_traces)
+    the traces per invocation of the subtraction of the trends of traces in rows, the faster of the two with traces and
+    coefficients bitwise equal to those of the default, on the traces of one submission of VARIANT_DETRENDER
+    (SplineDetrender.get_submission_traces)
     """
     device = pygfx.renderers.wgpu.get_shared().device
     n_frames_padded = round_up(VARIANT_FRAMES, 4)
@@ -241,7 +245,6 @@ def tune_detrender_variants(timer: GPUTimer, bits: BitCheck) -> tuple[int, bool,
     candidates = {
         "default": KernelConfig(),
         "4 traces per invocation": KernelConfig(subtract_trend_traces_per_invocation=4),
-        "two passes": KernelConfig(spline_two_passes=True),
     }
     times, outputs = {}, {}
     for name, config in candidates.items():
@@ -254,10 +257,7 @@ def tune_detrender_variants(timer: GPUTimer, bits: BitCheck) -> tuple[int, bool,
             detrender.encode(encoder, traces, n_traces, coefficients=coefficients)
 
         label_times = timer.time_runs(encode)
-        times[name] = {
-            "subtract": sum_labels(label_times, ("subtract_trend",)),
-            "coefficients": sum_labels(label_times, ("gemm_nt coefficients", "gemm_nt_reduce coefficients", "spline_")),
-        }
+        times[name] = {"subtract": sum_labels(label_times, ("subtract_trend",))}
         outputs[name] = (copy_buffer(traces), coefficients)
         detrender.destroy()
     differ = [
@@ -272,9 +272,7 @@ def tune_detrender_variants(timer: GPUTimer, bits: BitCheck) -> tuple[int, bool,
     traces.destroy()
     rows = "4 traces per invocation" not in differ
     rows = rows and times["4 traces per invocation"]["subtract"] < times["default"]["subtract"]
-    two_passes = "two passes" not in differ
-    two_passes = two_passes and times["two passes"]["coefficients"] < times["default"]["coefficients"]
-    return 4 if rows else 1, two_passes, {"times": times, "differ": differ}
+    return 4 if rows else 1, {"times": times, "differ": differ}
 
 
 def tune_gram(timer: GPUTimer, bits: BitCheck) -> tuple[int, dict]:
@@ -307,6 +305,72 @@ def tune_gram(timer: GPUTimer, bits: BitCheck) -> tuple[int, dict]:
         gemm_out.destroy()
     x.destroy()
     return max_invocations, {"times": times, "differ": differ}
+
+
+def tune_block_products(timer: GPUTimer, bits: BitCheck) -> tuple[bool, bool, dict]:
+    """
+    whether block_sketch and block_projection of block_products.wgsl load the words of the next step of frames or of
+    the next row of a block during the products of the current one (block_sketch_prefetch, block_projection_prefetch):
+    for each kernel the faster of the two with outputs bitwise equal to those of the default, on a row of PRODUCT_BLOCKS
+    blocks of a movie of random int16 values of FRAMES frames, with the most columns, 7 vec4s
+    """
+    device = pygfx.renderers.wgpu.get_shared().device
+    set_kernel_config(KernelConfig())
+    width = 16 * (PRODUCT_BLOCKS + 1)
+    n_frames_padded = round_up(FRAMES, 4)
+    compressor = Compressor()
+    compressor._set_movie_shape(FRAMES, (32, width))
+    # random bits as the int16 values of the movie in tiles, two per word
+    words = generate_normal(32 * get_tiled_width(width) * FRAMES // 2, 4)
+    offsets = 16 * np.arange(PRODUCT_BLOCKS, dtype=np.uint32)
+    data = BlockData(
+        PRODUCT_BLOCKS,
+        False,
+        create_buffer(device, offsets),
+        compressor._create_sketch_dispatches(get_sketch_chunks(offsets, width, (32, 32), False)),
+        [words],
+        create_buffer(device, np.zeros(32 * width, dtype=np.float32)),
+        create_buffer(device, np.ones(32 * width, dtype=np.float32)),
+        width,
+        32,
+        int16_values=True,
+    )
+    # the parameter of each kernel, its w and the values of its output: the sketches of the pixels, the projections of
+    # the frames
+    kernels = {
+        "block_sketch": (
+            "block_sketch_prefetch",
+            generate_normal(PRODUCT_BLOCKS * 28 * n_frames_padded, 5),
+            PRODUCT_BLOCKS * 1024 * 28,
+        ),
+        "block_projection": (
+            "block_projection_prefetch",
+            generate_normal(PRODUCT_BLOCKS * 1024 * 28, 6),
+            PRODUCT_BLOCKS * 28 * n_frames_padded,
+        ),
+    }
+    prefetch, measurements = {}, {}
+    for kernel, (parameter, w, n_out) in kernels.items():
+        candidates = {"default": KernelConfig(), "no prefetch": KernelConfig(**{parameter: False})}
+        times, outputs = {}, {}
+        for name, config in candidates.items():
+            set_kernel_config(config)
+            out = create_empty_buffer(device, 4 * n_out)
+
+            def encode(encoder: wgpu.GPUCommandEncoder):
+                compressor._encode_block_products(encoder, kernel, name, data, w, 7, out)
+
+            times[name] = sum_labels(timer.time_runs(encode))
+            outputs[name] = out
+        differ = [name for name in candidates if bits.count(outputs[name], outputs["default"], n_out) > 0]
+        for buffer in (*outputs.values(), w):
+            buffer.destroy()
+        prefetch[kernel] = "no prefetch" in differ or times["default"] <= times["no prefetch"]
+        measurements[kernel] = {"times": times, "differ": differ}
+    words.destroy()
+    compressor.destroy()
+    set_kernel_config(KernelConfig())
+    return prefetch["block_sketch"], prefetch["block_projection"], measurements
 
 
 def tune_ring_term(timer: GPUTimer, bits: BitCheck) -> tuple[str | None, dict]:
@@ -733,8 +797,11 @@ def measure_kernel_config() -> KernelConfig:
 
     hardware = run("hardware", lambda: measure_hardware(timer))
     maximin_segments, maximin = run("maximin", lambda: tune_maximin(timer, bits))
-    traces_per_invocation, two_passes, detrender = run("detrender", lambda: tune_detrender_variants(timer, bits))
+    traces_per_invocation, detrender = run("detrender", lambda: tune_detrender_variants(timer, bits))
     gram_max_invocations, gram = run("gram", lambda: tune_gram(timer, bits))
+    block_sketch_prefetch, block_projection_prefetch, block_products = run(
+        "block_products", lambda: tune_block_products(timer, bits)
+    )
     ring_term_kernel, ring_term = run("ring_term", lambda: tune_ring_term(timer, bits))
     shaders, shader_measurements = run("shaders", lambda: tune_shader_variants(timer, bits))
     motion_correction, motion_correction_measurements = run(
@@ -745,8 +812,9 @@ def measure_kernel_config() -> KernelConfig:
     return KernelConfig(
         maximin_segments=maximin_segments,
         subtract_trend_traces_per_invocation=traces_per_invocation,
-        spline_two_passes=two_passes,
         gram_max_invocations=gram_max_invocations,
+        block_sketch_prefetch=block_sketch_prefetch,
+        block_projection_prefetch=block_projection_prefetch,
         ring_term_kernel=ring_term_kernel,
         motion_correction=motion_correction,
         shaders=shaders,
@@ -756,6 +824,7 @@ def measure_kernel_config() -> KernelConfig:
             "maximin": maximin,
             "detrender": detrender,
             "gram": gram,
+            **block_products,
             "ring_term": ring_term,
             **shader_measurements,
             "motion_correction": motion_correction_measurements,

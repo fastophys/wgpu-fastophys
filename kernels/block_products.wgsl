@@ -17,8 +17,10 @@
 // frames and its out [n_blocks, n_pixels, n_columns4] vec4s, w of the projections [n_blocks, n_pixels, n_columns4]
 // vec4s and their out [n_blocks, 4 n_columns4, n_frames_padded]. w only depends on the block and the loop counters, so
 // its values are the same for a whole workgroup. Each invocation computes two pixels (block_sketch) or two frames (the
-// projections) and loads each value of w once for both. The sums are blocked: over 64 frames, 16 of them and in total,
-// over a row of the block and in total.
+// projections) and loads each value of w once for both. The sums are blocked. block_sketch sums over 64 frames, then
+// over the 16 sums of 64 frames of each split of 1,024 frames (split-K), each split in workgroups of its own, into
+// split_sums. sketch_split_sums then adds the splits in order. The projections sum over a row of the block and in
+// total.
 
 // float32 values, or with int16_values int16 values two per u32 (the one of the even index in the low 16 bits) to which
 // offset is added
@@ -39,7 +41,8 @@ var<storage, read> w: array<vec4<f32>>;
 var<storage, read_write> out_sketch: array<vec4<f32>>;
 @group(0) @binding(6)
 var<storage, read_write> out_projection: array<f32>;
-// block_sketch: the block and the first pixel in it of the 2 wg_size pixels of each workgroup
+// block_sketch and sketch_split_sums: the block and the first pixel in it of the 2 wg_size pixels of each chunk of the
+// dispatch
 @group(0) @binding(7)
 var<storage, read> chunks: array<vec2<u32>>;
 // the parts of the movie after the first, see movie_word
@@ -57,6 +60,10 @@ var<storage, read> movie5: array<u32>;
 var<storage, read> movie6: array<u32>;
 @group(0) @binding(14)
 var<storage, read> movie7: array<u32>;
+// [n_splits, chunks of the dispatch, 2 wg_size, n_columns4] the sums of block_sketch over each split of the frames, by
+// chunk and pixel of the chunk
+@group(0) @binding(15)
+var<storage, read_write> split_sums: array<vec4<f32>>;
 
 override noise: bool;
 override int16_values: bool;
@@ -76,6 +83,14 @@ override n_pixels: u32 = block_height * block_width;
 override n_frames4: u32 = n_frames_padded / 4u;
 override pixels_per_word: u32 = select(1u, 2u, int16_values);
 override n_tiles: u32 = (frame_width + tile_width - 1u) / tile_width;
+// the splits of 1,024 frames of block_sketch
+override n_splits: u32 = (n_frames_padded + 1023u) / 1024u;
+// block_sketch loads the words of the next step during the products of a step, the faster on some GPUs only
+// (block_sketch_prefetch of the kernel config); the same values either way
+override prefetch_words: bool = true;
+// block_projection loads the words of the next row during the products of a row, the faster on some GPUs only
+// (block_projection_prefetch of the kernel config); the same values either way
+override prefetch_rows: bool = true;
 
 const wg_size: u32 = 256u;
 const max_columns4: u32 = 7u;
@@ -300,32 +315,37 @@ fn add_step(x: ColumnsPair, y0: Frames, y1: Frames, b: u32, t4: u32) -> ColumnsP
     return z;
 }
 
-fn store_sketch(x: Columns, index: u32) {
-    out_sketch[index] = x.c0;
+fn store_split_sums(x: Columns, index: u32) {
+    split_sums[index] = x.c0;
     if (n_columns4 > 1u) {
-        out_sketch[index + 1u] = x.c1;
+        split_sums[index + 1u] = x.c1;
     }
     if (n_columns4 > 2u) {
-        out_sketch[index + 2u] = x.c2;
+        split_sums[index + 2u] = x.c2;
     }
     if (n_columns4 > 3u) {
-        out_sketch[index + 3u] = x.c3;
+        split_sums[index + 3u] = x.c3;
     }
     if (n_columns4 > 4u) {
-        out_sketch[index + 4u] = x.c4;
+        split_sums[index + 4u] = x.c4;
     }
     if (n_columns4 > 5u) {
-        out_sketch[index + 5u] = x.c5;
+        split_sums[index + 5u] = x.c5;
     }
     if (n_columns4 > 6u) {
-        out_sketch[index + 6u] = x.c6;
+        split_sums[index + 6u] = x.c6;
     }
 }
 
-// one invocation per two pixels p0 and p0 + wg_size of the chunks of 2 wg_size pixels of the blocks, workgroup x the
-// chunks. The frames in steps of 16, the words of the next step loaded during the products of a step.
+// one invocation per two pixels p0 and p0 + wg_size of the chunks of 2 wg_size pixels of the blocks, workgroup (x, y)
+// chunk x of the dispatch over split y of the frames, into split_sums. The frames in steps of 16, with prefetch_words
+// the words of the next step loaded during the products of a step.
 @compute @workgroup_size(wg_size)
-fn block_sketch(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
+fn block_sketch(
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(num_workgroups) nwg: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
     let chunk = chunks[wid.x];
     let b = chunk.x;
     let p0 = chunk.y + lid;
@@ -340,6 +360,9 @@ fn block_sketch(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_ind
     let pixel1 = offset + (p1 / block_width) * frame_width + p1 % block_width;
     let col0 = pixel0 % frame_width;
     let col1 = pixel1 % frame_width;
+    // the steps of 16 frames of the split
+    let first_step = 64u * wid.y;
+    let last_step = min(first_step + 64u, (n_frames_padded + 15u) / 16u);
     var mean0 = 0.0;
     var noise_std0 = 1.0;
     var mean1 = 0.0;
@@ -355,15 +378,15 @@ fn block_sketch(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_ind
         noise_std1 = pixel_noise_std[pixel1];
         index0 = word_index(0u, pixel0 / frame_width, col0);
         index1 = word_index(0u, pixel1 / frame_width, col1);
-        next0 = load_words(index0, 0u);
-        next1 = load_words(index1, 0u);
+        if (prefetch_words) {
+            next0 = load_words(index0, 16u * first_step);
+            next1 = load_words(index1, 16u * first_step);
+        }
     }
 
-    var total: ColumnsPair;
     var sum16: ColumnsPair;
     var sum: ColumnsPair;
-    let n_steps = (n_frames_padded + 15u) / 16u;
-    for (var s = 0u; s < n_steps; s++) {
+    for (var s = first_step; s < last_step; s++) {
         let t = 16u * s;
         var y0: Frames;
         var y1: Frames;
@@ -371,10 +394,15 @@ fn block_sketch(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_ind
             y0 = noise_frames(offset, p0, t);
             y1 = noise_frames(offset, p1, t);
         } else {
-            let words0 = next0;
-            let words1 = next1;
-            next0 = load_words(index0, t + 16u);
-            next1 = load_words(index1, t + 16u);
+            var words0 = next0;
+            var words1 = next1;
+            if (prefetch_words) {
+                next0 = load_words(index0, t + 16u);
+                next1 = load_words(index1, t + 16u);
+            } else {
+                words0 = load_words(index0, t);
+                words1 = load_words(index1, t);
+            }
             y0 = movie_frames(words0, col0, mean0, noise_std0, t);
             y1 = movie_frames(words1, col1, mean1, noise_std1, t);
         }
@@ -382,17 +410,37 @@ fn block_sketch(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_ind
         if (s % 4u == 3u) {
             sum16 = add_columns_pair(sum16, sum);
             sum = ColumnsPair();
-            if (s % 64u == 63u) {
-                total = add_columns_pair(total, sum16);
-                sum16 = ColumnsPair();
-            }
         }
     }
-    store_sketch(add_columns(total.first, add_columns(sum16.first, sum.first)), (b * n_pixels + p0) * n_columns4);
+    let index = (wid.y * nwg.x + wid.x) * 2u * wg_size + lid;
+    store_split_sums(add_columns(sum16.first, sum.first), index * n_columns4);
     if (has_p1) {
-        let sums1 = add_columns(total.second, add_columns(sum16.second, sum.second));
-        store_sketch(sums1, (b * n_pixels + p1) * n_columns4);
+        store_split_sums(add_columns(sum16.second, sum.second), (index + wg_size) * n_columns4);
     }
+}
+
+// out_sketch of the chunks of a dispatch of block_sketch: the sum of the splits of each vec4 of split_sums, in order.
+// Workgroup (x, y) computes the vec4s wg_size y:wg_size (y + 1) of chunk x, n_columns4 of each pixel of the chunk
+@compute @workgroup_size(wg_size)
+fn sketch_split_sums(
+    @builtin(workgroup_id) wid: vec3u,
+    @builtin(num_workgroups) nwg: vec3u,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let j = wid.y * wg_size + lid;
+    let pixel = j / n_columns4;
+    let chunk = chunks[wid.x];
+    if (pixel >= 2u * wg_size || chunk.y + pixel >= n_pixels) {
+        return;
+    }
+    // the vec4s of a split, and the index of this one in a split
+    let n = nwg.x * 2u * wg_size * n_columns4;
+    let i = wid.x * 2u * wg_size * n_columns4 + j;
+    var sum = vec4<f32>();
+    for (var split = 0u; split < n_splits; split++) {
+        sum += split_sums[split * n + i];
+    }
+    out_sketch[(chunk.x * n_pixels + chunk.y + pixel) * n_columns4 + j % n_columns4] = sum;
 }
 
 // the row of w of a pixel, the vec4s w[index:index + n_columns4]
@@ -623,8 +671,8 @@ fn store_projection_columns(x: Columns, b: u32, t: u32) {
 }
 
 // one invocation per two frames t0 and t0 + wg_size, workgroup x the blocks, workgroup y the chunks of 2 wg_size
-// frames; each invocation loads the words of its frames of each row of the block (at most 64 pixels wide), the next
-// row's during the products of a row
+// frames; each invocation loads the words of its frames of each row of the block (at most 64 pixels wide), with
+// prefetch_rows the next row's during the products of a row
 @compute @workgroup_size(wg_size)
 fn block_projection(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lid: u32) {
     let b = wid.x;
@@ -638,25 +686,38 @@ fn block_projection(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation
     let t1_load = min(t1, n_frames - 1u);
 
     var total: ColumnsPair;
-    var next0 = load_row_pixels(t0_load, first_row, col);
-    var next1 = load_row_pixels(t1_load, first_row, col);
+    var next0: RowWords;
+    var next1: RowWords;
     var next_right0: RowWords;
     var next_right1: RowWords;
-    if (block_width > 32u) {
-        next_right0 = load_row_pixels(t0_load, first_row, col + 32u);
-        next_right1 = load_row_pixels(t1_load, first_row, col + 32u);
+    if (prefetch_rows) {
+        next0 = load_row_pixels(t0_load, first_row, col);
+        next1 = load_row_pixels(t1_load, first_row, col);
+        if (block_width > 32u) {
+            next_right0 = load_row_pixels(t0_load, first_row, col + 32u);
+            next_right1 = load_row_pixels(t1_load, first_row, col + 32u);
+        }
     }
     for (var row = 0u; row < block_height; row++) {
-        let words0 = next0;
-        let words1 = next1;
-        let words_right0 = next_right0;
-        let words_right1 = next_right1;
-        let next_row = first_row + min(row + 1u, block_height - 1u);
-        next0 = load_row_pixels(t0_load, next_row, col);
-        next1 = load_row_pixels(t1_load, next_row, col);
-        if (block_width > 32u) {
-            next_right0 = load_row_pixels(t0_load, next_row, col + 32u);
-            next_right1 = load_row_pixels(t1_load, next_row, col + 32u);
+        var words0 = next0;
+        var words1 = next1;
+        var words_right0 = next_right0;
+        var words_right1 = next_right1;
+        if (prefetch_rows) {
+            let next_row = first_row + min(row + 1u, block_height - 1u);
+            next0 = load_row_pixels(t0_load, next_row, col);
+            next1 = load_row_pixels(t1_load, next_row, col);
+            if (block_width > 32u) {
+                next_right0 = load_row_pixels(t0_load, next_row, col + 32u);
+                next_right1 = load_row_pixels(t1_load, next_row, col + 32u);
+            }
+        } else {
+            words0 = load_row_pixels(t0_load, first_row + row, col);
+            words1 = load_row_pixels(t1_load, first_row + row, col);
+            if (block_width > 32u) {
+                words_right0 = load_row_pixels(t0_load, first_row + row, col + 32u);
+                words_right1 = load_row_pixels(t1_load, first_row + row, col + 32u);
+            }
         }
         let pixel = offset + row * frame_width;
         let index = (b * n_pixels + row * block_width) * n_columns4;
@@ -682,46 +743,23 @@ fn noise_projection(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation
     let b = wid.y;
     let t = 2u * (wid.x * wg_size + lid);
     let seed = block_offsets[b];
-
-    var total0: array<vec4<f32>, max_columns4>;
-    var total1: array<vec4<f32>, max_columns4>;
-    // zeroed for each row explicitly: naga does not zero a var declared in a loop body in each iteration
-    var row_sum0: array<vec4<f32>, max_columns4>;
-    var row_sum1: array<vec4<f32>, max_columns4>;
+    // the sums in registers, as in block_projection: with arrays that loops index, the RTX A1000 took 28 times longer
+    var total: ColumnsPair;
     for (var row = 0u; row < block_height; row++) {
-        for (var j4 = 0u; j4 < n_columns4; j4++) {
-            row_sum0[j4] = vec4<f32>();
-            row_sum1[j4] = vec4<f32>();
-        }
+        // zeroed for each row explicitly: naga does not zero a var declared in a loop body in each iteration
+        var row_sum = ColumnsPair();
         for (var c = 0u; c < block_width; c++) {
             let p = row * block_width + c;
             let y = standard_normal_pair(seed, (p * n_frames_padded + t) / 2u);
-            let w_row = (b * n_pixels + p) * n_columns4;
-            for (var j4 = 0u; j4 < n_columns4; j4++) {
-                let w4 = w[w_row + j4];
-                row_sum0[j4] = fma(vec4<f32>(y.x), w4, row_sum0[j4]);
-                row_sum1[j4] = fma(vec4<f32>(y.y), w4, row_sum1[j4]);
-            }
+            let w_row = load_w_row((b * n_pixels + p) * n_columns4);
+            row_sum = ColumnsPair(add_pixel(row_sum.first, y.x, w_row), add_pixel(row_sum.second, y.y, w_row));
         }
-        for (var j4 = 0u; j4 < n_columns4; j4++) {
-            total0[j4] += row_sum0[j4];
-            total1[j4] += row_sum1[j4];
-        }
+        total = add_columns_pair(total, row_sum);
     }
-
-    for (var j4 = 0u; j4 < n_columns4; j4++) {
-        let row = b * 4u * n_columns4 + 4u * j4;
-        if (t < n_frames) {
-            out_projection[row * n_frames_padded + t] = total0[j4].x;
-            out_projection[(row + 1u) * n_frames_padded + t] = total0[j4].y;
-            out_projection[(row + 2u) * n_frames_padded + t] = total0[j4].z;
-            out_projection[(row + 3u) * n_frames_padded + t] = total0[j4].w;
-        }
-        if (t + 1u < n_frames) {
-            out_projection[row * n_frames_padded + t + 1u] = total1[j4].x;
-            out_projection[(row + 1u) * n_frames_padded + t + 1u] = total1[j4].y;
-            out_projection[(row + 2u) * n_frames_padded + t + 1u] = total1[j4].z;
-            out_projection[(row + 3u) * n_frames_padded + t + 1u] = total1[j4].w;
-        }
+    if (t < n_frames) {
+        store_projection_columns(total.first, b, t);
+    }
+    if (t + 1u < n_frames) {
+        store_projection_columns(total.second, b, t + 1u);
     }
 }

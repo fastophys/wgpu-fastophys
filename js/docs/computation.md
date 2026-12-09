@@ -19,7 +19,7 @@ This file describes the objects that the UI uses, their data, the GPU helpers, t
 | `PiecewiseRigidMotionCorrector` | `motion_correction.js` | `new PiecewiseRigidMotionCorrector(options)` | The template, the patches, and the shaders and buffers of the piecewise rigid motion correction. | Until `destroy()` |
 | `MotionCorrection` | `motion_correction.js` | `compress` with `motionCorrection`, `MotionCorrectedFrames`, `RegionTraces.getMovieTrace`, or `new MotionCorrection(movie, motionCorrection)` | The shifts of a raw movie, and the shaders and buffers that make its motion corrected frames. | Until `destroy()`. `compress` and `getMovieTrace` destroy their objects at their end. |
 | `MotionCorrectionWithEstimation` | `motion_correction.js` | `compress` with `motionCorrector` | A `MotionCorrection` whose shifts a motion corrector estimates in its first motion correction read. | As `MotionCorrection` |
-| `SplineDetrender` | `detrender.js` | `new SplineDetrender(nFrames, options)` | The Gaussian weights, the B-spline basis, the solve matrix. | Until `destroy()` |
+| `SplineDetrender` | `detrender.js` | `new SplineDetrender(nFrames, options)` | The Gaussian weights, the values of the B-spline basis at each frame, the Cholesky factor of the band of BᵀB. | Until `destroy()` |
 | `Compressor` | `compressor.js` | `new Compressor(options)` | The shaders and buffers of the compression. | `compress` frees its buffers at its end. |
 | Compression result | `compressor.js` | `await compressor.compress(movie)` | U, V and the images on the CPU. | The page |
 | `CompressionBuffers` | `compression.js` | `new CompressionBuffers(compression)` | U in cell tiles, V and the images on the GPU. | The page |
@@ -424,9 +424,9 @@ The compression uses 40 s, 25 s and 0.3 s. The demixing uses 20 s, 20 s and 0.3 
 
 | Step | Kernel |
 |---|---|
-| Solve matrix (BᵀB)⁻¹Bᵀ, when the detrender is created | `spline_solve.wgsl`, in float32 as masknmf computes it: `band_cholesky` factors the band of BᵀB, which the CPU computes in float64 (`getGramBand`), and `band_solve` solves for each frame. A B-spline basis of degree 3 gives a band of 3 subdiagonals. |
+| Cholesky factor of BᵀB, when the detrender is created | `band_cholesky` of `spline_solve.wgsl`, in float32, from the band of BᵀB, which the CPU computes in float64 (`getGramBand`). A B-spline basis of degree 3 gives a band of 3 subdiagonals. |
 | Smoothing, rolling minimum and maximum | `maximin.wgsl`, in segments of frames. The kernel config sets the segment length. |
-| Coefficients of the B-spline fit | A GEMM, or `spline_coefficients.wgsl` if `splineTwoPasses` of the kernel config is `true`. |
+| Coefficients of the B-spline fit, (BᵀB)⁻¹Bᵀy | `block_products` of `spline_coefficients.wgsl` sums the products of y and the 4 functions of the basis that can be nonzero at each frame over each block of 64 frames, and `block_sums` adds the blocks of each function into Bᵀy. `band_solve_traces` of `spline_solve.wgsl` solves with the factor. Then one step of iterative refinement: `subtract_trend.wgsl` replaces y with y − Bc, `block_products` and `block_sums` compute Bᵀ(y − Bc), and `band_solve_corrections` solves and adds the correction. masknmf multiplies y by the solve matrix (BᵀB)⁻¹Bᵀ instead. |
 | Subtraction of the trend | `subtract_trend.wgsl`. For traces in rows, `subtract_trend_rows.wgsl` if `subtractTrendTracesPerInvocation` of the kernel config is 4. |
 
 With the motion correction, the movie of the compression holds int16 values. Then `maximin.wgsl` and
@@ -711,7 +711,7 @@ Each computation module exports the list of its WGSL files:
 | List | Module | Content |
 |---|---|---|
 | `COMPRESSOR_SHADERS` | `compressor.js` | The kernels of the compression. |
-| `DETRENDER_SHADERS` | `detrender.js` | `maximin.wgsl`, `subtract_trend.wgsl`, `subtract_trend_rows.wgsl`, `spline_coefficients.wgsl`, `spline_solve.wgsl`, `transpose.wgsl`, `gemm_nt.wgsl` |
+| `DETRENDER_SHADERS` | `detrender.js` | `maximin.wgsl`, `subtract_trend.wgsl`, `subtract_trend_rows.wgsl`, `spline_coefficients.wgsl`, `spline_solve.wgsl` |
 | `DEMIXING_FRAMES_SHADERS` | `demix/frames.js` | `demixing_frames.wgsl`, `ring_frame.wgsl` |
 | `MOTION_CORRECTED_FRAMES_SHADERS` | `motion_correct/frames.js` | `frame_texture.wgsl` and `MOTION_CORRECTION_SHADERS` |
 | `DEMIXER_SHADERS` | `demixer.js` | The kernels of `background.js`, `correlation.js`, `hals.js`, `local_correlation.js`, `merge.js`, `linalg.js`, and some more. |
@@ -743,7 +743,7 @@ readback can take 100 ms.
 | Chrome shares the images of a WebGPU canvas between its compositor and the WebGPU device only on one GPU. With two GPUs, the device of the other GPU is lost at the first image: on RADV with "Requested allocation size ... is smaller than the image requires", on NVIDIA with `VK_ERROR_OUT_OF_DEVICE_MEMORY`. | Nothing. Start Chrome so that its compositor uses the GPU of the device, see `../CLAUDE.md`. |
 | On some GPUs, Firefox puts `MAP_WRITE` buffers and the staging memory of writes into a small memory heap: 96 MiB on an RTX 3080. When they do not fit, Firefox loses the device. | `createBuffer` writes in pieces of 16 MiB. The compression uploads its movie through at most `uploadBytes` of `MAP_WRITE` buffers, which the tuner measures, see "The tuner". The motion correction uploads its raw frames through an `UploadPool` with the same limit. |
 | On the Radeon 780M, a dispatch can read old values of a storage buffer that it writes. | No dispatch reads a storage buffer that it also writes. |
-| The driver resets the GPU when one submission runs for seconds: amdgpu after about 10 s on the Radeon 780M, Windows after 2 s. Firefox then loses the device or crashes. | The local correlation image submits each band on its own. `SplineDetrender.encode` runs in submissions of at most `getSubmissionTraces()` traces, about 0.15 s each on an RTX A1000, in the local correlation image and in the stages of the compression. The results are the same. |
+| The driver resets the GPU when one submission runs for seconds: amdgpu after about 10 s on the Radeon 780M, Windows after 2 s. Firefox then loses the device or crashes. | The local correlation image submits each band on its own. `SplineDetrender.encode` runs in submissions of at most `getSubmissionTraces()` traces, at 23,711 frames about 13 ms each on an RTX A1000 and 18 ms on a Radeon 780M in the Python version, in the local correlation image and in the stages of the compression. The results are the same. |
 | naga 29 panics when a function uses an override constant that the module declares after the function. | `loadShader` puts `fft.wgsl` after the kernel whose `line`, `twiddles` and `max_length` it uses. |
 | The NVIDIA compiler simplifies some float expressions, for example `(h + a) - (h + b)` to `a - b`. The result then has a different rounding. | `subpixel_shifts.wgsl` reads the points of its grids from workgroup memory, so that the compiler cannot combine them. |
 | The NVIDIA driver computed the remainder `%` of a negative i32 as the remainder of the u32 with the same bits, for example `(-1) % 54` as 21. The result is correct only when the divisor divides 2^32. | `subpixel_shifts.wgsl` takes remainders of non-negative values only. |
@@ -761,8 +761,9 @@ for bit, as the default value.
 |---|---|---|---|
 | `maximinSegments` | `[]`: segments of at most 1,536 frames | 1,024, 1,536, 2,048, 3,072 and 4,096 frames, at most what the workgroup memory holds | `SplineDetrender`, when it is created |
 | `subtractTrendTracesPerInvocation` | 1: `subtract_trend.wgsl` | 1, or 4: `subtract_trend_rows.wgsl` | `SplineDetrender`, for traces in rows |
-| `splineTwoPasses` | `false`: the GEMM | `false`, or `true`: `spline_coefficients.wgsl` | `SplineDetrender` |
 | `gramMaxInvocations` | `null`: the device limit | The workgroup sizes of `gram.wgsl` for 128, 192, 256, 320 and 352 rows | `Gram.supports` |
+| `blockSketchPrefetch` | `true`: `block_sketch` loads its two pixels in the next 16 frames while it multiplies the current 16 | `true`, `false` | `Compressor._encodeBlockProducts` |
+| `blockProjectionPrefetch` | `true`: `block_projection` loads the next row of the block in its two frames while it multiplies the current row | `true`, `false` | `Compressor._encodeBlockProducts` |
 | `motionCorrection` | `{}`: the values of `MOTION_CORRECTION_DEFAULTS` | The workgroup sizes and the chunk of the motion correction kernels for each FFT length, see "The parameters of the motion correction" | The motion correction, when it encodes its kernels (`getMotionCorrectionValue`) |
 | `shaders` | `{}` | `cell_spmm_t_unrolled_bounds.wgsl` for `cell_spmm_t_bounds.wgsl`, `trace_statistics_workgroup_unrolled.wgsl` for `trace_statistics_workgroup.wgsl` | `loadShader` |
 
@@ -832,8 +833,9 @@ of candidates changes. The keys then change, and the old configs are not used.
 |---|---|---|
 | `hardware` | The read bandwidth for sizes from 256 KiB to 64 MiB, the L2 size, the bandwidth of the memory, and the workgroups that run at the same time with the largest workgroup memory (`hardware_probes.wgsl`) | 0.2 / 0.3 |
 | `maximin` | The segment length for each point of the grid, on a batch of 256 MiB of traces | 6.5 / 4.2 |
-| `detrender` | The subtraction and the coefficients of the demixing detrender of a long one-photon movie, 23,711 frames at rank 248, on the traces of one submission | 0.6 / 0.4 |
+| `detrender` | The subtraction of the demixing detrender of a long one-photon movie, 23,711 frames at rank 248, on the traces of one submission | 0.2 / 0.1 |
 | `gram` | `gram.wgsl` and the GEMM for each number of rows, with 12,000 columns | 0.3 / 1.1 |
+| `blockProducts` | `block_sketch` with and without the loads of the next 16 frames, and `block_projection` with and without the loads of the next row, on a row of 16 blocks of a movie of random int16 values of 12,000 frames, with 28 columns | 0.2 / 0.1 |
 | `shaders` | The variants, on a random compression of 256 x 256 pixels and 6,000 frames | 1.2 / 1.8 |
 | `motionCorrection` | The workgroup sizes and the chunk of the motion correction kernels for each FFT length, see "The parameters of the motion correction" | 3.1 / 2.3, and 8.8 / 10.6 with empty shader caches |
 

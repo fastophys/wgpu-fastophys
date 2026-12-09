@@ -24,6 +24,7 @@ import {
     writeBuffer,
 } from "./core/gpu.js";
 import { CompressionBuffers } from "./compress/compression.js";
+import { Compressor, getSketchChunks } from "./compress/compressor.js";
 import { DETRENDER_SHADERS, MAX_ENVELOPE_BYTES, SplineDetrender } from "./core/detrender.js";
 import { KernelConfig, MOTION_CORRECTION_DEFAULTS, setKernelConfig } from "./core/kernel_config.js";
 import { LOCAL_CORRELATION_SHADERS, LocalCorrelationImage } from "./demix/local_correlation.js";
@@ -40,6 +41,7 @@ export const TUNING_SHADERS = [
         ...DETRENDER_SHADERS,
         ...LOCAL_CORRELATION_SHADERS,
         ...MOTION_CORRECTION_SHADERS,
+        "block_products.wgsl",
         "cell_spmm_t_bounds.wgsl",
         "cell_spmm_t_unrolled_bounds.wgsl",
         "count_differences.wgsl",
@@ -67,11 +69,14 @@ const N_ROUNDS = 2;
 const TILED_WIDTH = 512;
 // the frames of the other kernels and the rows of the Gram matrices
 const FRAMES = 12000;
-// the detrender of tuneDetrenderVariants, where the paths of the coefficients differ most: the demixing detrender of a
-// long one-photon movie, 23,711 frames at 10 Hz, a knot every 10 s (rank 248), a window of 15 s
+// the detrender of tuneDetrenderVariants: the demixing detrender of a long one-photon movie, 23,711 frames at 10 Hz, a
+// knot every 10 s (rank 248), a window of 15 s
 const VARIANT_FRAMES = 23711;
 const VARIANT_DETRENDER = { numKnots: 244, window: 150, sigma: 3, edgeMode: "line" };
 const GRAM_ROWS = [128, 192, 256, 320, 352];
+// the blocks of tuneBlockProducts, a row of blocks of 32 x 32 pixels every 16 pixels, as many as a batch of the
+// compressor (DECOMPOSITION_BLOCKS of compressor.js)
+const PRODUCT_BLOCKS = 16;
 // the FFT lengths at which the tuner measures the parameters of the motion correction kernels, those of the patches of
 // patch_peaks, and the pixels of the frames of a measurement, as many frames of each length as hold them
 const MOTION_CORRECTION_LENGTHS = [64, 128, 256, 512, 1024, 2048];
@@ -94,7 +99,7 @@ const N_RUNS = 2;
 // compute passes of one timing at most
 const MAX_PASSES = 512;
 // the parts of tuneKernelConfig, for onProgress
-const N_PARTS = 6;
+const N_PARTS = 7;
 
 /** a command encoder whose compute passes write timestamps at their beginning and end, labels: those of the passes */
 class TimedEncoder {
@@ -316,9 +321,9 @@ async function tuneMaximin(timer, bits) {
 }
 
 /**
- * the traces per invocation of the subtraction of the trends of traces in rows, and two passes or the GEMM for the
- * coefficients, each the faster of the two with traces and coefficients bitwise equal to those of the default, on the
- * traces of one submission of VARIANT_DETRENDER (SplineDetrender.getSubmissionTraces)
+ * the traces per invocation of the subtraction of the trends of traces in rows, the faster of the two with traces and
+ * coefficients bitwise equal to those of the default, on the traces of one submission of VARIANT_DETRENDER
+ * (SplineDetrender.getSubmissionTraces)
  */
 async function tuneDetrenderVariants(timer, bits) {
     const nFramesPadded = roundUp(VARIANT_FRAMES, 4);
@@ -331,7 +336,6 @@ async function tuneDetrenderVariants(timer, bits) {
     const candidates = new Map([
         ["default", new KernelConfig()],
         ["4 traces per invocation", new KernelConfig({ subtractTrendTracesPerInvocation: 4 })],
-        ["two passes", new KernelConfig({ splineTwoPasses: true })],
     ]);
     const times = {};
     const outputs = new Map();
@@ -343,10 +347,7 @@ async function tuneDetrenderVariants(timer, bits) {
             encoder.copyBufferToBuffer(source, 0, traces, 0, source.size);
             detrender.encode(encoder, traces, nTraces, { coefficients });
         });
-        times[name] = {
-            subtract: sumLabels(labelTimes, ["subtract_trend"]),
-            coefficients: sumLabels(labelTimes, ["gemm_nt coefficients", "gemm_nt_reduce coefficients", "spline_"]),
-        };
+        times[name] = { subtract: sumLabels(labelTimes, ["subtract_trend"]) };
         outputs.set(name, [copyBuffer(traces), coefficients]);
         detrender.destroy();
     }
@@ -366,8 +367,7 @@ async function tuneDetrenderVariants(timer, bits) {
     const rows =
         !differ.includes("4 traces per invocation") &&
         times["4 traces per invocation"].subtract < times.default.subtract;
-    const twoPasses = !differ.includes("two passes") && times["two passes"].coefficients < times.default.coefficients;
-    return [rows ? 4 : 1, twoPasses, { times, differ }];
+    return [rows ? 4 : 1, { times, differ }];
 }
 
 /**
@@ -404,6 +404,88 @@ async function tuneGram(timer, bits) {
     }
     x.destroy();
     return [maxInvocations, { times, differ }];
+}
+
+/**
+ * whether block_sketch and block_projection of block_products.wgsl load the words of the next step of frames or of the
+ * next row of a block during the products of the current one (blockSketchPrefetch, blockProjectionPrefetch): for each
+ * kernel the faster of the two with outputs bitwise equal to those of the default, on a row of PRODUCT_BLOCKS blocks of
+ * a movie of random int16 values of FRAMES frames, with the most columns, 7 vec4s
+ */
+async function tuneBlockProducts(timer, bits) {
+    setKernelConfig(new KernelConfig());
+    const width = 16 * (PRODUCT_BLOCKS + 1);
+    const nFramesPadded = roundUp(FRAMES, 4);
+    const compressor = new Compressor();
+    compressor._setMovieShape(FRAMES, [32, width]);
+    // random bits as the int16 values of the movie in tiles, two per word
+    const words = generateNormal((32 * getTiledWidth(width) * FRAMES) / 2, 4);
+    const offsets = Uint32Array.from({ length: PRODUCT_BLOCKS }, (_, i) => 16 * i);
+    const data = {
+        nBlocks: PRODUCT_BLOCKS,
+        noise: false,
+        blockOffsets: createBuffer(offsets),
+        chunks: compressor._createSketchDispatches(getSketchChunks(offsets, width, [32, 32], false)),
+        movie: [words],
+        pixelMean: createBuffer(new Float32Array(32 * width)),
+        pixelNoiseStd: createBuffer(new Float32Array(32 * width).fill(1)),
+        frameWidth: width,
+        nRows: 32,
+        int16Values: true,
+    };
+    // the parameter of each kernel, its w and the values of its output: the sketches of the pixels, the projections of
+    // the frames
+    const kernels = new Map([
+        [
+            "block_sketch",
+            ["blockSketchPrefetch", generateNormal(PRODUCT_BLOCKS * 28 * nFramesPadded, 5), PRODUCT_BLOCKS * 1024 * 28],
+        ],
+        [
+            "block_projection",
+            [
+                "blockProjectionPrefetch",
+                generateNormal(PRODUCT_BLOCKS * 1024 * 28, 6),
+                PRODUCT_BLOCKS * 28 * nFramesPadded,
+            ],
+        ],
+    ]);
+    const prefetch = {};
+    const measurements = {};
+    for (const [kernel, [parameter, w, nOut]] of kernels) {
+        const candidates = new Map([
+            ["default", new KernelConfig()],
+            ["no prefetch", new KernelConfig({ [parameter]: false })],
+        ]);
+        const times = {};
+        const outputs = new Map();
+        for (const [name, config] of candidates) {
+            setKernelConfig(config);
+            const out = createEmptyBuffer(4 * nOut);
+            const labelTimes = await timer.timeRuns((encoder) =>
+                compressor._encodeBlockProducts(encoder, kernel, name, data, w, 7, out)
+            );
+            times[name] = sumLabels(labelTimes);
+            outputs.set(name, out);
+        }
+        const differ = [];
+        for (const [name, out] of outputs) {
+            if ((await bits.count(out, outputs.get("default"), nOut)) > 0) {
+                differ.push(name);
+            }
+        }
+        for (const buffer of [...outputs.values(), w]) {
+            buffer.destroy();
+        }
+        prefetch[kernel] = differ.includes("no prefetch") || times.default <= times["no prefetch"];
+        measurements[kernel] = { times, differ };
+    }
+    const chunks = data.chunks.map(([buffer]) => buffer);
+    for (const buffer of [words, data.blockOffsets, data.pixelMean, data.pixelNoiseStd, ...chunks]) {
+        buffer.destroy();
+    }
+    compressor.destroy();
+    setKernelConfig(new KernelConfig());
+    return [prefetch.block_sketch, prefetch.block_projection, measurements];
 }
 
 /**
@@ -883,10 +965,15 @@ export async function tuneKernelConfig(onProgress = () => {}) {
     const [maximinSegments, maximin] = await run("maximin", "the segment lengths of maximin.wgsl", () =>
         tuneMaximin(timer, bits)
     );
-    const [tracesPerInvocation, twoPasses, detrender] = await run("detrender", "the kernels of the detrender", () =>
+    const [tracesPerInvocation, detrender] = await run("detrender", "the kernels of the detrender", () =>
         tuneDetrenderVariants(timer, bits)
     );
     const [gramMaxInvocations, gram] = await run("gram", "gram.wgsl", () => tuneGram(timer, bits));
+    const [blockSketchPrefetch, blockProjectionPrefetch, blockProducts] = await run(
+        "blockProducts",
+        "block_sketch and block_projection",
+        () => tuneBlockProducts(timer, bits)
+    );
     const [shaders, shaderMeasurements] = await run("shaders", "the shader variants", () =>
         tuneShaderVariants(timer, bits)
     );
@@ -900,8 +987,9 @@ export async function tuneKernelConfig(onProgress = () => {}) {
     return new KernelConfig({
         maximinSegments,
         subtractTrendTracesPerInvocation: tracesPerInvocation,
-        splineTwoPasses: twoPasses,
         gramMaxInvocations,
+        blockSketchPrefetch,
+        blockProjectionPrefetch,
         motionCorrection,
         shaders,
         hardware,
@@ -910,6 +998,8 @@ export async function tuneKernelConfig(onProgress = () => {}) {
             maximin,
             detrender,
             gram,
+            blockSketch: blockProducts.block_sketch,
+            blockProjection: blockProducts.block_projection,
             ...shaderMeasurements,
             motionCorrection: motionCorrectionMeasurements,
         },

@@ -35,6 +35,7 @@ from ..core._gpu import (
 )
 from ..core._computation import GPUComputation
 from ..core._detrend import SplineDetrender
+from ..core._kernel_config import get_kernel_config
 from ..core._tiles import get_tiled_width
 from ..motion_correct._correction import MAX_CORRECTION_BYTES, MotionCorrection, supports_registration
 from ..motion_correct._correctors import (
@@ -54,6 +55,9 @@ QR_MAX_ROWS = 1024
 MAX_COMPONENTS = 4 * 7 - N_OVERSAMPLES
 # the bindings of the parts of a row group that block_products.wgsl reads
 MAX_MOVIE_PARTS = 8
+# the most bytes of the sums of block_sketch (block_products.wgsl) over its splits of 1,024 frames: a dispatch has as
+# many chunks as fit, at least one, see get_sketch_dispatches
+MAX_SKETCH_SPLIT_BYTES = 64 * 2**20
 # masknmf's GB of device_memory_gb
 GIGABYTE = 2**30
 # the bytes of a row group of more than one row of blocks: the first read and the last stage of a movie do not overlap
@@ -126,7 +130,10 @@ def get_tsqr_levels(n_frames: int, n_columns: int) -> list[int]:
 
 
 def get_decomposition_bytes(n_blocks: int, n_pixels: int, rank: int, n_frames_padded: int) -> int:
-    """the bytes of the GPU buffers of Compressor._decompose_blocks for n_blocks blocks of n_pixels pixels and rank"""
+    """
+    the bytes of the GPU buffers of Compressor._decompose_blocks for n_blocks blocks of n_pixels pixels and rank, with
+    the split sums of a dispatch of block_sketch (get_sketch_dispatches)
+    """
     n_sketch = rank + N_OVERSAMPLES
     kp = 4 * -(-n_sketch // 4)
     rp = 4 * -(-rank // 4)
@@ -143,7 +150,9 @@ def get_decomposition_bytes(n_blocks: int, n_pixels: int, rank: int, n_frames_pa
         + 2
         + n_sketch * kp * sum(get_tsqr_levels(n_frames_padded, n_sketch))
     )
-    return 4 * (n_blocks * per_block + n_frames_padded)
+    n_chunks = n_blocks * -(-n_pixels // 512)
+    split_bytes = min(n_chunks, get_dispatch_chunks(n_frames_padded)) * get_chunk_split_bytes(n_frames_padded)
+    return 4 * (n_blocks * per_block + n_frames_padded) + split_bytes
 
 
 def get_movie_layout(
@@ -291,6 +300,28 @@ def get_sketch_chunks(
     return np.stack([blocks, pixels], axis=1).astype(np.uint32)
 
 
+def get_chunk_split_bytes(n_frames_padded: int) -> int:
+    """
+    the bytes of the split sums of one chunk of 512 pixels of block_sketch (block_products.wgsl): its splits of 1,024
+    frames, with the most columns, 7 vec4s
+    """
+    return -(-n_frames_padded // 1024) * 512 * 7 * 16
+
+
+def get_dispatch_chunks(n_frames_padded: int) -> int:
+    """
+    the chunks of a dispatch of block_sketch at most: as many as their split sums fit in MAX_SKETCH_SPLIT_BYTES, at
+    least one
+    """
+    return max(1, MAX_SKETCH_SPLIT_BYTES // get_chunk_split_bytes(n_frames_padded))
+
+
+def get_sketch_dispatches(chunks: np.ndarray, n_frames_padded: int) -> list[np.ndarray]:
+    """the chunks of get_sketch_chunks in the dispatches of block_sketch, get_dispatch_chunks of them in each"""
+    n = get_dispatch_chunks(n_frames_padded)
+    return [chunks[first : first + n] for first in range(0, len(chunks), n)]
+
+
 @dataclass
 class BlockData:
     """
@@ -298,15 +329,15 @@ class BlockData:
     values or with int16_values int16 values two per u32 to which offset is added, in parts of n_rows rows and
     frame_width columns, one buffer each, with the mean and noise std of their pixels [n_parts n_rows, frame_width], the
     rows of the parts one after the other, and the offset of each block's first pixel in a frame of these rows; or with
-    noise the seed of each block. The chunks of block_sketch, see get_sketch_chunks. With weights, masknmf's
-    pixel_weighting of each pixel of each block [n_blocks, n_pixels], pixels row-major, for block_qr.wgsl and
-    block_svd.wgsl.
+    noise the seed of each block. The chunks of each dispatch of block_sketch and their number, see
+    get_sketch_dispatches. With weights, masknmf's pixel_weighting of each pixel of each block [n_blocks, n_pixels],
+    pixels row-major, for block_qr.wgsl and block_svd.wgsl.
     """
 
     n_blocks: int
     noise: bool
     block_offsets: wgpu.GPUBuffer
-    chunks: wgpu.GPUBuffer
+    chunks: list[tuple[wgpu.GPUBuffer, int]]
     movie: list[wgpu.GPUBuffer]
     pixel_mean: wgpu.GPUBuffer
     pixel_noise_std: wgpu.GPUBuffer
@@ -458,8 +489,8 @@ class Compressor(GPUComputation):
         CompressionArray, as the browser version returns its motionCorrection with the compression.
         """
         n_frames, height, width = dataset.shape
-        if self._detrender is not None and self._detrender.basis.shape[0] != n_frames:
-            raise ValueError(f"the detrender is for {self._detrender.basis.shape[0]} frames, not {n_frames}")
+        if self._detrender is not None and self._detrender.n_frames != n_frames:
+            raise ValueError(f"the detrender is for {self._detrender.n_frames} frames, not {n_frames}")
         check_fov_size((height, width))
         weighting = self._pixel_weighting
         if weighting is not None and weighting.shape != (height, width):
@@ -541,7 +572,7 @@ class Compressor(GPUComputation):
         # image
         trend = {}
         if self._detrender is not None:
-            basis_t = self._detrender.basis.T.astype(np.float64)
+            basis_t = self._detrender.get_basis().T.astype(np.float64)
             basis_mean = basis_t.mean(axis=1)
             mean_image = (mean_image + (trend_coefficients @ basis_mean).reshape(height, width)).astype(np.float32)
             trend = {
@@ -753,7 +784,7 @@ class Compressor(GPUComputation):
                 len(offsets),
                 False,
                 create_buffer(device, offsets.astype(np.uint32)),
-                create_buffer(device, get_sketch_chunks(offsets, part_width, self._block_shape, False)),
+                self._create_sketch_dispatches(get_sketch_chunks(offsets, part_width, self._block_shape, False)),
                 parts,
                 pixel_mean,
                 pixel_noise_std,
@@ -848,7 +879,9 @@ class Compressor(GPUComputation):
             N_SIMULATIONS,
             True,
             create_buffer(device, noise_seeds.astype(np.uint32)),
-            create_buffer(device, get_sketch_chunks(noise_seeds, self._block_shape[1], self._block_shape, True)),
+            self._create_sketch_dispatches(
+                get_sketch_chunks(noise_seeds, self._block_shape[1], self._block_shape, True)
+            ),
             [unused],
             unused,
             unused,
@@ -978,6 +1011,12 @@ class Compressor(GPUComputation):
                 contents[i] = [read_buffer(*read) for read in reads[i]]
         return [results[i] for i in range(len(generators))]
 
+    def _create_sketch_dispatches(self, chunks: np.ndarray) -> list[tuple[wgpu.GPUBuffer, int]]:
+        """the chunks of get_sketch_chunks in a buffer for each dispatch of block_sketch, with their number"""
+        device = pygfx.renderers.wgpu.get_shared().device
+        dispatches = get_sketch_dispatches(chunks, self._n_frames_padded)
+        return [(create_buffer(device, dispatch), len(dispatch)) for dispatch in dispatches]
+
     def _block_shader(self, entry_point: str, key: str) -> ComputeShader:
         """one shader of block_products.wgsl per entry point and key"""
         if (entry_point, key) not in self._shaders:
@@ -996,7 +1035,8 @@ class Compressor(GPUComputation):
     ):
         """
         out of block_sketch or block_projection of block_products.wgsl for the blocks of data and w, of
-        noise_projection for the projection of noise
+        noise_projection for the projection of noise. block_sketch runs in the dispatches of data.chunks, each one
+        followed by sketch_split_sums, which adds its split sums into out
         """
         if entry_point == "block_projection" and data.noise:
             entry_point = "noise_projection"
@@ -1005,35 +1045,42 @@ class Compressor(GPUComputation):
         parts = data.movie + [data.movie[0]] * (MAX_MOVIE_PARTS - len(data.movie))
         movie = {0: parts[0], 1: data.pixel_mean, 2: data.pixel_noise_std}
         movie.update({7 + p: part for p, part in enumerate(parts[1:], start=1)})
+        constants = {
+            "noise": data.noise,
+            "int16_values": data.int16_values,
+            "offset": data.offset,
+            "block_height": self._block_shape[0],
+            "block_width": self._block_shape[1],
+            "frame_width": data.frame_width,
+            "n_frames": self._n_frames,
+            "n_frames_padded": self._n_frames_padded,
+            "n_columns4": n_columns4,
+            "n_parts": len(data.movie),
+            "part_words": data.n_rows
+            * get_tiled_width(data.frame_width)
+            * self._n_frames
+            // (2 if data.int16_values else 1),
+        }
         if entry_point == "block_sketch":
-            resources = {**movie, 5: out, 7: data.chunks}
-            grid = (data.n_blocks * -(-self._n_pixels // 512), 1)
-        elif entry_point == "block_projection":
+            sums = self._block_shader("sketch_split_sums", key)
+            chunk_bytes = get_chunk_split_bytes(self._n_frames_padded)
+            split_sums = self._buffer("split_sums", max(n for _, n in data.chunks) * chunk_bytes)
+            constants["prefetch_words"] = get_kernel_config().block_sketch_prefetch
+            for chunks, n_chunks in data.chunks:
+                resources = {**movie, 3: data.block_offsets, 4: w, 7: chunks, 15: split_sums}
+                set_constants_and_resources(shader, constants, resources)
+                shader.encode(encoder, n_chunks, -(-self._n_frames_padded // 1024))
+                set_constants_and_resources(sums, constants, {5: out, 7: chunks, 15: split_sums})
+                sums.encode(encoder, n_chunks, 2 * n_columns4)
+            return
+        if entry_point == "block_projection":
             resources = {**movie, 6: out}
             grid = (data.n_blocks, -(-self._n_frames // 512))
+            constants["prefetch_rows"] = get_kernel_config().block_projection_prefetch
         else:
             resources = {6: out}
             grid = (-(-self._n_frames // 512), data.n_blocks)
-        set_constants_and_resources(
-            shader,
-            {
-                "noise": data.noise,
-                "int16_values": data.int16_values,
-                "offset": data.offset,
-                "block_height": self._block_shape[0],
-                "block_width": self._block_shape[1],
-                "frame_width": data.frame_width,
-                "n_frames": self._n_frames,
-                "n_frames_padded": self._n_frames_padded,
-                "n_columns4": n_columns4,
-                "n_parts": len(data.movie),
-                "part_words": data.n_rows
-                * get_tiled_width(data.frame_width)
-                * self._n_frames
-                // (2 if data.int16_values else 1),
-            },
-            {**resources, 3: data.block_offsets, 4: w},
-        )
+        set_constants_and_resources(shader, constants, {**resources, 3: data.block_offsets, 4: w})
         shader.encode(encoder, *grid)
 
     def _encode_normal(

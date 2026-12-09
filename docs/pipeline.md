@@ -944,10 +944,13 @@ outputs have the same bits as the outputs of the default. The kernel config has 
   Without tuned lengths, the segments have at most 1,536 frames.
 - `subtract_trend_traces_per_invocation`: 1 for `subtract_trend`, or 4 for `subtract_trend_rows`, for traces in rows.
   Traces in tiles always use `subtract_trend`.
-- `spline_two_passes`: `False` for the GEMM that computes the coefficients of the trends, or `True` for the two passes
-  of `spline_coefficients`, which add the same products in the same order.
 - `gram_max_invocations`: the largest workgroup of `gram` that `Gram.supports` accepts. By default, it's the limit of
   the device.
+- `block_sketch_prefetch`: whether `block_sketch` loads its two pixels in the next 16 frames while it multiplies the
+  current 16 (Section 4). By default it does. The RTX A1000 is faster with these loads, the Radeon 780M without them.
+- `block_projection_prefetch`: whether `block_projection` loads the next row of the block in its two frames while it
+  multiplies the current row (Section 4). By default it does. The RTX A1000 is faster with these loads, the Radeon 780M
+  without them.
 - `ring_term_kernel`: `gemm_nn` or `gemm_nt` for the ring term of HALS (Section 6.4). Only GPUs with subgroups of 64
   can run `gemm_nn`.
 - `shaders`: the files that replace kernel files: `cell_spmm_t_unrolled.wgsl` for `cell_spmm_t.wgsl`, and
@@ -964,8 +967,7 @@ So a new driver or a new version of wgpu gives a new name, and the config is mea
 `tune=True`, `select_adapter` calls `tune_kernel_config()` and stores its result. When a tuned kernel or a list of
 candidates changes, `TUNING_VERSION` must increase.
 
-`tune_kernel_config` took 9.6 s on the Radeon 780M, 8.3 s on the RTX A1000 and 4.7 s on the RTX 3080. It does these
-steps:
+`tune_kernel_config` took 13.5 s on the Radeon 780M and 10.0 s on the RTX A1000. It does these steps:
 
 1. `measure_hardware` measures values that WebGPU doesn't give, with `hardware_probes.wgsl`. `read_sweep` reads 512 MiB
    from the first n bytes of a buffer, for n from 256 KiB to 64 MiB. Its read bandwidth drops when the n bytes no longer
@@ -979,11 +981,14 @@ steps:
    candidates are 1,024, 1,536, 2,048, 3,072 and 4,096 frames, at most what the workgroup memory holds. For a movie,
    `get_segment_frames` takes the tuned length of the nearest window, then of the nearest number of frames, and then
    the length of equal segments that is nearest to the tuned length.
-3. `tune_detrender_variants` times `subtract_trend_rows` and `spline_coefficients` in the demixing detrender of a
-   long one-photon movie, 23,711 frames at rank 248, on the traces of one submission.
+3. `tune_detrender_variants` times `subtract_trend_rows` in the demixing detrender of a long one-photon movie, 23,711
+   frames at rank 248, on the traces of one submission.
 4. `tune_gram` times `gram` and `GEMM` for 128 to 352 rows and 12,000 columns.
-5. `tune_ring_term` times `gemm_nn` and `gemm_nt` for the ring term, on GPUs with subgroups of 64.
-6. `tune_shader_variants` times the variants of `cell_spmm_t` and of the trace statistics, on a random compression of
+5. `tune_block_products` times `block_sketch` with and without the loads of the next 16 frames, and `block_projection`
+   with and without the loads of the next row, on a row of 16 blocks of a movie of random int16 values of 12,000
+   frames, with 28 columns.
+6. `tune_ring_term` times `gemm_nn` and `gemm_nt` for the ring term, on GPUs with subgroups of 64.
+7. `tune_shader_variants` times the variants of `cell_spmm_t` and of the trace statistics, on a random compression of
    256 x 256 pixels and 6,000 frames.
 
 For each candidate, the tuner runs the kernels once, so that they compile, and then times two runs with
@@ -1990,12 +1995,22 @@ This part presents the kernels of the compression in the order in which they run
 statistics, the random matrices, the products with the blocks, and the kernels that finish the decomposition of the
 blocks.
 
-**Detrending.** `SplineDetrender.encode` in `core/_detrend.py` detrends traces in place with three kernels.
-`maximin.wgsl` computes the envelopes. A GEMM of the envelopes with the solve matrix
-$(B^\mathsf{T} B)^{-1} B^\mathsf{T}$ gives the coefficients of the trends. `spline_solve.wgsl` computes this matrix in
-float32, as masknmf does, from the Cholesky factorization of the band of $B^\mathsf{T} B$. `subtract_trend.wgsl`
-subtracts the trends, one invocation per value. The kernel config can replace the GEMM with `spline_coefficients.wgsl`,
-and for traces in rows `subtract_trend.wgsl` with `subtract_trend_rows.wgsl` (Section 1.8).
+**Detrending.** `SplineDetrender.encode` in `core/_detrend.py` detrends traces in place. `maximin.wgsl` computes the
+envelope $y$ of each trace. The coefficients of its trend are $c = (B^\mathsf{T} B)^{-1} B^\mathsf{T} y$, which masknmf
+computes as the product of the solve matrix $(B^\mathsf{T} B)^{-1} B^\mathsf{T}$ with $y$. The kernels compute them
+from the values of $B$ that can be nonzero: at each frame, 4 consecutive functions of the basis.
+
+1. `block_products` of `spline_coefficients.wgsl` sums $B_{ti} y_t$ over each block of 64 frames for the functions $i$
+   of the block, one invocation per function, trace and block. `block_sums` adds the sums of the blocks of each
+   function into $r = B^\mathsf{T} y$. Function $i$ can be nonzero on about 4 knot intervals.
+2. `band_solve_traces` of `spline_solve.wgsl` solves $L L^\mathsf{T} c = r$. $L$ is the Cholesky factor of the band of
+   $B^\mathsf{T} B$, which `band_cholesky` computes in float32 when the detrender is created.
+3. `subtract_trend.wgsl` replaces each envelope with $y - B c$. Then `block_products` and `block_sums` compute
+   $B^\mathsf{T} (y - B c)$, and `band_solve_corrections` solves for the correction and adds it to $c$: one step of
+   iterative refinement. Without it, the coefficients had up to 4 times the error of masknmf's float32 product with
+   the solve matrix, with it at most 0.8 times (`sanity_check_detrend.py`).
+4. `subtract_trend.wgsl` subtracts the trends $B c$, one invocation per value. For traces in rows, the kernel config
+   can replace it with `subtract_trend_rows.wgsl` (Section 1.8).
 
 `maximin` cuts each trace into segments of equal length, of the length that the kernel config gives (Section 1.8), and
 workgroup (s, n) computes segment s of the envelope of trace n. Without tuned lengths, the segments have at most 1,536
@@ -2045,30 +2060,40 @@ $\Omega^\mathsf{T}$ for all blocks of a batch with `random.wgsl`, one invocation
 of one larger matrix, so the values of a block don't depend on the batch.
 
 **Products with the blocks.** `block_products.wgsl` multiplies all blocks of a batch with small matrices, in one
-dispatch per product. It reads the movie in tiles (Section 2.1) and normalizes each value as it reads it. Table 19 lists
+dispatch per product, or for `block_sketch` in one or more dispatches, each followed by `sketch_split_sums`. It reads
+the movie in tiles (Section 2.1) and normalizes each value as it reads it. Table 19 lists
 its entry points.
 
 **Table 19** Entry points of `block_products.wgsl`
 
 | Entry point | Computes | Invocations |
 |---|---|---|
-| `block_sketch` | The sketches $S_1 = X\Omega$, $X Z$ of the power iterations and $S_2 = X D^\mathsf{T}$, one row for each pixel of a block | One for each two pixels |
+| `block_sketch` | The sums of the sketches $S_1 = X\Omega$, $X Z$ of the power iterations and $S_2 = X D^\mathsf{T}$ over each split of 1,024 frames, one row for each pixel of a block | One for each two pixels and split |
+| `sketch_split_sums` | The sketches, the sums of the splits of `block_sketch` in order | One for each 4 columns of a pixel |
 | `block_projection` | The projection $Q^\mathsf{T} X$, one row for each column of $Q$ and one column for each frame: $(X^\mathsf{T} Q)^\mathsf{T}$ in the power iterations, then $P_1$ | One for each two frames |
 | `noise_projection` | The projections of the noise blocks | One for each two frames |
 
-`block_sketch` computes 512 pixels of a block in each workgroup, two per invocation: invocation i computes pixels i and
-i + 256 of the 512. A block of 32-by-32 pixels takes 2 workgroups. Figure 55 shows them.
+`block_sketch` divides the frames into splits of 1,024 frames, as a GEMM divides its sum (split-K). Workgroup (c, s)
+computes chunk c of 512 pixels of a block over split s, two pixels per invocation: invocation i computes pixels i and
+i + 256 of the 512. A block of 32-by-32 pixels takes 2 workgroups in each split. Figure 55 shows them.
 
 ![The 2 workgroups of block_sketch that compute a block](figures/block_sketch_workgroups.svg)
 
-**Figure 55** The 2 workgroups of `block_sketch` that compute a block, and the two pixels of invocation 0.
+**Figure 55** The 2 workgroups of `block_sketch` that compute a block in a split, and the two pixels of invocation 0.
 
-An invocation loops over the frames in steps of 16. It loads its two pixels in the next 16 frames while it multiplies
-the current 16 by the values of $\Omega$ or $D$. These values depend only on the block and the step, so they're the same
-for the whole workgroup, and the GPU reads them with scalar loads. The invocation multiplies each value that it loads
-with both of its pixels. `get_sketch_chunks` orders the workgroups by the rows of the frame that their pixels lie in, so
-that the workgroups that read the same rows of the movie run at about the same time. For the noise blocks, the values
-of $X$ are generated with `random.wgsl`.
+An invocation loops over the 1,024 frames of its split in steps of 16. With `prefetch_words`, it loads its two pixels
+in the next 16 frames while it multiplies the current 16 by the values of $\Omega$ or $D$ (`block_sketch_prefetch` of
+the kernel config). These values depend only on the block and the step, so they're the same for the whole workgroup,
+and the GPU reads them with scalar loads. The invocation multiplies each value that it loads with both of its pixels.
+It sums over 64 frames, then the 16 sums of 64 frames of its split, and writes these sums to `split_sums`.
+`sketch_split_sums` then adds the splits of each value in order. These are the same sums in the same order as one loop
+over all frames with sums over 64 frames, over 1,024 frames and in total, so the sketches have the same bits. With the
+splits, a dispatch of 16 blocks has 32 workgroups for each 1,024 frames instead of 32 in total, and an invocation holds
+two levels of sums instead of three. On a movie of 192 x 192 pixels and 6,000 frames in dispatches of 16 blocks,
+`block_sketch` took 44% less time on the RTX A1000 and 22% less on the Radeon 780M. A dispatch has as many chunks as
+their split sums fit in 64 MiB (`get_sketch_dispatches`). `get_sketch_chunks` orders the chunks by the rows of the
+frame that their pixels lie in, so that the workgroups that read the same rows of the movie run at about the same time.
+For the noise blocks, the values of $X$ are generated with `random.wgsl`.
 
 `block_projection` computes the projection $P_1$. Workgroup (b, f) computes the frames 512f to 512f + 511 of block b of
 the batch, two per invocation: invocation i computes the frames 512f + i and 512f + 256 + i. An invocation loops over
@@ -2081,9 +2106,11 @@ its invocations read.
 **Figure 56** The tiles of a block that a workgroup of `block_projection` reads.
 
 The values of $Q$ that a pixel multiplies are the same for the whole workgroup, and an invocation multiplies each value
-that it loads with the pixel in both of its frames. While an invocation multiplies a row of the block, it loads the next
-one. `noise_projection` computes the projections of the noise blocks. Each invocation computes two frames, and
-generates the values of $X$ in registers.
+that it loads with the pixel in both of its frames. With `prefetch_rows` (`block_projection_prefetch` of the kernel
+config), an invocation loads the next row of the block while it multiplies the current row. `noise_projection` computes
+the projections of the noise blocks. Each invocation computes two frames, generates the values of $X$ in registers, and
+holds its sums in registers, as `block_projection` does. With the sums in arrays that its loops indexed, it took 28
+times longer on the RTX A1000 and 1.7 times longer on the Radeon 780M, with the same values.
 
 **Factorizations, Gram matrices and rows.** These kernels finish the decomposition of the blocks:
 
@@ -2189,10 +2216,10 @@ same stage: `_encode_tsqr` encodes the kernels of the TSQR of each iteration, fo
 **Figure 57** The kernels of the GPU stage of a batch of blocks and the work on the CPU after it.
 
 `BlockData` holds the inputs of the kernels of a batch: the movie, the pixel statistics, the offsets of the blocks, the
-chunks of 512 pixels of `block_sketch`, in the order of `get_sketch_chunks`, and with a pixel weighting the weights of
-the pixels of each block. `BlockDecomposition` holds the result
-of a batch. `_get_block_csr` builds the sparse matrices of `rows_combination`, and `get_spatial_roughness` and
-`get_temporal_roughness` compute masknmf's roughness statistics.
+chunks of 512 pixels of `block_sketch` in the order of `get_sketch_chunks`, in one buffer for each dispatch
+(`get_sketch_dispatches`), and with a pixel weighting the weights of the pixels of each block. `BlockDecomposition`
+holds the result of a batch. `_get_block_csr` builds the sparse matrices of `rows_combination`, and
+`get_spatial_roughness` and `get_temporal_roughness` compute masknmf's roughness statistics.
 
 ### Filtered Compression
 
@@ -3447,7 +3474,7 @@ the methods that run the kernels, and the sections that describe them.
 | `assemble_columns` | | `CorrelationImages.update_residual` | 6.5 |
 | `bitmask_overlaps` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `block_pca` | | `Compressor._encode_block_pca` | 4 |
-| `block_products` | `block_sketch`, `block_projection`, `noise_projection` | `Compressor._encode_block_products` | 4 |
+| `block_products` | `block_sketch`, `sketch_split_sums`, `block_projection`, `noise_projection` | `Compressor._encode_block_products`, `tune_block_products` | 1.8, 4 |
 | `block_qr` | `block_qr`, `tsqr_leaves`, `tsqr_nodes`, `tsqr_apply_nodes`, `tsqr_apply_leaves` | `Compressor._encode_block_qr`, `Compressor._encode_tsqr` | 4 |
 | `block_svd` | | `Compressor._encode_block_svd` | 1.3, 4 |
 | `cell_gram` | | `Compressor._encode_block_gram`, `CorrelationImages._encode_cell_gram` | 2.4, 4, 5, 6.5, 6.6 |
@@ -3493,8 +3520,8 @@ the methods that run the kernels, and the sections that describe them.
 | `scatter` | | `CorrelationImages.expand_masks` | 6.5 |
 | `spatial_hals` | `spatial_hals_u_diff`, `spatial_hals` | `HALS.spatial_update` | 6.3 |
 | `spatial_hals_diff`, `temporal_gram` | | `HALS.spatial_update` | 6.3 |
-| `spline_coefficients` | `spline_partials`, `spline_sum` | `SplineDetrender.encode` if the kernel config gives two passes | 1.8, 4 |
-| `spline_solve` | `band_cholesky`, `band_solve` | `SplineDetrender.__init__` | 4 |
+| `spline_coefficients` | `block_products`, `block_sums` | `SplineDetrender.encode` | 4 |
+| `spline_solve` | `band_cholesky`, `band_solve_traces`, `band_solve_corrections` | `SplineDetrender.__init__`, `SplineDetrender.encode` | 4 |
 | `standard_image_bitmasks` | | `CorrelationImages.get_merge_pairs` | 6.5 |
 | `standardize` | | `CorrelationImages.get_merge_pairs`, `update_residual` | 6.5 |
 | `subpixel_shifts` | `subpixel_sums`, `subpixel_step` | `RigidMotionCorrector._encode_subpixel` | 3.3, 3.4 |

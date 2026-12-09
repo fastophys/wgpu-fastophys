@@ -11,15 +11,15 @@ var<storage, read_write> traces: array<u32>;
 // [traces of the call, 4 n_vec4]
 @group(0) @binding(1)
 var<storage, read> coefficients: array<vec4<f32>>;
-// [n_vec4, n_frames] the vec4s of the basis, those of a vec4 index for consecutive frames next to each other: the
-// invocations of consecutive frames load consecutive vec4s
+// [n_frames, 2] the values of the basis at each frame in its vec4 groups: the group frame_groups[t].x and the next one,
+// 0 beyond the functions of the frame, consecutive frames next to each other
 @group(0) @binding(2)
 var<storage, read> basis: array<vec4<f32>>;
 // x: traces of the call, y: its first trace; a uniform since it changes with the calls
 @group(0) @binding(3)
 var<uniform> sizes: vec4<u32>;
-// [n_frames] the vec4s of the basis that are not zero at each frame, [first, last): a B-spline basis of degree 3 has
-// at most 4 functions that are not zero at a frame, so at most 2 vec4s
+// [n_frames] the vec4 groups of the functions that can be nonzero at each frame, [first, last): a B-spline basis of
+// degree 3 has 4 functions first(t):first(t) + 4 at frame t (de Boor's algorithm), so 1 or 2 vec4s
 @group(0) @binding(4)
 var<storage, read> frame_groups: array<vec2<u32>>;
 
@@ -70,7 +70,7 @@ fn trend(trace: u32, t: u32) -> f32 {
     let groups = frame_groups[t];
     var sum = 0.0;
     for (var k = groups.x; k < groups.y; k++) {
-        sum += dot(coefficients[trace * n_vec4 + k], basis[k * n_frames + t]);
+        sum += dot(coefficients[trace * n_vec4 + k], basis[2u * t + k - groups.x]);
     }
     return sum;
 }

@@ -186,10 +186,16 @@ for (case, traces), name in ((c, n) for c in cases for n in pipeline_detrenders)
     results.append(row)
     print(row)
 
-# the envelope with the Gaussian of sigma 0.1, the identity in float32
+# the envelope with the Gaussian of sigma 0.1, the identity in float32, from encode_maximin: encode replaces it with
+# its residuals
 parameters = {**get_parameters("2p demixing", n_frames), "sigma": 0.1}
-_, _, detrender = detrend_wgsl(raw, parameters)
-envelope = read_buffer(detrender._buffers["envelope"], np.float32, (raw.shape[0], round_up(n_frames, 4)))[:, :n_frames]
+detrender = SplineDetrender(n_frames, **parameters)
+padded = np.zeros((raw.shape[0], round_up(n_frames, 4)), dtype=np.float32)
+padded[:, :n_frames] = raw
+encoder = device.create_command_encoder()
+detrender.encode_maximin(encoder, create_buffer(device, padded), raw.shape[0])
+device.queue.submit([encoder.finish()])
+envelope = read_buffer(detrender.envelope, np.float32, padded.shape)[:, :n_frames]
 window = detrender.window
 expected = maximum_filter1d(minimum_filter1d(raw, window, axis=1, mode="mirror"), window, axis=1, mode="mirror")
 exact_envelope = np.array_equal(envelope, expected)

@@ -1,12 +1,13 @@
-// The solve matrix (B^T B)^-1 B^T of masknmf's MaximinSplineDetrend (solve_matrix), [rank4, n_frames_padded]
-// row-major, in float32 as masknmf computes it, from the band of B^T B: a B-spline basis of degree 3 has at most 4
-// functions that are not zero at a frame, so B^T B has 3 subdiagonals. band_cholesky factors B^T B = L L^T, L of the
-// same band, and band_solve solves L L^T x = column t of B^T for each frame t.
+// The spline coefficients c = (B^T B)^-1 B^T y of masknmf's MaximinSplineDetrend in SplineDetrender (_detrend.py),
+// from the band of B^T B: a B-spline basis of degree 3 has at most 4 functions that are not zero at a frame, so B^T B
+// has 3 subdiagonals. band_cholesky factors B^T B = L L^T in float32, L of the same band. band_solve_traces solves
+// L L^T c = r for each row r of rows, the right-hand sides of spline_coefficients.wgsl (block_sums), in place.
+// band_solve_corrections does the same for the right-hand sides B^T (y - B c) and adds each solution to its row of
+// coefficients: one step of iterative refinement.
 //
-// band_cholesky: one invocation, the rows of L in order. band_solve: one invocation per frame, the forward substitution
-// L y = b from the first vec4 of the basis that is not zero at the frame (frame_groups), the values before it are 0,
-// then the back substitution L^T x = y, each with the last 3 values in registers. The forward values y go into solve,
-// the back substitution replaces them with x. The sums subtract the terms of the columns of L in increasing order.
+// band_cholesky: one invocation, the rows of L in order. band_solve_traces and band_solve_corrections: one invocation
+// per row, the forward substitution L z = r, then the back substitution L^T c = z, each with the last 3 values in
+// registers. The sums subtract the terms of the columns of L in increasing order.
 
 // [rank] row i of B^T B in its band: (B^T B)[i][i], [i][i - 1], [i][i - 2], [i][i - 3], 0 beyond the matrix
 @group(0) @binding(0)
@@ -14,21 +15,18 @@ var<storage, read> gram_band: array<vec4<f32>>;
 // [rank] row i of L in its band, in the order of gram_band
 @group(0) @binding(1)
 var<storage, read_write> factor: array<vec4<f32>>;
-// [n_vec4, n_frames] the vec4s of the basis, those of a vec4 index for consecutive frames next to each other, as in
-// subtract_trend.wgsl
+// [n_traces of the call, rank4] r, replaced by the solution; the columns rank:rank4 are not changed
 @group(0) @binding(2)
-var<storage, read> basis: array<vec4<f32>>;
-// [n_frames] the vec4s of the basis that are not zero at each frame, [first, last), as in subtract_trend.wgsl
+var<storage, read_write> rows: array<f32>;
+// x: traces of the call; a uniform since it changes with the calls
 @group(0) @binding(3)
-var<storage, read> frame_groups: array<vec2<u32>>;
-// [rank4, n_frames_padded] the solve matrix; the rows rank:rank4 and the columns n_frames:n_frames_padded are not
-// written
+var<uniform> sizes: vec4<u32>;
+// [n_traces of the call, rank4] the coefficients that band_solve_corrections corrects
 @group(0) @binding(4)
-var<storage, read_write> solve: array<f32>;
+var<storage, read_write> coefficients: array<f32>;
 
 override rank: u32;
-override n_frames: u32;
-override n_frames_padded: u32;
+override rank4: u32 = rank;
 
 const wg_size: u32 = 256u;
 
@@ -69,58 +67,68 @@ fn band_cholesky() {
     }
 }
 
-// the basis function i at frame t
-fn basis_value(i: u32, t: u32) -> f32 {
-    return basis[(i / 4u) * n_frames + t][i % 4u];
-}
-
-// invocations indexed as dispatch_grid's 2D grids, one per frame
-@compute @workgroup_size(wg_size)
-fn band_solve(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
-    let t = gid.y * nwg.x * wg_size + gid.x;
-    if (t >= n_frames) {
-        return;
-    }
-    let first = 4u * frame_groups[t].x;
-    // y[i - 1], y[i - 2], y[i - 3]
-    var y1 = 0.0;
-    var y2 = 0.0;
-    var y3 = 0.0;
-    for (var i = first; i < rank; i++) {
+// solves L L^T c = r for the row of rows from index row, in place
+fn solve_row(row: u32) {
+    // z[i - 1], z[i - 2], z[i - 3]
+    var z1 = 0.0;
+    var z2 = 0.0;
+    var z3 = 0.0;
+    for (var i = 0u; i < rank; i++) {
         let l = factor[i];
-        var s = basis_value(i, t);
-        s -= l.w * y3;
-        s -= l.z * y2;
-        s -= l.y * y1;
-        let y = s / l.x;
-        solve[i * n_frames_padded + t] = y;
-        y3 = y2;
-        y2 = y1;
-        y1 = y;
+        var s = rows[row + i];
+        s -= l.w * z3;
+        s -= l.z * z2;
+        s -= l.y * z1;
+        let z = s / l.x;
+        rows[row + i] = z;
+        z3 = z2;
+        z2 = z1;
+        z1 = z;
     }
-    // x[i + 1], x[i + 2], x[i + 3]
-    var x1 = 0.0;
-    var x2 = 0.0;
-    var x3 = 0.0;
+    // c[i + 1], c[i + 2], c[i + 3]
+    var c1 = 0.0;
+    var c2 = 0.0;
+    var c3 = 0.0;
     for (var j = 0u; j < rank; j++) {
         let i = rank - 1u - j;
-        var s = 0.0;
-        if (i >= first) {
-            s = solve[i * n_frames_padded + t];
-        }
+        var s = rows[row + i];
         if (i + 1u < rank) {
-            s -= factor[i + 1u].y * x1;
+            s -= factor[i + 1u].y * c1;
         }
         if (i + 2u < rank) {
-            s -= factor[i + 2u].z * x2;
+            s -= factor[i + 2u].z * c2;
         }
         if (i + 3u < rank) {
-            s -= factor[i + 3u].w * x3;
+            s -= factor[i + 3u].w * c3;
         }
-        let x = s / factor[i].x;
-        solve[i * n_frames_padded + t] = x;
-        x3 = x2;
-        x2 = x1;
-        x1 = x;
+        let c = s / factor[i].x;
+        rows[row + i] = c;
+        c3 = c2;
+        c2 = c1;
+        c1 = c;
+    }
+}
+
+// invocations indexed as dispatch_grid's 2D grids, one per row of rows
+@compute @workgroup_size(wg_size)
+fn band_solve_traces(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+    let trace = gid.y * nwg.x * wg_size + gid.x;
+    if (trace >= sizes.x) {
+        return;
+    }
+    solve_row(trace * rank4);
+}
+
+// invocations indexed as dispatch_grid's 2D grids, one per row of rows
+@compute @workgroup_size(wg_size)
+fn band_solve_corrections(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+    let trace = gid.y * nwg.x * wg_size + gid.x;
+    if (trace >= sizes.x) {
+        return;
+    }
+    let row = trace * rank4;
+    solve_row(row);
+    for (var i = 0u; i < rank; i++) {
+        coefficients[row + i] += rows[row + i];
     }
 }

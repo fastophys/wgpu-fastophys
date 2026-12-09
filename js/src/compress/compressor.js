@@ -54,6 +54,9 @@ export const QR_MAX_ROWS = 1024;
 export const MAX_COMPONENTS = 4 * 7 - N_OVERSAMPLES;
 // the bindings of the parts of a row group that block_products.wgsl reads
 const MAX_MOVIE_PARTS = 8;
+// the most bytes of the sums of block_sketch (block_products.wgsl) over its splits of 1,024 frames: a dispatch has as
+// many chunks as fit, at least one, see getSketchDispatches
+const MAX_SKETCH_SPLIT_BYTES = 64 * 2 ** 20;
 // the blocks of a row group decomposed at once (_submitBlockDecompositions): the buffers over the frames of a block are
 // the most of a stage, so that a stage and two row groups of a motion correction read fit on a GPU of 6 GB (concat_1p
 // on the RTX A1000)
@@ -193,7 +196,10 @@ export function getTsqrLevels(nFrames, nColumns) {
     return levels;
 }
 
-/** the bytes of the GPU buffers of Compressor._encodeDecomposition for nBlocks blocks of nPixels pixels and rank */
+/**
+ * the bytes of the GPU buffers of Compressor._encodeDecomposition for nBlocks blocks of nPixels pixels and rank, with
+ * the split sums of a dispatch of block_sketch (getSketchDispatches)
+ */
 export function getDecompositionBytes(nBlocks, nPixels, rank, nFramesPadded) {
     const nSketch = rank + N_OVERSAMPLES;
     const kp = 4 * Math.ceil(nSketch / 4);
@@ -211,7 +217,9 @@ export function getDecompositionBytes(nBlocks, nPixels, rank, nFramesPadded) {
         4 * rp +
         2 +
         nSketch * kp * nEntries;
-    return 4 * (nBlocks * perBlock + nFramesPadded);
+    const nChunks = nBlocks * Math.ceil(nPixels / 512);
+    const splitBytes = Math.min(nChunks, getDispatchChunks(nFramesPadded)) * getChunkSplitBytes(nFramesPadded);
+    return 4 * (nBlocks * perBlock + nFramesPadded) + splitBytes;
 }
 
 /**
@@ -404,6 +412,32 @@ export function getSketchChunks(blockOffsets, frameWidth, [blockHeight, blockWid
         chunks.sort((a, b) => row(a) - row(b) || col(a) - col(b));
     }
     return Uint32Array.from(chunks.flat());
+}
+
+/**
+ * the bytes of the split sums of one chunk of 512 pixels of block_sketch (block_products.wgsl): its splits of 1,024
+ * frames, with the most columns, 7 vec4s
+ */
+function getChunkSplitBytes(nFramesPadded) {
+    return Math.ceil(nFramesPadded / 1024) * 512 * 7 * 16;
+}
+
+/**
+ * the chunks of a dispatch of block_sketch at most: as many as their split sums fit in MAX_SKETCH_SPLIT_BYTES, at least
+ * one
+ */
+function getDispatchChunks(nFramesPadded) {
+    return Math.max(1, Math.floor(MAX_SKETCH_SPLIT_BYTES / getChunkSplitBytes(nFramesPadded)));
+}
+
+/** the chunks of getSketchChunks in the dispatches of block_sketch, getDispatchChunks of them in each */
+function getSketchDispatches(chunks, nFramesPadded) {
+    const n = 2 * getDispatchChunks(nFramesPadded);
+    const dispatches = [];
+    for (let first = 0; first < chunks.length; first += n) {
+        dispatches.push(chunks.subarray(first, first + n));
+    }
+    return dispatches;
 }
 
 /** masknmf's check_fov_size */
@@ -617,10 +651,8 @@ export class Compressor extends GPUComputation {
             throw new Error("compress takes motionCorrection or motionCorrector, not both");
         }
         const { nFrames, height, width } = movie;
-        if (this._detrender !== null && this._detrender.basis.length / this._detrender.splineRank !== nFrames) {
-            throw new Error(
-                `the detrender is for ${this._detrender.basis.length / this._detrender.splineRank} frames, not ${nFrames}`
-            );
+        if (this._detrender !== null && this._detrender.nFrames !== nFrames) {
+            throw new Error(`the detrender is for ${this._detrender.nFrames} frames, not ${nFrames}`);
         }
         checkFovSize([height, width]);
         const weighting = this._pixelWeighting;
@@ -741,7 +773,7 @@ export class Compressor extends GPUComputation {
         let temporalTrendBasis = null;
         if (this._detrender !== null) {
             const rank = this._detrender.splineRank;
-            const basis = this._detrender.basis;
+            const basis = this._detrender.getBasis();
             const basisMean = Float64Array.from({ length: rank }, (_, r) => {
                 let total = 0;
                 for (let t = 0; t < nFrames; t++) {
@@ -1025,7 +1057,7 @@ export class Compressor extends GPUComputation {
                 nBlocks: offsets.length,
                 noise: false,
                 blockOffsets: createBuffer(offsets),
-                chunks: createBuffer(getSketchChunks(offsets, partWidth, this._blockShape, false)),
+                chunks: this._createSketchDispatches(getSketchChunks(offsets, partWidth, this._blockShape, false)),
                 movie: parts,
                 pixelMean,
                 pixelNoiseStd,
@@ -1242,7 +1274,9 @@ export class Compressor extends GPUComputation {
             nBlocks: N_SIMULATIONS,
             noise: true,
             blockOffsets: createBuffer(noiseSeeds),
-            chunks: createBuffer(getSketchChunks(noiseSeeds, this._blockShape[1], this._blockShape, true)),
+            chunks: this._createSketchDispatches(
+                getSketchChunks(noiseSeeds, this._blockShape[1], this._blockShape, true)
+            ),
             movie: [unused],
             pixelMean: unused,
             pixelNoiseStd: unused,
@@ -1309,7 +1343,9 @@ export class Compressor extends GPUComputation {
                 ...data,
                 nBlocks: last - first,
                 blockOffsets: createBuffer(batchOffsets),
-                chunks: createBuffer(getSketchChunks(batchOffsets, data.frameWidth, this._blockShape, false)),
+                chunks: this._createSketchDispatches(
+                    getSketchChunks(batchOffsets, data.frameWidth, this._blockShape, false)
+                ),
                 weights:
                     blockWeights === null
                         ? null
@@ -1449,6 +1485,14 @@ export class Compressor extends GPUComputation {
         return { temporal, rowsPerBlock: rp, reads, finish };
     }
 
+    /** the chunks of getSketchChunks in a buffer for each dispatch of block_sketch, [buffer, number of chunks] each */
+    _createSketchDispatches(chunks) {
+        return getSketchDispatches(chunks, this._nFramesPadded).map((dispatch) => [
+            createBuffer(dispatch),
+            dispatch.length / 2,
+        ]);
+    }
+
     /** one shader of block_products.wgsl per entry point and key */
     _blockShader(entryPoint, key) {
         const id = `block_products ${entryPoint}|${key}`;
@@ -1460,7 +1504,8 @@ export class Compressor extends GPUComputation {
 
     /**
      * out of block_sketch or block_projection of block_products.wgsl for the blocks of data and w, of noise_projection
-     * for the projection of noise
+     * for the projection of noise. block_sketch runs in the dispatches of data.chunks, each one followed by
+     * sketch_split_sums, which adds its split sums into out
      */
     _encodeBlockProducts(encoder, entryPoint, key, data, w, nColumns4, out) {
         if (entryPoint === "block_projection" && data.noise) {
@@ -1471,35 +1516,44 @@ export class Compressor extends GPUComputation {
         const parts = Array.from({ length: MAX_MOVIE_PARTS }, (_, p) => data.movie[p] ?? data.movie[0]);
         const movie = { 0: parts[0], 1: data.pixelMean, 2: data.pixelNoiseStd };
         parts.slice(1).forEach((part, i) => (movie[8 + i] = part));
+        const constants = {
+            noise: data.noise,
+            int16_values: data.int16Values ?? false,
+            offset: data.offset ?? 0,
+            block_height: this._blockShape[0],
+            block_width: this._blockShape[1],
+            frame_width: data.frameWidth,
+            n_frames: this._nFrames,
+            n_frames_padded: this._nFramesPadded,
+            n_columns4: nColumns4,
+            n_parts: data.movie.length,
+            part_words: (data.nRows * getTiledWidth(data.frameWidth) * this._nFrames) / (data.int16Values ? 2 : 1),
+        };
+        if (entryPoint === "block_sketch") {
+            const sums = this._blockShader("sketch_split_sums", key);
+            const chunkBytes = getChunkSplitBytes(this._nFramesPadded);
+            const splitSums = this._buffer("split_sums", Math.max(...data.chunks.map(([, n]) => n)) * chunkBytes);
+            constants.prefetch_words = getKernelConfig().blockSketchPrefetch;
+            for (const [chunks, nChunks] of data.chunks) {
+                const resources = { ...movie, 3: data.blockOffsets, 4: w, 7: chunks, 15: splitSums };
+                setConstantsAndResources(shader, constants, resources);
+                shader.encode(encoder, nChunks, Math.ceil(this._nFramesPadded / 1024));
+                setConstantsAndResources(sums, constants, { 5: out, 7: chunks, 15: splitSums });
+                sums.encode(encoder, nChunks, 2 * nColumns4);
+            }
+            return;
+        }
         let resources;
         let grid;
-        if (entryPoint === "block_sketch") {
-            resources = { ...movie, 5: out, 7: data.chunks };
-            grid = [data.nBlocks * Math.ceil(this._nPixels / 512), 1];
-        } else if (entryPoint === "block_projection") {
+        if (entryPoint === "block_projection") {
             resources = { ...movie, 6: out };
             grid = [data.nBlocks, Math.ceil(this._nFrames / 512)];
+            constants.prefetch_rows = getKernelConfig().blockProjectionPrefetch;
         } else {
             resources = { 6: out };
             grid = [Math.ceil(this._nFrames / 512), data.nBlocks];
         }
-        setConstantsAndResources(
-            shader,
-            {
-                noise: data.noise,
-                int16_values: data.int16Values ?? false,
-                offset: data.offset ?? 0,
-                block_height: this._blockShape[0],
-                block_width: this._blockShape[1],
-                frame_width: data.frameWidth,
-                n_frames: this._nFrames,
-                n_frames_padded: this._nFramesPadded,
-                n_columns4: nColumns4,
-                n_parts: data.movie.length,
-                part_words: (data.nRows * getTiledWidth(data.frameWidth) * this._nFrames) / (data.int16Values ? 2 : 1),
-            },
-            { ...resources, 3: data.blockOffsets, 4: w }
-        );
+        setConstantsAndResources(shader, constants, { ...resources, 3: data.blockOffsets, 4: w });
         shader.encode(encoder, ...grid);
     }
 
