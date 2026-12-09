@@ -18,9 +18,13 @@
 // The browser version's copy of cell_gram.wgsl for its cells of 16 x 16 pixels, whose last row and column extend past
 // the field of view (computeCellTiles in js/src/compress/compression.js): a cell at the edge of the field of view can
 // have the columns of more blocks than a cell inside it, so the columns of a chunk, kc, are an override that the
-// browser version fits to the workgroup memory of the device and to the 6 slots of a Chunk (kc max_cell_cols <= 6144),
-// 32 if they hold it, as in cell_gram.wgsl, with the same sums. Workgroups x and y index the columns and the rows of
-// cells, workgroup z the blocks of a cell.
+// browser version fits to the workgroup memory of the device and to the 2 blocks of a Chunk (kc max_cell_cols <=
+// 6144 gives at most 1.5 wg_size blocks), 32 if they hold it, as in cell_gram.wgsl, with the same sums. Workgroups x
+// and y index the columns and the rows of cells, workgroup z the blocks of a cell.
+//
+// Each vec4 of the staged chunk is written whole by one invocation, from a block of 4 rows and 4 columns that it loads
+// (store_block): a write to a component of a vector may write all of the vector (WGSL 8.5.1.3). Apple GPUs do so for
+// a dynamic component index, so that invocations that wrote the 4 rows of a vec4 one component each lost writes.
 
 @group(0) @binding(0)
 var<storage, read> cell_col_ptr: array<u32>;
@@ -55,24 +59,12 @@ override kc4: u32 = kc / 4u;
 
 // vec4s of 4 rows of the largest cell
 override nb_max: u32 = (max_cell_cols + 3u) / 4u;
-// slots of a chunk that an invocation loads, see Chunk
-override n_slots: u32 = (max_cell_cols * kc4 + wg_size - 1u) / wg_size;
+// blocks of a chunk that an invocation loads, see Chunk
+override n_chunk_blocks: u32 = (nb_max * kc4 + wg_size - 1u) / wg_size;
 
 // the chunk of P_c at 0, of Q_c at kc * nb_max, entry k * nb_max + b holds rows 4b:4b + 4 at column k; at the end the
 // partial blocks of the invocations
 var<workgroup> lds: array<vec4<f32>, max(2u * kc * nb_max, 4u * wg_size)>;
-
-// The vec4s of one chunk that an invocation loads: slot s is row s / kc4 and columns 4 (s % kc4):4 (s % kc4) + 4 of
-// the chunk, slots lid, lid + wg_size, ... lid + (n_slots - 1) wg_size cover the rows of the largest cell
-// (kc max_cell_cols <= 6144, checked on the host), the fields beyond them are 0.
-struct Chunk {
-    s0: vec4<f32>,
-    s1: vec4<f32>,
-    s2: vec4<f32>,
-    s3: vec4<f32>,
-    s4: vec4<f32>,
-    s5: vec4<f32>,
-}
 
 // a 4 x 4 block, row i in ri
 struct Block {
@@ -80,6 +72,14 @@ struct Block {
     r1: vec4<f32>,
     r2: vec4<f32>,
     r3: vec4<f32>,
+}
+
+// The blocks of one chunk that an invocation loads: block f holds rows 4 (f / kc4):4 (f / kc4) + 4 at columns
+// 4 (f % kc4):4 (f % kc4) + 4 of the chunk, row i in ri. Blocks lid and lid + wg_size cover the rows of the largest
+// cell (kc max_cell_cols <= 6144, checked on the host, gives at most 2 x wg_size blocks), the blocks beyond them are 0.
+struct Chunk {
+    b0: Block,
+    b1: Block,
 }
 
 fn block_fma(x: Block, a: vec4<f32>, b: vec4<f32>) -> Block {
@@ -95,54 +95,64 @@ fn block_add(x: Block, y: Block) -> Block {
     return Block(x.r0 + y.r0, x.r1 + y.r1, x.r2 + y.r2, x.r3 + y.r3);
 }
 
-// slot lid + j wg_size, 0 for j >= n_slots; loads are unconditional, with the row and column clamped; the values beyond
-// them are zeroed when stored
-fn load_slot(from_q: bool, lid: u32, j: u32, col_start: u32, n_cols: u32, k4: u32) -> vec4<f32> {
-    if (j >= n_slots) {
-        return vec4<f32>();
-    }
-    let s = lid + j * wg_size;
-    let row = min(s / kc4, max(n_cols, 1u) - 1u);
-    let index = cell_cols[col_start + row] * k_stride4 + min(k4 + s % kc4, n_k / 4u - 1u);
+// the vec4 at columns 4 k4:4 k4 + 4 of row `row` of the cell; loads are unconditional, with the row and column
+// clamped; the values beyond them are zeroed when stored
+fn load_row(from_q: bool, row: u32, col_start: u32, n_cols: u32, k4: u32) -> vec4<f32> {
+    let index = cell_cols[col_start + min(row, max(n_cols, 1u) - 1u)] * k_stride4 + min(k4, n_k / 4u - 1u);
     if (from_q) {
         return q[index];
     }
     return p[index];
 }
 
-fn load_chunk(from_q: bool, lid: u32, col_start: u32, n_cols: u32, k4: u32) -> Chunk {
-    return Chunk(
-        load_slot(from_q, lid, 0u, col_start, n_cols, k4),
-        load_slot(from_q, lid, 1u, col_start, n_cols, k4),
-        load_slot(from_q, lid, 2u, col_start, n_cols, k4),
-        load_slot(from_q, lid, 3u, col_start, n_cols, k4),
-        load_slot(from_q, lid, 4u, col_start, n_cols, k4),
-        load_slot(from_q, lid, 5u, col_start, n_cols, k4),
+// block lid + j wg_size of the chunk from column 4 k4, 0 for j >= n_chunk_blocks; adjacent invocations read adjacent
+// vec4s of each row
+fn load_block(from_q: bool, lid: u32, j: u32, col_start: u32, n_cols: u32, k4: u32) -> Block {
+    if (j >= n_chunk_blocks) {
+        return Block();
+    }
+    let f = lid + j * wg_size;
+    let row = 4u * (f / kc4);
+    let k = k4 + f % kc4;
+    return Block(
+        load_row(from_q, row, col_start, n_cols, k),
+        load_row(from_q, row + 1u, col_start, n_cols, k),
+        load_row(from_q, row + 2u, col_start, n_cols, k),
+        load_row(from_q, row + 3u, col_start, n_cols, k),
     );
 }
 
-// the 4 columns of a row of slot lid + j wg_size as 4 entries of the k-major chunk at offset, rows n_cols:4 nb as 0
-fn store_slot(offset: u32, lid: u32, j: u32, x: vec4<f32>, n_cols: u32, nb: u32, k_valid4: u32) {
-    let s = lid + j * wg_size;
-    let row = s / kc4;
-    let kv = s % kc4;
-    if (j < n_slots && row < 4u * nb) {
-        let value = select(vec4<f32>(), x, row < n_cols && kv < k_valid4);
-        let base = offset + 4u * kv * nb_max + row / 4u;
-        lds[base][row % 4u] = value.x;
-        lds[base + nb_max][row % 4u] = value.y;
-        lds[base + 2u * nb_max][row % 4u] = value.z;
-        lds[base + 3u * nb_max][row % 4u] = value.w;
+fn load_chunk(from_q: bool, lid: u32, col_start: u32, n_cols: u32, k4: u32) -> Chunk {
+    return Chunk(
+        load_block(from_q, lid, 0u, col_start, n_cols, k4),
+        load_block(from_q, lid, 1u, col_start, n_cols, k4),
+    );
+}
+
+// block lid + j wg_size transposed, as 4 whole vec4s of the k-major chunk at offset, one per column, rows n_cols:4 nb
+// and columns from 4 k_valid4 on as 0
+fn store_block(offset: u32, lid: u32, j: u32, x: Block, n_cols: u32, nb: u32, k_valid4: u32) {
+    let f = lid + j * wg_size;
+    let b = f / kc4;
+    let kv = f % kc4;
+    if (j < n_chunk_blocks && b < nb) {
+        let row = 4u * b;
+        let valid = kv < k_valid4;
+        let r0 = select(vec4<f32>(), x.r0, valid && row < n_cols);
+        let r1 = select(vec4<f32>(), x.r1, valid && row + 1u < n_cols);
+        let r2 = select(vec4<f32>(), x.r2, valid && row + 2u < n_cols);
+        let r3 = select(vec4<f32>(), x.r3, valid && row + 3u < n_cols);
+        let base = offset + 4u * kv * nb_max + b;
+        lds[base] = vec4<f32>(r0.x, r1.x, r2.x, r3.x);
+        lds[base + nb_max] = vec4<f32>(r0.y, r1.y, r2.y, r3.y);
+        lds[base + 2u * nb_max] = vec4<f32>(r0.z, r1.z, r2.z, r3.z);
+        lds[base + 3u * nb_max] = vec4<f32>(r0.w, r1.w, r2.w, r3.w);
     }
 }
 
 fn store_chunk(offset: u32, c: Chunk, lid: u32, n_cols: u32, nb: u32, k_valid4: u32) {
-    store_slot(offset, lid, 0u, c.s0, n_cols, nb, k_valid4);
-    store_slot(offset, lid, 1u, c.s1, n_cols, nb, k_valid4);
-    store_slot(offset, lid, 2u, c.s2, n_cols, nb, k_valid4);
-    store_slot(offset, lid, 3u, c.s3, n_cols, nb, k_valid4);
-    store_slot(offset, lid, 4u, c.s4, n_cols, nb, k_valid4);
-    store_slot(offset, lid, 5u, c.s5, n_cols, nb, k_valid4);
+    store_block(offset, lid, 0u, c.b0, n_cols, nb, k_valid4);
+    store_block(offset, lid, 1u, c.b1, n_cols, nb, k_valid4);
 }
 
 fn write_row(index: u32, x: vec4<f32>) {

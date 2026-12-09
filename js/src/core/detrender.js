@@ -8,6 +8,7 @@ import {
     createEmptyBuffer,
     dispatchGrid,
     getDevice,
+    getSubmissionUnits,
     getTiledWidth,
     roundUp,
     setConstantsAndResources,
@@ -26,6 +27,10 @@ export const DETRENDER_SHADERS = [
 // the floats of each of the two arrays of workgroup memory of maximin.wgsl at most, and at most what the workgroup
 // memory of the device holds
 const SEGMENT_CAPACITY = 8000;
+// the floats of each of these arrays are a multiple of this, 32 bytes: WebKit 27.2 zeroes each workgroup variable at
+// the start of each workgroup with a loop over its bytes, which took up to 12 times as long on an Apple M4 for sizes
+// that are not multiples of 32 bytes, and maximin.wgsl up to 7 times as long (164 ms instead of 29 ms)
+const CAPACITY_MULTIPLE = 8;
 // the max size of the envelope of a batch of traces
 export const MAX_ENVELOPE_BYTES = 2 ** 28;
 // the most work of encode in one submission, traces x padded frames (getSubmissionTraces): 707 traces of 23,711 frames
@@ -228,6 +233,7 @@ export class SplineDetrender extends GPUComputation {
         this._nAnchor = edgeMode === "line" ? Math.max(1, Math.min(Math.max(2, this._halfWindow), nFrames)) : 1;
         this._anchor = createBuffer(getLineAnchor(this._nAnchor));
         const capacity = Math.min(SEGMENT_CAPACITY, Math.floor(getDevice().limits.maxComputeWorkgroupStorageSize / 8));
+        this._maxCapacity = capacity;
         // the frames of a segment at most, the halos are 4 half windows and 2 Gaussian radii
         this._maxSegmentFrames = capacity - 4 * this._halfWindow - 2 * this._radius;
         if (this._maxSegmentFrames < 1) {
@@ -321,6 +327,23 @@ export class SplineDetrender extends GPUComputation {
         return Math.max(64, Math.floor(MAX_SUBMISSION_WORK / this._nFramesPadded));
     }
 
+    /**
+     * the traces of the next submission of encode: in Safari as many as take SUBMISSION_BUDGET_MS from submit to
+     * completion at the time per unit of work measured for the submissions of the detrender (getSubmissionUnits,
+     * getSubmissionMeasure), at least 64, at most getSubmissionTraces, which the other browsers take. Chunks of any
+     * size give the values of one call, see getSubmissionTraces
+     */
+    nextSubmissionTraces() {
+        const work = this._nFramesPadded;
+        const units = getSubmissionUnits("detrender", this.getSubmissionTraces() * work, 64 * work);
+        return Math.max(64, Math.floor(units / work));
+    }
+
+    /** the measure of a submission of nTraces traces of encode for submitCommands: traces x padded frames */
+    getSubmissionMeasure(nTraces) {
+        return ["detrender", nTraces * this._nFramesPadded];
+    }
+
     /** [n_frames, spline_rank] float32 row-major, masknmf's basis, from the values of the functions of each frame */
     getBasis() {
         const basis = new Float32Array(this._nFrames * this._rank);
@@ -346,18 +369,19 @@ export class SplineDetrender extends GPUComputation {
     }
 
     /**
-     * the segment length of maximin.wgsl in a layout, see KernelConfig.getSegmentFrames, and the largest extent of the
-     * stages of a segment: the trace, the smoothed trace and the padded rolling min, in the trace extended by the pads
-     * of "line" edges
+     * the segment length of maximin.wgsl in a layout, see KernelConfig.getSegmentFrames, and the floats of its arrays:
+     * the largest extent of the stages of a segment (the trace, the smoothed trace and the padded rolling min, in the
+     * trace extended by the pads of "line" edges), rounded up to a multiple of CAPACITY_MULTIPLE where the workgroup
+     * memory holds it. Larger arrays give the same values
      */
     _getSegments(config, tiled) {
         const segmentFrames = config.getSegmentFrames(tiled, this.window, this._nFrames, this._maxSegmentFrames);
         const nExtended = this._nFrames + 2 * this._padding;
-        const capacity = Math.max(
+        const extent = Math.max(
             Math.min(nExtended, segmentFrames + 4 * this._halfWindow + 2 * this._radius),
             Math.min(nExtended, segmentFrames + 2 * this._halfWindow) + 2 * this._halfWindow
         );
-        return [segmentFrames, capacity];
+        return [segmentFrames, Math.max(extent, Math.min(this._maxCapacity, roundUp(extent, CAPACITY_MULTIPLE)))];
     }
 
     /** the traces of a batch of encode: as many as their envelope fits in MAX_ENVELOPE_BYTES, whole rows when tiled */

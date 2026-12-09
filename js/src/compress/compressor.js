@@ -10,6 +10,7 @@ import {
     dispatchGrid,
     getDevice,
     getFittingConstant,
+    getSubmissionUnits,
     getTiledWidth,
     loadShader,
     pollUntil,
@@ -597,6 +598,14 @@ export class Compressor extends GPUComputation {
         return Math.max(1, Math.floor(this._detrender.getSubmissionTraces() / partWidth));
     }
 
+    /**
+     * the rows of a part of partWidth columns in the next submission of the detrender: those of the traces of the
+     * measured time (SplineDetrender.nextSubmissionTraces), at least one
+     */
+    _nextDetrenderSubmissionRows(partWidth) {
+        return Math.max(1, Math.floor(this._detrender.nextSubmissionTraces() / partWidth));
+    }
+
     /** frees the GPU buffers of the compression now, see GPUComputation.destroy */
     destroy() {
         for (const buffers of [...this._blockCsrs.values(), ...this._gramStructures.values()]) {
@@ -1078,10 +1087,12 @@ export class Compressor extends GPUComputation {
             let coefficients = null;
             if (this._detrender !== null) {
                 coefficients = this._buffer("trend_coefficients", 4 * nPartPixels * rank4);
-                const chunkRows = this._getDetrenderSubmissionRows(partWidth);
-                parts.forEach((part, p) => {
-                    for (let row = sharedRows; row < nRows; row += chunkRows) {
-                        this._detrender.encode(encoder, part, Math.min(row + chunkRows, nRows) * partWidth, {
+                for (const [p, part] of parts.entries()) {
+                    for (let row = sharedRows; row < nRows; ) {
+                        // the rows of the measured time of the detrender, waiting in Safari while two submissions
+                        // are in flight (MAX_SUBMISSIONS_IN_FLIGHT), not polled: there the waits end without polls
+                        const chunkEnd = Math.min(row + this._nextDetrenderSubmissionRows(partWidth), nRows);
+                        this._detrender.encode(encoder, part, chunkEnd * partWidth, {
                             tiledWidth: partWidth,
                             coefficients,
                             firstTrace: row * partWidth,
@@ -1089,10 +1100,12 @@ export class Compressor extends GPUComputation {
                             int16Values: correction !== null,
                             offset: correction === null ? 0 : correction.offset,
                         });
-                        this._submit(encoder);
+                        const measure = this._detrender.getSubmissionMeasure((chunkEnd - row) * partWidth);
+                        await this._submitAndWait(encoder, measure, { poll: false });
                         encoder = this._newEncoder();
+                        row = chunkEnd;
                     }
-                });
+                }
             }
             if (g + 1 < blockRowGroups.length && getSharedRows(g + 1) > 0) {
                 const nextSharedRows = getSharedRows(g + 1);
@@ -1103,7 +1116,7 @@ export class Compressor extends GPUComputation {
                 );
             }
             this._encodePixelStatistics(encoder, data);
-            const decomposition = this._submitBlockDecompositions(
+            const decomposition = await this._submitBlockDecompositions(
                 encoder,
                 data,
                 offsets,
@@ -1283,9 +1296,18 @@ export class Compressor extends GPUComputation {
             frameWidth: this._blockShape[1],
             nRows: this._blockShape[0],
         };
-        const encoder = this._newEncoder();
-        const stage = this._encodeDecomposition(encoder, "simulation", data, 1, omegaSeed);
-        this._submit(encoder);
+        // in batches of the measured time (_submitBlockDecompositions): 250 blocks took 1.1 s on an Apple M4. Each
+        // simulated block has its own seeds, so the batches give the values of one call
+        const stage = await this._submitBlockDecompositions(
+            this._newEncoder(),
+            data,
+            noiseSeeds,
+            null,
+            1,
+            omegaSeed,
+            0,
+            "simulation"
+        );
         // not polled: the first rows of the movie are read meanwhile
         const decomposition = {
             ...stage.finish(await readBuffers(stage.reads, { poll: false })),
@@ -1311,47 +1333,51 @@ export class Compressor extends GPUComputation {
     }
 
     /**
-     * _encodeDecomposition of the blocks of a row group of the movie, data with the block offsets offsets and the
-     * weights blockWeights of the pixels of each block (or null), into encoder, which this submits. In batches of
+     * _encodeDecomposition of the blocks of a row group of the movie, or with data.noise of the simulated blocks of the
+     * roughness thresholds, data with the block offsets (or seeds) offsets and the weights blockWeights of the pixels
+     * of each block (or null), into encoder, which this submits; key names their shaders and buffers. In batches of
      * DECOMPOSITION_BLOCKS blocks that use the same buffers, each batch copying its results into buffers of all blocks
      * and submitted on its own: its kernels take uniforms and a row of ones that queue writes set, which take effect
      * before the submission. The same values as one call, since the decomposition of a block does not use the other
-     * blocks, and the random matrix of block i comes from seed and firstBlock + i. Returns what _encodeDecomposition
-     * returns.
+     * blocks, and the random matrix of block i comes from seed and firstBlock + i. A batch has the blocks of the
+     * measured time of the decompositions (getSubmissionUnits), at most DECOMPOSITION_BLOCKS, and in Safari each waits
+     * while two submissions are in flight (MAX_SUBMISSIONS_IN_FLIGHT), not polled: there the waits end without polls.
+     * Resolves to what _encodeDecomposition returns.
      */
-    _submitBlockDecompositions(encoder, data, offsets, blockWeights, rank, seed, firstBlock) {
+    async _submitBlockDecompositions(encoder, data, offsets, blockWeights, rank, seed, firstBlock, key = "movie") {
         const n = data.nBlocks;
-        if (n <= DECOMPOSITION_BLOCKS) {
-            const decomposition = this._encodeDecomposition(encoder, "movie", data, rank, seed, firstBlock);
-            this._submit(encoder);
+        const kind = `decomposition ${this._nPixels} ${this._nFramesPadded} ${rank}`;
+        if (n <= getSubmissionUnits(kind, DECOMPOSITION_BLOCKS)) {
+            const decomposition = this._encodeDecomposition(encoder, key, data, rank, seed, firstBlock);
+            this._submit(encoder, [kind, n]);
             return decomposition;
         }
         const [nPixels, nFramesPadded] = [this._nPixels, this._nFramesPadded];
         const rp = 4 * Math.ceil(rank / 4);
-        const temporal = this._buffer("temporal all", 4 * n * rp * nFramesPadded);
-        const spatial = this._buffer("spatial all", 4 * n * nPixels * rp);
-        const nComponents = this._buffer("n_components all", 4 * n);
-        const roughness = this._buffer("roughness all", 16 * n * rp);
+        const temporal = this._buffer(`${key} temporal all`, 4 * n * rp * nFramesPadded);
+        const spatial = this._buffer(`${key} spatial all`, 4 * n * nPixels * rp);
+        const nComponents = this._buffer(`${key} n_components all`, 4 * n);
+        const roughness = this._buffer(`${key} roughness all`, 16 * n * rp);
         let batch = null;
-        for (let first = 0; first < n; first += DECOMPOSITION_BLOCKS) {
+        for (let first = 0; first < n; ) {
             if (first > 0) {
                 encoder = this._newEncoder();
             }
-            const last = Math.min(first + DECOMPOSITION_BLOCKS, n);
+            const last = Math.min(first + getSubmissionUnits(kind, DECOMPOSITION_BLOCKS), n);
             const batchOffsets = offsets.subarray(first, last);
             const batchData = {
                 ...data,
                 nBlocks: last - first,
                 blockOffsets: createBuffer(batchOffsets),
                 chunks: this._createSketchDispatches(
-                    getSketchChunks(batchOffsets, data.frameWidth, this._blockShape, false)
+                    getSketchChunks(batchOffsets, data.frameWidth, this._blockShape, data.noise)
                 ),
                 weights:
                     blockWeights === null
                         ? null
                         : createBuffer(blockWeights.subarray(first * nPixels, last * nPixels)),
             };
-            batch = this._encodeDecomposition(encoder, "movie", batchData, rank, seed, firstBlock + first);
+            batch = this._encodeDecomposition(encoder, key, batchData, rank, seed, firstBlock + first);
             const [[batchSpatial], [batchComponents], [batchRoughness]] = batch.reads;
             const copy = (source, destination, blockBytes) =>
                 encoder.copyBufferToBuffer(source, 0, destination, first * blockBytes, (last - first) * blockBytes);
@@ -1359,7 +1385,8 @@ export class Compressor extends GPUComputation {
             copy(batchSpatial, spatial, 4 * nPixels * rp);
             copy(batchComponents, nComponents, 4);
             copy(batchRoughness, roughness, 16 * rp);
-            this._submit(encoder);
+            await this._submitAndWait(encoder, [kind, last - first], { poll: false });
+            first = last;
         }
         const reads = [
             [spatial, Float32Array, n * nPixels * rp],

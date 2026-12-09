@@ -9,7 +9,7 @@
 // older tunings are not used; a change of a kernel changes the hash of the kernels instead. The browser version's is one
 // more than the Python version's since its kernels of 16 x 16 cells (the *_bounds.wgsl kernels), which the Python version
 // does not run
-export const TUNING_VERSION = 10;
+export const TUNING_VERSION = 11;
 // the segment length of maximin.wgsl at most without tuned values: 1536 was the fastest on the Radeon 780M for windows
 // of 221 and 441 frames
 export const DEFAULT_SEGMENT_FRAMES = 1536;
@@ -41,14 +41,19 @@ export class KernelConfig {
         // traces of an invocation of the kernel that subtracts the spline trends from traces in rows: 1 for
         // subtract_trend.wgsl, 4 for subtract_trend_rows.wgsl. Traces in tiles always use subtract_trend.wgsl
         subtractTrendTracesPerInvocation = 1,
-        // invocations in a workgroup of gram.wgsl at most, null for the device limit, see Gram.supports
-        gramMaxInvocations = null,
+        // invocations in a workgroup of gram.wgsl at most, null for the device limit, see Gram.supports. 0, the GEMM
+        // only, without a tuning: gram.wgsl gave wrong sums on an Apple M4 with each WGSL compiler, and the tuner
+        // enables it only where its bits equal those of the GEMM
+        gramMaxInvocations = 0,
         // whether block_sketch of block_products.wgsl loads the words of the next step of frames during the products of
         // a step (prefetch_words): the faster on some GPUs only, the same values either way
         blockSketchPrefetch = true,
         // whether block_projection of block_products.wgsl loads the words of the next row of a block during the
         // products of a row (prefetch_rows): the faster on some GPUs only, the same values either way
         blockProjectionPrefetch = true,
+        // the tile of the ring kernel of the background of the demixing, [columns, rows] (ringWgsl): 64 x 16 without a
+        // tuning, a single wave of an AMD GPU
+        ringTile = [64, 16],
         // the tuned values of the parameters of MOTION_CORRECTION_DEFAULTS, [FFT length, value] each, by parameter,
         // see getMotionCorrectionValue
         motionCorrection = {},
@@ -64,11 +69,15 @@ export class KernelConfig {
         if (![1, 4].includes(subtractTrendTracesPerInvocation)) {
             throw new Error(`subtractTrendTracesPerInvocation must be 1 or 4, got ${subtractTrendTracesPerInvocation}`);
         }
+        if (ringTile.length !== 2 || !ringTile.every((size) => Number.isInteger(size) && size >= 1)) {
+            throw new Error(`ringTile must be [columns, rows] of positive integers, got ${JSON.stringify(ringTile)}`);
+        }
         this.maximinSegments = maximinSegments;
         this.subtractTrendTracesPerInvocation = subtractTrendTracesPerInvocation;
         this.gramMaxInvocations = gramMaxInvocations;
         this.blockSketchPrefetch = blockSketchPrefetch;
         this.blockProjectionPrefetch = blockProjectionPrefetch;
+        this.ringTile = ringTile;
         this.motionCorrection = motionCorrection;
         this.shaders = shaders;
         this.hardware = hardware;

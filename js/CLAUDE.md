@@ -53,8 +53,8 @@ Each term has one meaning in this file and in `docs/`.
 2. In `js/`, run `npx live-server .. --no-browser --port=8888 --ignore=node_modules,../data`. It serves the root of the
    repository, because the page loads the kernels from `kernels/`.
 3. Open `http://localhost:8888/js/` in a browser with WebGPU. The tests of the port used Firefox only. At the
-   first visit, the page tunes the kernels of each adapter: about 25 s each in Firefox with empty shader caches, and
-   9 to 12 s when the caches hold the compiled kernels. A box at the bottom right shows the progress. "tuning" shows
+   first visit, the page tunes the kernels of each adapter: about 30 s each in Firefox with empty shader caches, and
+   7 to 22 s when the caches hold the compiled kernels. A box at the bottom right shows the progress. "tuning" shows
    the results.
 4. Choose the device. The menu has one entry for each adapter that the browser gives. With two GPUs, "low power"
    usually selects the integrated GPU and "high performance" the discrete GPU.
@@ -137,7 +137,7 @@ them. `ui_test.mjs` does not compare the results with the Python version.
 | Browser storage | `localStorage` holds the kernel configs, the default adapter, the values of the cards and the colormap of each image. Without it, the page shows the first-visit dialog and tunes the kernels at each visit, and the device menu, the cards and the images show the defaults. |
 | Reloads | Firefox frees the GPU memory of a page only when it collects the objects of the page, some time after a reload. On a GPU with a small MAP_WRITE heap, such as the RTX 3080 (about 96 MiB), fast reloads can lose the device. On the RTX 3080, it occurred after five pages that only opened a movie, or after two pages with a run of the motion correction. A wait of one minute between reloads prevents it. A drop of a new movie needs no reload: it frees the GPU memory of the movie before at once. |
 | Workgroup memory | At least 32 KiB, which many GPUs give. `jacobi_eigh.wgsl` needs 32,768 bytes. |
-| Storage buffers of a kernel | At least 16 (`maxStorageBuffersPerShaderStage`). Chrome gives 16, Firefox 64. |
+| Storage buffers of a kernel | At least 16 (`maxStorageBuffersPerShaderStage`). Chrome gives 16, Firefox 64. On an Apple M4 with macOS 26, Chrome 158 gave 10 and Firefox 159 gave 9, so that only Safari (WebKit: 44) runs the demixing there. |
 | Movie file | TIFF, little-endian, uncompressed, one float32 sample per pixel, the frames one after another (`TiffMovie` in `tiff.js`). ImageJ writes the IFD of the first page only into a file of more than 4 GiB. `TiffMovie` reads such files. |
 | Raw movie file | A TIFF file as a movie file, but with 8-bit or 16-bit integers, little-endian or big-endian. Or a ScanImage BigTIFF file: little-endian, uncompressed, 8-bit or 16-bit integers, one plane and one scan field. The pages must have a constant stride (`ScanImageTiff` in `scanimage_tiff.js`). The UI reads the first saved channel. |
 | HDF5 file | A dataset of 3 dimensions, `[frames, height, width]` (`Hdf5Movie` in `array_movie.js`). Its values are uint8, int8, uint16, int16 or float32. Contiguous, or chunked with the filters that h5wasm has, such as gzip. |
@@ -302,6 +302,20 @@ only when it collects the objects of the page.
   `subpixel_shifts.wgsl` does.
 - Do not take the remainder `%` of a negative i32. The NVIDIA driver computed it as the remainder of the u32 with the
   same bits. Make the values non-negative first, as `exp_frequency` of `subpixel_shifts.wgsl` does.
+- In a loop that submits much GPU work, submit with `_submitAndWait` and await its promise when it is not null, and
+  size the submissions with `getSubmissionUnits` when the results do not depend on the split (`gpu.js`). Safari 27.2
+  loses the device when a submission waits about 3 s from its submit to its completion, and Windows resets the GPU
+  when one runs for 2 s. Do not lower `SUBMISSION_BUDGET_MS` (1 s) much: smaller submissions leave the GPU idle, and
+  with 100 ms the compression took 2.7 times as long on an Apple M4. Both wait and size only in Safari: in the other
+  browsers `_submitAndWait` returns null and `getSubmissionUnits` the most units, since there the waits and the
+  sizing made the compression up to 15% slower.
+- Do not let invocations write different components of the same vector in workgroup or storage memory at once, as
+  `lds[i][lid % 4u] = x` does. A write to a component may write all of the vector (WGSL 8.5.1.3), and Apple GPUs do
+  so: the other writes are lost. Write whole vectors from one invocation, as `store_block` of `cell_gram.wgsl` does, or
+  keep the values in an array of scalars, as `sums` of `block_qr.wgsl` does.
+- Give workgroup variables byte sizes that are multiples of 32, also those whose size is an override: round the
+  override up, as `CAPACITY_MULTIPLE` of `detrender.js` does. WebKit 27.2 zeroes each workgroup variable at the start of
+  each workgroup with a loop over its bytes, which took up to 12 times as long on an Apple M4 for other sizes.
 - Create GPU buffers and textures with the helpers of `gpu.js`: `createEmptyBuffer`, `createBuffer`,
   `createUploadBuffer` and `createTexture`. `destroyComputations` destroys only what these helpers created, when a new
   movie opens.

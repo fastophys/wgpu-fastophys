@@ -184,7 +184,7 @@ export class CorrelationImages extends GPUComputation {
         super();
         this._compression = compression;
         // the columns of a chunk of cell_gram_bounds.wgsl: 32 as cell_gram.wgsl, fewer for cells with more columns of U
-        // than its slots or the workgroup memory of the device hold
+        // than the blocks of its Chunk or the workgroup memory of the device hold
         const maxCellCols = compression.maxCellCols;
         const chunkColumns = [32, 16, 8].filter((kc) => kc * maxCellCols <= 6144);
         if (chunkColumns.length === 0) {

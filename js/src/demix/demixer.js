@@ -267,7 +267,12 @@ export class Demixer extends GPUComputation {
         }
         const [imageThreshold, imageCarryBackground] = this._initializationImage ?? [];
         if (imageThreshold !== madThreshold || imageCarryBackground !== carryBackground) {
-            this._localCorrelation.compute(this._correlation.robustNoise, { madThreshold, sign, signals, detrender });
+            await this._localCorrelation.compute(this._correlation.robustNoise, {
+                madThreshold,
+                sign,
+                signals,
+                detrender,
+            });
             this._initializationImage = [madThreshold, carryBackground];
         }
 
@@ -860,7 +865,7 @@ export class Demixer extends GPUComputation {
             this._correlation.updateResidual(final, new Uint32Array(0));
         }
         this._correlation.setBackgroundImages(final);
-        this._localCorrelation.compute(this._correlation.robustNoise, {
+        await this._localCorrelation.compute(this._correlation.robustNoise, {
             madThreshold: 1,
             sign,
             signals: final,

@@ -10,6 +10,7 @@ import {
     dispatchGrid,
     getDevice,
     getFittingConstant,
+    getSubmissionUnits,
     getTiledWidth,
     nextPowerOfTwo,
     pollUntil,
@@ -943,7 +944,7 @@ export class RigidMotionCorrector extends GPUComputation {
             const encoder = this._newEncoder();
             this._encodeMedian(encoder, "means", means, nChunks, this._nPixels, 0, template, true);
             this._encodeTemplateSpectrum(encoder);
-            this._submit(encoder);
+            await this._submitAndWait(encoder);
         }
     }
 
@@ -1010,7 +1011,7 @@ export class RigidMotionCorrector extends GPUComputation {
                 this._encodeHighpass(encoder, "first", raw, nFrames, rawFirstRow, rawRows, firstRow, nRows, band);
             }
             this._encodeMedian(encoder, "first", band, nFrames, nRows * width, firstRow * width, template, false);
-            this._submit(encoder);
+            await this._submitAndWait(encoder);
         }
     }
 
@@ -1286,7 +1287,7 @@ export class RigidMotionCorrector extends GPUComputation {
             uploaded = [raw, reference];
             this._encodeSpectra(encoder, reference, stop - start, spectrum, squared);
             this._encodePeaks(encoder, spectrum, stop - start, start, peaks);
-            this._submit(encoder);
+            await this._submitAndWait(encoder);
         }
         const integerShifts = this._shader("integer_shifts");
         const constants = {
@@ -1303,7 +1304,7 @@ export class RigidMotionCorrector extends GPUComputation {
         for (const start of starts) {
             const stop = Math.min(start + partFrames, n);
             if (starts.length > 1) {
-                this._submit(encoder);
+                await this._submitAndWait(encoder);
                 const raw = await this._upload(await read(start, stop), rawName);
                 encoder = this._newEncoder();
                 const reference = this._encodeReference(encoder, raw, stop - start);
@@ -1458,7 +1459,7 @@ export class RigidMotionCorrector extends GPUComputation {
             const nPart = Math.min(partFrames, n - start);
             if (reference === null) {
                 if (i > 0) {
-                    this._submit(encoder);
+                    await this._submitAndWait(encoder);
                     encoder = this._newEncoder();
                 }
                 const raw = await this._upload(await read(start, start + nPart));
@@ -1815,7 +1816,7 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
             inverse.encode(encoder, Math.ceil(nHalf / windows.columnLines), nSpectra);
             maxima.setUniform(5, new Uint32Array([nSpectra, start * nPatches, 0, 0]));
             maxima.encode(encoder, nSpectra);
-            this._submit(encoder);
+            await this._submitAndWait(encoder);
         }
         const integerShifts = this._shader("patch_shifts", null, { entryPoint: "patch_integer_shifts", fft: true });
         setConstantsAndResources(
@@ -1829,7 +1830,7 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
         for (const start of starts) {
             const stop = Math.min(start + partFrames, n);
             if (starts.length > 1) {
-                this._submit(encoder);
+                await this._submitAndWait(encoder);
                 encoder = this._newEncoder();
                 const [frames, first] = await upload(encoder, start, stop);
                 this._encodeObjective(
@@ -2170,7 +2171,24 @@ export class MotionCorrection extends GPUComputation {
             const rawFrames = await reads.shift();
             startRead();
             await this._uploads.write(raw, getRawBytes(rawFrames));
-            band.correctChunk(raw, 0, start, Math.min(start + chunkFrames, frameStop));
+            await this._correctFrames(band, raw, start, start, Math.min(start + chunkFrames, frameStop));
+        }
+    }
+
+    /**
+     * band.correctChunk (see _prepareBand) for the frames start:stop of the buffer raw, whose first frame is rawStart,
+     * in submissions of the frames of the measured time of the band's correction (getSubmissionUnits), at most
+     * band.chunkFrames, in Safari each waiting while two submissions are in flight. Each frame is corrected on its own,
+     * so the values do not depend on the submissions
+     */
+    async _correctFrames(band, raw, rawStart, start, stop) {
+        for (let first = start; first < stop; ) {
+            const last = Math.min(first + getSubmissionUnits(band.kind, band.chunkFrames), stop);
+            const waiting = band.correctChunk(raw, first - rawStart, first, last);
+            if (waiting !== null) {
+                await waiting;
+            }
+            first = last;
         }
     }
 
@@ -2181,9 +2199,10 @@ export class MotionCorrection extends GPUComputation {
      * chunk, rows of the band, ceil(width / 2)] u32, the values rounded to int16 minus offset two per u32 (int16_rows
      * of apply_rigid_shifts.wgsl), and encodeOutput(encoder, rows, start, stop) stores those of the frames start:stop.
      * Returns { rawRows, chunkFrames, correctChunk }: the rows [first, last) of the raw frames that the band reads, the
-     * most frames of a chunk, and correctChunk(raw, rawFrame, start, stop), which corrects the frames start:stop, at
-     * most chunkFrames, from the frames rawFrame: of the buffer raw, whose frames hold the rows rawRows, and submits
-     * the work without waiting for the GPU.
+     * most frames of a chunk, the kind of its submissions (getSubmissionUnits), and correctChunk(raw, rawFrame, start,
+     * stop), which corrects the frames start:stop, at
+     * most chunkFrames, from the frames rawFrame: of the buffer raw, whose frames hold the rows rawRows, submits the
+     * work, and returns what _submitAndWait returns: a promise to await while two submissions are in flight, or null.
      */
     _prepareBand(firstRow, lastRow, [frameStart, frameStop], out, encodeOutput) {
         const [, height, width] = this._shape;
@@ -2296,6 +2315,8 @@ export class MotionCorrection extends GPUComputation {
             const rowInvocations = tiled ? width : wordsPerRow;
             dispatches = [[shader, (n) => dispatchGrid(Math.ceil((n * nRows * rowInvocations) / 64))]];
         }
+        // the submissions of the band, whose GPU time per frame depends on its rows and output (getSubmissionUnits)
+        const kind = `correction ${this._rigid ? "rigid" : "piecewise rigid"} ${nRows} ${width} ${tiled}`;
         const correctChunk = (raw, rawFrame, start, stop) => {
             const n = stop - start;
             if (this._rigid) {
@@ -2314,9 +2335,9 @@ export class MotionCorrection extends GPUComputation {
             if (encodeOutput !== null) {
                 encodeOutput(encoder, out, start, stop);
             }
-            this._submit(encoder);
+            return this._submitAndWait(encoder, [kind, n]);
         };
-        return { rawRows: [rawFirst, rawLast], chunkFrames, correctChunk };
+        return { rawRows: [rawFirst, rawLast], chunkFrames, kind, correctChunk };
     }
 }
 
@@ -2372,9 +2393,7 @@ export class MotionCorrectionWithEstimation extends MotionCorrection {
                     throw new Error("MotionCorrectionWithEstimation needs a first motion correction read of all rows");
                 }
             }
-            for (let first = start; first < start + n; first += band.chunkFrames) {
-                band.correctChunk(raw, first - start, first, Math.min(first + band.chunkFrames, start + n));
-            }
+            await this._correctFrames(band, raw, start, start, start + n);
         };
         this.motionCorrection = await this._motionCorrector.motionCorrect(this._movie, { onBatch });
         this._motionCorrector.destroy();

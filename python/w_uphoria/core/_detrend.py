@@ -26,6 +26,10 @@ from ._tiles import TILE_WIDTH, get_tiled_width
 # the floats of each of the two arrays of workgroup memory of maximin.wgsl at most, and at most what the workgroup
 # memory of the device holds
 SEGMENT_CAPACITY = 8000
+# the floats of each of these arrays are a multiple of this, 32 bytes: the browser version's WebKit 27.2 zeroes each
+# workgroup variable at the start of each workgroup with a loop over its bytes, which took up to 12 times as long on an
+# Apple M4 for sizes that are not multiples of 32 bytes; naga's code is not affected, the arrays are the same here
+CAPACITY_MULTIPLE = 8
 # the max size of the envelope of a batch of traces
 MAX_ENVELOPE_BYTES = 1 << 28
 # the most work of encode in one submission, traces x padded frames (get_submission_traces): 707 traces of 23,711 frames
@@ -191,6 +195,7 @@ class SplineDetrender(GPUComputation):
         self._n_anchor = max(1, min(max(2, self._half_window), n_frames)) if edge_mode == "line" else 1
         self._anchor = create_buffer(device, get_line_anchor(self._n_anchor))
         capacity = min(SEGMENT_CAPACITY, device.limits["max-compute-workgroup-storage-size"] // 8)
+        self._max_capacity = capacity
         # the frames of a segment at most, the halos are 4 half windows and 2 Gaussian radii
         self._max_segment_frames = capacity - 4 * self._half_window - 2 * self._radius
         if self._max_segment_frames < 1:
@@ -278,17 +283,18 @@ class SplineDetrender(GPUComputation):
 
     def _get_segments(self, config: KernelConfig, tiled: bool) -> tuple[int, int]:
         """
-        the segment length of maximin.wgsl in a layout, see KernelConfig.get_segment_frames, and the largest extent of
-        the stages of a segment: the trace, the smoothed trace and the padded rolling min, in the trace extended by the
-        pads of "line" edges
+        the segment length of maximin.wgsl in a layout, see KernelConfig.get_segment_frames, and the floats of its
+        arrays: the largest extent of the stages of a segment (the trace, the smoothed trace and the padded rolling min,
+        in the trace extended by the pads of "line" edges), rounded up to a multiple of CAPACITY_MULTIPLE where the
+        workgroup memory holds it. Larger arrays give the same values
         """
         segment_frames = config.get_segment_frames(tiled, self.window, self._n_frames, self._max_segment_frames)
         n_extended = self._n_frames + 2 * self._padding
-        capacity = max(
+        extent = max(
             min(n_extended, segment_frames + 4 * self._half_window + 2 * self._radius),
             min(n_extended, segment_frames + 2 * self._half_window) + 2 * self._half_window,
         )
-        return segment_frames, capacity
+        return segment_frames, max(extent, min(self._max_capacity, round_up(extent, CAPACITY_MULTIPLE)))
 
     def _get_batch(self, n_traces: int, tiled_width: int | None) -> int:
         """the traces of a batch of encode: as many as their envelope fits in MAX_ENVELOPE_BYTES, whole rows when tiled"""
