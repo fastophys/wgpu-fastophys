@@ -1,9 +1,8 @@
 """
 The data of the kernel tests: a crop of each of the two test movies, in two sets of frames; the file of each kernel,
 with the inputs and the expected outputs of one of its dispatches in the pipeline on a crop (store.py); and the
-expected final output of the pipeline on each crop. The set "ci" has the first 1,000 frames of each crop, for the tests
-on GitHub Actions, and the set "full" all the frames, for the tests on a local GPU. The data is in data/kernel_tests/ of
-the repository, which git ignores.
+expected final output of the pipeline on each crop. The set "ci" has the first 1,000 frames of each crop, for quick
+tests, and the set "full" all the frames. The data is in data/kernel_tests/ of the repository, which git ignores.
 """
 
 import re

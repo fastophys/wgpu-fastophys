@@ -65,7 +65,7 @@ import { TUNING_SHADERS, measureUploadBytes, tuneKernelConfig } from "./tuning.j
 import { showTuning } from "./ui/tuning_panel.js";
 import { TiffMovie } from "./io/tiff.js";
 import { ScanImageTiff, isScanImageTiff } from "./io/scanimage_tiff.js";
-import { Hdf5Movie, ZarrMovie } from "./io/array_movie.js";
+import { AviMovie, Hdf5Movie, ZarrMovie } from "./io/array_movie.js";
 import {
     PiecewiseRigidMotionCorrector,
     RigidMotionCorrector,
@@ -288,7 +288,7 @@ const colormapTextures = {};
 const colormapChoices = loadColormapChoices();
 const colormapMenu = new ColormapMenu();
 let movie = null;
-// the name of the file or folder of the movie, with the path of its array in an HDF5 file or a zarr folder
+// the name of the file or folder of the movie, with the path of its array in an HDF5 file or a folder
 let movieName = null;
 // whether the movie is a raw movie, of 8-bit or 16-bit integers
 let raw = false;
@@ -1571,7 +1571,7 @@ async function loadMovie(name, openMovie) {
         camera = new THREE.OrthographicCamera(-1, 1, opened.height / 2, -opened.height / 2, 0.1, 10);
         camera.position.z = 1;
         movie = opened;
-        // the name of the file or folder, and the path of the array in it of an HDF5 file or a zarr folder
+        // the name of the file or folder, and the path of the array in it of an HDF5 file or a folder
         movieName = movie.path === undefined ? name : `${name} ${movie.path}`;
         view.value.set(0, 0, movie.width, movie.height);
 
@@ -1740,10 +1740,10 @@ async function clearMovie() {
 }
 
 /**
- * A drop, its entry (the entry of the first item, for a folder) and its Files: a folder is a zarr folder; an HDF5
- * file holds a movie, or a motion correction of masknmf for the open raw movie; other files are TIFF or ScanImage
- * movies. The array of a zarr folder or an HDF5 file opens as the movie, or the start dialog chooses it if there are
- * several.
+ * A drop, its entry (the entry of the first item, for a folder) and its Files: a folder with AVI files holds their
+ * movie, with its subfolders, else it is a zarr folder; an HDF5 file holds a movie, or a motion correction of masknmf
+ * for the open raw movie; other files are TIFF or ScanImage movies. The array of a folder or an HDF5 file opens as the
+ * movie, or the start dialog chooses it if there are several: the AVI files of a folder are an array.
  */
 async function openDrop(entry, files) {
     if (isBusy()) {
@@ -1752,8 +1752,9 @@ async function openDrop(entry, files) {
     }
     const folder = await getDroppedFolder(entry, files);
     if (folder !== null) {
-        const { arrays } = await ZarrMovie.list(folder.files);
-        await chooseArray(folder.name, arrays, (path) => ZarrMovie.open(folder.name, folder.files, path));
+        const FolderMovie = folder.files.some(([path]) => /\.avi$/i.test(path)) ? AviMovie : ZarrMovie;
+        const { arrays } = await FolderMovie.list(folder.files);
+        await chooseArray(folder.name, arrays, (path) => FolderMovie.open(folder.name, folder.files, path));
         return;
     }
     const [file] = files;

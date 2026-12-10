@@ -1,8 +1,9 @@
-// A movie [n_frames, height, width] in an array of an HDF5 file (Hdf5Movie) or of a zarr folder (ZarrMovie), read
-// lazily by a pool of module workers (hdf5_worker.js, zarr_worker.js), each with its own reader of the file or folder:
-// the frames of a read are split between the workers. It gives the members of TiffMovie: an array of 8-bit or 16-bit
-// integers is a raw movie, which the motion correction reads with readRowsPerFrame, and a float32 array is a motion
-// corrected movie. The compression reads either with getRows, in float32. HDF5 and zarr give no frame rate.
+// A movie [n_frames, height, width] in an array of an HDF5 file (Hdf5Movie) or of a zarr folder (ZarrMovie), or in the
+// AVI files of a folder (AviMovie), read lazily by a pool of module workers (hdf5_worker.js, zarr_worker.js,
+// avi_worker.js), each with its own reader of the file or folder: the frames of a read are split between the workers.
+// It gives the members of TiffMovie: an array of 8-bit or 16-bit integers is a raw movie, which the motion correction
+// reads with readRowsPerFrame, and a float32 array is a motion corrected movie. The compression reads either with
+// getRows, in float32. HDF5 and zarr give no frame rate, the AVI files of a Miniscope that of their metaData.json.
 
 // the workers of a movie, at most
 const MAX_WORKERS = 4;
@@ -52,8 +53,8 @@ function startWorker(url) {
 }
 
 class ArrayMovie {
-    /** see Hdf5Movie.open and ZarrMovie.open */
-    constructor(name, workers, path, [nFrames, height, width], dtype, chunkFrames) {
+    /** see Hdf5Movie.open, ZarrMovie.open and AviMovie.open */
+    constructor(name, workers, path, [nFrames, height, width], dtype, chunkFrames, frameRate) {
         // the name of the file or folder, as the File of a TiffMovie gives it
         this.file = { name };
         // the path of the array in the file or folder
@@ -63,7 +64,8 @@ class ArrayMovie {
         this.width = width;
         // "uint8", "int8", "uint16" or "int16" for a raw movie, "float32" for a motion corrected movie
         this.dtype = dtype;
-        this.frameRate = null;
+        // the frames per second that the file or folder gives, null if it gives none
+        this.frameRate = frameRate;
         this._arrayType = ARRAY_TYPES[dtype];
         this._workers = workers;
         // the frames of the chunks that a worker decompresses whole, null for a contiguous array
@@ -90,8 +92,8 @@ class ArrayMovie {
         const workers = Array.from({ length: nWorkers }, () => startWorker(url));
         try {
             const replies = await Promise.all(workers.map((worker) => worker.request({ type: "open", source, path })));
-            const { shape, dtype, chunkFrames } = replies[0];
-            return new this(name, workers, path, shape, dtype, chunkFrames);
+            const { shape, dtype, chunkFrames, frameRate = null } = replies[0];
+            return new this(name, workers, path, shape, dtype, chunkFrames, frameRate);
         } catch (error) {
             workers.forEach((worker) => worker.terminate());
             throw error;
@@ -171,5 +173,21 @@ export class ZarrMovie extends ArrayMovie {
     /** the movie of the array at path of the folder name, its Files by their paths in it */
     static open(name, files, path) {
         return this._open(new URL("./zarr_worker.js", import.meta.url), name, { files }, path);
+    }
+}
+
+/** A movie in the AVI files of a folder, as a Miniscope writes them, see ArrayMovie and avi_worker.js */
+export class AviMovie extends ArrayMovie {
+    /**
+     * the folders with AVI files of a folder, its Files by their paths in it ([path, File] each), as arrays, see
+     * ArrayMovie._list
+     */
+    static list(files) {
+        return this._list(new URL("./avi_worker.js", import.meta.url), { files });
+    }
+
+    /** the movie of the AVI files of the folder at path of the folder name, its Files by their paths in it */
+    static open(name, files, path) {
+        return this._open(new URL("./avi_worker.js", import.meta.url), name, { files }, path);
     }
 }

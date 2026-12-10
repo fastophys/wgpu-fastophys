@@ -13,7 +13,7 @@ This file describes the objects that the UI uses, their data, the GPU helpers, t
 |---|---|---|---|---|
 | `KernelConfig` | `kernel_config.js` | `tuneKernelConfig()`, or `loadKernelConfig(key)` from the browser storage | The parameters of the kernels for the GPU, see "The kernel config and the tuner". | The page |
 | `TiffMovie` | `tiff.js` | `TiffMovie.open(file)` | The `File`, the shape, the dtype, the offset of the frames, the frame rate. | Until `destroy()` |
-| `Hdf5Movie`, `ZarrMovie` | `array_movie.js` | `Hdf5Movie.open(file, path)`, `ZarrMovie.open(name, files, path)` | The workers that read an array of an HDF5 file or a zarr folder, the shape, the dtype. | Until `destroy()` |
+| `Hdf5Movie`, `ZarrMovie`, `AviMovie` | `array_movie.js` | `Hdf5Movie.open(file, path)`, `ZarrMovie.open(name, files, path)`, `AviMovie.open(name, files, path)` | The workers that read an array of an HDF5 file or a zarr folder, or the AVI files of a folder, the shape, the dtype, the frame rate. | Until `destroy()` |
 | `ScanImageTiff` | `scanimage_tiff.js` | `await ScanImageTiff.open(file, { channel })` | The `File` of a raw movie, the shape, the dtype, the places of the pages, ScanImage's metadata. | The page |
 | `RigidMotionCorrector` | `motion_correction.js` | `new RigidMotionCorrector(options)` | The template, and the shaders and buffers of the motion correction. | Until `destroy()` |
 | `PiecewiseRigidMotionCorrector` | `motion_correction.js` | `new PiecewiseRigidMotionCorrector(options)` | The template, the patches, and the shaders and buffers of the piecewise rigid motion correction. | Until `destroy()` |
@@ -49,18 +49,20 @@ movie.
 | `getRows(start, stop, firstRow, lastRow)` | A promise of the rows `firstRow:lastRow` of the frames `start:stop` in float32, one `Float32Array` per frame. `tiff_rows_worker.js` reads them, and converts the integers of a raw movie to float32 after it swaps the bytes of a big-endian file. The compression reads a movie with this function. |
 | `destroy()` | Stops the worker of `getRows`. |
 
-## `Hdf5Movie` and `ZarrMovie`: `array_movie.js`
+## `Hdf5Movie`, `ZarrMovie` and `AviMovie`: `array_movie.js`
 
-A movie in an array of 3 dimensions, `[frames, height, width]`, of an HDF5 file or of a zarr folder. At most 4 module
-workers read each movie (`MAX_WORKERS`), each with its own reader of the file or folder: `hdf5_worker.js` with h5wasm,
-`zarr_worker.js` with zarrita. The two classes have the members of `TiffMovie`, so the UI, the motion correction and the compression read
-them as TIFF movies.
+A movie in an array of 3 dimensions, `[frames, height, width]`, of an HDF5 file or of a zarr folder, or in the AVI files
+of a folder. At most 4 module workers read each movie (`MAX_WORKERS`), each with its own reader of the file or folder:
+`hdf5_worker.js` with h5wasm, `zarr_worker.js` with zarrita, `avi_worker.js` with its own reader of AVI files. The
+three classes have the members of `TiffMovie`, so the UI, the motion correction and the compression read them as TIFF
+movies. A new format of this kind needs only a worker that answers the messages `list`, `open` and `read` of
+`hdf5_worker.js`, and a class of three lines.
 
 | Member | Description |
 |---|---|
-| `static async list(file)`, `static async list(files)` | The arrays of 3 dimensions of 8-bit or 16-bit integers or float32 values of the file or folder, `{ arrays, motionCorrection }`: `arrays` holds `{ path, shape, dtype }` of each. For an HDF5 file, `motionCorrection` tells if it holds masknmf's motion correction (`RigidRegistrationArray` or `PiecewiseRigidRegistrationArray`). `files` holds the Files of the folder by their paths in it, `[path, File]` each. |
+| `static async list(file)`, `static async list(files)` | The arrays of 3 dimensions of 8-bit or 16-bit integers or float32 values of the file or folder, `{ arrays, motionCorrection }`: `arrays` holds `{ path, shape, dtype }` of each. For an HDF5 file, `motionCorrection` tells if it holds masknmf's motion correction (`RigidRegistrationArray` or `PiecewiseRigidRegistrationArray`). `files` holds the Files of the folder by their paths in it, `[path, File]` each. Each folder with AVI files is an array, at the path `/<folder>`, `/` for the dropped folder. |
 | `static async open(file, path)`, `static async open(name, files, path)` | The movie of the array at `path`. |
-| `nFrames`, `height`, `width`, `dtype`, `frameRate` | As `TiffMovie`. `frameRate` is `null`: HDF5 and zarr give none. |
+| `nFrames`, `height`, `width`, `dtype`, `frameRate` | As `TiffMovie`. `frameRate` is `null` for HDF5 and zarr, which give none. For AVI files, it is the `frameRate` of the `metaData.json` of their folder, or `null`. |
 | `file`, `path` | `{ name }`, the name of the file or folder, and the path of the array in it. |
 | `async getFrame(t)`, `async readRowsPerFrame(...)`, `getRows(...)` | As `TiffMovie`. A read splits its frames into consecutive parts, about one per worker. Each part is one request to a worker, which transfers the values back in one buffer. The arrays of a part are views of that buffer. `getRows` converts the integers of a raw movie to float32 on the main thread. |
 | `destroy()` | Stops the workers. Their open requests fail. |
@@ -87,6 +89,21 @@ Reads of 300 whole frames, and of 64 rows of 300 frames, of the raw test movie o
 
 The values were equal to those of h5py and zarr in Python. The movies of the HDF5 and zarr files gave the ranks of the
 same movies as TIFF files.
+
+`avi_worker.js` reads the AVI files that a Miniscope writes, without a library: uncompressed 8-bit grayscale frames,
+of the FourCC `GREY`, `Y800` or `Y8`. The AVI files of a folder are one movie, in the order of the numbers in their
+names (`2.avi` before `10.avi`). For each file, the worker reads the chunk headers of the RIFF file, its `hdrl` list and
+the `idx1` index of the frames, about 10 small reads. The index gives the byte offset of each frame in its file, so the
+rows of a frame are one `File.slice`, with no decoding. The worker removes the padding of the rows to multiples of 4
+bytes and keeps the rows in their order in the file. Entries of size 0 in the index, the frames that the writer
+dropped, are not frames of the movie. The frame rate is the `frameRate` of the `metaData.json` of the folder
+(`"20FPS"`), or of its only file whose name ends with `metaData.json`. The worker does not use the frame rate of the
+AVI header: Miniscope files of 20 FPS declare 60.
+
+The 24 AVI files of the Miniscope recording of `concat_1p.tiff` (23,711 frames of 600 x 600 pixels) gave the frames of
+the TIFF file. With the files in the page cache, on the computer of the Radeon 780M in Firefox, `list` and `open` took
+about 30 ms each. A random frame took about 1 ms, as from the TIFF file. Reads of 500 whole frames ran at 1.65 GiB/s,
+and at 1.70 GiB/s from the TIFF file.
 
 ## `ScanImageTiff`: `scanimage_tiff.js`
 

@@ -3590,7 +3590,7 @@ each kernel, one with fastplotlib and one in the browser.
 ### 10.1 The Test Data
 
 The tests use crops of a two-photon movie and of a one-photon movie, in two sets of frames: "ci", the first 1,000
-frames, for the tests on GitHub Actions, and "full", all the frames, for the tests on a local GPU. Table 28 lists the
+frames, whose tests take a few minutes, and "full", all the frames, whose tests take about 8 minutes. Table 28 lists the
 crops. `make_crops.py` cuts them from the movies in `data/` into `data/kernel_tests/crops/<movie>_<set>.tif`, as raw
 movies, whose motion the pipeline corrects first:
 
@@ -3807,18 +3807,4 @@ files, because Firefox doesn't give the name of the device. Run `write_views.py`
 
 ```
 MOVIE=2p GPU=amd_radeon_780m_radv_phoenix [SET=ci] [POWER=low-power] node js/tests/kernel_capture.mjs
-```
-
-### 10.8 GitHub Actions
-
-The workflow `.github/workflows/kernel-tests.yml` runs `test_reference.py`, then `test_kernels.py`,
-`test_variants.py` and `test_pipeline.py` with lavapipe, Mesa's Vulkan driver on the CPU, on the files of the set "ci".
-It downloads the test data from the assets of the release `kernel-tests-ci` of the repository: a tar archive of the
-crops, the kernel files and the final outputs of the set "ci". An asset holds at most 2 GiB, so the archive is in
-parts:
-
-```
-cd data/kernel_tests
-tar -cf - crops/2p_ci.tif crops/1p_ci.tif kernels/ci pipeline/ci | split -b 1900M - kernel-tests-ci.tar.part
-gh release create kernel-tests-ci kernel-tests-ci.tar.part* --title "Kernel test data" --notes "the set ci"
 ```

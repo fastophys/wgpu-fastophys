@@ -13,15 +13,14 @@ The tests of the browser UI are also in `js/tests/`. `js/CLAUDE.md` describes th
 2. [Running the Tests](#2-running-the-tests)
 3. [Viewing a Kernel](#3-viewing-a-kernel)
 4. [Making the Test Data](#4-making-the-test-data)
-5. [GitHub Actions](#5-github-actions)
 
 ## 1. Structure
 
 ### 1.1 The Test Data
 
 The tests use crops of two raw movies in `data/`: a two-photon movie and a one-photon movie (Table 1). Each crop is in
-two sets of frames. The set "ci" has the first 1,000 frames, for the tests on GitHub Actions. The set "full" has all
-the frames, for the tests on a local GPU.
+two sets of frames. The set "ci" has the first 1,000 frames, and its tests take a few minutes. The set "full" has all
+the frames, and its tests take about 8 minutes.
 
 **Table 1** The crops of the test movies
 
@@ -400,20 +399,3 @@ demixing, and records the dispatches as `make_kernel_files.py` does. Table 8 giv
 | ci | 1p | 150 s | 74 s |
 | full | 2p | 570 s | |
 | full | 1p | 553 s | |
-
-## 5. GitHub Actions
-
-The workflow `.github/workflows/kernel-tests.yml` runs the tests of the set "ci": `test_reference.py`, then
-`test_kernels.py`, `test_variants.py` and `test_pipeline.py` with lavapipe, Mesa's Vulkan driver on the CPU. It
-downloads the test data from the assets of the release `kernel-tests-ci` of the repository: a tar archive of the crops,
-the kernel files and the final outputs of the set "ci". An asset holds at most 2 GiB, so the archive is in parts. These
-commands make the release:
-
-```
-cd data/kernel_tests
-tar -cf - crops/2p_ci.tif crops/1p_ci.tif kernels/ci pipeline/ci | split -b 1900M - kernel-tests-ci.tar.part
-gh release create kernel-tests-ci kernel-tests-ci.tar.part* --title "Kernel test data" --notes "the set ci"
-```
-
-To replace the test data, delete the release with `gh release delete kernel-tests-ci --cleanup-tag --yes`, then make it
-again.

@@ -5,7 +5,7 @@ The options of the kernel tests and the adapter that they run on.
 
 The tests run on the KERNEL_TESTS_ADAPTER-th of fastplotlib's adapters (0 by default, in the order of
 VK_ICD_FILENAMES). The outputs must equal the expected ones within float error (see test_kernels.py), on the GPU of the
-expected outputs as on another device, as on GitHub Actions.
+expected outputs as on another device.
 
 Usage, from the root of the repository: PYTHONPATH=python pytest python/tests/kernels [--set ci]
 """

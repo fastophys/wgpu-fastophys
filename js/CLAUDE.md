@@ -19,7 +19,7 @@ Each term has one meaning in this file and in `docs/`.
 | Term | Meaning |
 |---|---|
 | movie | The motion corrected recording: `n_frames` frames of `height` x `width` pixels, float32, in a TIFF file, in an HDF5 file or in a zarr folder. `compress` can also make it from a raw movie on the GPU, as int16 values. |
-| raw movie | The recording as the microscope saved it: 8-bit or 16-bit integers. It is in a ScanImage BigTIFF file, in a TIFF file whose frames follow each other, in an HDF5 file or in a zarr folder. The motion correction makes the movie from it. |
+| raw movie | The recording as the microscope saved it: 8-bit or 16-bit integers. It is in a ScanImage BigTIFF file, in a TIFF file whose frames follow each other, in an HDF5 file, in a zarr folder or in the AVI files of a Miniscope folder. The motion correction makes the movie from it. |
 | template | The reference image of the motion correction. Each frame moves onto it. |
 | shift | The displacement of a frame onto the template, in rows and columns, in pixels. |
 | patch | One of the overlapping regions of a frame in the piecewise rigid motion correction. Each patch has its own shift. |
@@ -58,8 +58,9 @@ Each term has one meaning in this file and in `docs/`.
    the results.
 4. Choose the device. The menu has one entry for each adapter that the browser gives. With two GPUs, "low power"
    usually selects the integrated GPU and "high performance" the discrete GPU.
-5. Drop a movie or a raw movie onto the page: a TIFF or HDF5 file, or a zarr folder. If the file or folder holds
-   several arrays, choose one in the start dialog. A later drop of another movie clears the page and opens it.
+5. Drop a movie or a raw movie onto the page: a TIFF or HDF5 file, a zarr folder, or a Miniscope folder of AVI files.
+   If the file or folder holds several arrays, choose one in the start dialog. A later drop of another movie clears the
+   page and opens it.
 6. In the start dialog, type the frame rate if the file does not give it, and choose the first step: the motion
    correction of a raw movie, or the compression.
 7. In the card of each step at the left, set the values of its parameters, then click "Run": the motion correction,
@@ -145,12 +146,13 @@ them. `ui_test.mjs` does not compare the results with the Python version.
 | Raw movie file | A TIFF file as a movie file, but with 8-bit or 16-bit integers, little-endian or big-endian. Or a ScanImage BigTIFF file: little-endian, uncompressed, 8-bit or 16-bit integers, one plane and one scan field. The pages must have a constant stride (`ScanImageTiff` in `scanimage_tiff.js`). The UI reads the first saved channel. |
 | HDF5 file | A dataset of 3 dimensions, `[frames, height, width]` (`Hdf5Movie` in `array_movie.js`). Its values are uint8, int8, uint16, int16 or float32. Contiguous, or chunked with the filters that h5wasm has, such as gzip. |
 | Zarr folder | An array of zarr v2 or v3, also sharded, with the shape and the values of an HDF5 dataset (`ZarrMovie` in `array_movie.js`). Its codecs are those of numcodecs: blosc, zstd, gzip and lz4. Drop the folder of the array, or of a group with it. |
+| Miniscope folder | The AVI files of a folder, as a Miniscope writes them (`0.avi`, `1.avi`, ... or `msCam1.avi`, ...): one movie, the files in the order of the numbers in their names (`AviMovie` in `array_movie.js`). Uncompressed 8-bit grayscale frames (the FourCC `GREY`, `Y800` or `Y8`), with the `idx1` index of the frames, in files of at most 1 GB. Other codecs, such as FFV1 or MJPEG, and files of more than 1 GB (OpenDML) give an error. The rows keep their order in the files. Each subfolder with AVI files is another array. |
 | Reads of HDF5 and zarr | Speeds on the Radeon 780M in Firefox, for reads of 300 whole frames of the raw test movie. A contiguous HDF5 dataset: 1.75 GiB/s. With gzip: 0.66 GiB/s. Zarr v2 with blosc: 0.51 GiB/s. Zarr v3 with zstd: 0.69 GiB/s. A read of some rows decompresses whole chunks, so bands of rows of chunked arrays are slow. |
 | Frames of the motion correction | Sides of at most 2,048 pixels after the padding, with 32 KiB of workgroup memory. The kernels pad a side with a prime factor above 7 to masknmf's `next_fast_len` (`nextFastLen` in `motion_correction.js`). |
 | GPU memory of the motion correction | 3 buffers of at most 512 MiB for the parts of a batch (`MAX_PART_BYTES` in `motion_correction.js`), and at most 512 MiB of uploads of the raw frames. The correction of the parts of a chunk adds buffers of at most 64 MiB (`MAX_CORRECTION_BYTES`). |
 | Patches of the piecewise rigid motion correction | Sizes whose prime factors are 2, 3, 5 and 7: `getPatchStarts` in `motion_correction.js` rounds masknmf's sizes up to `nextFastLen`. At most 65,535 patches in a frame (`maxComputeWorkgroupsPerDimension`). |
 | Number of frames | In the description of the first page of a TIFF file: tifffile's `{"shape": [n_frames, height, width]}` or ImageJ's `images=`, with one channel. In a ScanImage file, the pages. In an HDF5 or zarr array, its first dimension. |
-| Frame rate | ImageJ's `finterval` in the description, ScanImage's metadata, or typed in by the user in the start dialog. HDF5 and zarr give none. |
+| Frame rate | ImageJ's `finterval` in the description, ScanImage's metadata, the `frameRate` of the `metaData.json` of a Miniscope folder (or of its only `*metaData.json`, such as `neural_metaData.json`), or typed in by the user in the start dialog. HDF5 and zarr give none. The AVI header is never used: Miniscope files of 20 FPS declare 60. |
 | Field of view | At least 10 pixels in each dimension (`checkFovSize` in `compressor.js`). |
 | Blocks of the compression | Even sizes, at most 64 columns and 1,024 pixels (`QR_MAX_ROWS` in `compressor.js`), and at most 23 components (`MAX_COMPONENTS`): `block_products.wgsl` takes 28 columns of the sketch, with 5 oversamples. The card of the compression checks them. |
 | GPU memory of the compression | Two row groups of one row of blocks and the buffers of one stage. A row of blocks of all frames has 32 x `width` x `n_frames` x 4 bytes. With the motion correction: one row group of one row of blocks in int16 values (32 x `width` x `n_frames` x 2 bytes), the buffers of one stage, and 320 MiB for the motion correction and its uploads (`CORRECTION_BYTES` in `compressor.js`). `compress` stops with an error if they do not fit. With `motionCorrector` and one motion correction read, the read also holds the buffers of the shift estimation if they fit (`getEstimationBytes` in `motion_correction.js`): about 0.7 GiB for rigid shifts and 2.1 GiB for piecewise rigid shifts of 512 x 512 frames. Else `compress` estimates the shifts first. |
@@ -185,9 +187,10 @@ package in `../python/w_uphoria/`. The table gives their paths in that folder.
 | `src/io/tiff.js` | Opens a TIFF file of a movie or a raw movie from a `File`, and reads frames and rows of frames. | tifffile |
 | `src/io/tiff_rows_worker.js` | Reads rows of frames for the compression in a Web Worker. | none |
 | `src/io/scanimage_tiff.js` | Opens a ScanImage BigTIFF file of a raw movie from a `File`, and reads its frames. | `io/_scanimage_tiff.py` |
-| `src/io/array_movie.js` | Opens an array of an HDF5 file or of a zarr folder as a movie, and reads it with a pool of Web Workers. | h5py, zarr |
+| `src/io/array_movie.js` | Opens an array of an HDF5 file or of a zarr folder, or the AVI files of a folder, as a movie, and reads it with a pool of Web Workers. | h5py, zarr |
 | `src/io/hdf5_worker.js` | Reads an HDF5 file with h5wasm in a Web Worker, for `array_movie.js`. | none |
 | `src/io/zarr_worker.js` | Reads a zarr folder with zarrita in a Web Worker, for `array_movie.js`. | none |
+| `src/io/avi_worker.js` | Reads the AVI files of a folder in a Web Worker, for `array_movie.js`: each frame by its position in the `idx1` index of its file, and the frame rate of the `metaData.json` of the folder. | none |
 | `vendor/` | `zarrita.js`: zarrita, @zarrita/storage and numcodecs in one ES module, which `build_vendor.mjs` makes, with their licenses. | none |
 | `src/motion_correct/motion_correction.js` | The template and the shifts of the rigid and the piecewise rigid motion correction of a raw movie, and its motion corrected frames for the compression. | `motion_correct/_correctors.py`, `motion_correct/_correction.py` |
 | `src/motion_correct/frames.js` | The motion corrected frames of a raw movie, as a texture. The rolling mean of the raw and the motion corrected frames of the tab of the motion correction, from caches of the frames of the window on the GPU (`RollingFrames`). | `motion_correct/_viz.py`; the rolling mean has no Python version |
@@ -236,9 +239,9 @@ The data moves in this order:
    has no stored kernel config, on a device of its own, and stores the config. The first drop waits for it, then
    `setKernelConfig` sets the config of the chosen adapter.
 2. A drop of a file opens it as a `ScanImageTiff` if it has ScanImage's header, as an `Hdf5Movie` if it is an HDF5
-   file, else as a `TiffMovie`. A drop of a folder opens it as a `ZarrMovie`. The UI shows its frames. A movie of
-   integers is a raw movie. If a movie is open, `clearMovie` in `main.js` frees all its GPU memory first
-   (`destroyComputations` in `gpu.js`).
+   file, else as a `TiffMovie`. A drop of a folder opens it as an `AviMovie` if it holds AVI files, else as a
+   `ZarrMovie`. The UI shows its frames. A movie of integers is a raw movie. If a movie is open, `clearMovie` in
+   `main.js` frees all its GPU memory first (`destroyComputations` in `gpu.js`).
 3. The start dialog gives the frame rate and the first step. For a raw movie, a run of the motion correction runs a
    `RigidMotionCorrector` or a `PiecewiseRigidMotionCorrector`: the template, then the shifts. `MotionCorrectedFrames`
    computes the motion corrected frames from the shifts.
@@ -259,8 +262,8 @@ Web Workers keep the main thread free:
 
 - `tiff_rows_worker.js` reads the rows of frames for the compression while the GPU works.
 - `rois_worker.js` computes the contours while the next iteration runs.
-- `hdf5_worker.js` and `zarr_worker.js` read and decompress the frames of HDF5 files and zarr folders, 4 workers for
-  each movie.
+- `hdf5_worker.js`, `zarr_worker.js` and `avi_worker.js` read the frames of HDF5 files, zarr folders and AVI files,
+  and decompress those of HDF5 files and zarr folders, 4 workers for each movie.
 
 `upload_bytes_worker.js` keeps GPU memory away from the page: the tuner measures the upload memory in it and
 terminates it after the measurement. Firefox frees the GPU memory of a terminated worker at once, but that of a page

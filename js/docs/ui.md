@@ -172,7 +172,7 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `device` | The `GPUDevice` of the computations and of three.js. | `loadMovie`, at the first drop |
 | `renderer` | The `THREE.WebGPURenderer` of the image canvas, on `device`. | `loadMovie`, at the first drop |
 | `scene`, `camera` | The three.js scene and its `OrthographicCamera`. | `loadMovie`. `resize` sets the left and right of the camera. |
-| `movie`, `movieName` | The `TiffMovie`, the `ScanImageTiff` of a ScanImage file, or the `Hdf5Movie` or `ZarrMovie` of an array of an HDF5 file or a zarr folder. Its name, with the path of the array in an HDF5 file or a zarr folder. | `loadMovie` |
+| `movie`, `movieName` | The `TiffMovie`, the `ScanImageTiff` of a ScanImage file, the `Hdf5Movie` or `ZarrMovie` of an array of an HDF5 file or a zarr folder, or the `AviMovie` of the AVI files of a folder. Its name, with the path of the array in an HDF5 file or a folder. | `loadMovie` |
 | `opening` | `true` while `loadMovie` opens a movie. | `loadMovie` |
 | `raw`, `imageNames` | Whether the movie is a raw movie, of 8-bit or 16-bit integers. The names of the images of the row: `RAW_IMAGE_NAMES` for a raw movie, else `IMAGE_NAMES`. | `loadMovie` |
 | `movieTexture`, `movieRange` | The `r32float` texture of the movie frame that the movie image shows, and the contrast range of the movie image. | `addMovieImage`, `loadMovie`. `showFrame` writes the texture. |
@@ -282,12 +282,12 @@ only during the event.
 
 | Dropped item | What `openDrop` does |
 |---|---|
-| A folder | Opens it as a zarr folder. `getDroppedFolder` reads the Files of the folder and of its subfolders. `ZarrMovie.list` gives its arrays. |
+| A folder | `getDroppedFolder` reads the Files of the folder and of its subfolders. A folder with AVI files opens as the AVI files of a Miniscope: `AviMovie.list` gives each folder with AVI files as an array. Another folder opens as a zarr folder: `ZarrMovie.list` gives its arrays. |
 | A `.h5` or `.hdf5` file | `Hdf5Movie.list(file)` gives its datasets. If the file holds masknmf's motion correction, `openMotionCorrection(file)` loads it for the open raw movie that starts with the motion correction. |
 | Another file | `loadMovie` opens the file as a `ScanImageTiff` if `isScanImageTiff(file)` is `true`, else as a `TiffMovie`. |
 
-For a zarr folder or an HDF5 file of a movie, `chooseArray` opens its array of 3 dimensions of 8-bit or 16-bit
-integers or float32 values. If there are several such arrays, the status shows "name holds N arrays: choose the
+For a folder or an HDF5 file of a movie, `chooseArray` opens its array of 3 dimensions of 8-bit or 16-bit integers or
+float32 values. If there are several such arrays, the status shows "name holds N arrays: choose the
 dataset", and the start dialog shows the dataset menu (`startDialog.chooseArray`). An entry shows the path, the shape
 and the dtype of an array. A choice opens that array with `loadMovie`. If there is no such array, the status shows an
 error.
@@ -311,15 +311,15 @@ A test cannot give the entry of a folder. So `dropFile` of `tests/helpers.mjs` d
 4. `preloadShaders` fetches all WGSL files of the computations from `../../kernels/`.
 5. `main.js` creates the renderer on the image canvas and the device, and the two colormaps.
 6. If a movie is open, `clearMovie()` clears it, see "A drop of a new movie: `clearImages()` and `clearMovie()`".
-7. `openMovie()` gives the movie: a `TiffMovie`, a `ScanImageTiff`, an `Hdf5Movie` or a `ZarrMovie`. A movie whose
-   `dtype` is not `"float32"` is a raw movie.
+7. `openMovie()` gives the movie: a `TiffMovie`, a `ScanImageTiff`, an `Hdf5Movie`, a `ZarrMovie` or an `AviMovie`. A
+   movie whose `dtype` is not `"float32"` is a raw movie.
 8. `main.js` creates the scene and the camera. It sets the view to the whole field of view.
 9. The contrast range of the movie image, `movieRange`, is the minimum and maximum of 10 frames spread over the movie.
 10. `addMovieImage()` creates the movie texture with `createTexture`, and adds the movie image and its colorbar.
 11. The frame rate of the movie, or `null`, goes into the card of the compression, and the cards check their values
     against the movie. `main.js` hides the drop zone, shows the viewer, calls `resize()` and shows frame 0. For a raw
     movie, it also shows the shifts canvas.
-12. The status shows "name: N dtype frames of H x W pixels". For an HDF5 file or a zarr folder, the path of the array
+12. The status shows "name: N dtype frames of H x W pixels". For an HDF5 file or a folder, the path of the array
     follows the name.
 13. `chooseStart(name)` opens the start dialog, see the next section.
 
@@ -868,8 +868,8 @@ text, and its progress bar the progress.
 | First drop during the tuning | "waiting for the kernel parameters..." | None |
 | Failed tuning | "error: the tuning of name failed: ..., the kernels of name use their values before the tuning" | None |
 | First drop | "requesting the WebGPU device...", then "opening name..." | None |
-| HDF5 file or zarr folder with several arrays | "name holds N arrays: choose the dataset" | None |
-| Movie open | "name: N dtype frames of H x W pixels", or "name path: ..." for an array of an HDF5 file or a zarr folder | None |
+| HDF5 file or folder with several arrays | "name holds N arrays: choose the dataset" | None |
+| Movie open | "name: N dtype frames of H x W pixels", or "name path: ..." for an array of an HDF5 file or a folder | None |
 | Start dialog closed | "set the values of the motion correction, then Run", or of the compression | None |
 | Drop while a step runs | "wait for the end of the running step, then drop the file again" | Unchanged |
 | Template of the motion correction, in its run or in the compression | "motion correction: the template...", then "motion correction: the template, step k of N" | Moving without a value, then k of N |
@@ -963,6 +963,9 @@ does not offer it: a new run of the initialization or of the demixing starts fro
 - An HDF5 file or a zarr folder gives a movie from an array of 3 dimensions, `[frames, height, width]`, of 8-bit or
   16-bit integers or float32 values. It gives no frame rate. The tests used HDF5 files without compression and with
   gzip, and zarr folders with blosc and with zstd.
+- A Miniscope folder gives a movie from its AVI files of uncompressed 8-bit grayscale frames (`GREY`, `Y800` or
+  `Y8`), with an `idx1` index, of at most 1 GB each, and the frame rate of its `metaData.json`. Other codecs, such as
+  FFV1 or MJPEG, give an error.
 - The card of the motion correction has the values of masknmf's configs of the rigid and the piecewise rigid motion
   correction, and the template passes. No rolling average of the frames, and no mean subtraction.
 - The UI reads the first saved channel of a ScanImage file.
