@@ -25,6 +25,7 @@ the buffers that connect them, and the sections that describe them.
 7. [The 1p Pipeline](#7-the-1p-pipeline)
 8. [Viewers and Scripts](#8-viewers-and-scripts)
 9. [Kernel Index](#9-kernel-index)
+10. [Kernel Tests](#10-kernel-tests)
 
 ## Compute Shaders
 
@@ -3572,3 +3573,252 @@ the methods that run the kernels, and the sections that describe them.
 | `matvec` | `main` | no script loads it; the starting point | 1.1 |
 | `signal_trace` | | not used: the viewer reads a trace with `SignalBuffers.get_trace` | |
 | `temporal_hals_cumulator` | | not used: the rows of partial sums of superblocks replaced it | |
+
+---
+
+## 10. Kernel Tests
+
+This section presents the tests of the kernels, in `python/tests/kernels/` and `js/tests/`. Each kernel has a file of
+real data: the inputs of one of its dispatches in a run of the pipeline on a crop of a test movie, and the outputs of
+that dispatch, the expected outputs. The demixing kernels, for example, get the compression of the crop. The tests run
+each kernel alone on the inputs of its file and compare its outputs with the expected outputs. They also check that
+numpy, scipy or masknmf compute the expected outputs from the same inputs, and that the variants of the kernel config
+give the expected outputs, all within floating-point error, on any device. An end-to-end test runs the pipeline on the
+raw crop and compares its final output with the expected final output. Two viewers show the inputs and the outputs of
+each kernel, one with fastplotlib and one in the browser.
+
+### 10.1 The Test Data
+
+The tests use crops of a two-photon movie and of a one-photon movie, in two sets of frames: "ci", the first 1,000
+frames, for the tests on GitHub Actions, and "full", all the frames, for the tests on a local GPU. Table 28 lists the
+crops. `make_crops.py` cuts them from the movies in `data/` into `data/kernel_tests/crops/<movie>_<set>.tif`, as raw
+movies, whose motion the pipeline corrects first:
+
+```
+PYTHONPATH=python python python/tests/kernels/make_crops.py
+```
+
+**Table 28** The crops of the test movies
+
+| Movie | File | Rows | Columns | Frames of "full" | Values | Frame rate | Pipeline |
+|---|---|---|---|---|---|---|---|
+| 2p | `ek350_250610_00001.tif` | 0 to 300 | 100 to 500 | 11,796 | int16 | 19.6568 Hz | `TwoPhotonPipeline` |
+| 1p | `concat_1p.tiff` | 200 to 552 | 150 to 550 | 23,711 | uint8 | 20 Hz | `OnePhotonPipeline` |
+
+The 1p crop has 352 rows, not 350. The cells of $\mathbf{U}$ have the side of the greatest common divisor of the block
+starts, the block sizes and the sides of the field of view, which must be a multiple of 4 (Section 2.2). With 352 rows,
+the cells of the 1p crop have 16 × 16 pixels, as in the browser version. Those of the 2p crop have 4 × 4 pixels.
+
+### 10.2 Kernel Files
+
+`make_kernel_files.py` makes the test data of a movie in a set. It runs the pipeline on the raw crop, then the steps of
+Section 10.3, and writes a file for each kernel: the values of its bindings just before and just after one of its
+dispatches. It also writes the final output of the pipeline, for the end-to-end test.
+
+```
+PYTHONPATH=python python python/tests/kernels/make_kernel_files.py --set ci --movie 2p [--adapter 0]
+```
+
+The first run of the pipeline uses the kernel config of the adapter. It writes the final output, masknmf's
+`DemixingResults`, into `data/kernel_tests/pipeline/<set>/<movie>.h5`. The next runs record the dispatches, with the
+original kernel files instead of the variants of the tuning. They wrap `ComputeShader.encode` from outside the package.
+Around the compute pass of the dispatch, they record copies of the bound buffers into the same command encoder, so the
+copies hold exactly what the kernel read and wrote, and they read them back after the submit. A run only counts the
+dispatches of each kernel and the bytes of their copies, and the next run records the middle one of the dispatches
+whose copies hold at most 1 GiB. The first dispatch of a kernel can be a special case: at the first update of HALS,
+each signal has one pixel. The kernels that also run on the simulated noise blocks of the compression (Section 4) are
+recorded on movie data, except `noise_projection`, which runs only on the simulated blocks.
+
+The recording changes nothing in the package: it adds `COPY_SRC` to the usage of the storage and uniform buffers,
+records the arguments of `ring_wgsl`, and records `BlockJacobiEigh` with one compute pass per dispatch, in the same
+order. The copies of a dispatch must fit in the GPU memory beside the pipeline. A kernel whose copies didn't fit is
+recorded in a later run, in at most three runs.
+
+All the runs, and the end-to-end test, give the compressor 3 GiB of free GPU memory (`pipeline_run.py`). The compressor
+measures the free memory and lays out the movie in it (Section 4). Where a movie doesn't fit at once, as all the frames
+of a crop on the RTX A1000, the free memory differs from run to run, and with it the layout and the dispatches.
+
+The file of a kernel is `data/kernel_tests/kernels/<set>/<movie>/<file stem>.<entry point>.h5`. The kernel is a group
+`kernels/<file stem>.<entry point>`, and each array is stored once, in `blobs/`:
+
+```
+kernels/subtract_ring.subtract_ring/    file "subtract_ring.wgsl", composition ["subtract_ring.wgsl"], wgsl_sha256,
+                                        gpu "amd_radeon_780m_radv_phoenix", tolerance 0.0001
+    dispatch_2/                         index 2, n_dispatches 4, grid [1, 350, 1],
+                                        constants {"rank": 2797, "n4": 250, "ring_rank_padded": 108}
+        binding_0/                      name "v", kind "read-only storage", before: a link to /blobs/<f4_4f78...
+        binding_3/                      name "out", kind "storage", before, after, view {"layout": "lines", ...}
+blobs/<f4_6791...                       the expected values of out after the dispatch, float32
+```
+
+`gpu` names the GPU of the expected outputs. `n_dispatches` is the number of dispatches of the kernel in the run that
+counted them, and `index` the recorded one. `write_views.py` adds the attribute `view` to the bindings, and the
+attribute `tolerance` to the kernels that have a reference, for the browser (Sections 10.6 and 10.7):
+
+```
+PYTHONPATH=python python python/tests/kernels/write_views.py [--set ci]
+```
+
+Table 29 gives the time of `make_kernel_files.py` on the Radeon 780M, and the files that it wrote. In the set "full" of
+the 2p crop, the copies of `tile_frames` didn't fit in the GPU memory beside the pipeline in any run, so it has no file
+there.
+
+**Table 29** The kernel files of the crops
+
+| Set | Crop | Time | Kernel files | Size | Largest file | Final output |
+|---|---|---|---|---|---|---|
+| ci | 2p | 187 s | 113 | 5.3 GB | 559 MB | 141 MB |
+| ci | 1p | 150 s | 113 | 4.2 GB | 637 MB | 177 MB |
+| full | 2p | 570 s | 112 | 12.3 GB | 1.36 GB | 535 MB |
+| full | 1p | 553 s | 113 | 13.0 GB | 662 MB | 517 MB |
+
+The composition lists the files of the module in order: `reductions.wgsl` or `random.wgsl` before the file of the
+kernel, `fft.wgsl` after it (Section 1.6). `store.py` reads and writes the kernel files, and `replay.py` runs the
+dispatch of a file again with the current files of `kernels/`.
+
+### 10.3 Kernels Outside the Pipeline
+
+Some kernels don't run in the pipeline of the crops. `extra_steps.py` runs them on data of the pipeline or of the crop:
+
+- the kernels of the figures of Section 1.5 and `matvec` on rows of $\mathbf{V}$, `signal_trace` on the traces of the
+  signals, and `temporal_hals_cumulator` on the inputs of a dispatch of `temporal_hals`;
+- `qr` and `jacobi_eigh` on rows of $\mathbf{V}$ and their Gram matrix, `SpMVImage`, and the local correlation image
+  without subgroups, which runs `trace_statistics_workgroup`;
+- the bit check of the tuner (`count_differences`) and its hardware probes;
+- three test kernels in `python/tests/kernels/wgsl/`, which call the functions of `reductions.wgsl`, `random.wgsl` and
+  `fft.wgsl` on a frame of the crop;
+- a compression of the first 1,000 frames of the raw crop with a motion corrector, with leaves of 64 frames in the TSQR
+  and one line of the FFT per workgroup: it runs the entry points of `block_qr` and `apply_rigid_shifts` that the
+  pipeline doesn't run on these crops.
+
+### 10.4 The Tests
+
+Table 30 lists the tests. pytest runs them on the adapter `KERNEL_TESTS_ADAPTER`, its index in the order of
+`VK_ICD_FILENAMES`, 0 by default, with the files of the set that `--set` gives:
+
+```
+PYTHONPATH=python pytest python/tests/kernels [--set ci]
+```
+
+The tests of the set "ci" took 200 s on the Radeon 780M, 207 s on the RTX A1000 and 393 s on the RTX 3080. Those of
+the set "full" took 486 s on the Radeon 780M and 492 s on the RTX A1000. The generation and the tests of the set "full"
+run the pipeline on all the frames of a crop. Run them on one GPU at a time, with no other GPU work: two of these runs
+at once, on the Radeon 780M and the RTX A1000, hung the laptop.
+
+**Table 30** The kernel tests
+
+| Test | What it checks |
+|---|---|
+| `test_kernels.py` | Each kernel, run alone on the inputs of its file, gives the expected outputs within floating-point error, on any device: integers equal, and at most 0.1% of the floats of a binding differ by more than 1e-4 of its largest magnitude, or by more than the tolerance of the reference where it's larger. 32-bit integers are also compared as float32, for the float32 values that kernels write into `array<u32>`. On another device than that of the expected outputs, the subgroup size probe and kernel configs that don't fit the device are skipped, and `gemm_nn` without subgroups of 64. |
+| `test_reference.py` | The expected outputs equal the outputs of the reference of the kernel on the inputs of the file, within its tolerance. It runs on the CPU. |
+| `test_variants.py` | Each variant that a tuning can choose gives the expected outputs of the default kernel, as `test_kernels.py` compares them (Section 1.8): `gram_loop.wgsl`, the unrolled kernels, `block_sketch` and `block_projection` without the loads of the next frames or rows, and `ring` with each tile of `RING_TILES`. |
+| `test_pipeline.py` | The end-to-end test: the pipeline on the raw crop gives the expected final output, the `DemixingResults`, on any device. It compares measures that don't depend on the free choices of the pipeline, the signs of the components of the compression and the order of the signals. The relative Frobenius differences of $\mathbf{U}\mathbf{V}$, of the mean image and of the noise image must be at most 1e-3, and that of $\mathbf{A}\mathbf{C}^\top$ at most 5e-2. The number of signals must be equal. The signals are matched one to one by the cosine similarity of their footprints, and each pair must have a footprint similarity of at least 0.9 and a trace correlation of at least 0.95. |
+
+The limits of `test_pipeline.py` are the differences between two GPUs on the set "ci", with a margin. Table 31 gives the
+differences of the final output of the RTX A1000 from the expected final output of the Radeon 780M. On the A1000, 2 of
+the 2,797 components of the compression of the 2p crop and 6 of the 3,632 components of the 1p crop have the other
+sign. The 1p crop gives the same 97 signals in the same order. The 2p crop gives the same 208 signals, but 123 of them
+have another index, and 2 of them differ more than the others.
+
+**Table 31** The differences of the final output of the RTX A1000 from that of the Radeon 780M, set "ci"
+
+| Measure | 2p | 1p | Limit |
+|---|---|---|---|
+| Relative Frobenius difference of $\mathbf{U}\mathbf{V}$ | 1.0e-4 | 2.5e-4 | 1e-3 |
+| Relative Frobenius difference of the mean image | 3.3e-6 | 4.6e-6 | 1e-3 |
+| Relative Frobenius difference of the noise image | 3.2e-6 | 5.2e-5 | 1e-3 |
+| Relative Frobenius difference of $\mathbf{A}\mathbf{C}^\top$ | 2.7e-2 | 9.4e-5 | 5e-2 |
+| Lowest footprint similarity of the matched signals | 0.941 | 1.000 | 0.9 |
+| Lowest trace correlation of the matched signals | 0.969 | 1.000 | 0.95 |
+
+The test doesn't compare the other arrays of the `DemixingResults`. Some of them differ by more than floating-point
+error on the same GPU: in two runs on the full 1p crop on the Radeon 780M, the values of the mean of the standard
+correlation image, near 1e-8, differed by up to 0.69 of the largest one. These values are sums that cancel.
+
+### 10.5 References
+
+The reference of a kernel computes its outputs from the inputs of its file with numpy, scipy or masknmf, in float64,
+from the definition of the operation, not by repeating the steps of the kernel. `references/` has a module for each
+module of the package, and each module maps the kernels to their references:
+
+```python
+def get_subtract_ring(inputs: KernelInputs) -> dict[str, np.ndarray]:
+    """out = V - q0 q1"""
+    constants, before = inputs.constants, inputs.before
+    rank, n4, ring_rank_padded = constants["rank"], constants["n4"], constants["ring_rank_padded"]
+    v = before["v"][: rank * 4 * n4].reshape(rank, 4 * n4).astype(np.float64)
+    q0 = before["q0"][: rank * ring_rank_padded].reshape(rank, ring_rank_padded).astype(np.float64)
+    q1 = before["q1"][: ring_rank_padded * 4 * n4].reshape(ring_rank_padded, 4 * n4).astype(np.float64)
+    out = before["out"].astype(np.float64)  # the values that the kernel doesn't write stay as they were
+    out[: rank * 4 * n4] = (v - q0 @ q1).ravel()
+    return {"out": out}
+
+
+REFERENCES = {"subtract_ring.subtract_ring": Reference(get_subtract_ring, 1e-6)}
+```
+
+`KernelInputs` holds the values of the bindings before the dispatch, by name, the override constants with the defaults
+of the code, and the grid. With a tolerance of 1e-6, each value of a float binding may differ from the reference by at
+most 1e-6 times the largest magnitude of the expected values of the binding. Integers must be equal. A binding whose
+values have different magnitudes, such as the fields of a struct, gives a scale for each value. Where the kernel makes
+a free choice, the reference takes it from the expected outputs: the sign of a column of a QR factorization at a zero
+pivot, the position of a maximum among values within float32 rounding of it, and the int16 of a value within float32
+rounding of a half integer.
+
+### 10.6 Viewers
+
+`view.py` shows the file of a kernel with fastplotlib and runs the kernel on the GPU. It shows a row of subplots for
+each binding: its values before the dispatch and, for an output, its expected values, its values after the run, their
+difference and the values of the reference. It also prints the comparison of each output, as `test_kernels.py` makes
+it. The views of `references/` give the shape and the layout of each binding: images with a slider, an image, lines or
+values. A binding without a view is a line of its values.
+
+```
+PYTHONPATH=python python python/tests/kernels/view.py --movie 2p --kernel maximin.maximin [--set ci] [--adapter 0]
+```
+
+`js/tests/kernels/viewer.html` shows the same views in the browser, with the colormaps, the colorbar and the line plots
+of the page. It opens the kernel files that you choose, lists their kernels, and shows each binding before the dispatch
+and its expected values. Then it runs the kernel in the browser and shows the values after the run and their difference
+from the expected values. It has no reference. Serve the root of the repository, open
+`http://localhost:8888/js/tests/kernels/viewer.html?power=low-power` in Firefox, and choose the files of a folder of
+`data/kernel_tests/kernels/`. The parameter `power` chooses the adapter, `high-performance` by default. `build_site.py`
+doesn't publish the folder `js/tests/`.
+
+### 10.7 The Browser Version
+
+`js/tests/kernel_test.mjs` runs the dispatch of each kernel file of a folder in a headed Firefox, each kernel alone on
+the inputs of its file with the `ComputeShader` of `gpu.js`, as `test_kernels.py` runs them with wgpu-native. It
+compares the outputs with the expected outputs as `test_kernels.py` does, with the tolerance of the attribute
+`tolerance` of the kernel, or 1e-4 without one. Firefox gives no subgroups, so it skips `gemm_nn`, `trace_statistics`
+and the subgroup size probe.
+
+```
+KERNELS=data/kernel_tests/kernels/ci/2p [POWER=low-power] node js/tests/kernel_test.mjs
+```
+
+18 kernels run only in the browser version: the `*_bounds` kernels of its cells of 16 × 16 pixels, `region_means` and
+`weighted_rows` of `region_traces.wgsl`, and `frame_mean_texture` of the rolling mean. `js/tests/kernel_capture.mjs`
+records them as `make_kernel_files.py` does: it runs the page through its UI on a crop, from the motion correction to
+the demixing pass, and appends the wrapper of `ComputeShader.encode` to the `gpu.js` that the page loads, so `js/src/`
+stays as it is. It writes a kernel file for each of them into the folder of the movie, beside the files of the Python
+version, and `test_kernels.py` and `test_reference.py` also run on these files. `GPU` gives the attribute `gpu` of the
+files, because Firefox doesn't give the name of the device. Run `write_views.py` after it.
+
+```
+MOVIE=2p GPU=amd_radeon_780m_radv_phoenix [SET=ci] [POWER=low-power] node js/tests/kernel_capture.mjs
+```
+
+### 10.8 GitHub Actions
+
+The workflow `.github/workflows/kernel-tests.yml` runs `test_reference.py`, then `test_kernels.py`,
+`test_variants.py` and `test_pipeline.py` with lavapipe, Mesa's Vulkan driver on the CPU, on the files of the set "ci".
+It downloads the test data from the assets of the release `kernel-tests-ci` of the repository: a tar archive of the
+crops, the kernel files and the final outputs of the set "ci". An asset holds at most 2 GiB, so the archive is in
+parts:
+
+```
+cd data/kernel_tests
+tar -cf - crops/2p_ci.tif crops/1p_ci.tif kernels/ci pipeline/ci | split -b 1900M - kernel-tests-ci.tar.part
+gh release create kernel-tests-ci kernel-tests-ci.tar.part* --title "Kernel test data" --notes "the set ci"
+```

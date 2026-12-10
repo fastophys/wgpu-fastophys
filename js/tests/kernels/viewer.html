@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <title>Viewer of the kernel files</title>
+        <!-- the dark theme of the page, with the styles of its line plots -->
+        <link rel="stylesheet" href="../../src/ui/theme.css" />
+        <!-- the import map of ../../index.html, from this folder, for the three.js of line_plots.js -->
+        <script type="importmap">
+            {
+                "imports": {
+                    "three": "../../node_modules/three/build/three.webgpu.js",
+                    "three/webgpu": "../../node_modules/three/build/three.webgpu.js",
+                    "three/tsl": "../../node_modules/three/build/three.tsl.js",
+                    "h5wasm": "../../node_modules/h5wasm/dist/esm/hdf5_hl.js"
+                }
+            }
+        </script>
+        <style>
+            body {
+                overflow: auto;
+            }
+            .viewer-bar {
+                display: flex;
+                gap: 12px;
+                align-items: center;
+                padding: 8px 12px;
+                border-bottom: 1px solid var(--border);
+            }
+            .viewer-binding {
+                padding: 8px 12px;
+                border-bottom: 1px solid var(--border);
+            }
+            .viewer-title {
+                margin-bottom: 6px;
+                color: var(--text-muted);
+                font-size: 13px;
+            }
+            .viewer-panels {
+                display: flex;
+                gap: 16px;
+                align-items: flex-start;
+            }
+            .viewer-panel {
+                width: 420px;
+            }
+            .viewer-panel-title {
+                font-size: 12px;
+                margin-bottom: 4px;
+            }
+            .viewer-image {
+                display: flex;
+                gap: 4px;
+            }
+            .viewer-image canvas.image {
+                image-rendering: pixelated;
+            }
+            .viewer-image canvas.bar {
+                width: 72px;
+            }
+            .viewer-panel input[type="range"] {
+                width: 100%;
+            }
+            .viewer-panel pre {
+                margin: 0;
+                font-size: 12px;
+                white-space: pre-wrap;
+                word-break: break-all;
+            }
+        </style>
+    </head>
+    <body>
+        <header class="viewer-bar">
+            <!-- the kernel files of python/tests/kernels/make_kernel_files.py or of ../kernel_capture.mjs -->
+            <input type="file" id="kernel-files" accept=".h5" multiple />
+            <select id="kernel" aria-label="kernel"></select>
+            <select id="dispatch" aria-label="dispatch"></select>
+            <span id="viewer-status">open kernel files of the kernel tests</span>
+        </header>
+        <main id="bindings"></main>
+        <script type="module" src="viewer.js"></script>
+    </body>
+</html>

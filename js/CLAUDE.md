@@ -97,14 +97,17 @@ because the browser of each visitor must download them.
 
 ## Tests
 
-The folder `tests/` holds three tests of the UI. Each test opens the page in Firefox with WebGPU, with Playwright. Each
-test writes one line for each check, and exits with code 1 if a check fails.
+The folder `tests/` holds three tests of the UI and two scripts of the kernel tests (`../docs/pipeline.md`, Section 10).
+Each opens a page in Firefox with WebGPU, with Playwright. Each test writes one line for each check, and exits with code
+1 if a check fails.
 
 | Test | What it checks |
 |---|---|
 | `ui_test.mjs` | The UI on a movie. First it checks the first visit: the dialog with the time of the tuning and the choice of the default adapter, the overlay of the tuning, a stored config for each adapter, the tuning panel, and no dialog and no tuning after a reload, whose device menu shows the default adapter. Then it drops the movie, starts it in the start dialog, checks the playback (the frame rate of the movie, a frame back and forward, play and pause), and checks the cards: their statuses, and a value beyond its limit, which disables the run. With the two-photon pipeline, it aborts a pass, after "Keep running" once, and a compression of the raw movie. It compresses the movie, initializes without signals, then twice with signals, runs a pass, and saves the HDF5 file of its results. It checks the steps of the compression, the region of the compression (a click, Shift+Click and the lasso) with its traces before and after the compression, which stay for a new run of a later step, the error of the initialization without signals, the progress bars of the cards, a status "out of date", the colorbars, the choice of signals (a double click, Shift+double click, the highlight of a signal and its subplot, the overlay switch and its legend, the compressed switch, and no choice by a click), pan and zoom, and a new run of the pass, which must give the same signals. Then it drops the movie again and checks that the page clears the movie before. It checks the tab of each step, the titles of the images, the colormap menu of a colorbar, the sliders of the superpixels and the contour switch. With a raw movie, it first runs the motion correction and checks its tab: the movie alone before the run, then the motion corrected image, the template switch, the rolling mean, the shift plots and the vectors. For piecewise rigid shifts, it checks the patch switch, and with at least 2 patches the choice of patches with a click and Shift+Click and the highlight of a patch and its subplot. It also checks the save of the HDF5 file. After the pass, it checks the drop of that file, the compression without a run of the motion correction, and the compression of the raw movie as it is with the traces of a pixel, each in a new Firefox with the stored kernel configs. It also checks that the page shows no errors. |
 | `no_webgpu_test.mjs` | The WebGPU notice. Without WebGPU, the notice shows its four guides and a drop shows an error. With WebGPU, the notice is hidden. |
 | `site_test.mjs` | The site of `build_site.py`: no `*.md`, `docs/`, `tests/` or npm files, an `index.html` in every folder, and every folder opens the page. It also checks that the site holds the files that the workers of the HDF5 and zarr readers load. |
+| `kernel_test.mjs` | The dispatch of each kernel file of a folder of the kernel tests runs alone with the `ComputeShader` of `gpu.js` (`kernels/replay.js`) and gives the expected outputs of the file within float error, as `test_kernels.py`: integers equal, floats within 1e-4 of the largest magnitude or the tolerance of the reference of the kernel, except at most 0.1% of the values. `KERNELS=data/kernel_tests/kernels/ci/2p [POWER=low-power] node js/tests/kernel_test.mjs`. |
+| `kernel_capture.mjs` | Not a test: it records the kernels that only the browser version runs, the `*_bounds` kernels, `region_traces.wgsl` and the rolling mean, in a run of the page on a crop of a test movie, into a kernel file for each kernel (`kernels/gpu_capture.js`). `MOVIE=2p GPU=<gpu> [POWER=low-power] node js/tests/kernel_capture.mjs`. |
 
 `helpers.mjs` holds the functions that the tests share: the web server, the Firefox, the page, the drop of a file and
 the checks.
@@ -207,7 +210,7 @@ package in `../python/w_uphoria/`. The table gives their paths in that folder.
 | `src/tuning.js` | The tuner: the kernel config of the device, measured on generated data, and the hardware values. | `tuning.py` |
 | `src/upload_bytes_worker.js` | Measures the memory of the `MAP_WRITE` buffers of the uploads, for the tuner, in a Web Worker that the page terminates after it. | none |
 | `src/core/gpu.js` | The device, the buffers, the shaders, the readbacks, GEMM. | `core/_gpu.py`, `core/_shader.py`, `core/_computation.py`, `core/_gemm.py`, `core/_tiles.py` |
-| `tests/` | The tests of the UI, see "Tests". | none |
+| `tests/` | The tests of the UI and the scripts of the kernel tests, see "Tests". `tests/kernels/viewer.html` shows the inputs and the outputs of each kernel of the kernel files. | `../python/tests/kernels/` |
 
 The WGSL kernels are in `../kernels/`, not in this folder. `build_site.py` builds the public site. `npm run vendor`
 runs `build_vendor.mjs`, which makes `vendor/zarrita.js` again: run it after an update of zarrita, @zarrita/storage
