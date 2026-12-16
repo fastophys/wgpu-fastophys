@@ -122,6 +122,17 @@ canvas {
     gap: 12px;
 }
 
+/* the copyright notice at the bottom of the page */
+.footer {
+    flex: none;
+    padding: 4px 16px;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: 12px;
+    text-align: center;
+}
+
 #drop {
     flex: 1;
     display: flex;
@@ -145,6 +156,13 @@ canvas {
     font-size: 16px;
     font-weight: 600;
     color: var(--text);
+}
+
+/* the usage counts of the published site, below the description of the movies */
+.drop-note {
+    max-width: 520px;
+    margin-top: 12px;
+    font-size: 12px;
 }
 
 #viewer {
@@ -966,6 +984,54 @@ dialog::backdrop {
     justify-content: flex-end;
     gap: 8px;
     padding: 10px 20px 18px;
+}
+
+/* the error dialog: what failed, and the error with its stack trace, for each error (error_dialog.js) */
+#error-dialog {
+    width: min(760px, 92vw);
+    padding: 0;
+}
+
+.error-list {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    max-height: 60vh;
+    overflow-y: auto;
+}
+
+.error-heading {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--danger);
+    font-weight: 600;
+}
+
+.error-count,
+.error-omitted {
+    color: var(--text-muted);
+    font-weight: normal;
+}
+
+.error-note,
+.error-omitted {
+    margin: 4px 0 0;
+}
+
+/* the long lines of a trace, such as the URLs of its frames, wrap */
+.error-trace {
+    margin: 6px 0 0;
+    padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: var(--input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-small);
+    user-select: text;
 }
 
 .movie-summary {

@@ -38,6 +38,7 @@ from ._correction import (
     get_phase_ramps,
     get_twiddles,
 )
+from ._metrics import MotionCorrectionMetrics
 
 # masknmf's limit of the frames of the first template (compute_template)
 TEMPLATE_FRAMES = 500
@@ -162,6 +163,20 @@ class FFTWindows:
     column_lines: int
 
 
+@dataclass
+class FrameCorrection:
+    """
+    The motion correction of the reference frames of a chunk in parts of part_frames frames (see _prepare_correction):
+    encode_part(encoder, i, n_part) encodes part i, of n_part frames, into tiles, float32 in tiles of part_frames frames
+    (see tile_frames.wgsl). Binding 0 of reads_raw holds the reference frames that it reads, see _submit_chunk_parts.
+    """
+
+    part_frames: int
+    tiles: wgpu.GPUBuffer
+    reads_raw: ComputeShader
+    encode_part: Callable
+
+
 class RigidMotionCorrector(RawFrameUploader):
     """
     masknmf's RigidMotionCorrector on the GPU, in float32: the template of a raw movie (compute_template) and the rigid
@@ -210,9 +225,16 @@ class RigidMotionCorrector(RawFrameUploader):
         self._reference_highpass_sigma = None if reference_highpass_sigma is None else float(reference_highpass_sigma)
         # (height, width, bits, signed) of the movie that the buffers and constants are for, see _set_movie_format
         self._movie_format = None
+        # the metrics of the last motion_correct with metrics, see MotionCorrectionMetrics
+        self.metrics = None
 
     @property
     def max_shifts(self) -> tuple[int, int]:
+        return self._max_shifts
+
+    @property
+    def max_pixel_shifts(self) -> tuple[int, int]:
+        """the largest shift of a pixel in rows and in columns"""
         return self._max_shifts
 
     @property
@@ -254,7 +276,9 @@ class RigidMotionCorrector(RawFrameUploader):
         )
         self._template = read_buffer(self._buffers["template"], np.float32, self._shape).copy()
 
-    def motion_correct(self, reference_movie, on_batch: Callable | None = None) -> RigidRegistrationArray:
+    def motion_correct(
+        self, reference_movie, on_batch: Callable | None = None, metrics: bool = False
+    ) -> RigidRegistrationArray:
         """
         masknmf's motion_correct of the raw reference_movie [n_frames, height, width]: the shift of each frame onto the
         template (computed first with compute_template if there is none), in batches of batch_size frames. Returns
@@ -263,7 +287,8 @@ class RigidMotionCorrector(RawFrameUploader):
         given, is called for each batch once its GPU work is submitted: raw is the buffer of the raw frames of the batch
         (all rows, see _upload), and shifts the shifts of its frames [n, 2], read back first. The browser version calls
         it once the GPU work of the next batch is submitted. on_batch needs the raw frames of a batch in one part, see
-        get_estimation_bytes.
+        get_estimation_bytes. With metrics, CaImAn's metrics of the motion correction of the reference frames of each
+        batch once its shifts are estimated, into metrics (MotionCorrectionMetrics).
         """
         if self._template is None:
             self.compute_template(reference_movie)
@@ -275,6 +300,7 @@ class RigidMotionCorrector(RawFrameUploader):
         self._encode_template_spectrum(encoder)
         self._submit(encoder)
         n_frames = reference_movie.shape[0]
+        self.metrics = self._create_metrics(n_frames) if metrics else None
         shifts = self._buffer("shifts", 8 * n_frames)
         for start in range(0, n_frames, self._batch_size):
 
@@ -283,9 +309,13 @@ class RigidMotionCorrector(RawFrameUploader):
 
             n = min(self._batch_size, n_frames - start)
             uploaded = self._estimate_shifts(read, n, shifts, start)
+            if self.metrics is not None:
+                self._encode_metrics(read, n, shifts, start, start, uploaded)
             if on_batch is not None:
                 raw = None if uploaded is None else uploaded[0]
                 self._call_on_batch(on_batch, raw, start, n, read_buffer(shifts, np.float32, (n, 2), offset=8 * start))
+        if self.metrics is not None:
+            self.metrics.finish()
         strategy = rigid_strategy.RigidMotionCorrector(
             max_shifts=self._max_shifts,
             template=self._template,
@@ -298,6 +328,35 @@ class RigidMotionCorrector(RawFrameUploader):
             shifts=torch.from_numpy(read_buffer(shifts, np.float32, (n_frames, 2)).copy()),
             strategy=strategy,
         )
+
+    def compute_metrics(self, reference_movie, shifts: np.ndarray) -> MotionCorrectionMetrics:
+        """
+        CaImAn's metrics of the motion correction of the raw reference_movie [n_frames, height, width] with its shifts,
+        those of motion_correct ([n_frames, 2], or of the patches [n_frames, patch rows, patch columns, 2]), and the
+        template, after motion_correct: a read of the movie in batches. The same metrics as motion_correct with
+        metrics, into metrics, see MotionCorrectionMetrics.
+        """
+        if self._template is None:
+            raise ValueError("compute_metrics needs the template of the motion correction")
+        self._set_movie_format(reference_movie)
+        n_frames = reference_movie.shape[0]
+        shifts = np.ascontiguousarray(shifts, dtype=np.float32)
+        if shifts.shape[0] != n_frames:
+            raise ValueError(f"the movie has {n_frames} frames, the shifts {shifts.shape[0]}")
+        queue = pygfx.renderers.wgpu.get_shared().device.queue
+        # the shifts of one batch
+        batch_shifts = self._buffer("metrics_shifts", shifts[: self._batch_size].nbytes)
+        self.metrics = self._create_metrics(n_frames)
+        for start in range(0, n_frames, self._batch_size):
+
+            def read(first: int, last: int, start: int = start) -> np.ndarray:
+                return reference_movie[start + first : start + last]
+
+            n = min(self._batch_size, n_frames - start)
+            queue.write_buffer(batch_shifts, 0, shifts[start : start + n])
+            self._encode_metrics(read, n, batch_shifts, 0, start, None)
+        self.metrics.finish()
+        return self.metrics
 
     def get_estimation_bytes(self, frames) -> int | None:
         """
@@ -832,9 +891,6 @@ class RigidMotionCorrector(RawFrameUploader):
         buffers fit one binding each. The shifts apply to the padded frames, as masknmf applies them to the windows of
         a RigidRegistrationArray.
         """
-        height, width = self._shape
-        padded_height, padded_width = self._frame_windows.lengths
-        device = pygfx.renderers.wgpu.get_shared().device
         shifts = self._buffer("chunk_shifts", 8 * n)
         uploaded = None
         for start in range(0, n, self._batch_size):
@@ -845,10 +901,77 @@ class RigidMotionCorrector(RawFrameUploader):
             uploaded = self._estimate_shifts(read_batch, min(self._batch_size, n - start), shifts, start)
         # the reference frames of the chunk stay in their buffer if they were one part of one batch
         reference = None if uploaded is None or n > self._batch_size else uploaded[1]
-        chunk_shifts = torch.from_numpy(read_buffer(shifts, np.float32, (n, 2)).copy())
+        correction = self._prepare_rigid_correction(n, shifts, 0, reference, self._frame_windows.lengths, (0, 0))
+        part_frames = correction.part_frames
+        starts = range(0, n, part_frames)
+        height, width = self._shape
+        sums = self._buffer("chunk_sums", 4 * self._n_pixels)
+        mean = self._shader("chunk_mean")
+        set_constants_and_resources(
+            mean,
+            {"height": height, "width": width, "n_chunk": n, "tile_frames": part_frames, "wg_size": 256},
+            {0: correction.tiles, 1: shifts, 2: sums, 3: means},
+        )
+        mean.set_uniform(
+            4,
+            np.array(
+                [[min(part_frames, n - s), s, s + part_frames >= n, index * self._n_pixels] for s in starts],
+                dtype=np.uint32,
+            ),
+        )
+
+        def encode_part(encoder, i: int, n_part: int, frames: wgpu.GPUBuffer):
+            correction.encode_part(encoder, i, n_part)
+            mean.encode(encoder, *dispatch_grid(-(-self._n_pixels // 256)), uniform_entry=i)
+
+        self._submit_chunk_parts(read, n, reference, part_frames, correction.reads_raw, encode_part)
+
+    def _prepare_correction(self, n: int, shifts: wgpu.GPUBuffer, first_shift: int, reference) -> FrameCorrection:
+        """
+        the motion correction of n reference frames (see _encode_reference) with the shifts first_shift:first_shift + n
+        of the buffer shifts [*, 2], as masknmf's RigidRegistrationArray corrects the frames that compress compresses:
+        on masknmf's window of the whole frame (_window_bounds), whose rows and columns beyond the frame copy its edges,
+        with the guard band of the largest shift of a pixel (max_pixel_shifts) plus SINC_MARGIN, which the guard band
+        of the shifts of a movie does not exceed. reference as in _prepare_rigid_correction.
+        """
+        height, width = self._shape
+        guard = [shift + SINC_MARGIN for shift in self.max_pixel_shifts]
+        lengths = (next_fast_len(height + 2 * guard[0]), next_fast_len(width + 2 * guard[1]))
+        offsets = ((lengths[0] - height) // 2, (lengths[1] - width) // 2)
+        return self._prepare_rigid_correction(n, shifts, first_shift, reference, lengths, offsets)
+
+    def _prepare_rigid_correction(
+        self,
+        n: int,
+        shifts: wgpu.GPUBuffer,
+        first_shift: int,
+        reference,
+        lengths: tuple[int, int],
+        offsets: tuple[int, int],
+    ) -> FrameCorrection:
+        """
+        the motion correction of n reference frames (see _encode_reference) with the shifts first_shift:first_shift + n
+        of the buffer shifts [*, 2]: masknmf's apply_rigid_shifts of whole frames on windows of lengths (rows,
+        columns) pixels from row -offsets[0] and column -offsets[1] of the frames on, in parts of at most PART_FRAMES
+        frames whose buffers fit one binding each. The template passes apply the shifts to the padded frames (the frame
+        windows from row and column 0), as masknmf's register_frames_rigid. reference holds the reference frames of the
+        n frames, or None if each part reads its own, see _submit_chunk_parts.
+        """
+        height, width = self._shape
+        padded_height, padded_width = lengths
+        device = pygfx.renderers.wgpu.get_shared().device
+        chunk_shifts = torch.from_numpy(read_buffer(shifts, np.float32, (n, 2), offset=8 * first_shift).copy())
         ramps = self._buffer("ramps", 8 * n * (padded_height + padded_width))
         device.queue.write_buffer(ramps, 0, get_phase_ramps(chunk_shifts, [padded_height, padded_width]))
+        frame_windows = lengths == self._frame_windows.lengths
         lines = self._apply_lines
+        if not frame_windows:
+            lines = get_fitting_constant(
+                "apply_rigid_shifts.wgsl",
+                {"n_window_rows": padded_height, "n_window_cols": padded_width, "wg_size": 256},
+                "lines",
+                [2, 1],
+            )
         # the bytes per frame of the motion corrected rows, of the tiles, and with one line of the spectra
         spectra_bytes = 8 * max(width * padded_height, height * padded_width) if lines == 1 else 0
         frame_bytes = max(8 * height * width, 4 * height * get_tiled_width(width), spectra_bytes)
@@ -856,7 +979,6 @@ class RigidMotionCorrector(RawFrameUploader):
         window_rows = self._buffer("window_rows", 8 * part_frames * height * width)
         tiles = self._buffer("tiles", 4 * part_frames * height * get_tiled_width(width))
         spectra = self._buffer("apply_spectra", part_frames * spectra_bytes) if lines == 1 else self._placeholder
-        sums = self._buffer("chunk_sums", 4 * self._n_pixels)
         signed = self._movie_format[3]
         constants = {
             "height": height,
@@ -865,14 +987,17 @@ class RigidMotionCorrector(RawFrameUploader):
             "raw_float": self._highpass is not None,
             "n_window_rows": padded_height,
             "n_window_cols": padded_width,
-            "window_first_row": 0,
-            "col_offset": 0,
+            "window_first_row": -offsets[0],
+            "col_offset": offsets[1],
             "first_row": 0,
             "n_rows": height,
             "n_out_frames": part_frames,
             "lines": lines,
         }
-        rows_twiddles, columns_twiddles = self._frame_windows.twiddles
+        if frame_windows:
+            rows_twiddles, columns_twiddles = self._frame_windows.twiddles
+        else:
+            rows_twiddles, columns_twiddles = (self._get_twiddles(length) for length in lengths)
         rows_wg_size = get_kernel_config().get_motion_correction_value("shift_rows_workgroup", padded_width)
         # the entry points of apply_rigid_shifts.wgsl: invocations, bindings besides raw (0), workgroups per frame
         if lines == 2:
@@ -909,49 +1034,70 @@ class RigidMotionCorrector(RawFrameUploader):
             set_constants_and_resources(shader, constants | {"wg_size": wg_size}, resources)
             shader.set_uniform(5, parts)
             shaders.append((shader, n_workgroups))
-        # the first entry point reads the raw frames
-        reads_raw = shaders[0][0]
-        mean = self._shader("chunk_mean")
-        set_constants_and_resources(
-            mean,
-            {"height": height, "width": width, "n_chunk": n, "tile_frames": part_frames, "wg_size": 256},
-            {0: tiles, 1: shifts, 2: sums, 3: means},
-        )
-        mean.set_uniform(
-            4,
-            np.array(
-                [[min(part_frames, n - s), s, s + part_frames >= n, index * self._n_pixels] for s in starts],
-                dtype=np.uint32,
-            ),
-        )
 
         def encode_part(encoder, i: int, n_part: int):
             for shader, n_workgroups in shaders:
                 shader.encode(encoder, n_workgroups, n_part, uniform_entry=i)
-            mean.encode(encoder, *dispatch_grid(-(-self._n_pixels // 256)), uniform_entry=i)
 
-        self._submit_chunk_parts(read, n, reference, part_frames, reads_raw, encode_part)
+        # the first entry point reads the reference frames
+        return FrameCorrection(part_frames, tiles, shaders[0][0], encode_part)
+
+    def _get_twiddles(self, length: int) -> wgpu.GPUBuffer:
+        """get_twiddles(length) on the GPU, kept with the buffers"""
+        name = f"twiddles {length}"
+        if name not in self._buffers:
+            self._buffers[name] = create_buffer(pygfx.renderers.wgpu.get_shared().device, get_twiddles(length))
+        return self._buffers[name]
+
+    def _create_metrics(self, n_frames: int) -> MotionCorrectionMetrics:
+        """
+        the metrics of the motion correction of n_frames reference frames of the movie format (_set_movie_format), on
+        the frames without the largest shift of a pixel at each edge
+        """
+        unsigned = not self._movie_format[3]
+        return MotionCorrectionMetrics(
+            self._template, self.max_pixel_shifts, n_frames, unsigned, self._highpass is not None
+        )
+
+    def _encode_metrics(self, read, n: int, shifts: wgpu.GPUBuffer, first_shift: int, first_frame: int, uploaded):
+        """
+        the metrics (MotionCorrectionMetrics) of the n frames first_frame:first_frame + n of a batch, whose shifts are
+        first_shift:first_shift + n of the buffer shifts: their reference frames, and these frames motion corrected
+        with the correction of this corrector (_prepare_correction). read and uploaded as in _estimate_shifts: the
+        parts read their raw frames again if the reference frames of the batch were not in one part.
+        """
+        reference = None if uploaded is None else uploaded[1]
+        correction = self._prepare_correction(n, shifts, first_shift, reference)
+        self.metrics.prepare_batch(first_frame, n, correction.part_frames, reference is not None)
+
+        def encode_part(encoder, i: int, n_part: int, frames: wgpu.GPUBuffer):
+            correction.encode_part(encoder, i, n_part)
+            self.metrics.encode_part(encoder, i, frames, correction.tiles)
+
+        self._submit_chunk_parts(read, n, reference, correction.part_frames, correction.reads_raw, encode_part)
 
     def _submit_chunk_parts(self, read, n: int, reference, part_frames: int, reads_raw: ComputeShader, encode_part):
         """
-        encode_part(encoder, i, n_part) for each part i of part_frames frames of a chunk of n raw frames, whose
-        reference frames (see _encode_reference) binding 0 of reads_raw holds: reference, or without reference those of
-        the part, of the raw frames read(start, stop). The parts go in one submit if they read reference: on NVIDIA, a
-        submit per part makes the next upload of raw frames slower. Else each part reads its own raw frames, uploaded
-        after the submit of the parts before it.
+        encode_part(encoder, i, n_part, frames) for each part i of part_frames frames of a chunk of n raw frames, frames
+        the buffer of its reference frames (see _encode_reference), which binding 0 of reads_raw holds: reference, or
+        without reference those of the part, of the raw frames read(start, stop). The parts go in one submit if they
+        read reference: on NVIDIA, a submit per part makes the next upload of raw frames slower. Else each part reads
+        its own raw frames, uploaded after the submit of the parts before it.
         """
         if reference is not None:
             reads_raw.set_resource(0, reference)
         encoder = self._new_encoder()
         for i, start in enumerate(range(0, n, part_frames)):
             n_part = min(part_frames, n - start)
+            frames = reference
             if reference is None:
                 if i > 0:
                     self._submit(encoder)
                     encoder = self._new_encoder()
                 raw = self._upload(read(start, start + n_part))
-                reads_raw.set_resource(0, self._encode_reference(encoder, raw, n_part))
-            encode_part(encoder, i, n_part)
+                frames = self._encode_reference(encoder, raw, n_part)
+                reads_raw.set_resource(0, frames)
+            encode_part(encoder, i, n_part, frames)
         self._submit(encoder)
 
 
@@ -1025,6 +1171,14 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
     def max_deviation_rigid(self) -> tuple[int, int]:
         return self._max_deviation_rigid
 
+    @property
+    def max_pixel_shifts(self) -> tuple[int, int]:
+        """the largest shift of a pixel in rows and in columns: the rigid shift and the deviation of a patch from it"""
+        return (
+            self._max_shifts[0] + self._max_deviation_rigid[0],
+            self._max_shifts[1] + self._max_deviation_rigid[1],
+        )
+
     def compute_template(
         self,
         frames,
@@ -1054,14 +1208,16 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
         )
         self._template = read_buffer(self._buffers["template"], np.float32, self._shape).copy()
 
-    def motion_correct(self, reference_movie, on_batch: Callable | None = None) -> PiecewiseRigidRegistrationArray:
+    def motion_correct(
+        self, reference_movie, on_batch: Callable | None = None, metrics: bool = False
+    ) -> PiecewiseRigidRegistrationArray:
         """
         masknmf's motion_correct of a PiecewiseRigidMotionCorrector for the raw reference_movie [n_frames, height,
         width]: the shift of each patch of each frame onto the template (computed first with compute_template if there
         is none), in batches of batch_size frames. Returns masknmf's PiecewiseRigidRegistrationArray of the movie, its
         shifts [n_frames, patch rows, patch columns, 2], with masknmf's PiecewiseRigidMotionCorrector of the template as
-        its strategy: its export writes masknmf's HDF5 file of the motion correction. on_batch as in
-        RigidMotionCorrector, with the shifts of the patches of the frames of each batch.
+        its strategy: its export writes masknmf's HDF5 file of the motion correction. on_batch and metrics as in
+        RigidMotionCorrector, on_batch with the shifts of the patches of the frames of each batch.
         """
         if self._template is None:
             self.compute_template(reference_movie)
@@ -1073,6 +1229,7 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
         self._encode_template_spectrum(encoder)
         self._submit(encoder)
         n_frames = reference_movie.shape[0]
+        self.metrics = self._create_metrics(n_frames) if metrics else None
         n_patches = self._patch_windows.n_windows
         # the shifts of the patches of segments of whole batches whose shifts fit one part buffer
         segment_frames = max(1, self._part_bytes // (8 * n_patches * self._batch_size)) * self._batch_size
@@ -1089,6 +1246,8 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
                 n = min(self._batch_size, n_frames - start)
                 uploaded = self._estimate_shifts(read, n, rigid_shifts, 0)
                 self._estimate_patch_shifts(read, uploaded, n, rigid_shifts, out, start - segment)
+                if self.metrics is not None:
+                    self._encode_metrics(read, n, out, start - segment, start, uploaded)
                 if on_batch is not None:
                     offset = 8 * (start - segment) * n_patches
                     batch_shifts = read_buffer(out, np.float32, (n, *self._patch_grid, 2), offset=offset)
@@ -1096,6 +1255,8 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
                     self._call_on_batch(on_batch, raw, start, n, batch_shifts)
             shape = (segment_stop - segment, *self._patch_grid, 2)
             shifts[segment:segment_stop] = read_buffer(out, np.float32, shape)
+        if self.metrics is not None:
+            self.metrics.finish()
         strategy = piecewise_rigid_strategy.PiecewiseRigidMotionCorrector(
             minimum_patch_sizes=self._minimum_patch_sizes,
             overlaps=self._overlaps,
@@ -1323,11 +1484,50 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
             self._estimate_patch_shifts(read_batch, uploaded, n_batch, rigid_shifts, shifts, start)
         # the reference frames of the chunk stay in their buffer if they were one part of one batch
         reference = None if uploaded is None or n > self._batch_size else uploaded[1]
+        correction = self._prepare_correction(n, shifts, 0, reference)
+        part_frames = correction.part_frames
+        starts = range(0, n, part_frames)
+        sums = self._buffer("chunk_sums", 4 * self._n_pixels)
+        mean = self._shader("chunk_mean", "pwrigid")
+        set_constants_and_resources(
+            mean,
+            {
+                "height": height,
+                "width": width,
+                "n_chunk": n,
+                "tile_frames": part_frames,
+                "interpolate_to_border": False,
+                "wg_size": 256,
+            },
+            {0: correction.tiles, 1: self._placeholder, 2: sums, 3: means},
+        )
+        mean.set_uniform(
+            4,
+            np.array(
+                [[min(part_frames, n - s), s, s + part_frames >= n, index * self._n_pixels] for s in starts],
+                dtype=np.uint32,
+            ),
+        )
+
+        def encode_part(encoder, i: int, n_part: int, frames: wgpu.GPUBuffer):
+            correction.encode_part(encoder, i, n_part)
+            mean.encode(encoder, *dispatch_grid(-(-self._n_pixels // 256)), uniform_entry=i)
+
+        self._submit_chunk_parts(read, n, reference, part_frames, correction.reads_raw, encode_part)
+
+    def _prepare_correction(self, n: int, shifts: wgpu.GPUBuffer, first_shift: int, reference) -> FrameCorrection:
+        """
+        the motion correction of n reference frames (see _encode_reference) with the shifts of their patches
+        first_shift:first_shift + n of the buffer shifts [*, patch rows, patch columns, 2]: masknmf's
+        apply_pwrigid_shifts of whole frames, in parts of at most PART_FRAMES frames whose tiles fit one part buffer
+        each, see apply_pwrigid_shifts.wgsl. reference as in RigidMotionCorrector._prepare_correction.
+        """
+        height, width = self._shape
+        n_patch_rows, n_patch_cols = self._patch_grid
         tiled_width = get_tiled_width(width)
         frame_bytes = 4 * height * tiled_width
         part_frames = max(1, min(PART_FRAMES, min(self._part_bytes, MAX_CORRECTION_BYTES) // frame_bytes))
         tiles = self._buffer("tiles", 4 * part_frames * height * tiled_width)
-        sums = self._buffer("chunk_sums", 4 * self._n_pixels)
         signed = self._movie_format[3]
         starts = range(0, n, part_frames)
         apply = self._shader("apply_pwrigid_shifts", "chunk")
@@ -1347,36 +1547,13 @@ class PiecewiseRigidMotionCorrector(RigidMotionCorrector):
         )
         # per part: its frames, its first frame in the shifts, in the tiles and in its reference frames, whose frames
         # are those of the chunk, or those of the part if reference is None
-        apply.set_uniform(
-            5,
-            np.array([[min(part_frames, n - s), s, 0, 0 if reference is None else s] for s in starts], dtype=np.uint32),
-        )
-        mean = self._shader("chunk_mean", "pwrigid")
-        set_constants_and_resources(
-            mean,
-            {
-                "height": height,
-                "width": width,
-                "n_chunk": n,
-                "tile_frames": part_frames,
-                "interpolate_to_border": False,
-                "wg_size": 256,
-            },
-            {0: tiles, 1: self._placeholder, 2: sums, 3: means},
-        )
-        mean.set_uniform(
-            4,
-            np.array(
-                [[min(part_frames, n - s), s, s + part_frames >= n, index * self._n_pixels] for s in starts],
-                dtype=np.uint32,
-            ),
-        )
+        parts = [[min(part_frames, n - s), first_shift + s, 0, 0 if reference is None else s] for s in starts]
+        apply.set_uniform(5, np.array(parts, dtype=np.uint32))
 
         def encode_part(encoder, i: int, n_part: int):
             apply.encode(encoder, *dispatch_grid(-(-n_part * height * width // 64)), uniform_entry=i)
-            mean.encode(encoder, *dispatch_grid(-(-self._n_pixels // 256)), uniform_entry=i)
 
-        self._submit_chunk_parts(read, n, reference, part_frames, apply, encode_part)
+        return FrameCorrection(part_frames, tiles, apply, encode_part)
 
 
 class MotionCorrectionWithEstimation(MotionCorrection):

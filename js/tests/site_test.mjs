@@ -1,6 +1,7 @@
-// The site of build_site.py: it holds no documentation, no tests and no npm files, and every folder holds an
-// index.html. On Python's http.server, which lists the files of a folder without an index.html, every folder opens the
-// page of js/. Usage, from the root of the repository:
+// The site of build_site.py: it holds no documentation, no tests and no npm files, every folder holds an index.html,
+// and the page loads the script of Umami only in a site built with the ID of a website. On Python's http.server, which
+// lists the files of a folder without an index.html, every folder opens the page of js/. Usage, from the root of the
+// repository:
 //
 //     node js/tests/site_test.mjs
 //
@@ -8,7 +9,7 @@
 // with URL.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createChecks, launchFirefox, newPage, REPOSITORY, serve } from "./helpers.mjs";
@@ -33,8 +34,25 @@ function walk(folder, prefix = "") {
 const { check, report } = createChecks();
 const temporary = mkdtempSync(join(tmpdir(), "site-"));
 const site = join(temporary, "site");
-const build = spawnSync("python3", [join(REPOSITORY, "js", "build_site.py"), site], { encoding: "utf8" });
+// the site of a test, without the website of the usage counts, and a site with a website, as the deploy of main gives
+const buildSite = (destination, websiteId) =>
+    spawnSync("python3", [join(REPOSITORY, "js", "build_site.py"), destination], {
+        encoding: "utf8",
+        env: { ...process.env, UMAMI_WEBSITE_ID: websiteId },
+    });
+const build = buildSite(site, "");
 check("build_site.py runs", build.status === 0, `${build.stdout}${build.stderr}`.trim());
+const WEBSITE_ID = "00000000-0000-4000-8000-000000000000";
+const counted = join(temporary, "counted");
+const countedBuild = buildSite(counted, WEBSITE_ID);
+const umamiScript = `<script defer src="https://cloud.umami.is/script.js" data-website-id="${WEBSITE_ID}"></script>`;
+check(
+    "the page loads the script of Umami only in a site built with the ID of a website",
+    !readFileSync(join(site, "js", "index.html"), "utf8").includes("cloud.umami.is") &&
+        countedBuild.status === 0 &&
+        readFileSync(join(counted, "js", "index.html"), "utf8").includes(umamiScript),
+    countedBuild.stderr.trim()
+);
 
 const { folders, files } = walk(site);
 const NPM_FILES = ["js/package.json", "js/package-lock.json", "js/build_vendor.mjs", "js/build_site.py"];

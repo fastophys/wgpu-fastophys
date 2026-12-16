@@ -8,6 +8,7 @@ import pygfx
 import scipy.sparse as sp
 import torch
 import wgpu
+from threadpoolctl import ThreadpoolController
 
 from ..core._shader import ComputeShader
 from ..core._gpu import (
@@ -24,6 +25,11 @@ from ..core._kernel_config import get_kernel_config
 from ..core._computation import GPUComputation
 from ..compress._buffers import CompressionBuffers
 from ._buffers import SignalBuffers
+
+# a decorator that runs the CPU factorizations and products of the ring model, of matrices of at most 305 x 305 and
+# 305 x n_bins, on one BLAS thread: with the 24 threads of OpenBLAS on a shared computer, an eigh of 100 x 100 took
+# 51 ms instead of 0.6 ms, the threads waiting for each other. The controller sees the BLAS of numpy, imported above
+one_blas_thread = ThreadpoolController().wrap(limits=1, user_api="blas")
 
 
 def ring_taps(radius: int) -> np.ndarray:
@@ -458,6 +464,7 @@ class FluctuatingBaseline(GPUComputation):
         )
         shader.encode(encoder, *dispatch_grid(-(-comp.rank * out_stride // 256)))
 
+    @one_blas_thread
     def update(self, background_rank: int | None, seed: int = 0, omegas: list[np.ndarray] | None = None) -> int:
         """
         masknmf's fluctuating_baseline_update for the signals of ``set_signals``, sets their factorized ring term
@@ -543,6 +550,7 @@ class FluctuatingBaseline(GPUComputation):
         self._signals.set_ring_term_buffers(q0, q1, q1_t, r)
         return r
 
+    @one_blas_thread
     def reassign_background_to_signal(self, laplacian_offset: int, c_nonneg: bool = True) -> wgpu.GPUBuffer:
         """
         masknmf's reassign_background_to_signal for the signals of ``set_signals`` and their ring term: the part of the

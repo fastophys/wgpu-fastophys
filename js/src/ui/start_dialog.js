@@ -1,7 +1,11 @@
 // The start dialog, a modal dialog after a drop: first the array of an HDF5 file or a zarr folder with several arrays,
 // then the movie, its frame rate, the pipeline (masknmf's two-photon or one-photon pipeline, see PIPELINES of
 // parameters.js) and its first step: the motion correction of a raw movie, or the compression of a motion corrected
-// movie. Only a movie of 8-bit or 16-bit integers can start with the motion correction.
+// movie. Only a movie of 8-bit or 16-bit integers can start with the motion correction. A movie smaller than the
+// smallest movie of the chosen pipeline and first step (getMovieLimits) shows the error dialog when the dialog opens
+// and at each choice, and cannot start.
+
+import { getMovieLimits, PIPELINES } from "./parameters.js";
 
 /** an element of tag with the class name and the children */
 function create(tag, className = "", ...children) {
@@ -23,9 +27,14 @@ function createChoice(id, title, text) {
 }
 
 export class StartDialog {
-    /** the dialog element, which the class fills */
-    constructor(dialog) {
+    /**
+     * the dialog element, which the class fills; getStepValues(pipeline) gives the values of the cards of the steps of
+     * a pipeline by step, and showError(title, message) shows the error dialog
+     */
+    constructor(dialog, { getStepValues, showError }) {
         this._dialog = dialog;
+        this._getStepValues = getStepValues;
+        this._showError = showError;
         // a modal dialog that only the start button closes
         dialog.addEventListener("cancel", (event) => event.preventDefault());
 
@@ -81,6 +90,9 @@ export class StartDialog {
         const body = create("div", "dialog-body", this._datasetName, this._datasetSection, this._movieSection);
         dialog.append(this._title, body, this._footer);
 
+        // the movie of the dialog, { height, width, nFrames }, and the note of a movie that is not raw
+        this._movie = null;
+        this._rawNote = "";
         this._start = null;
         for (const [start, button] of Object.entries(this._choices)) {
             button.addEventListener("click", () => this._choose(start));
@@ -89,7 +101,7 @@ export class StartDialog {
         for (const [pipeline, button] of Object.entries(this._pipelines)) {
             button.addEventListener("click", () => this._choosePipeline(pipeline));
         }
-        this._frameRateInput.addEventListener("input", () => this._updateStart());
+        this._frameRateInput.addEventListener("input", () => this._update(false));
     }
 
     /**
@@ -135,10 +147,13 @@ export class StartDialog {
         this._summary.replaceChildren(...items);
         this._frameRateInput.value = movie.frameRate === null ? "" : String(movie.frameRate);
         this._choices.motionCorrection.disabled = !raw;
-        this._note.textContent = raw ? "" : "Motion correction needs a movie of 8-bit or 16-bit integers.";
-        this._choose(raw ? "motionCorrection" : "compression");
-        this._choosePipeline(pipeline);
+        this._rawNote = raw ? "" : "Motion correction needs a movie of 8-bit or 16-bit integers.";
+        this._movie = movie;
+        this._start = raw ? "motionCorrection" : "compression";
+        this._pipeline = pipeline;
         this._show("movie");
+        // over the dialog, the error of a movie too small for the pipeline of the last movie
+        this._update(true);
         return new Promise((resolve) => {
             this._startButton.onclick = () => {
                 this._startButton.onclick = null;
@@ -172,21 +187,53 @@ export class StartDialog {
 
     _choose(start) {
         this._start = start;
-        for (const [key, button] of Object.entries(this._choices)) {
-            button.setAttribute("aria-pressed", String(key === start));
-        }
-        this._updateStart();
+        this._update(true);
     }
 
     _choosePipeline(pipeline) {
         this._pipeline = pipeline;
+        this._update(true);
+    }
+
+    /**
+     * the pressed choices, the note and the start button, which is enabled with a frame rate above 0 and a movie not
+     * smaller than the smallest movie of the pipeline and the first step; with showError, a smaller movie also shows
+     * the error dialog
+     */
+    _update(showError) {
+        for (const [key, button] of Object.entries(this._choices)) {
+            button.setAttribute("aria-pressed", String(key === this._start));
+        }
         for (const [key, button] of Object.entries(this._pipelines)) {
-            button.setAttribute("aria-pressed", String(key === pipeline));
+            button.setAttribute("aria-pressed", String(key === this._pipeline));
+        }
+        const sizeError = this._getSizeError();
+        this._note.textContent = [this._rawNote, sizeError?.message ?? ""].filter((text) => text !== "").join(" ");
+        this._startButton.disabled = !(Number(this._frameRateInput.value) > 0) || sizeError !== null;
+        if (showError && sizeError !== null) {
+            this._showError(sizeError.title, sizeError.message);
         }
     }
 
-    /** the start button: enabled with a frame rate above 0 */
-    _updateStart() {
-        this._startButton.disabled = !(Number(this._frameRateInput.value) > 0);
+    /**
+     * { title, message } of a movie smaller than the smallest movie of the chosen pipeline and first step with the
+     * values of its cards (getMovieLimits), or null
+     */
+    _getSizeError() {
+        const limits = getMovieLimits(this._pipeline, this._start, this._getStepValues(this._pipeline));
+        const { height, width, nFrames } = this._movie;
+        if (limits === null || (height >= limits.height && width >= limits.width && nFrames >= limits.nFrames)) {
+            return null;
+        }
+        const pipeline = PIPELINES[this._pipeline].title;
+        const start = this._start === "motionCorrection" ? "the motion correction" : "the compression";
+        const count = (n) => n.toLocaleString("en-US");
+        return {
+            title: `This movie is too small for the ${pipeline} pipeline`,
+            message:
+                `Starting with ${start}, the ${pipeline} pipeline needs frames of at least ${limits.height} x ` +
+                `${limits.width} pixels and at least ${count(limits.nFrames)} frames. This movie has frames of ` +
+                `${height} x ${width} pixels and ${count(nFrames)} frames.`,
+        };
     }
 }

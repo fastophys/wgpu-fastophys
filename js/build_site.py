@@ -4,10 +4,12 @@ repository: the page of js/ (index.html, src/ and vendor/) without the documenta
 js/, the WGSL kernels of kernels/ that src/core/gpu.js loads from ../../../kernels/, and the files that js/index.html
 loads from js/node_modules/ with the modules that they import and the licenses of their packages. At the top and in
 every other folder without one, an index.html that opens js/, so that no web server lists the files of a folder: only
-the page of js/ can be browsed. The files that the page loads stay public, as a browser must load them.
+the page of js/ can be browsed. The files that the page loads stay public, as a browser must load them. With the
+environment variable UMAMI_WEBSITE_ID, the ID of a website of Umami Cloud, the page also loads the script of Umami,
+which counts the usage of the site (src/analytics.js).
 
-Usage: python js/build_site.py [destination], from anywhere; the destination is site/ in the repository by default.
-The destination of an earlier run is replaced, any other one must be new or empty.
+Usage: [UMAMI_WEBSITE_ID=id] python js/build_site.py [destination], from anywhere; the destination is site/ in the
+repository by default. The destination of an earlier run is replaced, any other one must be new or empty.
 """
 
 import os
@@ -22,6 +24,9 @@ PAGE = REPOSITORY / "js"
 # the modules that a JavaScript module imports by a relative path: import ... from "./x.js", export ... from "./x.js",
 # import "./x.js"
 RELATIVE_IMPORT = re.compile(r"""\b(?:from|import)\s*["'](\.\.?/[^"']+)["']""")
+# the script of Umami Cloud, and the form of the ID of a website: a UUID
+UMAMI_SCRIPT = "https://cloud.umami.is/script.js"
+UMAMI_WEBSITE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 def get_redirect(url: str) -> str:
@@ -39,6 +44,15 @@ def copy(source: Path, destination: Path):
     target = destination / source.relative_to(REPOSITORY)
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
+
+
+def add_umami(page: Path, website_id: str):
+    """the script of Umami Cloud with the website website_id at the end of the head of the index.html page"""
+    if UMAMI_WEBSITE_ID.fullmatch(website_id) is None:
+        sys.exit(f"UMAMI_WEBSITE_ID must be the ID of a website of Umami, a UUID, not {website_id!r}")
+    html = page.read_text(encoding="utf-8")
+    tag = f'<script defer src="{UMAMI_SCRIPT}" data-website-id="{website_id}"></script>'
+    page.write_text(html.replace("    </head>", f"        {tag}\n    </head>", 1), encoding="utf-8")
 
 
 def copy_module(source: Path, destination: Path, copied: set[Path]):
@@ -67,6 +81,10 @@ def main():
     # the page, its modules and the bundle of vendor/; the documentation, the tests and the npm files of js/ must not
     # be public
     copy(PAGE / "index.html", destination)
+    # the usage counts only with the website in the environment, as the deploy of main gives it: a site of a test or a
+    # preview counts nothing
+    if os.environ.get("UMAMI_WEBSITE_ID", ""):
+        add_umami(destination / "js" / "index.html", os.environ["UMAMI_WEBSITE_ID"])
     for folder in ("src", "vendor"):
         shutil.copytree(PAGE / folder, destination / "js" / folder)
     for source in (REPOSITORY / "kernels").glob("*.wgsl"):

@@ -62,6 +62,7 @@ import {
     setKernelHash,
 } from "./core/kernel_config.js";
 import { TUNING_SHADERS, measureUploadBytes, tuneKernelConfig } from "./tuning.js";
+import { trackMovieNotOpened, trackMovieOpened, trackRun, trackRunEnd, trackStart } from "./analytics.js";
 import { showTuning } from "./ui/tuning_panel.js";
 import { TiffMovie } from "./io/tiff.js";
 import { ScanImageTiff, isScanImageTiff } from "./io/scanimage_tiff.js";
@@ -99,6 +100,7 @@ import { StepCard } from "./ui/steps.js";
 import { StartDialog } from "./ui/start_dialog.js";
 import { FirstVisitDialog } from "./ui/first_visit_dialog.js";
 import { AbortDialog } from "./ui/abort_dialog.js";
+import { ErrorDialog } from "./ui/error_dialog.js";
 
 const power = document.getElementById("power");
 const tuningButton = document.getElementById("tuning");
@@ -159,9 +161,28 @@ const playButton = document.getElementById("play");
 const stepForwardButton = document.getElementById("step-forward");
 const fpsBox = document.getElementById("fps");
 const playbackControls = [stepBackButton, playButton, stepForwardButton, fpsBox, ...fpsBox.parentElement.children];
-const startDialog = new StartDialog(document.getElementById("start-dialog"));
+const errorDialog = new ErrorDialog(document.getElementById("error-dialog"));
+// a movie too small for a pipeline shows its message in the error dialog, without an error text
+const startDialog = new StartDialog(document.getElementById("start-dialog"), {
+    getStepValues,
+    showError: (title, message) => errorDialog.show(title, "", message),
+});
 const firstVisitDialog = new FirstVisitDialog(document.getElementById("first-visit"));
 const abortDialog = new AbortDialog(document.getElementById("abort-dialog"));
+
+// the exceptions that no code of the page catches, also those of promises, in the error dialog; the console shows them
+// too. An error of the dialog itself goes to the console only
+window.addEventListener("error", (event) => showUncaughtError(event.error ?? event.message));
+window.addEventListener("unhandledrejection", (event) => showUncaughtError(event.reason));
+
+/** an exception that no code of the page catches, in the error dialog */
+function showUncaughtError(error) {
+    try {
+        errorDialog.show("Unexpected error", error);
+    } catch (dialogError) {
+        console.error(dialogError);
+    }
+}
 
 /** the error that stops a run after the user confirmed its abort, see showStepProgress */
 class AbortedRunError extends Error {
@@ -302,6 +323,8 @@ let movieRange = null;
 const images = {};
 // the width of a colorbar in pixels of the movie, the unit of the scene: COLORBAR_WIDTH at the size of the images
 let colorbarSpan = 0;
+// the CSS height of the plots of the active tab at the last resize: a change lays the images out again
+let plotsHeight = 0;
 // the region of the field of view that all images show, as the images of run_pipeline_2p.py share one controller: its
 // first column and row, its width and height in pixels
 const view = uniform(new THREE.Vector4(0, 0, 1, 1));
@@ -540,10 +563,12 @@ async function createDevice(powerPreference) {
     device.addEventListener("uncapturederror", (event) => {
         console.error(event.error);
         showStatus(`WebGPU error: ${event.error.message}`);
+        errorDialog.show("WebGPU error", event.error);
     });
     device.lost.then((info) => {
         if (info.reason !== "destroyed") {
             showStatus(`the WebGPU device was lost: ${info.message}`);
+            errorDialog.show("The WebGPU device was lost", info.message);
         }
     });
     console.log("adapter", adapter.info, "limits", requiredLimits, "features", [...adapter.features]);
@@ -586,6 +611,8 @@ async function tuneAdapters(adapters) {
         } catch (error) {
             console.error(error);
             showStatus(`error: ${error.message}, the kernels of ${label} use their values before the tuning`);
+            const note = "The kernels of this GPU use their default parameters. The next visit tunes them again.";
+            errorDialog.show(`Could not tune the kernels of ${label}`, error, note);
         } finally {
             tuningDevice?.destroy();
         }
@@ -827,8 +854,8 @@ function render() {
 
 /**
  * the images of the active tab and their colorbars as wide as the main area, or as its height allows beside the tab
- * bar, the row of the options, the titles, the frame controls and the plots of the tab; their titles as wide; the plots
- * as wide as the viewer
+ * bar, the row of the options, the titles, the frame controls and the plots of the tab as they show now; their titles
+ * as wide; the plots as wide as the viewer
  */
 function resize() {
     if (movie === null) {
@@ -837,12 +864,13 @@ function resize() {
     const n = imageNames.length;
     // the CSS width of an image, from the CSS width and height that the images can take, at least 40 pixels
     const availableWidth = viewer.clientWidth;
+    plotsHeight = getPlotsHeight();
     const besides =
         viewerBar.offsetHeight +
         viewOptions.offsetHeight +
         titlesBox.offsetHeight +
         frameControls.offsetHeight +
-        getPlotsHeight();
+        plotsHeight;
     const availableHeight = mainArea.clientHeight - VIEWER_SPACING - besides;
     const imageWidth = Math.max(
         40,
@@ -868,15 +896,12 @@ function resize() {
 }
 
 /**
- * the CSS height for the plots of the active tab, whether they show subplots or not, so that the images keep their
- * size when a subplot comes or goes: for the shift plots and the signal plots that of MAX_SUBPLOTS subplots, for the
- * plot of the region REGION_PLOT_HEIGHT
+ * the CSS height of the plots of the active tab as they show now: that of their subplots, at most MAX_SUBPLOTS
+ * subplots as more scroll (.plots in theme.css), 0 without subplots. So the images take the height that the plots
+ * leave, and the plots stay in view
  */
 function getPlotsHeight() {
-    if (!regionPlotsBox.hidden) {
-        return REGION_PLOT_HEIGHT;
-    }
-    return shiftPlotsBox.hidden && signalPlotsBox.hidden ? 0 : MAX_SUBPLOTS * SUBPLOT_HEIGHT;
+    return shiftPlotsBox.offsetHeight + regionPlotsBox.offsetHeight + signalPlotsBox.offsetHeight;
 }
 
 /** the first tab of the movie: the motion correction of a raw movie that does not start with the compression */
@@ -1150,10 +1175,10 @@ function setPlaybackEnabled(enabled) {
 
 /**
  * the cards of the steps of the pipeline in the panel at the left, in place of those of another pipeline, with the
- * values of the last visit (loadStoredValues), and the save button of the motion correction
+ * values of the last visit (getStepValues), and the save button of the motion correction
  */
 function createSteps() {
-    const stored = loadStoredValues();
+    const stepValues = getStepValues(pipeline);
     const runners = {
         motionCorrection: motionCorrect,
         compression: compress,
@@ -1172,9 +1197,14 @@ function createSteps() {
             pipeline,
             number: index + 1,
             ...STEP_CARDS[step],
-            values: { ...getDefaults(step, pipeline), ...stored[step] },
+            values: stepValues[step],
             getMovie: () => movie,
-            onRun: () => runStep(step, runners[step]),
+            // the click and the outcome of its run for the usage counts (analytics.js), unlike the runs of runStep
+            // that open a file of a motion correction
+            onRun: async () => {
+                trackRun(STEP_CARDS[step].title, pipeline);
+                trackRunEnd(STEP_CARDS[step].title, pipeline, await runStep(step, runners[step]));
+            },
             onAbort: () => abortStep(step),
             onChange: (values, key) => changeValues(step, values, key),
         });
@@ -1200,14 +1230,24 @@ function createSteps() {
     updateSteps();
 }
 
-/** the values of the cards of the pipeline of the last visit by step, from localStorage */
-function loadStoredValues() {
+/** the values of the cards of a pipeline of the last visit by step, from localStorage */
+function loadStoredValues(storedPipeline) {
     try {
-        return JSON.parse(localStorage.getItem(VALUES_KEYS[pipeline])) ?? {};
+        return JSON.parse(localStorage.getItem(VALUES_KEYS[storedPipeline])) ?? {};
     } catch {
         // no localStorage, or no JSON in it
         return {};
     }
+}
+
+/**
+ * the values of the cards of the steps of a pipeline by step: the defaults with the values of the last visit, for the
+ * cards (createSteps) and for the checks of the start dialog
+ */
+function getStepValues(stepsPipeline) {
+    const stored = loadStoredValues(stepsPipeline);
+    const steps = PIPELINES[stepsPipeline].steps;
+    return Object.fromEntries(steps.map((step) => [step, { ...getDefaults(step, stepsPipeline), ...stored[step] }]));
 }
 
 /**
@@ -1360,9 +1400,11 @@ function showStepProgress(card, text, value = null, max = 1) {
  * layout of the tab again: the values of the card after the run, as a loaded motion correction sets its kind. run
  * returns { status, detail, message }: the text of the status bar, the text after the status of the card, and the
  * message of the card. A confirmed abort stops the run (abortStep): the card then shows "aborted", without a result.
+ * Returns the outcome of the run: "done", "error", "aborted" or "no signals".
  */
 async function runStep(step, run) {
     const card = cards[step];
+    let outcome = "done";
     running = step;
     abortedStep = null;
     // a run frees and makes again the textures of the frames: the playback pauses
@@ -1378,16 +1420,19 @@ async function runStep(step, run) {
         showStatus(status);
     } catch (error) {
         if (error instanceof AbortedRunError) {
+            outcome = "aborted";
             abortedStep = step;
             card.setMessage();
             showStatus(`${STEP_CARDS[step].title} aborted`);
         } else {
             // no signals is a result of the values of the step, not an error of the page
             const noSignals = error instanceof NoSignalsDetectedError;
+            outcome = noSignals ? "no signals" : "error";
             if (noSignals) {
                 console.warn(error);
             } else {
                 console.error(error);
+                errorDialog.show(`${STEP_CARDS[step].title} failed`, error);
             }
             card.setMessage(error.message, true);
             showStatus(`${noSignals ? "no signals" : "error"}: ${error.message}`);
@@ -1403,6 +1448,7 @@ async function runStep(step, run) {
         updateSteps();
         layoutTab();
     }
+    return outcome;
 }
 
 /**
@@ -1603,9 +1649,12 @@ async function loadMovie(name, openMovie) {
         await showFrame(0);
         showStatus(`${movieName}: ${movie.nFrames} ${movie.dtype} frames of ${movie.height} x ${movie.width} pixels`);
         loaded = true;
+        trackMovieOpened(movie.height, movie.width, movie.nFrames, raw);
     } catch (error) {
         console.error(error);
+        trackMovieNotOpened();
         showStatus(`error: ${error.message}`);
+        errorDialog.show("Could not open the movie", error);
     } finally {
         opening = false;
         updateSteps();
@@ -1642,6 +1691,7 @@ function addMovieImage() {
  */
 async function chooseStart(name) {
     const { start, frameRate, pipeline: chosen } = await startDialog.chooseStart(name, movie, raw, pipeline);
+    trackStart(chosen);
     setPipeline(chosen);
     firstStep = start;
     cards.compression.setValues({ frameRate });
@@ -1961,6 +2011,7 @@ function showHighpass() {
     highpassing = (highpassing ?? Promise.resolve()).then(updateHighpass).catch((error) => {
         console.error(error);
         showStatus(`error: ${error.message}`);
+        errorDialog.show("Could not show the highpassed movie", error);
     });
     return highpassing;
 }
@@ -2312,6 +2363,7 @@ async function saveMotionCorrection() {
     } catch (error) {
         console.error(error);
         showStatus(`error: ${error.message}`);
+        errorDialog.show("Could not save the motion correction", error);
     }
 }
 
@@ -2326,6 +2378,7 @@ async function saveDemixingResults() {
     } catch (error) {
         console.error(error);
         showStatus(`error: ${error.message}`);
+        errorDialog.show("Could not save the results", error);
     }
 }
 
@@ -2747,6 +2800,7 @@ async function computeMovieTraces() {
     } catch (error) {
         console.error(error);
         showStatus(`error: ${error.message}`);
+        errorDialog.show("Could not compute the traces of the region", error);
     } finally {
         tracing = null;
         updateSteps();
@@ -2960,6 +3014,12 @@ function showSignals(newSignals) {
     return updateRois();
 }
 
+/** an error of the contours of showSignals, which does not stop the step that called it, in the error dialog */
+function showSignalsError(error) {
+    console.error(error);
+    errorDialog.show("Could not compute the contours of the signals", error);
+}
+
 /** the local correlation image of the superpixel initialization, its superpixels and pure superpixels */
 function showSuperpixels() {
     const [image] = superpixels;
@@ -3061,7 +3121,7 @@ async function computeInitialization(values, card) {
     superpixels = demixer.getSuperpixels();
     const seconds = (performance.now() - start) / 1000;
     // an error of the contours does not stop the step after them
-    showSignals(initialSignals).catch((error) => console.error(error));
+    showSignals(initialSignals).catch(showSignalsError);
     showSuperpixels();
     render();
     return seconds;
@@ -3094,7 +3154,7 @@ async function runPass(values, card, prefix = "") {
                 writeSignalLines();
                 signalPlots.refresh();
             } else {
-                showSignals(demixer.signals).catch((error) => console.error(error));
+                showSignals(demixer.signals).catch(showSignalsError);
             }
             render();
             const { nSignals } = signals;
@@ -3149,7 +3209,7 @@ async function initializePass(values, card, prefix) {
     }
     if (initialized !== null) {
         // an error of the contours does not stop the step after them
-        showSignals(initialized).catch((error) => console.error(error));
+        showSignals(initialized).catch(showSignalsError);
     }
     return [initialized, (performance.now() - start) / 1000];
 }
@@ -3238,7 +3298,7 @@ async function demixUnfiltered(values, card) {
     };
     const initialized = await demixer.initializeSignalsCustom(footprints, c, { cNonneg: true });
     // an error of the contours does not stop the step after them
-    showSignals(initialized).catch((error) => console.error(error));
+    showSignals(initialized).catch(showSignalsError);
     let seconds = (performance.now() - start) / 1000;
     const passValues = { ...nmfValues, sign: initialization.sign };
     seconds += await runPass(passValues, card, `pass 1 of ${nPasses}: `);
@@ -3474,9 +3534,13 @@ document.addEventListener("drop", (event) => {
     dragDepth = 0;
     drop.classList.remove("over");
     const entry = event.dataTransfer.items[0]?.webkitGetAsEntry() ?? null;
+    // loadMovie counts the movies that open and those that do not; these errors come before it, as a folder or an HDF5
+    // file without a movie
     openDrop(entry, [...event.dataTransfer.files]).catch((error) => {
         console.error(error);
+        trackMovieNotOpened();
         showStatus(`error: ${error.message}`);
+        errorDialog.show("Could not open the dropped file or folder", error);
     });
 });
 slider.addEventListener("input", () => showFrame(Number(slider.value)));
@@ -3553,3 +3617,12 @@ canvas.addEventListener("pointerleave", () => {
     }
 });
 window.addEventListener("resize", layoutTab);
+// the images take the height that the plots leave: a subplot that comes or goes, as a chosen signal, resizes them, with
+// the outlines of the patches for their new size
+const plotsObserver = new ResizeObserver(() => {
+    if (getPlotsHeight() !== plotsHeight) {
+        resize();
+        drawPatchOverlay();
+    }
+});
+[shiftPlotsBox, regionPlotsBox, signalPlotsBox].forEach((box) => plotsObserver.observe(box));

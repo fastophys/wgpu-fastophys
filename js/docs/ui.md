@@ -24,13 +24,14 @@ images and the plots, and 2D canvases for the colorbars.
 | WebGPU notice | `no-webgpu` | A box with guides to turn on WebGPU. An inline script shows it when the browser has no `navigator.gpu`. |
 | Panel of the steps | `steps` | The cards of the steps at the left, see "The cards of the steps". |
 | Main area | `main` | The drop zone, or the viewer of the movie. |
-| Drop zone | `drop` | Visible while no movie is open. A drop anywhere on the page opens a file or a folder, see `openDrop`. The class `over` highlights it while a drag is over the page. |
+| Drop zone | `drop` | Visible while no movie is open. A drop anywhere on the page opens a file or a folder, see `openDrop`. The class `over` highlights it while a drag is over the page. Its note says what the published site counts, see "Usage counts". |
 | Viewer | `viewer` | The tab bar, the image box, the slider and the plots. Visible while a movie is open. |
 | Tab bar | class `viewer-bar`, with `tabs` (`tab-motion-correction`, `tab-compression`, `tab-initialization`, `tab-demixing`) | One tab for each step, see "The tabs". |
 | Options row | class `view-options`, below the tab bar and above the titles, with the options of each tab, class `tab-options`: `show-template`, `rolling-window`, `lasso`, `superpixel-radius`, `superpixel-alpha`, `show-contours`, `overlay-signals`, `show-compressed` | The options of the view of the active tab, see "The tabs". It keeps its height in every tab, so the images keep their size. |
 | Image titles | `image-titles` | The title of each image of the active tab, above it, class `image-title`, see `placeImages`. |
 | First-visit dialog | `first-visit`, with the choices of the adapters (class `choice`, `data-power`) and `begin-tuning` | A modal `dialog` before the tuning of adapters without a stored config, see "The first-visit dialog". |
 | Start dialog | `start-dialog`, with `dataset`, `start-frame-rate`, `start-motion-correction`, `start-compression` and `start` | A modal `dialog` after a drop, see `start_dialog.js`: the dataset menu of a file or folder with several arrays, then the frame rate and the first step. |
+| Error dialog | `error-dialog`, with `copy-error` and `close-error` | A modal `dialog` with the errors of the page and their stack traces, see "An error: the error dialog". |
 | Image box | `images` | Holds the image canvas, the colorbar canvases and the polygon of a drag with the lasso (`lasso-path`, an SVG element). Its CSS position is `relative`. With the class `lasso`, the cursor over the images is a crosshair. |
 | Image canvas | `canvas` | The WebGPU canvas of three.js. It shows the images of the active tab in one row. Its attribute `data-vectors` holds the number of vectors that it shows, for the tests. |
 | Colorbar canvases | class `colorbar` | One 2D canvas per image, at the right of the image, in absolute position. `addImage` creates them. |
@@ -41,12 +42,13 @@ images and the plots, and 2D canvases for the colorbars.
 | Playback | `step-back`, `play`, `step-forward`, `fps` | Above the slider, for all tabs: a frame back, play or pause, a frame forward, and the frame rate of the playback, an integer from 1 to 1000 with a minus and a plus button. The start dialog sets the frame rate to that of the movie, rounded. The playback shows each frame before the next one, at most at that rate, and the first frame after the last one (`setPlaying`). A step pauses it, and so does a run, which makes the textures of the frames again. |
 | Frame label | `frame` | "frame t", above the slider, after the playback. |
 | Colormap menu | class `colormap-menu`, with class `colormap-item` | The menu of a right click on a colorbar, see `colormap_menu.js`. |
+| Copyright notice | class `footer`, with `copyright-year` | At the bottom of the page: "© year Kushal Kolar, Amol Pasarkar". An inline script writes the current year of the computer of the user into `copyright-year`. |
 
 `index.html` loads geotiff.js and ml-matrix as UMD scripts, with the globals `GeoTIFF` and `mlMatrix`. An import map
 gives three.js to the modules as `three/webgpu` and `three/tsl`.
 
-The inline script of the WebGPU notice is not in `main.js` on purpose. A browser that cannot load the modules of the
-page also shows the notice.
+The inline scripts of the WebGPU notice and of the copyright notice are not in `main.js` on purpose. A browser that
+cannot load the modules of the page also shows the WebGPU notice and the year.
 
 ## The cards of the steps
 
@@ -304,8 +306,8 @@ A test cannot give the entry of a folder. So `dropFile` of `tests/helpers.mjs` d
    status shows "waiting for the kernel parameters...". Then `createDevice` requests the adapter of the chosen power
    preference. It requests a device with all limits and all features of the adapter. `main.js` disables the device
    menu and "tune again".
-2. `createDevice` shows each uncaptured WebGPU error and the loss of the device in the status. It does not show the
-   loss of a device that the page destroyed.
+2. `createDevice` shows each uncaptured WebGPU error and the loss of the device in the status and in the error dialog.
+   It does not show the loss of a device that the page destroyed.
 3. `setKernelConfig` sets the stored config of the adapter, or the default config if there is none. Then
    `setDevice(device)` gives the device to the computations.
 4. `preloadShaders` fetches all WGSL files of the computations from `../../kernels/`.
@@ -327,14 +329,29 @@ Steps 1 to 5 occur at the first drop only. A drop closes an open start dialog fi
 
 ### The start dialog: `chooseStart(name)`
 
-`startDialog.chooseStart(name, movie, raw)` shows the name of the movie, its frames, frame size, dtype and size. The
-frame rate input shows the frame rate of the file, if it gives one. "Start" stays disabled until the frame rate is
-above 0. The dialog offers two first steps:
+`startDialog.chooseStart(name, movie, raw, pipeline)` shows the name of the movie, its frames, frame size, dtype and
+size. The frame rate input shows the frame rate of the file, if it gives one. "Start" stays disabled until the frame
+rate is above 0. The dialog offers the two pipelines, first the pipeline of the last movie, and two first steps:
 
 | First step | For | Effect |
 |---|---|---|
 | Motion correction | A raw movie only, its default | The motion correction can run. Without a run of it, the compression estimates the shifts with the values of its card. |
 | Compression | Both kinds of movies, the default of a float32 movie | The card of the motion correction shows "skipped". The compression compresses a raw movie as it is. |
+
+When the dialog opens, and at each choice of a pipeline or a first step, the dialog compares the movie with the
+smallest movie of the pipeline and the first step (`getMovieLimits` of `parameters.js`). That is the smallest height,
+width and number of frames for which the checks of the cards (`checkStep`) find no errors with the values of the cards
+(`getStepValues` of `main.js`), and at least 10 frames. A smaller movie opens the error dialog with these limits and
+the size of the movie, and the note of the start dialog repeats them. "Start" stays disabled until the choices fit the
+movie. With the defaults:
+
+| Pipeline | First step | Smallest movie | Set by |
+|---|---|---|---|
+| Two-photon | Motion correction or compression | 40 x 40 pixels, 10 frames | The patch size of the initialization and of the demixing, 40 x 40 pixels |
+| One-photon | Motion correction | 101 x 101 pixels, 25 frames | The minimum patch size of the piecewise rigid motion correction, 100 x 100 pixels, and the global filter: rank 20 with 5 oversamples |
+| One-photon | Compression | 50 x 50 pixels, 25 frames | The patch size of the initialization, 50 x 50 pixels, and the global filter |
+
+With fewer than 10 frames, the two-photon compression found no components, or the demixing found no signals.
 
 "Start" closes the dialog. `chooseStart` sets `firstStep` and the frame rate of the card of the compression. Escape
 does not close the dialog. A drop of a new movie closes it.
@@ -370,9 +387,11 @@ The run button of a card calls `runStep` with the function of its step. `runStep
 4. `runs[step]` keeps the values of the card after the run. A later change of a value marks the step "out of date".
 5. An error shows in red in the message of the card, and in the status: "no signals: ..." for a
    `NoSignalsDetectedError`, else "error: ...". The console gets a `NoSignalsDetectedError` as a warning, because the
-   values of the step cause it, and other errors as errors, which `ui_test.mjs` counts. The step then has no result.
+   values of the step cause it, and other errors as errors, which `ui_test.mjs` counts. Other errors also open the error
+   dialog with their stack traces. The step then has no result.
    A failed step can leave a part of its results, so `gpuStep` becomes the number of steps: the next run of any step
    frees the GPU memory first.
+6. It returns the outcome of the run for the usage counts: `done`, `error`, `aborted` or `no signals`.
 
 If the step or a step after it ran on the GPU since the last `clearImages` (`gpuStep`), `prepareRun` frees the GPU
 memory of their results before the new run:
@@ -389,6 +408,29 @@ from the frames and from the contours, and its local correlation image and super
 change the demixer, which keeps the local correlation image of the last `madThreshold`. Firefox frees the
 `SignalBuffers` of the last initialization when it collects them. A new run of the motion correction drops the motion
 correction on the CPU. A new run of the motion correction or of the compression drops the compression on the CPU.
+
+### An error: the error dialog
+
+An error of the page opens the error dialog (`error_dialog.js`, `error-dialog`), so that the user sees it without the
+console of the browser. For each error, the dialog shows what failed, then the error with its stack trace, and after
+"Caused by:" the errors of its `cause`. "Copy" copies the text of all the errors. If the browser refuses the copy, the
+dialog selects the text. "Close" or Escape closes the dialog and empties it. These errors open it:
+
+| Error | What failed |
+|---|---|
+| An error of a run of a step (`runStep`), except a `NoSignalsDetectedError` and an abort | the title of the card and "failed", for example "Compression failed" |
+| An uncaptured WebGPU error, and the loss of the device (`createDevice`) | "WebGPU error", "The WebGPU device was lost" |
+| An error of the tuning of an adapter (`tuneAdapters`) | "Could not tune the kernels of" the adapter, with a note: the kernels use their default parameters until the next visit |
+| An error of the opening of a movie, of a drop, of the highpassed image, of a save or of the traces of a region | "Could not open the movie", for example |
+| An error of the contours of new signals (`showSignals`), which does not stop the step | "Could not compute the contours of the signals" |
+| An exception that no code of the page catches, also in a promise | "Unexpected error" |
+| A movie too small for the pipeline and the first step of the start dialog, with no error text: a note with the limits and the size of the movie | "This movie is too small for the" pipeline "pipeline" |
+
+The console gets each of these errors too, except the movies that are too small. The status shows them too, except the
+errors of the contours, the exceptions that no code catches and the movies that are too small. While the dialog is
+open, a new error adds a section below the others, and the same error again counts its repeats. After 20 sections, the
+dialog only counts the other errors. A new error also puts the dialog on top of a modal dialog that opened after it,
+such as the start dialog after a drop: `show` opens it again when the focus is outside it.
 
 ### The motion correction: `motionCorrect(values, card)`
 
@@ -599,9 +641,11 @@ In the formulas, n is the length of `imageNames`, the images of the active tab. 
 the CSS height of the main area. 90 is `VIEWER_SPACING`: the padding of the main area and the gaps of the viewer. B, O,
 T and F are the heights of the tab bar, of the row of the options (at least 30 CSS pixels in every tab), of the titles
 and of the frame controls, as the page lays them out. P is the
-height of the plots of the tab (`getPlotsHeight`), whether they show subplots or not, so that the images keep their size
-when a subplot comes or goes: 330 for the shift plots and the signal plots, the height of `MAX_SUBPLOTS` subplots; 220
-for the plot of the region (`REGION_PLOT_HEIGHT`); else 0. 80 is `COLORBAR_WIDTH`. In a window 1,800 CSS pixels wide, the panel
+height of the plots of the tab as they show now (`getPlotsHeight`): the height of their subplots, at most 330, the
+height of `MAX_SUBPLOTS` subplots, as more subplots scroll; 220 for the plot of the region (`REGION_PLOT_HEIGHT`); 0
+without subplots. So the images take all the height that the plots leave, and they fill the width when that height
+allows. A `ResizeObserver` on the boxes of the plots calls `resize()` and `drawPatchOverlay()` again when P changes,
+for example when a subplot comes or goes. 80 is `COLORBAR_WIDTH`. In a window 1,800 CSS pixels wide, the panel
 of the steps takes 360 CSS pixels and the padding 32: the movie alone fills the height, two images are at most 624 CSS
 pixels wide, and three 389. `placeImages()` then puts each image `i` of `imageNames` into its slot, and hides the other
 images with their overlays and colorbars:
@@ -746,8 +790,9 @@ than those of the planes.
 
 `updateShiftPlots()` gives `shiftPlots` the subplots of the motion correction: first the mean shifts (`shiftTraces`),
 the row shift in orange and the column shift in blue as in masknmf's `MotionCorrectionVis`; then the shifts of each
-chosen patch (`getPatchShifts`), with the index of the patch as key. `showFrame` moves their white lines. The tab of
-the motion correction keeps the height of `MAX_SUBPLOTS` (3) subplots for them; more subplots scroll.
+chosen patch (`getPatchShifts`), with the index of the patch as key. `showFrame` moves their white lines. The plots
+take the height of their subplots, at most `MAX_SUBPLOTS` (3) subplots, and more subplots scroll. The images of the
+tab take the height that the plots leave, so they shrink when the subplot of a patch comes and grow when it goes.
 
 ### The patches
 
@@ -913,6 +958,27 @@ the device menu, with the stored config of its adapter:
 
 An adapter without a stored config has the line "no stored tuning: the kernels use their values before the tuning".
 The "close" button has the focus when the panel opens. So the panel opens at its top.
+
+## Usage counts: `analytics.js`
+
+The published site counts how the page is used, with Umami Cloud. `build_site.py` adds the script of Umami to
+`index.html` only with the environment variable `UMAMI_WEBSITE_ID`. The deploy of `main` sets it from the repository
+variable of the same name. Without the script, in development, in the tests, in the previews and behind ad blockers,
+the events go nowhere. Ad blockers such as uBlock Origin block the script of Umami Cloud, so the counts are lower
+limits. The Events page of Umami shows the count of each event and of each value of its properties. `docs/umami.md`
+gives the steps to turn the counts on.
+
+| Event | Properties | Sent by |
+|---|---|---|
+| `run` | `step`, `pipeline` | a click on the run button of a card, before `runStep` |
+| `run done`, `run error`, `run aborted`, `run no signals` | `step`, `pipeline` | the same click, with the outcome that `runStep` returns |
+| `movie opened` | `movie`: `raw` or `motion corrected`. `fov`: the height and the width, each rounded to 100 pixels, `600 x 600` for example. `frames`: the frames rounded to 500 | `loadMovie`, after the first frame shows |
+| `movie not opened` | none | `loadMovie` and the drop handler, at an error |
+| `start` | `pipeline` | `chooseStart`, when the start dialog closes |
+
+`step` is the title of the card in lowercase, `motion correction` for example. `pipeline` is `2p` or `1p`. A drop of
+a file of a motion correction runs `runStep` too, but sends no event. The events hold no file names, no error messages
+and no values of the movie. The note of the drop zone in `index.html` tells the visitors what the site counts.
 
 ## How to extend the UI
 

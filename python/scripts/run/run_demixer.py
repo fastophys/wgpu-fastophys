@@ -8,12 +8,6 @@ On top: the frames of masknmf's PMD array, the local correlation image of the la
 click a signal in the PMD, AC or residual image to show its trace below, outside the signals to clear it.
 """
 
-import os
-
-# the ring model's SVDs factorize matrices of a few hundred rows on the CPU between GPU passes, about 10 times slower
-# with numpy's default OpenBLAS threads within the demixing (msCam: 3.7 s against 0.6 s)
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-
 import numpy as np
 import torch
 import fastplotlib as fpl

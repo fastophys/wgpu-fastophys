@@ -14,13 +14,8 @@ the frame.
 """
 
 import dataclasses
-import os
 import time
 from pathlib import Path
-
-# the ring model's SVDs factorize matrices of a few hundred rows on the CPU between GPU passes, about 10 times slower
-# with numpy's default OpenBLAS threads within the demixing (msCam: 3.7 s against 0.6 s)
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np
 import tifffile

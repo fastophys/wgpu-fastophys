@@ -1,11 +1,12 @@
 // The UI of the browser version on a movie, in a headed Firefox with WebGPU: the first-visit dialog and the tuning of
-// the kernels, the drop of the movie and the start dialog, the playback, the cards of the steps and the checks of their
+// the kernels, the error dialog of an uncaught exception with its copy button, the drop of the movie and the start
+// dialog, the playback, the cards of the steps and the checks of their
 // values, the abort of a pass and of a compression of a raw movie (two-photon pipeline), the
 // compression and its steps, the region of the compression with its traces, an initialization without signals, the
 // initialization and the pass with their progress bars, the save of the HDF5 file of the results of the pass, a new
 // initialization, the movie options and the crosshair of
-// the demixing, the colorbars, the choice of signals and their plots, pan and zoom, a new run of the pass, and a drop
-// of the movie again, which clears the page. For a raw
+// the demixing, the colorbars, the choice of signals and their plots, pan and zoom, a new run of the pass, a drop
+// of the movie again, which clears the page, and the events of the usage counts of the page. For a raw
 // movie also its motion correction: its run, the motion corrected image, the shifts, the save of the HDF5 file and its
 // drop in a new Firefox; the compression without a run of the motion correction in another new Firefox, and the
 // compression of the raw movie as it is, a start with the compression, in a third one. The one-photon pipeline also
@@ -13,9 +14,14 @@
 // repository:
 //
 //     MOVIE=movie.tif [DATASET=/mov] [FRAME_RATE=20] [PIPELINE=two-photon] [POWER=low-power] \
-//         [MOTION_CORRECTION=rigid] [BINDING_GIB=1] [WORKGROUP_KIB=32] [URL=url] node js/tests/ui_test.mjs
+//         [MOTION_CORRECTION=rigid] [BINDING_GIB=1] [WORKGROUP_KIB=32] [URL=url] [SMALL_MOVIE=small.tif] \
+//         node js/tests/ui_test.mjs
 //
 // PIPELINE is the pipeline of the start dialog, "two-photon" (the default) or "one-photon".
+//
+// SMALL_MOVIE, dropped at the end, checks the size check of the start dialog: a raw movie too small for the one-photon
+// pipeline from the motion correction (below 101 x 101 pixels), but not for the two-photon pipeline (at least 40 x 40
+// pixels and 10 frames), such as data/small_movie.tif.
 //
 // MOVIE is a movie or a raw movie as ../CLAUDE.md describes them: a TIFF or HDF5 file, or a zarr folder. DATASET is the
 // path of the array in an HDF5 file or a zarr folder with several arrays. FRAME_RATE, typed into the start dialog, is
@@ -29,7 +35,7 @@
 
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
     createChecks,
     dropFile,
@@ -51,6 +57,7 @@ const {
     BINDING_GIB = "1",
     WORKGROUP_KIB = "0",
     URL: PAGE_URL,
+    SMALL_MOVIE,
 } = process.env;
 if (MOVIE === undefined) {
     console.error("set MOVIE to the path of a movie: a TIFF or HDF5 file, or a zarr folder");
@@ -80,6 +87,9 @@ let page = await newPage(browser, {
 });
 await page.goto(PAGE_URL ?? `${server.url}js/`);
 check("the WebGPU notice is hidden", await page.evaluate(() => document.getElementById("no-webgpu").hidden));
+const copyright = await page.textContent("footer");
+const expectedCopyright = `© ${new Date().getFullYear()} Kushal Kolar, Amol Pasarkar`;
+check("the copyright notice has the current year", copyright === expectedCopyright, copyright);
 await page.waitForFunction(() => document.getElementById("power").options.length > 0, null, { timeout: 10000 });
 const devices = await page.evaluate(() => [...document.getElementById("power").options].map(({ text }) => text));
 check("the device menu lists each adapter once", new Set(devices).size === devices.length, devices.join(", "));
@@ -150,6 +160,29 @@ check(
     `${reloadSeconds.toFixed(1)} s, ${reloaded.menu}`
 );
 
+// the error dialog: an exception that no code of the page catches shows its stack trace, the copy button copies it, and
+// "Close" closes the dialog. This exception is not an error of the page
+const testError = "the exception of ui_test.mjs";
+await page.evaluate((message) => {
+    setTimeout(() => {
+        throw new Error(message);
+    });
+}, testError);
+await page.waitForSelector("#error-dialog[open]", { timeout: 10000 });
+const errorTrace = await page.textContent("#error-dialog .error-trace");
+check(
+    "an exception that the page does not catch shows its stack trace in the error dialog",
+    errorTrace.startsWith(`Error: ${testError}\n`) && errorTrace.trim().split("\n").length > 1,
+    errorTrace.split("\n").slice(0, 2).join(" | ")
+);
+await page.click("#copy-error");
+await page.waitForFunction(() => document.getElementById("copy-error").textContent !== "Copy");
+const copyLabel = await page.textContent("#copy-error");
+check("the copy button of the error dialog copies the error", copyLabel === "Copied", copyLabel);
+await page.click("#close-error");
+check("Close closes the error dialog", !(await page.evaluate(() => document.getElementById("error-dialog").open)));
+errors.splice(0, errors.length, ...errors.filter((text) => !text.includes(testError)));
+
 // every status and every state of the progress bar of each card, by step: moving without a value, value/max, or
 // hidden; the cards of the pipeline of the start dialog replace those before it
 await page.evaluate(() => {
@@ -174,6 +207,12 @@ await page.evaluate(() => {
             record();
         }
     }).observe(steps, { attributes: true, subtree: true });
+});
+// the events of the usage counts (analytics.js), which the script of Umami would send: the site of the tests has no
+// such script
+await page.evaluate(() => {
+    window.analyticsEvents = [];
+    window.umami = { track: (name, data) => window.analyticsEvents.push({ name, data }) };
 });
 const getLog = () => page.evaluate(() => window.statusLog);
 // waits for a status that matches pattern from entry from of the log on, for a status that can be the same as before
@@ -347,8 +386,11 @@ const getColorbars = () =>
             .sort((a, b) => a.left - b.left)
     );
 const countImages = () => page.evaluate(() => document.querySelectorAll(".colorbar").length);
-// image i of the active tab: the images are as wide as the first one, which starts at the left of the canvas
+// image i of the active tab, in the layout after two frames: the images grow or shrink when the plots of the tab change
+// their height (getPlotsHeight of main.js). The images are as wide as the first one, which starts at the left of the
+// canvas
 const getImageRect = async (i) => {
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const canvas = await page.locator("#canvas").boundingBox();
     const colorbars = await getColorbars();
     const width = colorbars[0].left - canvas.x;
@@ -504,12 +546,16 @@ if (raw) {
     // with at least 2 patches: a click chooses the nearest patch, Shift+Click adds one or removes its subplot, and the
     // pointer over a chosen patch or over its subplot highlights both
     if (nVectors >= 2) {
-        const movieRect = await getImageRect(0);
-        const at = (fx, fy) => [movieRect.x + fx * movieRect.width, movieRect.y + fy * movieRect.height];
-        await page.mouse.click(...at(0.3, 0.3));
+        // the point at the fractions fx and fy of the movie image as it shows now: each subplot of a patch makes the
+        // images smaller
+        const at = async (fx, fy) => {
+            const movieRect = await getImageRect(0);
+            return [movieRect.x + fx * movieRect.width, movieRect.y + fy * movieRect.height];
+        };
+        await page.mouse.click(...(await at(0.3, 0.3)));
         const one = (await getShiftPlots()).keys;
         await page.keyboard.down("Shift");
-        await page.mouse.click(...at(0.7, 0.6));
+        await page.mouse.click(...(await at(0.7, 0.6)));
         await page.keyboard.up("Shift");
         const two = (await getShiftPlots()).keys;
         check(
@@ -517,25 +563,25 @@ if (raw) {
             one.length === 2 && two.length === 3 && two[1] === one[1],
             `${one.join()}, then ${two.join()}`
         );
-        await page.mouse.move(...at(0.3, 0.3));
+        await page.mouse.move(...(await at(0.3, 0.3)));
         const overPatch = (await getShiftPlots()).highlighted;
         check("the pointer over a chosen patch highlights its subplot", overPatch === one[1], overPatch);
         const plotsBox = await page.locator("#shift-plots canvas").boundingBox();
         await page.mouse.move(plotsBox.x + plotsBox.width / 2, plotsBox.y + 2.5 * SUBPLOT_HEIGHT);
         const overSubplot = (await getShiftPlots()).highlighted;
-        const highlightedMovie = await page.screenshot({ clip: movieRect });
+        const highlightedMovie = await page.screenshot({ clip: await getImageRect(0) });
         await page.mouse.move(1, 1);
-        const plainMovie = await page.screenshot({ clip: movieRect });
+        const plainMovie = await page.screenshot({ clip: await getImageRect(0) });
         check(
             "the pointer over a subplot highlights it and the outline of its patch",
             overSubplot === two[2] && !highlightedMovie.equals(plainMovie),
             overSubplot
         );
         await page.keyboard.down("Shift");
-        await page.mouse.click(...at(0.7, 0.6));
+        await page.mouse.click(...(await at(0.7, 0.6)));
         await page.keyboard.up("Shift");
         const removed = (await getShiftPlots()).keys;
-        await page.mouse.click(...at(0.7, 0.6));
+        await page.mouse.click(...(await at(0.7, 0.6)));
         const replaced = (await getShiftPlots()).keys;
         check(
             "Shift+Click on a shown patch removes its subplot, and a click shows one patch in place of the others",
@@ -649,14 +695,18 @@ const inputImage = await getImageRect(0);
 const inputPoint = [inputImage.x + inputImage.width / 2, inputImage.y + inputImage.height / 2];
 const withoutRegion = await page.screenshot({ clip: inputImage });
 const onePixel = await chooseRegion(() => page.mouse.click(...inputPoint));
-const withRegion = await page.screenshot({ clip: inputImage });
+// the plot of the region takes height from the images, which shrink
+const regionImage = await getImageRect(0);
+const withRegion = await page.screenshot({ clip: regionImage });
 check(
     "a click on a pixel of the movie shows it and its traces before and after the compression",
     onePixel.title === "1 pixel" && hasTraces(onePixel) && !withRegion.equals(withoutRegion),
     `${onePixel.title}: ${onePixel.values.join(", ")}`
 );
 await page.keyboard.down("Shift");
-const twoPixels = await chooseRegion(() => page.mouse.click(inputPoint[0] + inputImage.width / 4, inputPoint[1]));
+const twoPixels = await chooseRegion(() =>
+    page.mouse.click(regionImage.x + 0.8 * regionImage.width, regionImage.y + regionImage.height / 2)
+);
 await page.keyboard.up("Shift");
 const addedPixel = twoPixels.title === "2 pixels" && hasTraces(twoPixels);
 check("Shift+Click adds a pixel to the region", addedPixel, twoPixels.title);
@@ -989,16 +1039,21 @@ const chooseAt = async (x, y, shift = false) => {
     await page.waitForTimeout(300);
     return getSignalPlots();
 };
-const ac = await getImageRect(acIndex);
+// the point of the AC image at the fractions fx and fy of its width and height, as the image shows now: the images
+// shrink when the subplots of the chosen signals need their height
+const atAc = async ({ fx, fy }) => {
+    const ac = await getImageRect(acIndex);
+    return [ac.x + fx * ac.width, ac.y + fy * ac.height];
+};
 const grid = [];
 for (let row = 1; row < 8; row++) {
     for (let col = 1; col < 8; col++) {
-        grid.push({ fx: col / 8, fy: row / 8, x: ac.x + (col / 8) * ac.width, y: ac.y + (row / 8) * ac.height });
+        grid.push({ fx: col / 8, fy: row / 8 });
     }
 }
 let picked = null;
 for (const point of grid) {
-    const { keys } = await chooseAt(point.x, point.y);
+    const { keys } = await chooseAt(...(await atAc(point)));
     if (keys.length === 1) {
         picked = { ...point, key: keys[0] };
         break;
@@ -1008,7 +1063,7 @@ check("a double click on a signal of the AC image chooses it, in a subplot", pic
 
 if (picked !== null) {
     // the pointer over the chosen signal, then over its subplot
-    await page.mouse.move(picked.x, picked.y);
+    await page.mouse.move(...(await atAc(picked)));
     await page.waitForTimeout(200);
     const overSignal = (await getSignalPlots()).highlighted;
     const plotsBox = await page.locator("#signal-plots canvas").boundingBox();
@@ -1024,13 +1079,13 @@ if (picked !== null) {
     // and a Shift+double click there chooses it again
     let second = null;
     for (const point of grid) {
-        const plots = await chooseAt(point.x, point.y, true);
+        const plots = await chooseAt(...(await atAc(point)), true);
         if (plots.keys.length === 2) {
             second = { ...point, plots };
             break;
         }
         if (plots.keys.length === 0) {
-            await chooseAt(picked.x, picked.y, true);
+            await chooseAt(...(await atAc(picked)), true);
         }
     }
     check(
@@ -1040,7 +1095,7 @@ if (picked !== null) {
     );
     if (second !== null) {
         const chosen = second.plots.keys.join();
-        await page.mouse.click(picked.x, picked.y);
+        await page.mouse.click(...(await atAc(picked)));
         await page.waitForTimeout(300);
         const afterClick = (await getSignalPlots()).keys.join();
         await page.click("#overlay-signals");
@@ -1074,7 +1129,7 @@ if (picked !== null) {
             !withMeans.equals(withoutMeans) && meansKeys === chosen && withoutAgain.equals(withoutMeans),
             meansKeys
         );
-        const removed = (await chooseAt(second.x, second.y, true)).keys.join();
+        const removed = (await chooseAt(...(await atAc(second)), true)).keys.join();
         check(
             "a click does not choose a signal, and Shift+double click on a chosen signal removes it",
             afterClick === chosen && removed === picked.key,
@@ -1084,21 +1139,23 @@ if (picked !== null) {
 
     // pan and zoom keep the signal under the pointer, and a zoom out shows the whole field of view again
     const firstImage = await getImageRect(0);
-    const moviePoint = [firstImage.x + firstImage.width / 2, canvas.y + canvas.height / 2];
+    const moviePoint = [firstImage.x + firstImage.width / 2, firstImage.y + firstImage.height / 2];
     const wholeView = await page.screenshot({ clip: firstImage });
-    await page.mouse.move(picked.x, picked.y);
+    // the chosen signal in the layout of now: no subplot comes or goes until the zoom out
+    const [pickedX, pickedY] = await atAc(picked);
+    await page.mouse.move(pickedX, pickedY);
     await page.mouse.wheel(0, -600);
     await page.waitForTimeout(300);
-    const zoomed = (await chooseAt(picked.x, picked.y)).keys.join();
+    const zoomed = (await chooseAt(pickedX, pickedY)).keys.join();
     check("after a zoom of 4, a double click on the signal chooses it", zoomed === picked.key, zoomed);
     // a drag towards the middle of the image, which keeps the view inside the field of view
     const [dx, dy] = [picked.fx < 0.5 ? 20 : -20, picked.fy < 0.5 ? 15 : -15];
-    await page.mouse.move(picked.x, picked.y);
+    await page.mouse.move(pickedX, pickedY);
     await page.mouse.down();
-    await page.mouse.move(picked.x + dx, picked.y + dy, { steps: 5 });
+    await page.mouse.move(pickedX + dx, pickedY + dy, { steps: 5 });
     await page.mouse.up();
     await page.waitForTimeout(300);
-    const panned = (await chooseAt(picked.x + dx, picked.y + dy)).keys.join();
+    const panned = (await chooseAt(pickedX + dx, pickedY + dy)).keys.join();
     check("after a pan, a double click where the signal moved chooses it", panned === picked.key, panned);
     await page.mouse.move(...moviePoint);
     await page.mouse.wheel(0, 6000);
@@ -1189,6 +1246,37 @@ if (raw) {
         (await isSelected("motion-correction")) && (await page.isHidden("#shift-plots"))
     );
 }
+
+// the usage counts of this page: the two drops of the movie with its kind and its rounded size, their starts, an end
+// for each click on a run button, the initialization without signals and the aborted pass; no other event, and no
+// name of the movie
+const events = await page.evaluate(() => window.analyticsEvents);
+const roundTo = (n, step) => Math.round(n / step) * step;
+const movieEvent = JSON.stringify({
+    movie: raw ? "raw" : "motion corrected",
+    fov: `${roundTo(movieHeight, 100)} x ${roundTo(movieWidth, 100)}`,
+    frames: roundTo(nFrames, 500),
+});
+const endNames = ["run done", "run error", "run aborted", "run no signals"];
+const getEvents = (name, step) =>
+    events.filter((event) => event.name === name && (step === undefined || event.data?.step === step));
+const unended = [...new Set(getEvents("run").map(({ data }) => data.step))].filter(
+    (step) => getEvents("run", step).length !== endNames.reduce((n, name) => n + getEvents(name, step).length, 0)
+);
+const pipelineName = onePhoton ? "1p" : "2p";
+check(
+    "the usage counts hold the movies, their starts and the end of each run, and no name of the movie",
+    getEvents("movie opened").length === 2 &&
+        getEvents("movie opened").every(({ data }) => JSON.stringify(data) === movieEvent) &&
+        getEvents("start").length === 2 &&
+        events.every(({ name, data }) => name === "movie opened" || data.pipeline === pipelineName) &&
+        unended.length === 0 &&
+        getEvents("run no signals", "initialization").length > 0 &&
+        (onePhoton || getEvents("run aborted", "demixing").length > 0) &&
+        events.every(({ name }) => ["run", ...endNames, "movie opened", "start"].includes(name)) &&
+        !JSON.stringify(events).includes(basename(MOVIE)),
+    `${events.length} events: ${[...new Set(events.map(({ name }) => name))].join(", ")}; unended: ${unended}`
+);
 
 // the page in a new Firefox, with the stored kernel configs of the page before, so that it does not tune again. Firefox
 // frees the GPU memory of a page only when it collects the objects of the page, some time after a reload: fast reloads
@@ -1294,6 +1382,32 @@ if (raw) {
         `${rawPixel.title}: ${rawPixel.values.join(", ")}`
     );
 }
+// the size check of the start dialog on SMALL_MOVIE: the error dialog and a disabled start for the one-photon pipeline
+// from the motion correction, then an enabled start for the two-photon pipeline
+if (SMALL_MOVIE !== undefined) {
+    await dropFile(page, SMALL_MOVIE);
+    await page.waitForSelector("#start-dialog[open]", { timeout: OPEN_TIMEOUT });
+    await page.fill("#start-frame-rate", "10");
+    // a raw movie starts with the motion correction
+    await page.click("#start-one-photon");
+    // the headings of the sections of the open error dialog: the size error is the last one, after the errors of the
+    // page, which the check of the errors of the page reports
+    const sizeError = await page.evaluate(() => {
+        const dialog = document.getElementById("error-dialog");
+        const headings = [...dialog.querySelectorAll(".error-heading")].map((heading) => heading.textContent);
+        return dialog.open ? (headings.at(-1) ?? "") : "";
+    });
+    const tooSmall = sizeError.startsWith("This movie is too small for the one-photon pipeline");
+    check(
+        "a movie too small for the pipeline opens the error dialog and cannot start",
+        tooSmall && (await page.isDisabled("#start")),
+        sizeError
+    );
+    await page.click("#close-error");
+    await page.click("#start-two-photon");
+    check("a movie large enough for the pipeline can start", await page.isEnabled("#start"));
+}
+
 rmSync(downloads, { recursive: true });
 
 check("no errors in the page", errors.length === 0, errors.slice(0, 3).join(" | "));

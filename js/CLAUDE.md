@@ -2,13 +2,14 @@
 
 This folder holds the browser version of `run_pipeline_2p.py`. It is one web page. The page compresses and demixes a
 two-photon calcium imaging movie on the GPU of the user, with WebGPU. It reads the movie from the disk of the user and
-sends nothing to a server.
+sends no part of it to a server. The published site sends anonymous usage counts to Umami Cloud (`src/analytics.js`).
 
-This file gives the terms, the rules and the structure. Two more files give the details:
+This file gives the terms, the rules and the structure. Three more files give the details:
 
 - `docs/ui.md`: the page, the rendering, the interactions, and how to extend the UI.
 - `docs/computation.md`: the compression, the demixing, their API, the GPU helpers, the tests of the port and the
   performance.
+- `docs/umami.md`: how to turn on the usage counts of the published site with Umami Cloud.
 
 Read `docs/ui.md` before you change the UI. Read `docs/computation.md` before you call or change a computation.
 
@@ -86,6 +87,11 @@ in `js/` (`npm ci --omit=dev`), runs `python js/build_site.py site`, and copies 
 `DOCS_USERNAME`, `DOCS_PORT`, `DOCS_KEY` and `DOCS_PASS`, as fastplotlib's docs workflow. SCP does not delete files
 that a later version no longer has.
 
+The usage counts need the repository variable `UMAMI_WEBSITE_ID`, the ID of a website of Umami Cloud. On a push to
+`main`, the workflow gives it to `build_site.py`, which adds the script of Umami to `index.html` (`src/analytics.js`).
+The previews of pull requests and the sites of the tests load no script of Umami and count nothing. `docs/umami.md`
+gives the steps to turn the counts on and off.
+
 To publish by hand:
 
 1. In the root of the repository, run `python js/build_site.py web_upload`.
@@ -104,9 +110,9 @@ Each opens a page in Firefox with WebGPU, with Playwright. Each test writes one 
 
 | Test | What it checks |
 |---|---|
-| `ui_test.mjs` | The UI on a movie. First it checks the first visit: the dialog with the time of the tuning and the choice of the default adapter, the overlay of the tuning, a stored config for each adapter, the tuning panel, and no dialog and no tuning after a reload, whose device menu shows the default adapter. Then it drops the movie, starts it in the start dialog, checks the playback (the frame rate of the movie, a frame back and forward, play and pause), and checks the cards: their statuses, and a value beyond its limit, which disables the run. With the two-photon pipeline, it aborts a pass, after "Keep running" once, and a compression of the raw movie. It compresses the movie, initializes without signals, then twice with signals, runs a pass, and saves the HDF5 file of its results. It checks the steps of the compression, the region of the compression (a click, Shift+Click and the lasso) with its traces before and after the compression, which stay for a new run of a later step, the error of the initialization without signals, the progress bars of the cards, a status "out of date", the colorbars, the choice of signals (a double click, Shift+double click, the highlight of a signal and its subplot, the overlay switch and its legend, the compressed switch, and no choice by a click), pan and zoom, and a new run of the pass, which must give the same signals. Then it drops the movie again and checks that the page clears the movie before. It checks the tab of each step, the titles of the images, the colormap menu of a colorbar, the sliders of the superpixels and the contour switch. With a raw movie, it first runs the motion correction and checks its tab: the movie alone before the run, then the motion corrected image, the template switch, the rolling mean, the shift plots and the vectors. For piecewise rigid shifts, it checks the patch switch, and with at least 2 patches the choice of patches with a click and Shift+Click and the highlight of a patch and its subplot. It also checks the save of the HDF5 file. After the pass, it checks the drop of that file, the compression without a run of the motion correction, and the compression of the raw movie as it is with the traces of a pixel, each in a new Firefox with the stored kernel configs. It also checks that the page shows no errors. |
+| `ui_test.mjs` | The UI on a movie. First it checks the first visit: the dialog with the time of the tuning and the choice of the default adapter, the overlay of the tuning, a stored config for each adapter, the tuning panel, and no dialog and no tuning after a reload, whose device menu shows the default adapter. It checks the error dialog: an exception that the page does not catch shows its stack trace, the copy button copies it, and "Close" closes the dialog. Then it drops the movie, starts it in the start dialog, checks the playback (the frame rate of the movie, a frame back and forward, play and pause), and checks the cards: their statuses, and a value beyond its limit, which disables the run. With the two-photon pipeline, it aborts a pass, after "Keep running" once, and a compression of the raw movie. It compresses the movie, initializes without signals, then twice with signals, runs a pass, and saves the HDF5 file of its results. It checks the steps of the compression, the region of the compression (a click, Shift+Click and the lasso) with its traces before and after the compression, which stay for a new run of a later step, the error of the initialization without signals, the progress bars of the cards, a status "out of date", the colorbars, the choice of signals (a double click, Shift+double click, the highlight of a signal and its subplot, the overlay switch and its legend, the compressed switch, and no choice by a click), pan and zoom, and a new run of the pass, which must give the same signals. Then it drops the movie again and checks that the page clears the movie before. It checks the events of the usage counts of the page (`src/analytics.js`): the two drops with the kind and the rounded size of the movie, their starts, an end for each click on a run button, and no name of the movie. It checks the tab of each step, the titles of the images, the colormap menu of a colorbar, the sliders of the superpixels and the contour switch. With a raw movie, it first runs the motion correction and checks its tab: the movie alone before the run, then the motion corrected image, the template switch, the rolling mean, the shift plots and the vectors. For piecewise rigid shifts, it checks the patch switch, and with at least 2 patches the choice of patches with a click and Shift+Click and the highlight of a patch and its subplot. It also checks the save of the HDF5 file. After the pass, it checks the drop of that file, the compression without a run of the motion correction, and the compression of the raw movie as it is with the traces of a pixel, each in a new Firefox with the stored kernel configs. It also checks the year of the copyright notice, and that the page shows no errors. With `SMALL_MOVIE`, a raw movie too small for the one-photon pipeline from the motion correction but not for the two-photon pipeline, such as `../data/small_movie.tif`, it checks the error dialog and the disabled start of the start dialog for the one-photon pipeline. |
 | `no_webgpu_test.mjs` | The WebGPU notice. Without WebGPU, the notice shows its four guides and a drop shows an error. With WebGPU, the notice is hidden. |
-| `site_test.mjs` | The site of `build_site.py`: no `*.md`, `docs/`, `tests/` or npm files, an `index.html` in every folder, and every folder opens the page. It also checks that the site holds the files that the workers of the HDF5 and zarr readers load. |
+| `site_test.mjs` | The site of `build_site.py`: no `*.md`, `docs/`, `tests/` or npm files, an `index.html` in every folder, and every folder opens the page. It also checks that the site holds the files that the workers of the HDF5 and zarr readers load, and that only a site built with `UMAMI_WEBSITE_ID` loads the script of Umami. |
 | `kernel_test.mjs` | The dispatch of each kernel file of a folder of the kernel tests runs alone with the `ComputeShader` of `gpu.js` (`kernels/replay.js`) and gives the expected outputs of the file within float error, as `test_kernels.py`: integers equal, floats within 1e-4 of the largest magnitude or the tolerance of the reference of the kernel, except at most 0.1% of the values. `KERNELS=data/kernel_tests/kernels/ci/2p [POWER=low-power] node js/tests/kernel_test.mjs`. |
 | `kernel_capture.mjs` | Not a test: it records the kernels that only the browser version runs, the `*_bounds` kernels, `region_traces.wgsl` and the rolling mean, in a run of the page on a crop of a test movie, into a kernel file for each kernel (`kernels/gpu_capture.js`). `MOVIE=2p GPU=<gpu> [POWER=low-power] node js/tests/kernel_capture.mjs`. |
 
@@ -119,8 +125,9 @@ To run the tests:
    Playwright.
 2. In the root of the repository, run `node js/tests/no_webgpu_test.mjs`.
 3. Run `node js/tests/site_test.mjs`.
-4. Run `MOVIE=movie.tif FRAME_RATE=20 node js/tests/ui_test.mjs`, and once more with `WORKGROUP_KIB=32`. This
-   test compresses and demixes the movie. The comment at the top of `ui_test.mjs` gives all its variables.
+4. Run `MOVIE=movie.tif FRAME_RATE=20 SMALL_MOVIE=data/small_movie.tif node js/tests/ui_test.mjs`, and once more
+   with `WORKGROUP_KIB=32`. This test compresses and demixes the movie. The comment at the top of `ui_test.mjs` gives
+   all its variables.
 5. Run `ui_test.mjs` with a raw movie as `MOVIE`, once with `MOTION_CORRECTION=rigid` and once with
    `MOTION_CORRECTION="piecewise rigid"`.
 6. Run `ui_test.mjs` with an HDF5 file and a zarr folder as `MOVIE`. For a file or folder with several arrays, `DATASET`
@@ -153,7 +160,7 @@ them. `ui_test.mjs` does not compare the results with the Python version.
 | Patches of the piecewise rigid motion correction | Sizes whose prime factors are 2, 3, 5 and 7: `getPatchStarts` in `motion_correction.js` rounds masknmf's sizes up to `nextFastLen`. At most 65,535 patches in a frame (`maxComputeWorkgroupsPerDimension`). |
 | Number of frames | In the description of the first page of a TIFF file: tifffile's `{"shape": [n_frames, height, width]}` or ImageJ's `images=`, with one channel. In a ScanImage file, the pages. In an HDF5 or zarr array, its first dimension. |
 | Frame rate | ImageJ's `finterval` in the description, ScanImage's metadata, the `frameRate` of the `metaData.json` of a Miniscope folder (or of its only `*metaData.json`, such as `neural_metaData.json`), or typed in by the user in the start dialog. HDF5 and zarr give none. The AVI header is never used: Miniscope files of 20 FPS declare 60. |
-| Field of view | At least 10 pixels in each dimension (`checkFovSize` in `compressor.js`). |
+| Field of view and frames | At least the smallest movie of the chosen pipeline and first step with the values of the cards (`getMovieLimits` in `parameters.js`), at least 10 frames. With the defaults: 40 x 40 pixels for the two-photon pipeline, 101 x 101 pixels and 25 frames for the one-photon pipeline from the motion correction, 50 x 50 pixels and 25 frames from the compression. The start dialog shows the error dialog for a smaller movie, and cannot start. The compression also needs at least 10 pixels in each dimension (`checkFovSize` in `compressor.js`). |
 | Blocks of the compression | Even sizes, at most 64 columns and 1,024 pixels (`QR_MAX_ROWS` in `compressor.js`), and at most 23 components (`MAX_COMPONENTS`): `block_products.wgsl` takes 28 columns of the sketch, with 5 oversamples. The card of the compression checks them. |
 | GPU memory of the compression | Two row groups of one row of blocks and the buffers of one stage. A row of blocks of all frames has 32 x `width` x `n_frames` x 4 bytes. With the motion correction: one row group of one row of blocks in int16 values (32 x `width` x `n_frames` x 2 bytes), the buffers of one stage, and 320 MiB for the motion correction and its uploads (`CORRECTION_BYTES` in `compressor.js`). `compress` stops with an error if they do not fit. With `motionCorrector` and one motion correction read, the read also holds the buffers of the shift estimation if they fit (`getEstimationBytes` in `motion_correction.js`): about 0.7 GiB for rigid shifts and 2.1 GiB for piecewise rigid shifts of 512 x 512 frames. Else `compress` estimates the shifts first. |
 | Storage bindings of the compression | A row of blocks of all frames must fit in 8 bindings (`MAX_MOVIE_PARTS` in `compressor.js`). |
@@ -167,7 +174,7 @@ package in `../python/w_uphoria/`. The table gives their paths in that folder.
 
 | File | Role | Python counterpart |
 |---|---|---|
-| `index.html` | The page: top bar, WebGPU notice, panel of the steps, drop zone, tab bar, image canvas, slider, the boxes of the plots, start dialog. It loads the libraries. | UI of `run_pipeline_2p.py` |
+| `index.html` | The page: top bar, WebGPU notice, panel of the steps, drop zone, tab bar, image canvas, slider, the boxes of the plots, start dialog, copyright notice. It loads the libraries. | UI of `run_pipeline_2p.py` |
 | `src/main.js` | The UI: device, rendering, layout, interactions, the runs of the steps, and the calls of the motion correction, the compression and the demixing. | UI of `run_pipeline_2p.py`, masknmf's `MotionCorrectionVis` |
 | `src/ui/theme.css` | The dark theme and the layout of the page, the cards and the dialogs. | none |
 | `src/ui/parameters.js` | The parameters of each step: type, default, limits and help text of each value, and the checks of a step against the movie. | masknmf's `launcher.py` |
@@ -176,6 +183,7 @@ package in `../python/w_uphoria/`. The table gives their paths in that folder.
 | `src/ui/start_dialog.js` | The start dialog: the dataset of a file with several arrays, the frame rate and the first step. | none |
 | `src/ui/first_visit_dialog.js` | The first-visit dialog before the tuning of GPUs without stored parameters: the advice to close the other programs that use the GPU, the time of the tuning, Firefox in other browsers, and the default GPU of the device menu. | none |
 | `src/ui/abort_dialog.js` | The confirmation of the abort of a running step: "Keep running" or "Abort". | none |
+| `src/ui/error_dialog.js` | The error dialog: for each error of the page, what failed and the error with its stack trace, and a button that copies them. | none |
 | `src/ui/colorbar.js` | The colorbar of the contrast limits of one image. | fastplotlib's `ImguiColorbar` |
 | `src/ui/colormaps.js` | The colormaps of the images: plasma, viridis, magma, inferno, gnuplot2 and gray, 256 RGBA colors each. The colors of the chosen signals, colorcet's glasbey_light. | matplotlib's colormaps, colorcet |
 | `src/ui/colormap_menu.js` | The colormap menu of a right click on a colorbar. | none |
@@ -211,6 +219,7 @@ package in `../python/w_uphoria/`. The table gives their paths in that folder.
 | `src/core/arrays.js` | numpy's integer, sorting and statistics functions on typed arrays. | numpy |
 | `src/core/kernel_config.js` | The kernel config of the device, its key and its storage in `localStorage`. | `core/_kernel_config.py` |
 | `src/tuning.js` | The tuner: the kernel config of the device, measured on generated data, and the hardware values. | `tuning.py` |
+| `src/analytics.js` | The usage counts of the published site, events of Umami Cloud: each click on a run button and the outcome of its run, each movie that opens with its kind and rounded size, each drop that opens no movie, and the pipeline of each start. | none |
 | `src/upload_bytes_worker.js` | Measures the memory of the `MAP_WRITE` buffers of the uploads, for the tuner, in a Web Worker that the page terminates after it. | none |
 | `src/core/gpu.js` | The device, the buffers, the shaders, the readbacks, GEMM. | `core/_gpu.py`, `core/_shader.py`, `core/_computation.py`, `core/_gemm.py`, `core/_tiles.py` |
 | `tests/` | The tests of the UI and the scripts of the kernel tests, see "Tests". `tests/kernels/viewer.html` shows the inputs and the outputs of each kernel of the kernel files. | `../python/tests/kernels/` |
@@ -330,6 +339,9 @@ only when it collects the objects of the page.
 - Do not use `SharedArrayBuffer`. The site has no cross-origin isolation headers.
 - Do not put private files into `src/` or `vendor/`. `build_site.py` publishes `index.html` and all files of `src/` and
   `vendor/`.
+- Send the usage counts only through `analytics.js`, and send no file names, no paths, no error messages and no values
+  of a movie. Add a new event to the table "Usage counts" of `docs/ui.md`, and to the note of the drop zone of
+  `index.html` if it counts a new kind of thing.
 - Give each value of a step a field in `STEP_FIELDS` of `parameters.js`, with its limits. Put a limit across values,
   or against the movie, into `checkStep`. Pass the value to the computation in the function of the step in `main.js`.
 - After a change of the UI, run the tests of `tests/`. For a new feature of the UI, add a check to `ui_test.mjs`.

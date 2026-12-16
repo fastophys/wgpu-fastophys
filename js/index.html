@@ -57,6 +57,11 @@
                         a raw or a motion corrected movie: a TIFF or HDF5 file, a zarr folder, or a Miniscope folder of
                         AVI files
                     </span>
+                    <!-- what src/analytics.js sends, see there -->
+                    <span class="drop-note">
+                        Your movie stays on your computer. This site counts anonymous usage with Umami, without
+                        cookies: the steps you run and the rounded size of each movie.
+                    </span>
                 </div>
                 <div id="viewer" hidden>
                     <!-- one tab for each step, which shows the images and plots of that step, see setActiveTab -->
@@ -215,6 +220,12 @@
                 </div>
             </main>
         </div>
+        <!-- the year is the current year of the computer of the user, see the script after it -->
+        <footer class="footer">© <span id="copyright-year"></span> Kushal Kolar, Amol Pasarkar</footer>
+        <!-- not in main.js, so that a browser that cannot load its modules also shows the year -->
+        <script>
+            document.getElementById("copyright-year").textContent = new Date().getFullYear();
+        </script>
         <!-- the dataset, the frame rate and the first step after a drop, see start_dialog.js -->
         <dialog id="start-dialog"></dialog>
         <!-- the default GPU and the advice before the tuning of a GPU without stored parameters, see
@@ -222,6 +233,8 @@
         <dialog id="first-visit"></dialog>
         <!-- the confirmation of the abort of a run, see abort_dialog.js and abortStep in main.js -->
         <dialog id="abort-dialog"></dialog>
+        <!-- the errors with their stack traces and a copy button, see error_dialog.js -->
+        <dialog id="error-dialog"></dialog>
         <!-- the tuning of the kernels of the adapters without a stored config, see tuneAdapters in main.js -->
         <div id="tuning-overlay" hidden>
             <div>determining the kernel parameters for the detected GPUs</div>

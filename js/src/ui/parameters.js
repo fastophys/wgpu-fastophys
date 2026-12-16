@@ -1,7 +1,8 @@
 // The parameters of the steps of the pipelines, as the forms of their cards show them (form.js, steps.js): the type of
 // each value, its default, its limits, its help text with masknmf's name, and whether it is in the advanced section;
-// the steps of each pipeline and the defaults of its values (PIPELINES); and the checks of each step across its fields
-// and against the movie (checkStep). The defaults of STEP_FIELDS are those of the two-photon pipeline, the values of
+// the steps of each pipeline and the defaults of its values (PIPELINES); the checks of each step across its fields
+// and against the movie (checkStep); and the smallest movie of a pipeline (getMovieLimits), which the start dialog
+// checks. The defaults of STEP_FIELDS are those of the two-photon pipeline, the values of
 // run_pipeline_2p.py: masknmf's TwoPhotonCalciumPipeline with blocks of 32 x 32 pixels and one demixing pass with a
 // mad correlation threshold of 0.6. The one-photon pipeline has the values of masknmf's OnePhotonCalciumPipeline, as
 // the Python OnePhotonPipeline.
@@ -31,6 +32,12 @@ export const TEMPLATE_PASSES = { rigid: 3, "piecewise rigid": 1 };
 const MAX_PATCHES = 65535;
 // the widest block of the compression in pixels, see block_products.wgsl
 const MAX_BLOCK_WIDTH = 64;
+// the fewest frames of a movie for every pipeline: on a crop of the two-photon test movie, the compression found no
+// components in 5 frames and the detrender stopped with 3, the demixing found no signals in 6 and 9 frames, and 10
+// frames ran in the Python and the browser versions
+const MIN_FRAMES = 10;
+// the largest side and number of frames that getMovieLimits tries
+const MAX_LIMIT = 4096;
 
 const isPiecewise = (values) => values.kind === "piecewise rigid";
 const hasFinalPass = (values) => values.finalMadCorrelationThreshold !== null;
@@ -612,4 +619,33 @@ export function checkStep(step, values, movie) {
         checkPatchSize("finalPatchSize");
     }
     return errors;
+}
+
+/**
+ * the smallest movie for the steps of pipeline from start on ("motionCorrection" or "compression") with values, the
+ * values of their cards by step: { height, width, nFrames }, the smallest of each for which checkStep finds no errors,
+ * and at least MIN_FRAMES frames. null if the values have errors on every movie
+ */
+export function getMovieLimits(pipeline, start, values) {
+    // a start with the compression skips the card of the motion correction
+    const steps = PIPELINES[pipeline].steps.filter((step) => step !== "motionCorrection" || start === step);
+    const fits = (movie) => steps.every((step) => Object.keys(checkStep(step, values[step], movie)).length === 0);
+    // the smallest value up to MAX_LIMIT for which fitsValue is true, null without one
+    const getSmallest = (fitsValue) => {
+        for (let value = 1; value <= MAX_LIMIT; value++) {
+            if (fitsValue(value)) {
+                return value;
+            }
+        }
+        return null;
+    };
+    const side = getSmallest((value) => fits({ height: value, width: value, nFrames: MAX_LIMIT }));
+    if (side === null) {
+        return null;
+    }
+    return {
+        height: getSmallest((value) => fits({ height: value, width: side, nFrames: MAX_LIMIT })),
+        width: getSmallest((value) => fits({ height: side, width: value, nFrames: MAX_LIMIT })),
+        nFrames: Math.max(MIN_FRAMES, getSmallest((value) => fits({ height: side, width: side, nFrames: value }))),
+    };
 }

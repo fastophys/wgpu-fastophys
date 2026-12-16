@@ -128,10 +128,13 @@ class CalciumPipeline(ABC):
         # the detrender of the current demixing (_run_passes)
         self._demixing_detrender = None
 
-        # masknmf's registration array and shift mask of motion_correct, (CompressionBuffers, compression results) of
-        # compress, the demixer of the current demixing and the results of demix_unfiltered
+        # masknmf's registration array and shift mask of motion_correct, the metrics of the motion correction
+        # (MotionCorrectionMetrics) of motion_correct with metrics or of compute_motion_correction_metrics,
+        # (CompressionBuffers, compression results) of compress, the demixer of the current demixing and the results of
+        # demix_unfiltered
         self.registration = None
         self.shift_mask = None
+        self.motion_correction_metrics = None
         self.compression = None
         self.filtered_compression = None
         self.demixer = None
@@ -145,33 +148,19 @@ class CalciumPipeline(ABC):
     def _filter(self, compression: CompressionBuffers, results: dict, seed: int) -> tuple[CompressionBuffers, dict]:
         """the filtered compression of a compression and its results, in the same two forms"""
 
-    def motion_correct(self, exclude_border_radius: int = 0):
+    def motion_correct(self, exclude_border_radius: int = 0, metrics: bool = False):
         """
         masknmf's motion correction of the raw movie (motion_correct of its runs) with the pipeline's
         motion_correct_config, with its motion_correct_filter_config from the highpassed frames: the template, then the
         shifts. Sets registration, masknmf's registration array, which compress compresses, and shift_mask, masknmf's
         shift mask (construct_moco_template): 0 on the rows and columns at the edges into which the shifts move pixels
         from outside the frames and on the exclude_border_radius pixels at the edges, 1 on the others, with which
-        compress weights the pixels.
+        compress weights the pixels. With metrics, CaImAn's metrics of the motion correction during the shift
+        estimation, into motion_correction_metrics (see compute_motion_correction_metrics).
         """
-        config = self._configs["motion_correct_config"]
-        filter_config = self._configs.get("motion_correct_filter_config")
-        if filter_config is not None and not isinstance(filter_config, SpatialHighpassMotionCorrectionConfig):
-            raise ValueError(
-                f"only the spatial highpass filter of the motion correction is ported, not {filter_config}"
-            )
-        sigma = None if filter_config is None else filter_config.reference_highpass_sigma
-        parameters = dataclasses.asdict(config) | {
-            "batch_size": self._frame_batch_size,
-            "reference_highpass_sigma": sigma,
-        }
-        if isinstance(config, PiecewiseRigidMotionCorrectionConfig):
-            corrector = PiecewiseRigidMotionCorrector(**parameters)
-        elif isinstance(config, RigidMotionCorrectionConfig):
-            corrector = RigidMotionCorrector(**parameters)
-        else:
-            raise ValueError(f"only the rigid and the piecewise rigid motion corrections are ported, not {config}")
-        self.registration = corrector.motion_correct(self._movie)
+        corrector = self._create_corrector()
+        self.registration = corrector.motion_correct(self._movie, metrics=metrics)
+        self.motion_correction_metrics = corrector.metrics
         corrector.destroy()
         shift_mask = construct_moco_template(self.registration.shifts.cpu().numpy(), self._movie.shape[1:])
         if exclude_border_radius > 0:
@@ -180,6 +169,18 @@ class CalciumPipeline(ABC):
             shift_mask[-exclude_border_radius:, :] = 0
             shift_mask[:, -exclude_border_radius:] = 0
         self.shift_mask = shift_mask.astype(np.float32)
+
+    def compute_motion_correction_metrics(self):
+        """
+        CaImAn's metrics of the motion correction of motion_correct after it, from the template and the shifts of
+        registration: a read of the raw movie. Sets motion_correction_metrics (MotionCorrectionMetrics), the metrics of
+        motion_correct with metrics.
+        """
+        if self.registration is None:
+            raise ValueError("compute_motion_correction_metrics needs the shifts of motion_correct")
+        corrector = self._create_corrector(self.registration.strategy.template)
+        self.motion_correction_metrics = corrector.compute_metrics(self._movie, self.registration.shifts.cpu().numpy())
+        corrector.destroy()
 
     def compress(self, seed: int = 0):
         """
@@ -232,6 +233,30 @@ class CalciumPipeline(ABC):
     def export(self, path: str | Path):
         """masknmf's DemixingResults of demix_unfiltered to the hdf5 file path"""
         self.results.export(path)
+
+    def _create_corrector(self, template: np.ndarray | None = None) -> RigidMotionCorrector:
+        """
+        the motion corrector of the pipeline's motion_correct_config and motion_correct_filter_config, with template if
+        given, else with the template of the config
+        """
+        config = self._configs["motion_correct_config"]
+        filter_config = self._configs.get("motion_correct_filter_config")
+        if filter_config is not None and not isinstance(filter_config, SpatialHighpassMotionCorrectionConfig):
+            raise ValueError(
+                f"only the spatial highpass filter of the motion correction is ported, not {filter_config}"
+            )
+        sigma = None if filter_config is None else filter_config.reference_highpass_sigma
+        parameters = dataclasses.asdict(config) | {
+            "batch_size": self._frame_batch_size,
+            "reference_highpass_sigma": sigma,
+        }
+        if template is not None:
+            parameters["template"] = template
+        if isinstance(config, PiecewiseRigidMotionCorrectionConfig):
+            return PiecewiseRigidMotionCorrector(**parameters)
+        if isinstance(config, RigidMotionCorrectionConfig):
+            return RigidMotionCorrector(**parameters)
+        raise ValueError(f"only the rigid and the piecewise rigid motion corrections are ported, not {config}")
 
     def _run_passes(self, passes: list) -> Iterator[tuple[int, int]]:
         """masknmf's run_multipass: the initialization and demix of each pass, with the demixing detrender, until an

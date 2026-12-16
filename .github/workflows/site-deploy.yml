@@ -36,7 +36,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: 3.12
+      # the usage counts of Umami (js/src/analytics.js) for main only, with the repository variable UMAMI_WEBSITE_ID:
+      # the previews count nothing
       - name: Build the site
+        env:
+          UMAMI_WEBSITE_ID: ${{ github.event_name == 'push' && vars.UMAMI_WEBSITE_ID || '' }}
         run: python js/build_site.py site
 
       # upload the site via SCP

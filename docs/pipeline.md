@@ -2742,10 +2742,13 @@ $H = \mathbf{U} Z$.
   pixel.
 
 The QR decomposition of $M\Omega$ and the eigendecompositions of the Gram matrices, of size $(r_q + 5)$-by-$(r_q + 5)$,
-run on the CPU in float64. The browser version runs them on the GPU in float32, with `QR` and `BlockJacobiEigh` of
-`linalg.js`, which `core/_linalg.py` repeats in Python. `qr.wgsl` computes the Q of the QR by block classical
-Gram-Schmidt run twice, with one dispatch for each panel of 8 rows. `jacobi_eigh.wgsl` computes the eigenvalues and the
-eigenvectors by two-sided block Jacobi, in sweeps of rounds of `jacobi_local` and `jacobi_update`.
+run on the CPU in float64, on one BLAS thread (`one_blas_thread`, with threadpoolctl). With the default threads of
+numpy's OpenBLAS, they ran about 10 times slower inside the demixing (3.7 s against 0.6 s on msCam), and on a shared
+computer with 24 CPUs an eigendecomposition of 100-by-100 took 51 ms instead of 0.6 ms. The browser version runs them
+on the GPU in float32, with `QR` and `BlockJacobiEigh` of `linalg.js`, which `core/_linalg.py` repeats in Python.
+`qr.wgsl` computes the Q of the QR by block classical Gram-Schmidt run twice, with one dispatch for each panel of 8
+rows. `jacobi_eigh.wgsl` computes the eigenvalues and the eigenvectors by two-sided block Jacobi, in sweeps of rounds of
+`jacobi_local` and `jacobi_update`.
 
 **The kernel `ring`.** `ring_wgsl(radius, tile)` generates the WGSL of `ring` for the taps of the ring, the offsets of
 its pixels from the center. The generated code adds each tap from a constant offset, since in a loop over the taps, most
@@ -3477,11 +3480,9 @@ loads the compression of a masknmf `DemixingResults` file, has the buttons "init
 frames of $\mathbf{U}\mathbf{V}$, $\mathbf{A}\mathbf{C}$ and the residual, and the trace of the selected signal.
 `run_pipeline.py` does both on a motion corrected movie: "compress", then "initialize signals" and "demix signals".
 `run_1p_pipeline.py` runs the 1p pipeline of Section 7 with one button per step, "compress", "demix filtered", "demix
-unfiltered" and "export", and shows each pass while it runs. The three scripts that demix set `OPENBLAS_NUM_THREADS` to
-1, if it isn't set, before they import numpy: with numpy's default OpenBLAS threads, the small factorizations of the
-ring model on the CPU run about 10 times slower inside the demixing (3.7 s against 0.6 s on msCam). The
-`sanity_check_*.py` scripts of `python/scripts/sanity_checks/` compare each step with masknmf's own functions on the
-same inputs, and the `benchmark_*.py` scripts and `tune_hals.py` of `python/scripts/benchmarks/` measure the kernels.
+unfiltered" and "export", and shows each pass while it runs. The `sanity_check_*.py` scripts of
+`python/scripts/sanity_checks/` compare each step with masknmf's own functions on the same inputs, and the
+`benchmark_*.py` scripts and `tune_hals.py` of `python/scripts/benchmarks/` measure the kernels.
 
 ---
 
