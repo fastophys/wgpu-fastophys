@@ -15,3 +15,7 @@ This is a summary of the full pipeline:
 We basically created optimized fused kernels wherever we can, and by efficiently implementing sparse operations. For example, the first sketching step for compression:
 
 <img width="895" height="500" alt="image" src="https://github.com/user-attachments/assets/d04cd8de-3a50-4721-ba29-dfe6de546893" />
+
+## License
+
+Free for noncommercial use, including academic research, under the [PolyForm Noncommercial License 1.0.0](LICENSE). The deconvolution, a port of [oasis](https://github.com/j-friedrich/OASIS), is under the GPL-3.0: [NOTICE](NOTICE) lists its files.
