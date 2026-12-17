@@ -1,6 +1,6 @@
-# Stupid fast ophys
+# wgpu-fastophys
 
-Stupid fast optical physiology analysis using highly optimized GPU kernels written in WGSL. Run and entire calcium imaging motion correction & source extraction pipeline in seconds, even on an integrated GPU!
+Very fast optical physiology analysis using highly optimized GPU kernels written in WGSL. Run and entire calcium imaging motion correction & source extraction pipeline in seconds, even on an integrated GPU!
 
 Static web app at: https://fast-ophys.org/
 
