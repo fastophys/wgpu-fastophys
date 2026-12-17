@@ -91,9 +91,24 @@ let page = await newPage(browser, {
     errors,
 });
 await page.goto(PAGE_URL ?? `${server.url}js/`);
-const copyright = await page.textContent("footer");
-const expectedCopyright = `© ${new Date().getFullYear()} Kushal Kolar, Amol Pasarkar`;
-check("the copyright notice has the current year", copyright === expectedCopyright, copyright);
+// the footer: the copyright with the current year, the license and the link to the source code, both in a new tab
+const footer = await page.evaluate(() => {
+    const element = document.querySelector("footer");
+    return {
+        text: element.textContent.replace(/\s+/g, " ").trim(),
+        links: [...element.querySelectorAll("a")].map((a) => `${a.textContent} ${a.getAttribute("href")} ${a.target}`),
+    };
+});
+const expectedFooter =
+    `© ${new Date().getFullYear()} Kushal Kolar, Amol Pasarkar · Free for noncommercial use, including academic ` +
+    "research · License · Source code";
+check(
+    "the footer has the copyright of the current year, and links to the license and the source code",
+    footer.text === expectedFooter &&
+        footer.links.join() ===
+            "License ../LICENSE.txt _blank,Source code https://github.com/fastophys/stupid-fast-ophys _blank",
+    `${footer.text}; ${footer.links.join(", ")}`
+);
 await page.waitForFunction(() => document.getElementById("power").options.length > 0, null, { timeout: 10000 });
 check("the WebGPU notice is closed", await page.evaluate(() => !document.getElementById("no-webgpu").open));
 const devices = await page.evaluate(() => [...document.getElementById("power").options].map(({ text }) => text));

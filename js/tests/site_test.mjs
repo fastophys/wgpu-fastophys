@@ -1,6 +1,7 @@
 // The site of build_site.py: it holds no documentation, no tests, no npm files and no Rust crate, it holds the files
-// that the workers load, every folder holds an index.html, the .htaccess at the top gives every file the header
-// Cache-Control: no-store, and the page loads the script of Umami only in a site built with the ID of a website. On
+// that the workers load, every folder holds an index.html, LICENSE.txt at the top holds the NOTICE and the LICENSE of
+// the repository, the .htaccess at the top gives every file the header Cache-Control: no-store, and the page loads the
+// script of Umami only in a site built with the ID of a website. On
 // Python's http.server, which
 // lists the files of a folder without an index.html, every folder opens the page of js/. Usage, from the root of the
 // repository:
@@ -75,6 +76,17 @@ check(
 );
 const withoutIndex = folders.filter((folder) => !existsSync(join(site, folder, "index.html")));
 check("every folder holds an index.html", withoutIndex.length === 0, withoutIndex.join(", "));
+// the license at the top, to which the footer of the page links: the NOTICE, then the LICENSE of the repository
+const license = existsSync(join(site, "LICENSE.txt")) ? readFileSync(join(site, "LICENSE.txt"), "utf8") : "";
+const repositoryLicense = `${readFileSync(join(REPOSITORY, "NOTICE"), "utf8")}\n\n${readFileSync(
+    join(REPOSITORY, "LICENSE"),
+    "utf8"
+)}`;
+check(
+    "LICENSE.txt at the top holds the NOTICE of the licenses and the LICENSE of the repository",
+    license === repositoryLicense && license.includes("GPL-3.0") && license.includes("PolyForm Noncommercial"),
+    license.slice(0, 80)
+);
 // the header of every file on an Apache web server, so that each visit loads the current files
 const htaccess = existsSync(join(site, ".htaccess")) ? readFileSync(join(site, ".htaccess"), "utf8") : "";
 check(

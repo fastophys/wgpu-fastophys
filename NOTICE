@@ -1,0 +1,19 @@
+Licenses of fast-ophys
+
+The deconvolution is a port of oasis 0.3.2 by Johannes Friedrich (https://github.com/j-friedrich/OASIS), and it is
+licensed under the GNU General Public License v3.0 only (GPL-3.0-only). The text of the GPL-3.0 is in
+js/vendor/oasis.LICENSE. These files are under the GPL-3.0:
+
+    js/src/demix/deconvolution.js
+    js/src/demix/oasis_worker.js
+    js/oasis/ (the Rust crate of js/vendor/oasis.wasm)
+    js/vendor/oasis.wasm
+    kernels/trace_noise.wgsl
+    kernels/trace_decay.wgsl
+    kernels/oasis_ar1.wgsl
+
+Their source code, with that of the rest of the app, is at https://github.com/fastophys/stupid-fast-ophys.
+
+Everything else is licensed under the PolyForm Noncommercial License 1.0.0
+(https://polyformproject.org/licenses/noncommercial/1.0.0), whose text is in LICENSE: free for noncommercial use,
+including academic research.

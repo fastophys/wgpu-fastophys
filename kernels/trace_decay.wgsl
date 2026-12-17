@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Part of the deconvolution, a port of oasis 0.3.2 by Johannes Friedrich, under the GPL-3.0: see NOTICE.
+//
 // oasis's estimate_time_constant for p = 1 with the arguments of its deconvolve (lags 10 + p, fudge factor 0.98), the
 // coefficient g of the AR(1) process of each trace of a group of signals, for the deconvolution of the browser version
 // (Deconvolver of js/src/demix/deconvolution.js). The autocovariance xc[lag] = the sum over the frames t of

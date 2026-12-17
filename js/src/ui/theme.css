@@ -133,6 +133,11 @@ canvas {
     text-align: center;
 }
 
+/* the links of the footer to the license and the source code, in its color */
+.footer a {
+    color: inherit;
+}
+
 #drop {
     flex: 1;
     display: flex;

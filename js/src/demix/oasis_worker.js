@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Part of the deconvolution, a port of oasis 0.3.2 by Johannes Friedrich, under the GPL-3.0: see NOTICE.
+//
 // oasis's deconvolve with an AR(2) process for the Deconvolver of deconvolution.js, in a Web Worker, by the WASM module
 // of the Rust crate js/oasis (vendor/oasis.wasm), which repeats oasis's Python code in float64. The main thread sends
 // the compiled module once, { module }, then batches of traces, { traces, nFrames, nFramesPadded, tauD, tauR,

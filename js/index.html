@@ -206,8 +206,14 @@
                 </div>
             </main>
         </div>
-        <!-- the year is the current year of the computer of the user, see the script after it -->
-        <footer class="footer">© <span id="copyright-year"></span> Kushal Kolar, Amol Pasarkar</footer>
+        <!-- the year is the current year of the computer of the user, see the script after it. The license, LICENSE.txt at
+             the top of the site (build_site.py, serve.mjs), and the source code, with that of the deconvolution under
+             the GPL-3.0 (NOTICE), open in a new tab, so that a run of the page goes on -->
+        <footer class="footer">
+            © <span id="copyright-year"></span> Kushal Kolar, Amol Pasarkar · Free for noncommercial use, including
+            academic research · <a href="../LICENSE.txt" target="_blank" rel="noopener">License</a> ·
+            <a href="https://github.com/fastophys/stupid-fast-ophys" target="_blank" rel="noopener">Source code</a>
+        </footer>
         <!-- not in main.js, so that a browser that cannot load its modules also shows the year -->
         <script>
             document.getElementById("copyright-year").textContent = new Date().getFullYear();

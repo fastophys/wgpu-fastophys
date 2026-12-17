@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Part of the deconvolution, a port of oasis 0.3.2 by Johannes Friedrich, under the GPL-3.0: see NOTICE.
+//
 // oasis's GetSn, the noise sn of each trace of a group of signals, for the deconvolution of the browser version
 // (Deconvolver of js/src/demix/deconvolution.js): the square root of half the mean of the power spectral density of
 // scipy's welch with its defaults over the frequencies above 0.25 and below 0.5 of the frame rate. welch takes segments

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Part of the deconvolution, a port of oasis 0.3.2 by Johannes Friedrich, under the GPL-3.0: see NOTICE.
+//
 // oasis's constrained_oasisAR1 with the arguments of its deconvolve (penalty 1, optimize_b, b_nonneg, max_iter 5), for
 // the deconvolution of the browser version (Deconvolver of js/src/demix/deconvolution.js): for the trace y of each
 // signal of a group, the calcium c of an AR(1) process, c[t] = g c[t - 1] + s[t] with the spikes s >= 0, and the

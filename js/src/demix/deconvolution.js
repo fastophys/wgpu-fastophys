@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Part of the deconvolution, a port of oasis 0.3.2 by Johannes Friedrich, under the GPL-3.0: see NOTICE.
+//
 // oasis's deconvolve with its defaults (oasis 0.3.2) for the traces of the signals of a demixing: with an AR(1) process
 // on the GPU (trace_noise.wgsl, trace_decay.wgsl and oasis_ar1.wgsl), with an AR(2) process in float64 by the WASM
 // module of the Rust crate js/oasis in Web Workers (oasis_worker.js). No Python version.

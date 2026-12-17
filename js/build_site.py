@@ -6,7 +6,8 @@ loads from js/node_modules/ with the modules that they import and the licenses o
 every other folder without one, an index.html that opens js/, so that no web server lists the files of a folder: only
 the page of js/ can be browsed. The files that the page loads stay public, as a browser must load them. At the top, an
 .htaccess file gives every file the header "Cache-Control: no-store" on an Apache web server with mod_headers, so that
-browsers keep no copy and each visit loads the current files. With the environment variable UMAMI_WEBSITE_ID, the ID
+browsers keep no copy and each visit loads the current files, and LICENSE.txt, to which the footer of the page links,
+holds the NOTICE of the licenses of the repository and the text of its LICENSE. With the environment variable UMAMI_WEBSITE_ID, the ID
 of a website of Umami Cloud, the page also loads the script of Umami, which counts the usage of the site
 (src/analytics.js).
 
@@ -46,6 +47,15 @@ def get_redirect(url: str) -> str:
 <meta http-equiv="refresh" content="0; url={url}" />
 <a href="{url}">masknmf demixing</a>
 """
+
+
+def get_license() -> str:
+    """
+    the LICENSE.txt of the site: the NOTICE of the licenses of the repository, the deconvolution under the GPL-3.0,
+    then the text of the PolyForm Noncommercial License of its LICENSE, as serve.mjs serves it in development
+    """
+    notice = (REPOSITORY / "NOTICE").read_text(encoding="utf-8")
+    return notice + "\n\n" + (REPOSITORY / "LICENSE").read_text(encoding="utf-8")
 
 
 def copy(source: Path, destination: Path):
@@ -117,6 +127,7 @@ def main():
             url = Path(os.path.relpath(destination / "js", folder)).as_posix()
             (folder / "index.html").write_text(get_redirect(f"{url}/"), encoding="utf-8")
     (destination / ".htaccess").write_text(HTACCESS, encoding="utf-8")
+    (destination / "LICENSE.txt").write_text(get_license(), encoding="utf-8")
     n_files = sum(1 for path in destination.rglob("*") if path.is_file())
     n_bytes = sum(path.stat().st_size for path in destination.rglob("*") if path.is_file())
     print(f"{destination}: {n_files} files, {n_bytes / 2**20:.1f} MiB, open js/ or the top of the site")
