@@ -1,6 +1,7 @@
 """
-Farnebäck's dense optical flow on the GPU, OpenCV's calcOpticalFlowFarneback with the arguments of CaImAn's
-compute_metrics_motion_correction, from a template to groups of images, see FarnebackFlow
+Farnebäck's dense optical flow on the GPU, OpenCV's calcOpticalFlowFarneback with the arguments of the residual optical
+flow of the metrics of the motion correction (the NoRMCorre paper), from a template to groups of images, see
+FarnebackFlow
 """
 
 import math
@@ -12,8 +13,8 @@ import wgpu
 from ..core._computation import GPUComputation
 from ..core._gpu import create_buffer, dispatch_grid, read_buffer, round_up, set_constants_and_resources
 
-# CaImAn's arguments of calcOpticalFlowFarneback (compute_metrics_motion_correction): pyr_scale, levels, winsize,
-# iterations, poly_n and poly_sigma, with flags 0; winsize and poly_n are constants of farneback.wgsl
+# the arguments of calcOpticalFlowFarneback of the residual optical flow: pyr_scale, levels, winsize, iterations,
+# poly_n and poly_sigma, with flags 0; winsize and poly_n are constants of farneback.wgsl
 PYR_SCALE = 0.5
 LEVELS = 3
 WINSIZE = 100
@@ -34,6 +35,9 @@ FIXED_GAUSSIAN_KERNELS = {
 RUN = 16
 ROWS_WORKGROUP = 256
 LINES_SIZE = 4096
+# the floats per pixel of the buffers of encode for each image: the row blurs, the level images, the 5 planes of the
+# coefficients, of the matrices and of the column sums, and the 2 planes of each of the two flows
+IMAGE_FLOATS = 21
 
 
 def get_level_sizes(height: int, width: int) -> list[tuple[int, int]]:
@@ -146,8 +150,8 @@ def get_row_tiles(height: int, width: int) -> tuple[int, int]:
 class FarnebackFlow(GPUComputation):
     """
     Farnebäck's dense optical flow on the GPU, in float32: OpenCV's calcOpticalFlowFarneback(template, image, None, 0.5,
-    3, 100, 15, 5, 0.24, 0) from a template to each image of groups of at most n_images images, the arguments of
-    CaImAn's compute_metrics_motion_correction, see farneback.wgsl. The level images and the polynomial expansions of
+    3, 100, 15, 5, 0.24, 0) from a template to each image of groups of at most n_images images, the arguments of the
+    residual optical flow, see farneback.wgsl. The level images and the polynomial expansions of
     the template are computed once. OpenCV computes the expansion and the window sums in float64; here the expansion of
     an image is that of its difference to the template plus that of the template, and the window sums do not subtract.
 

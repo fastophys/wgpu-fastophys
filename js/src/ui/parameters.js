@@ -273,6 +273,16 @@ export const STEP_FIELDS = {
             when: isPiecewise,
             help: "masknmf max_deviation_rigid: the largest difference of the shift of a patch from the rigid shift",
         },
+        {
+            key: "metrics",
+            label: "metrics",
+            type: "toggle",
+            defaultValue: false,
+            id: "motion-correction-metrics",
+            help:
+                "Computes the crispness and residual optical flow metric scores described in the original NoRMCorre " +
+                "paper",
+        },
     ],
     compression: [
         {
@@ -492,6 +502,47 @@ export const STEP_FIELDS = {
                 "that of the residual of the first pass with its ring term",
         },
     ],
+    deconvolution: [
+        {
+            key: "model",
+            label: "model",
+            type: "choice",
+            choices: ["AR(1)", "AR(2)"],
+            defaultValue: "AR(1)",
+            id: "deconvolution-model",
+            help: "the autoregressive process of the calcium in oasis's deconvolve: AR(1), an instant rise and a " +
+                "decay, or AR(2), a rise time and a decay",
+        },
+        {
+            key: "decayTime",
+            label: "decay time",
+            type: "number",
+            defaultValue: 0.4,
+            min: 0,
+            minExclusive: true,
+            increment: 0.1,
+            unit: "s",
+            optional: "given decay time",
+            id: "decay-time",
+            help: "oasis tau_d of deconvolve: the decay time of the calcium indicator, for the coefficients of " +
+                "every trace at the frame rate, with the rise time for AR(2). Off: the coefficients estimated from " +
+                "the autocovariance of each trace, as oasis does by default, for AR(2) with the rise time",
+        },
+        {
+            key: "riseTime",
+            label: "rise time",
+            type: "number",
+            defaultValue: 0.05,
+            min: 0,
+            minExclusive: true,
+            increment: 0.01,
+            unit: "s",
+            when: (values) => values.model === "AR(2)" && values.decayTime !== null,
+            id: "rise-time",
+            help: "oasis tau_r of deconvolve: the rise time of the calcium indicator, for the AR(2) coefficients of " +
+                "every trace with the decay time",
+        },
+    ],
 };
 
 // the pipelines by key: the title, the steps in their order, and the defaults of the values of the steps that differ
@@ -499,12 +550,20 @@ export const STEP_FIELDS = {
 export const PIPELINES = {
     twoPhoton: {
         title: "two-photon",
-        steps: ["motionCorrection", "compression", "initialization", "demixing"],
-        defaults: { motionCorrection: { referenceHighpassSigma: null } },
+        steps: ["motionCorrection", "compression", "initialization", "demixing", "deconvolution"],
+        defaults: { motionCorrection: { referenceHighpassSigma: null }, deconvolution: { decayTime: null } },
     },
     onePhoton: {
         title: "one-photon",
-        steps: ["motionCorrection", "compression", "filters", "initialization", "filteredDemixing", "demixing"],
+        steps: [
+            "motionCorrection",
+            "compression",
+            "filters",
+            "initialization",
+            "filteredDemixing",
+            "demixing",
+            "deconvolution",
+        ],
         defaults: {
             motionCorrection: {
                 kind: "piecewise rigid",
@@ -517,6 +576,7 @@ export const PIPELINES = {
             initialization: { madCorrelationThreshold: 0.8, minPeakDistance: 10, patchSize: [50, 50] },
             filteredDemixing: { supportThreshold: [0.95, 0.7], ringModelStartPt: null },
             demixing: { supportThreshold: [0.95, 0.7], ringRadius: 50, backgroundDownsamplingFactor: 50 },
+            deconvolution: { decayTime: null },
         },
     },
 };
@@ -574,7 +634,7 @@ export function checkStep(step, values, movie) {
         if (isPiecewise(values) && given("maxDeviationRigid") && deviations.some((d, axis) => d >= halfSides[axis])) {
             errors.maxDeviationRigid = `less than half the frame: ${halfSides[0]} x ${halfSides[1]} px`;
         }
-        // the half side of CaImAn's kernel, see getHighpassTaps of motion_correction.js
+        // the half side of masknmf's highpass kernel, see getHighpassTaps of motion_correction.js
         if (given("referenceHighpassSigma")) {
             checkRadius("referenceHighpassSigma", Math.floor((3 * values.referenceHighpassSigma) / 2));
         }

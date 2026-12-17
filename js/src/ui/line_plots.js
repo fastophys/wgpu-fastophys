@@ -1,6 +1,7 @@
 // Line plots that three.js draws with a WebGPURenderer of its own, on the device of the computations: subplots one
-// below the other, each with one or more series of one value per frame, a white line at the frame, and HTML labels over
-// the canvas: the title, the name of each series with its value at the frame, and the range. A series holds its values
+// below the other, each with one or more series of one value per frame, a white line at the frame, and an HTML label in
+// a band at its top that the lines stay below (LABEL_HEIGHT): the title, the name of each series with its value at the
+// frame, and the range. A series holds its values
 // on the CPU, or in a storage buffer of the computations on the GPU, which the lines read where it is: setSubplots puts
 // that buffer into the slot of a StorageBufferAttribute in the backend of three.js. The vertex shader of a line reads
 // its values from that buffer, or from a storage buffer of the values of the CPU series, and a compute pass finds the
@@ -31,6 +32,9 @@ import {
 // the height of a subplot unless setSubplots gives another one, and the margin around its lines, in CSS pixels
 export const SUBPLOT_HEIGHT = 110;
 const MARGIN = 8;
+// the band at the top of each subplot for its label, which the lines stay below, in CSS pixels: the padding and the
+// line height of .line-plot-label in theme.css, 6 and 14, and a gap of 4
+const LABEL_HEIGHT = 24;
 // the frames of each partial range of the compute pass of the ranges
 const RANGE_CHUNK = 64;
 // the share of the background in the color of a dimmed series
@@ -102,7 +106,8 @@ function getLinePosition(values, offset, subplot, ranges, { width, nColumns, nFr
         const high = ranges.element(subplot.mul(2).add(1));
         const x = fraction.mul(width.sub(2 * MARGIN)).add(MARGIN);
         const scaled = value(frame).sub(low).div(high.sub(low));
-        const y = float(subplot).mul(height).add(MARGIN).add(float(1).sub(scaled).mul(height.sub(2 * MARGIN)));
+        const span = height.sub(LABEL_HEIGHT + MARGIN);
+        const y = float(subplot).mul(height).add(LABEL_HEIGHT).add(float(1).sub(scaled).mul(span));
         return vec3(x, y.negate(), 0);
     })();
 }
@@ -254,7 +259,8 @@ export class LinePlots {
     }
 
     /**
-     * The subplots from the top, in place of the subplots before: { key, title, series, legend } each, series [{ key,
+     * The subplots from the top, in place of the subplots before: { key, title, series, legend, unit } each, unit the
+     * text after its values, by default the unit of the plots, series [{ key,
      * name, color, values }] with a CSS color and their values on the CPU, one per frame, or [{ key, name, color,
      * offset, getValue }] with the values of the frames from offset on in buffer, a storage buffer of f32 of the
      * computations, and getValue(t), if given, the value at frame t for the label. The key of a series is optional: the
@@ -272,7 +278,7 @@ export class LinePlots {
         this._subplotHeight = subplotHeight;
         // the offsets of the CPU series in their storage buffer, one after the other
         let cpuOffset = 0;
-        this._subplots = subplots.map(({ key, title, series, legend = false }, index) => {
+        this._subplots = subplots.map(({ key, title, series, legend = false, unit = this._unit }, index) => {
             const placed = series.map((item) => {
                 if (item.values === undefined) {
                     return { ...item, at: item.offset };
@@ -290,8 +296,8 @@ export class LinePlots {
                 }
                 range = high > low ? [low, high] : [low - 1, low + 1];
             }
-            const label = this._createLabel(key, title, placed, range, index, legend);
-            return { key, series: placed, range, background: null, lines: [], label };
+            const label = this._createLabel(key, title, placed, range, index, legend, unit);
+            return { key, series: placed, range, background: null, lines: [], label, unit };
         });
         if (this._subplots.length > 0) {
             this._createStorages(buffer, cpuOffset);
@@ -348,12 +354,13 @@ export class LinePlots {
 
     /**
      * The label of a subplot at index from the top: its title, the name of each series of series but the underlays,
-     * with its value at the frame for a series with values or getValue (see _updateFrame), and the range if not null.
-     * The names are in the colors of their series in the row of the title, or with legend in a legend at the top right,
-     * each after a line in the color of its series. Each named series gets its name (nameElement) and the element that
-     * setHighlighted marks (element), and the pointer over the element of a series with a key goes to onHover with it.
+     * with its value at the frame for a series with values or getValue (see _updateFrame), and the range if not null,
+     * in one row in the band above the lines, the range at its right end. The names are in the colors of their series
+     * in the row of the title, or with legend in a legend at the top right, each after a line in the color of its
+     * series. Each named series gets its name (nameElement) and the element that setHighlighted marks (element), and
+     * the pointer over the element of a series with a key goes to onHover with it.
      */
-    _createLabel(key, title, series, range, index, legend) {
+    _createLabel(key, title, series, range, index, legend, unit) {
         const named = series.filter(({ underlay }) => !underlay);
         for (const item of named) {
             item.nameElement = create("span", "line-plot-value", item.name);
@@ -375,10 +382,7 @@ export class LinePlots {
         const titleSpan = create("span", "line-plot-title", title);
         const label = create("div", "line-plot-label", titleSpan, ...(legend ? [] : elements));
         if (range !== null) {
-            label.append(
-                create("span", "line-plot-high", `${range[1].toFixed(2)}${this._unit}`),
-                create("span", "line-plot-low", `${range[0].toFixed(2)}${this._unit}`)
-            );
+            label.append(create("span", "line-plot-range", `${range[0].toFixed(2)} to ${range[1].toFixed(2)}${unit}`));
         }
         if (legend) {
             const box = create("div", "line-plot-legend", ...elements);
@@ -571,11 +575,11 @@ export class LinePlots {
         if (this._subplots.length === 0) {
             return;
         }
-        this._subplots.forEach(({ series }) => {
+        this._subplots.forEach(({ series, unit }) => {
             for (const { name, values, getValue, nameElement } of series) {
                 if (nameElement !== undefined) {
                     const value = values?.[this._t] ?? getValue?.(this._t);
-                    nameElement.textContent = value === undefined ? name : `${name} ${value.toFixed(2)}${this._unit}`;
+                    nameElement.textContent = value === undefined ? name : `${name} ${value.toFixed(2)}${unit}`;
                 }
             }
         });
@@ -586,7 +590,7 @@ export class LinePlots {
         const positions = this._frameLines.geometry.attributes.position;
         for (let index = 0; index < this._subplots.length; index++) {
             const top = index * this._subplotHeight;
-            positions.setXYZ(2 * index, x, -(top + MARGIN), 0);
+            positions.setXYZ(2 * index, x, -(top + LABEL_HEIGHT), 0);
             positions.setXYZ(2 * index + 1, x, -(top + this._subplotHeight - MARGIN), 0);
         }
         positions.needsUpdate = true;

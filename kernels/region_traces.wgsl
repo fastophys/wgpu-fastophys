@@ -6,8 +6,9 @@
 // first 16 bits are the value of the even column, the second 16 bits the value of the odd column (int16_rows of
 // apply_pwrigid_shifts.wgsl).
 //
-// weighted_rows: region_trace[first_value + t] = region_base[t] + the sum over the terms j of the dispatch of
-// weights[j] matrix[components[j], t], matrix V or the traces of the signals, rows of n_frames_padded values.
+// weighted_rows: region_trace[first_value + t] = region_base[t] + the constant of the dispatch + the sum over the terms
+// j of the dispatch of weights[j] matrix[components[j], t], matrix V or the traces of the signals, rows of
+// n_frames_padded values.
 
 // the rows of the band of the frames of a chunk, [frames, rows of the band, ceil(width / 2)]
 @group(0) @binding(0)
@@ -42,8 +43,8 @@ var<storage, read> weights: array<f32>;
 var<storage, read> region_base: array<f32>;
 @group(0) @binding(8)
 var<storage, read_write> region_trace: array<f32>;
-// a row per dispatch, since it changes with every trace: the terms of the dispatch in x, from the term z on, and the
-// first value of its trace in region_trace in y
+// a row per dispatch, since it changes with every trace: the terms of the dispatch in x, from the term z on, the first
+// value of its trace in region_trace in y, and the bits of its constant, an f32, in w
 @group(0) @binding(9)
 var<uniform> terms: vec4<u32>;
 
@@ -90,5 +91,5 @@ fn weighted_rows(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgro
     for (var j = terms.z; j < terms.z + terms.x; j++) {
         value += weights[j] * matrix[components[j] * n_frames_padded + t];
     }
-    region_trace[terms.y + t] = region_base[t] + value;
+    region_trace[terms.y + t] = region_base[t] + bitcast<f32>(terms.w) + value;
 }

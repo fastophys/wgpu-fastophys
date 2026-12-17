@@ -1,0 +1,4 @@
+# Debian's rustc has no rust-lld: link the WASM module with wasm-ld of the lld package
+[target.wasm32-unknown-unknown]
+linker = "wasm-ld"
+rustflags = ["-C", "target-feature=+simd128"]

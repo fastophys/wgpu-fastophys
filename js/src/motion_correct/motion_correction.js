@@ -15,13 +15,16 @@ import {
     nextPowerOfTwo,
     pollUntil,
     readBuffer,
+    readBuffers,
     setConstantsAndResources,
     writeBuffer,
 } from "../core/gpu.js";
-import { pairwiseSum } from "../core/arrays.js";
+import { pairwiseSum, roundHalfEven } from "../core/arrays.js";
 import { getKernelConfig } from "../core/kernel_config.js";
+import { MotionCorrectionMetrics } from "./metrics.js";
 
-// the WGSL files of RigidMotionCorrector, PiecewiseRigidMotionCorrector and MotionCorrection, for preloadShaders
+// the WGSL files of RigidMotionCorrector, PiecewiseRigidMotionCorrector, MotionCorrection,
+// MotionCorrectionProjections and MotionCorrectionMetrics, for preloadShaders
 export const MOTION_CORRECTION_SHADERS = [
     "fft.wgsl",
     "real_fft_rows.wgsl",
@@ -36,6 +39,9 @@ export const MOTION_CORRECTION_SHADERS = [
     "apply_pwrigid_shifts.wgsl",
     "tile_frames.wgsl",
     "highpass_frames.wgsl",
+    "frame_projections.wgsl",
+    "motion_metrics.wgsl",
+    "farneback.wgsl",
 ];
 
 // [bits, signed] of the values of the raw movies on the GPU, by the dtype of ScanImageTiff: the values are uploaded as
@@ -78,7 +84,8 @@ const PIECEWISE_PAIRS = {
  * Serializer: the group of the strategy with batch_size and its pairs (int64, RIGID_PAIRS or PIECEWISE_PAIRS) and the
  * template [height, width] (float32), and the group of the array with the shifts (float32, [nFrames, 2] or [nFrames,
  * patch rows, patch columns, 2], with the attribute layout "strided" of a torch tensor), and for rigid shifts
- * sinc_margin (int64). Written with h5wasm in its memory file system.
+ * sinc_margin (int64); with metrics also their group "metrics" (writeMetrics), which masknmf does not read. Written
+ * with h5wasm in its memory file system.
  */
 export async function exportMotionCorrection(result) {
     const { default: h5wasm } = await import("h5wasm");
@@ -106,6 +113,9 @@ export async function exportMotionCorrection(result) {
         if (!piecewise) {
             registration.create_dataset({ name: "sinc_margin", data: int64([SINC_MARGIN]), shape: [], dtype: "<q" });
         }
+        if (result.metrics) {
+            writeMetrics(file.create_group("metrics"), result.metrics, int64);
+        }
     } finally {
         file.close();
     }
@@ -114,11 +124,54 @@ export async function exportMotionCorrection(result) {
     return bytes;
 }
 
+// the datasets of the group "metrics" of the HDF5 file of a motion correction: the name of each field of the results
+// of MotionCorrectionMetrics.finish, the names of the Python version, and the dimensions after the first (2, raw then
+// motion corrected) from the results: frames, averaged frames, or the rows and columns of the crop
+const METRICS_DATASETS = [
+    ["correlations", "correlations", "<d", ({ nFrames }) => [nFrames]],
+    ["meanImages", "mean_images", "<d", ({ rows, cols }) => [rows, cols]],
+    ["correlationImages", "correlation_images", "<f", ({ rows, cols }) => [rows, cols]],
+    ["crispness", "crispness", "<d", () => [2]],
+    ["flowNorms", "flow_norms", "<d", ({ nFlow }) => [nFlow]],
+    ["flowMagnitudes", "flow_magnitudes", "<d", ({ nFlow }) => [nFlow]],
+    ["flowMagnitudeImages", "flow_magnitude_images", "<d", ({ rows, cols }) => [rows, cols]],
+];
+
+/**
+ * the metrics of a motion correction (MotionCorrectionMetrics.finish) into the HDF5 group: its arrays with the raw
+ * frames at index 0 and the motion corrected frames at index 1 (METRICS_DATASETS), and border, the rows and the columns
+ * left out at each edge (int64, written with int64)
+ */
+function writeMetrics(group, metrics, int64) {
+    for (const [field, name, dtype, getShape] of METRICS_DATASETS) {
+        group.create_dataset({ name, data: metrics[field], shape: [2, ...getShape(metrics)], dtype });
+    }
+    group.create_dataset({ name: "border", data: int64(metrics.border), shape: [2], dtype: "<q" });
+}
+
+/** the metrics of the HDF5 group of writeMetrics, as MotionCorrectionMetrics.finish gives them */
+function readMetrics(group) {
+    const correlations = group.get("correlations");
+    const flowNorms = group.get("flow_norms");
+    const [, rows, cols] = group.get("mean_images").shape;
+    const metrics = {
+        nFrames: correlations.shape[1],
+        nFlow: flowNorms.shape[1],
+        rows,
+        cols,
+        border: Array.from(group.get("border").value, Number),
+    };
+    for (const [field, name, dtype] of METRICS_DATASETS) {
+        metrics[field] = (dtype === "<f" ? Float32Array : Float64Array).from(group.get(name).value);
+    }
+    return metrics;
+}
+
 /**
  * masknmf's HDF5 file of a rigid or piecewise rigid motion correction (the bytes of a file of the export of masknmf's
  * RigidRegistrationArray or PiecewiseRigidRegistrationArray, or of exportMotionCorrection) as the result of
  * motionCorrect, as from_hdf5 reads it; template is null if the file has no strategy, a pair null if the strategy has
- * no such dataset
+ * no such dataset, and metrics null if the file has no group "metrics" (readMetrics)
  */
 export async function loadMotionCorrection(bytes) {
     const { default: h5wasm } = await import("h5wasm");
@@ -158,6 +211,8 @@ export async function loadMotionCorrection(bytes) {
             }
             result.batchSize = first(strategy.get("batch_size").value);
         }
+        const metrics = file.get("metrics");
+        result.metrics = metrics === null ? null : readMetrics(metrics);
         return result;
     } finally {
         file.close();
@@ -355,13 +410,6 @@ function fromRaw(bits) {
     return view.getFloat64(0);
 }
 
-/** x rounded to the nearest integer, ties to even (cvRound and f64_roundToInt of softfloat, round_near_even) */
-function roundHalfEven(x) {
-    const floor = Math.floor(x);
-    const fraction = x - floor;
-    return fraction > 0.5 || (fraction === 0.5 && floor % 2 !== 0) ? floor + 1 : floor;
-}
-
 // OpenCV's softdouble exp (f64_exp of modules/core/src/softfloat.cpp, Apache 2.0 License): 2^(i / 64) for i < 64, the
 // polynomial of 2^(f / 64) over its constant term EXPPOLY_32F_A0, and 64 / ln(2)
 const EXP_TABLE = [
@@ -408,7 +456,7 @@ export function softdoubleExp(x) {
 }
 
 /**
- * masknmf's highpass kernel of the one-photon motion correction (compute_highpass_filter_kernel, after CaImAn) for
+ * masknmf's highpass kernel of the one-photon motion correction (compute_highpass_filter_kernel) for
  * sigma: the outer product of cv2.getGaussianKernel(n, sigma) with itself, n = 2 floor(3 sigma / 2) + 1, its entries
  * below the largest entry of its first column set to 0 and the others minus their mean (numpy's pairwise sum), rounded
  * to float32. Returns { radius, taps }: the half side of the kernel and its nonzero taps row by row, (row offset,
@@ -618,11 +666,15 @@ export class RigidMotionCorrector extends GPUComputation {
         // 128 to 2,048 pixels on the Radeon 780M, the RTX A1000 and the RTX 3080, and one of 128 MiB was up to 12%
         // slower at 1,024 and 2,048 pixels
         this._uploads = new UploadPool(MAX_PART_BYTES);
+        // the metrics of a motionCorrect with metrics while it runs, see MotionCorrectionMetrics
+        this._metrics = null;
     }
 
-    /** frees the buffers by name and the buffers of the uploads now, see GPUComputation.destroy */
+    /** frees the buffers by name, those of the uploads and those of the metrics now, see GPUComputation.destroy */
     destroy() {
         this._uploads.destroy();
+        this._metrics?.destroy();
+        this._metrics = null;
         super.destroy();
     }
 
@@ -644,6 +696,11 @@ export class RigidMotionCorrector extends GPUComputation {
 
     get referenceHighpassSigma() {
         return this._referenceHighpassSigma;
+    }
+
+    /** the largest shift of a pixel in rows and in columns */
+    get maxPixelShifts() {
+        return this._maxShifts;
     }
 
     /**
@@ -682,9 +739,11 @@ export class RigidMotionCorrector extends GPUComputation {
      * onBatch(raw, start, n, shifts), if given, is awaited for each batch once the GPU work of the next batch is
      * submitted: raw is the buffer of the raw frames of the batch (all rows, see _upload), which no later batch writes
      * before the call returns, and shifts a promise of the shifts of its frames, not polled (see pollUntil), a
-     * Float32Array as in the result. onBatch needs the raw frames of a batch in one part, see getEstimationBytes.
+     * Float32Array as in the result. onBatch needs the raw frames of a batch in one part, see getEstimationBytes. With
+     * metrics, the metrics of the motion correction of the reference frames of each batch once its shifts are
+     * estimated, in the result as metrics (see MotionCorrectionMetrics.finish), else metrics null.
      */
-    async motionCorrect(movie, { onProgress = null, onBatch = null } = {}) {
+    async motionCorrect(movie, { onProgress = null, onBatch = null, metrics = false } = {}) {
         if (this._template === null) {
             await this.computeTemplate(movie);
         }
@@ -694,6 +753,7 @@ export class RigidMotionCorrector extends GPUComputation {
         this._encodeTemplateSpectrum(encoder);
         this._submit(encoder);
         const { nFrames } = movie;
+        this._metrics = metrics ? await this._createMetrics(nFrames) : null;
         const shifts = this._buffer("shifts", 8 * nFrames);
         // the first part of each batch (see _estimateShifts), read while the GPU works on the batch before it
         const readFirstPart = (start) =>
@@ -719,6 +779,9 @@ export class RigidMotionCorrector extends GPUComputation {
                     : movie.readRowsPerFrame(start + first, start + last, 0, movie.height);
             const rawName = onBatch === null ? "raw" : `raw ${(start / this._batchSize) % 2}`;
             const uploaded = await this._estimateShifts(read, n, shifts, start, rawName);
+            if (this._metrics !== null) {
+                await this._encodeMetrics(read, n, shifts, start, start, uploaded);
+            }
             if (onBatch !== null) {
                 const batchShifts = readBuffer(shifts, Float32Array, 2 * n, { poll: false, offset: 8 * start });
                 const raw = uploaded?.[0] ?? null;
@@ -737,6 +800,7 @@ export class RigidMotionCorrector extends GPUComputation {
             maxShifts: this._maxShifts,
             batchSize: this._batchSize,
             pixelWeighting: this._pixelWeighting,
+            metrics: await this._finishMetrics(),
         };
     }
 
@@ -1336,8 +1400,7 @@ export class RigidMotionCorrector extends GPUComputation {
      * RigidRegistrationArray.
      */
     async _correctChunkMean(read, n, means, index) {
-        const [height, width, bits, signed] = this._movieFormat;
-        const [paddedHeight, paddedWidth] = this._frameWindows.lengths;
+        const [height, width] = this._movieFormat;
         const shifts = this._buffer("chunk_shifts", 8 * n);
         let uploaded = null;
         for (let start = 0; start < n; start += this._batchSize) {
@@ -1346,10 +1409,80 @@ export class RigidMotionCorrector extends GPUComputation {
         }
         // the reference frames of the chunk stay in their buffer if they were one part of one batch
         const reference = uploaded === null || n > this._batchSize ? null : uploaded[1];
-        const chunkShifts = await readBuffer(shifts, Float32Array, 2 * n);
+        const lengths = this._frameWindows.lengths;
+        const correction = await this._prepareRigidCorrection(n, shifts, 0, reference, lengths, [0, 0]);
+        const { partFrames } = correction;
+        const sums = this._buffer("chunk_sums", 4 * this._nPixels);
+        const starts = [];
+        for (let start = 0; start < n; start += partFrames) {
+            starts.push(start);
+        }
+        const mean = this._shader("chunk_mean");
+        setConstantsAndResources(
+            mean,
+            { height, width, n_chunk: n, tile_frames: partFrames, wg_size: 256 },
+            { 0: correction.tiles, 1: shifts, 2: sums, 3: means }
+        );
+        mean.setUniform(
+            4,
+            starts.map(
+                (start) =>
+                    new Uint32Array([
+                        Math.min(partFrames, n - start),
+                        start,
+                        start + partFrames >= n ? 1 : 0,
+                        index * this._nPixels,
+                    ])
+            )
+        );
+        const encodePart = (encoder, i, nPart) => {
+            correction.encodePart(encoder, i, nPart);
+            mean.encode(encoder, ...dispatchGrid(Math.ceil(this._nPixels / 256)), 1, i);
+        };
+        await this._submitChunkParts(read, n, reference, partFrames, correction.readsRaw, encodePart);
+    }
+
+    /**
+     * a promise of the motion correction of n reference frames (see _encodeReference) with the shifts
+     * firstShift:firstShift + n of the buffer shifts [* 2], as masknmf's RigidRegistrationArray corrects the frames
+     * that compress compresses: on masknmf's window of the whole frame (_window_bounds), whose rows and columns beyond
+     * the frame copy its edges, with the guard band of the largest shift of a pixel (maxPixelShifts) plus SINC_MARGIN,
+     * which the guard band of the shifts of a movie does not exceed. reference as in _prepareRigidCorrection.
+     */
+    _prepareCorrection(n, shifts, firstShift, reference) {
+        const [height, width] = this._movieFormat;
+        const guard = this.maxPixelShifts.map((shift) => shift + SINC_MARGIN);
+        const lengths = [nextFastLen(height + 2 * guard[0]), nextFastLen(width + 2 * guard[1])];
+        const offsets = [Math.floor((lengths[0] - height) / 2), Math.floor((lengths[1] - width) / 2)];
+        return this._prepareRigidCorrection(n, shifts, firstShift, reference, lengths, offsets);
+    }
+
+    /**
+     * the motion correction of n reference frames (see _encodeReference) with the shifts firstShift:firstShift + n of
+     * the buffer shifts [* 2]: masknmf's apply_rigid_shifts of whole frames on windows of lengths [rows, columns]
+     * pixels from row -offsets[0] and column -offsets[1] of the frames on, in parts of at most PART_FRAMES frames whose
+     * buffers fit one part each. The template passes apply the shifts to the padded frames (the frame windows from row
+     * and column 0), as masknmf's register_frames_rigid. reference holds the reference frames of the n frames, or is
+     * null if each part reads its own, see _submitChunkParts. Returns { partFrames, tiles, readsRaw, encodePart }:
+     * encodePart(encoder, i, nPart) encodes part i, of nPart frames, into tiles, float32 in tiles of partFrames frames
+     * (see apply_rigid_shifts.wgsl), and binding 0 of the shader readsRaw reads the reference frames. As
+     * FrameCorrection of the Python version.
+     */
+    async _prepareRigidCorrection(n, shifts, firstShift, reference, lengths, offsets) {
+        const [height, width, bits, signed] = this._movieFormat;
+        const [paddedHeight, paddedWidth] = lengths;
+        const chunkShifts = await readBuffer(shifts, Float32Array, 2 * n, { offset: 8 * firstShift });
         const ramps = this._buffer("ramps", 8 * n * (paddedHeight + paddedWidth));
         writeBuffer(ramps, getPhaseRamps(chunkShifts, [paddedHeight, paddedWidth]));
-        const lines = this._applyLines;
+        const frameWindows = lengths.every((length, i) => length === this._frameWindows.lengths[i]);
+        const lines = frameWindows
+            ? this._applyLines
+            : getFittingConstant(
+                  "apply_rigid_shifts.wgsl",
+                  { n_window_rows: paddedHeight, n_window_cols: paddedWidth, wg_size: 256 },
+                  "lines",
+                  [2, 1]
+              );
         // the bytes per frame of the motion corrected rows, of the tiles, and with one line of the spectra
         const spectraBytes = lines === 1 ? 8 * Math.max(width * paddedHeight, height * paddedWidth) : 0;
         const frameBytes = Math.max(8 * height * width, 4 * height * getTiledWidth(width), spectraBytes);
@@ -1358,7 +1491,6 @@ export class RigidMotionCorrector extends GPUComputation {
         const windowRows = this._buffer("window_rows", 8 * partFrames * height * width);
         const tiles = this._buffer("tiles", 4 * partFrames * height * getTiledWidth(width));
         const spectra = lines === 1 ? this._buffer("apply_spectra", partFrames * spectraBytes) : this._placeholder;
-        const sums = this._buffer("chunk_sums", 4 * this._nPixels);
         const constants = {
             height,
             width,
@@ -1367,14 +1499,16 @@ export class RigidMotionCorrector extends GPUComputation {
             raw_float: this._highpass !== null,
             n_window_rows: paddedHeight,
             n_window_cols: paddedWidth,
-            window_first_row: 0,
-            col_offset: 0,
+            window_first_row: -offsets[0],
+            col_offset: offsets[1],
             first_row: 0,
             n_rows: height,
             n_out_frames: partFrames,
             lines,
         };
-        const [rowsTwiddles, columnsTwiddles] = this._frameWindows.twiddles;
+        const [rowsTwiddles, columnsTwiddles] = frameWindows
+            ? this._frameWindows.twiddles
+            : lengths.map((length) => this._getTwiddles(length));
         const rowsWgSize = getKernelConfig().getMotionCorrectionValue("shiftRowsWorkgroup", paddedWidth);
         // the entry points of apply_rigid_shifts.wgsl: invocations, bindings besides raw (0), workgroups per frame
         const entries =
@@ -1414,41 +1548,68 @@ export class RigidMotionCorrector extends GPUComputation {
             shader.setUniform(5, parts);
             return [shader, nWorkgroups];
         });
-        // the first entry point reads the raw frames
-        const readsRaw = shaders[0][0];
-        const mean = this._shader("chunk_mean");
-        setConstantsAndResources(
-            mean,
-            { height, width, n_chunk: n, tile_frames: partFrames, wg_size: 256 },
-            { 0: tiles, 1: shifts, 2: sums, 3: means }
-        );
-        mean.setUniform(
-            4,
-            starts.map(
-                (start) =>
-                    new Uint32Array([
-                        Math.min(partFrames, n - start),
-                        start,
-                        start + partFrames >= n ? 1 : 0,
-                        index * this._nPixels,
-                    ])
-            )
-        );
         const encodePart = (encoder, i, nPart) => {
             for (const [shader, nWorkgroups] of shaders) {
                 shader.encode(encoder, nWorkgroups, nPart, 1, i);
             }
-            mean.encode(encoder, ...dispatchGrid(Math.ceil(this._nPixels / 256)), 1, i);
         };
-        await this._submitChunkParts(read, n, reference, partFrames, readsRaw, encodePart);
+        // the first entry point reads the reference frames
+        return { partFrames, tiles, readsRaw: shaders[0][0], encodePart };
+    }
+
+    /** getTwiddles(length) on the GPU, kept with the buffers */
+    _getTwiddles(length) {
+        const name = `twiddles ${length}`;
+        if (!this._buffers.has(name)) {
+            this._buffers.set(name, createBuffer(getTwiddles(length)));
+        }
+        return this._buffers.get(name);
     }
 
     /**
-     * encodePart(encoder, i, nPart) for each part i of partFrames frames of a chunk of n raw frames, whose reference
-     * frames (see _encodeReference) binding 0 of readsRaw holds: reference, or without reference those of the part, of
-     * the raw frames read(start, stop). The parts go in one submit if they read reference: on NVIDIA, a submit per part
-     * makes the next upload of raw frames slower. Else each part reads its own raw frames, uploaded after the submit
-     * of the parts before it.
+     * a promise of the metrics of the motion correction of nFrames reference frames of the movie format
+     * (_setMovieFormat), on the frames without the largest shift of a pixel at each edge, see MotionCorrectionMetrics
+     */
+    _createMetrics(nFrames) {
+        const [height, width, bits, signed] = this._movieFormat;
+        const [template, border, rawFloat] = [this._template, this.maxPixelShifts, this._highpass !== null];
+        return MotionCorrectionMetrics.create(template, height, width, border, nFrames, !signed, bits, rawFloat);
+    }
+
+    /** the results of the metrics of a motionCorrect with metrics (MotionCorrectionMetrics.finish), else null */
+    async _finishMetrics() {
+        if (this._metrics === null) {
+            return null;
+        }
+        const results = await this._metrics.finish();
+        this._metrics = null;
+        return results;
+    }
+
+    /**
+     * the metrics (MotionCorrectionMetrics) of the n frames firstFrame:firstFrame + n of a batch, whose shifts are
+     * firstShift:firstShift + n of the buffer shifts: their reference frames, and these frames motion corrected with
+     * the correction of this corrector (_prepareCorrection). read and uploaded as in _estimateShifts: the parts read
+     * their raw frames again if the reference frames of the batch were not in one part.
+     */
+    async _encodeMetrics(read, n, shifts, firstShift, firstFrame, uploaded) {
+        const reference = uploaded === null ? null : uploaded[1];
+        const correction = await this._prepareCorrection(n, shifts, firstShift, reference);
+        this._metrics.prepareBatch(firstFrame, n, correction.partFrames, reference !== null);
+        const encodePart = (encoder, i, nPart, frames) => {
+            correction.encodePart(encoder, i, nPart);
+            return this._metrics.encodePart(encoder, i, frames, correction.tiles);
+        };
+        await this._submitChunkParts(read, n, reference, correction.partFrames, correction.readsRaw, encodePart);
+    }
+
+    /**
+     * encodePart(encoder, i, nPart, frames) for each part i of partFrames frames of a chunk of n raw frames, frames the
+     * buffer of its reference frames (see _encodeReference), which binding 0 of readsRaw holds: reference, or without
+     * reference those of the part, of the raw frames read(start, stop). encodePart may submit encoder and return a
+     * promise of the encoder of the commands after it, as the metrics do. The parts go in one submit if they read
+     * reference: on NVIDIA, a submit per part makes the next upload of raw frames slower. Else each part reads its own
+     * raw frames, uploaded after the submit of the parts before it.
      */
     async _submitChunkParts(read, n, reference, partFrames, readsRaw, encodePart) {
         if (reference !== null) {
@@ -1457,15 +1618,17 @@ export class RigidMotionCorrector extends GPUComputation {
         let encoder = this._newEncoder();
         for (let i = 0, start = 0; start < n; i++, start += partFrames) {
             const nPart = Math.min(partFrames, n - start);
+            let frames = reference;
             if (reference === null) {
                 if (i > 0) {
                     await this._submitAndWait(encoder);
                     encoder = this._newEncoder();
                 }
                 const raw = await this._upload(await read(start, start + nPart));
-                readsRaw.setResource(0, this._encodeReference(encoder, raw, nPart));
+                frames = this._encodeReference(encoder, raw, nPart);
+                readsRaw.setResource(0, frames);
             }
-            encodePart(encoder, i, nPart);
+            encoder = (await encodePart(encoder, i, nPart, frames)) ?? encoder;
         }
         this._submit(encoder);
     }
@@ -1518,6 +1681,11 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
         return this._maxDeviationRigid;
     }
 
+    /** the largest shift of a pixel in rows and in columns: the rigid shift and the deviation of a patch from it */
+    get maxPixelShifts() {
+        return [this._maxShifts[0] + this._maxDeviationRigid[0], this._maxShifts[1] + this._maxDeviationRigid[1]];
+    }
+
     /**
      * masknmf's compute_template of a PiecewiseRigidMotionCorrector: the template of masknmf's compute_template of a
      * RigidMotionCorrector with its defaults (see RigidMotionCorrector.computeTemplate), then numIterations times the
@@ -1563,10 +1731,10 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
      * shifts [nFrames * patch rows * patch columns * 2] float32, the (row, column) shift of each patch of each frame,
      * patchGrid [patch rows, patch columns], template, height, width, minimumPatchSizes, overlaps, maxRigidShifts,
      * maxDeviationRigid, batchSize }, the contents of masknmf's HDF5 file of the motion correction, see
-     * exportMotionCorrection. onProgress(frames, nFrames) after each batch. onBatch as in RigidMotionCorrector, with
-     * the shifts of the patches of the frames of each batch.
+     * exportMotionCorrection. onProgress(frames, nFrames) after each batch. onBatch and metrics as in
+     * RigidMotionCorrector, onBatch with the shifts of the patches of the frames of each batch.
      */
-    async motionCorrect(movie, { onProgress = null, onBatch = null } = {}) {
+    async motionCorrect(movie, { onProgress = null, onBatch = null, metrics = false } = {}) {
         if (this._template === null) {
             await this.computeTemplate(movie);
         }
@@ -1576,6 +1744,7 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
         this._encodeTemplateSpectrum(encoder);
         this._submit(encoder);
         const { nFrames } = movie;
+        this._metrics = metrics ? await this._createMetrics(nFrames) : null;
         const nPatches = this._patchWindows.nWindows;
         // the shifts of the patches of segments of whole batches whose shifts fit one part buffer
         const batches = Math.max(1, Math.floor(this._partBytes / (8 * nPatches * this._batchSize)));
@@ -1610,6 +1779,9 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
                 const rawName = onBatch === null ? "raw" : `raw ${(start / this._batchSize) % 2}`;
                 const uploaded = await this._estimateShifts(read, n, rigidShifts, 0, rawName);
                 await this._estimatePatchShifts(read, uploaded, n, rigidShifts, out, start - segment);
+                if (this._metrics !== null) {
+                    await this._encodeMetrics(read, n, out, start - segment, start, uploaded);
+                }
                 if (onBatch !== null) {
                     const batchShifts = readBuffer(out, Float32Array, 2 * n * nPatches, {
                         poll: false,
@@ -1638,6 +1810,7 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
             maxDeviationRigid: this._maxDeviationRigid,
             batchSize: this._batchSize,
             pixelWeighting: this._pixelWeighting,
+            metrics: await this._finishMetrics(),
         };
     }
 
@@ -1869,7 +2042,7 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
      * buffer each, see apply_pwrigid_shifts.wgsl
      */
     async _correctChunkMean(read, n, means, index) {
-        const [height, width, bits, signed] = this._movieFormat;
+        const [height, width] = this._movieFormat;
         const [nPatchRows, nPatchCols] = this._patchGrid;
         const shifts = this._buffer("chunk_patch_shifts", 8 * n * nPatchRows * nPatchCols);
         const rigidShifts = this._buffer("rigid_shifts", 8 * Math.min(n, this._batchSize));
@@ -1882,11 +2055,51 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
         }
         // the reference frames of the chunk stay in their buffer if they were one part of one batch
         const reference = uploaded === null || n > this._batchSize ? null : uploaded[1];
+        const correction = await this._prepareCorrection(n, shifts, 0, reference);
+        const { partFrames } = correction;
+        const sums = this._buffer("chunk_sums", 4 * this._nPixels);
+        const starts = [];
+        for (let start = 0; start < n; start += partFrames) {
+            starts.push(start);
+        }
+        const mean = this._shader("chunk_mean", "pwrigid");
+        setConstantsAndResources(
+            mean,
+            { height, width, n_chunk: n, tile_frames: partFrames, interpolate_to_border: false, wg_size: 256 },
+            { 0: correction.tiles, 1: this._placeholder, 2: sums, 3: means }
+        );
+        mean.setUniform(
+            4,
+            starts.map(
+                (start) =>
+                    new Uint32Array([
+                        Math.min(partFrames, n - start),
+                        start,
+                        start + partFrames >= n ? 1 : 0,
+                        index * this._nPixels,
+                    ])
+            )
+        );
+        const encodePart = (encoder, i, nPart) => {
+            correction.encodePart(encoder, i, nPart);
+            mean.encode(encoder, ...dispatchGrid(Math.ceil(this._nPixels / 256)), 1, i);
+        };
+        await this._submitChunkParts(read, n, reference, partFrames, correction.readsRaw, encodePart);
+    }
+
+    /**
+     * the motion correction of n reference frames (see _encodeReference) with the shifts of their patches
+     * firstShift:firstShift + n of the buffer shifts [* patch rows * patch columns * 2]: masknmf's apply_pwrigid_shifts
+     * of whole frames, in parts of at most PART_FRAMES frames whose tiles fit one part buffer each, see
+     * apply_pwrigid_shifts.wgsl. reference and the result as in RigidMotionCorrector._prepareRigidCorrection.
+     */
+    async _prepareCorrection(n, shifts, firstShift, reference) {
+        const [height, width, bits, signed] = this._movieFormat;
+        const [nPatchRows, nPatchCols] = this._patchGrid;
         const tiledWidth = getTiledWidth(width);
         const correctionBytes = Math.min(this._partBytes, MAX_CORRECTION_BYTES);
         const partFrames = Math.max(1, Math.min(PART_FRAMES, Math.floor(correctionBytes / (4 * height * tiledWidth))));
         const tiles = this._buffer("tiles", 4 * partFrames * height * tiledWidth);
-        const sums = this._buffer("chunk_sums", 4 * this._nPixels);
         const starts = [];
         for (let start = 0; start < n; start += partFrames) {
             starts.push(start);
@@ -1912,33 +2125,15 @@ export class PiecewiseRigidMotionCorrector extends RigidMotionCorrector {
         });
         // per part: its frames, its first frame in the shifts, in the tiles and in its reference frames, whose frames
         // are those of the chunk, or those of the part if reference is null
-        const parts = starts.map(
-            (start) => new Uint32Array([Math.min(partFrames, n - start), start, 0, reference === null ? 0 : start])
-        );
+        const parts = starts.map((start) => {
+            const referenceFirst = reference === null ? 0 : start;
+            return new Uint32Array([Math.min(partFrames, n - start), firstShift + start, 0, referenceFirst]);
+        });
         apply.setUniform(5, parts);
-        const mean = this._shader("chunk_mean", "pwrigid");
-        setConstantsAndResources(
-            mean,
-            { height, width, n_chunk: n, tile_frames: partFrames, interpolate_to_border: false, wg_size: 256 },
-            { 0: tiles, 1: this._placeholder, 2: sums, 3: means }
-        );
-        mean.setUniform(
-            4,
-            starts.map(
-                (start) =>
-                    new Uint32Array([
-                        Math.min(partFrames, n - start),
-                        start,
-                        start + partFrames >= n ? 1 : 0,
-                        index * this._nPixels,
-                    ])
-            )
-        );
         const encodePart = (encoder, i, nPart) => {
             apply.encode(encoder, ...dispatchGrid(Math.ceil((nPart * height * width) / 64)), 1, i);
-            mean.encode(encoder, ...dispatchGrid(Math.ceil(this._nPixels / 256)), 1, i);
         };
-        await this._submitChunkParts(read, n, reference, partFrames, apply, encodePart);
+        return { partFrames, tiles, readsRaw: apply, encodePart };
     }
 }
 
@@ -2401,5 +2596,108 @@ export class MotionCorrectionWithEstimation extends MotionCorrection {
         if (bandStart > 0) {
             await this._correctBand(firstRow, lastRow, [0, bandStart], null, encodeTiles);
         }
+    }
+}
+
+/**
+ * The run of motionCorrector, a RigidMotionCorrector or PiecewiseRigidMotionCorrector with its template, on the raw
+ * movie with the mean and the max projections of the raw movie and of the motion corrected movie, in the read of the
+ * raw movie of the shifts: the onBatch of motionCorrect adds the raw frames of each batch to the sums and the largest
+ * values of their pixels (frame_projections.wgsl), then corrects them as a MotionCorrection with the shifts of the
+ * batch, in int16 values as correctRows gives them to the compression, and adds these likewise. masknmf's rigid window
+ * depends on the largest shift of all frames, and its values on the window: as in MotionCorrectionWithEstimation, each
+ * batch is corrected in the window of the largest shifts so far, and after the last batch the frames before the last
+ * change of the window are read and corrected again in the last window. So the motion corrected values are those of a
+ * MotionCorrection with the shifts of motionCorrect. motionCorrector needs the raw frames of a batch in one part (see
+ * getEstimationBytes).
+ */
+export class MotionCorrectionProjections extends MotionCorrection {
+    constructor(movie, motionCorrector) {
+        const patchGrid =
+            motionCorrector instanceof PiecewiseRigidMotionCorrector ? motionCorrector.getPatchGrid(movie) : undefined;
+        const shiftsPerFrame = patchGrid === undefined ? 2 : 2 * patchGrid[0] * patchGrid[1];
+        // the shifts estimated so far, 0 for the other frames
+        super(movie, { shifts: new Float32Array(movie.nFrames * shiftsPerFrame), patchGrid });
+        this._motionCorrector = motionCorrector;
+    }
+
+    /**
+     * motionCorrect of the motion corrector, with onProgress and metrics, and the projections: { result,
+     * projections }, result the result of motionCorrect and projections { raw, corrected }, each { mean, max },
+     * Float32Arrays [height * width]
+     */
+    async motionCorrect({ onProgress = null, metrics = false } = {}) {
+        const [nFrames, height, width] = this._shape;
+        const nPixels = height * width;
+        const grid = dispatchGrid(Math.ceil(nPixels / 256));
+        // the sums and the largest values of the pixels of a kind of frames, and encode(encoder, values, start, stop,
+        // first), which adds the frames start:stop, the frames of the buffer values, or with first writes theirs
+        const createProjection = (name, constants) => {
+            const sums = this._buffer(`${name} sums`, 4 * nPixels);
+            const maxima = this._buffer(`${name} maxima`, 4 * nPixels);
+            const shader = this._shader("frame_projections", name);
+            setConstantsAndResources(shader, { height, width, wg_size: 256, ...constants }, { 1: sums, 2: maxima });
+            const encode = (encoder, values, start, stop, first) => {
+                shader.setResource(0, values);
+                shader.setUniform(3, new Uint32Array([stop - start, 0, first ? 1 : 0, 0]));
+                shader.encode(encoder, ...grid);
+            };
+            return { sums, maxima, encode };
+        };
+        const raw = createProjection("raw", { row_stride: width, bits: this._bits, unsigned_values: this._unsigned });
+        const corrected = createProjection("corrected", {
+            row_stride: 2 * Math.ceil(width / 2),
+            bits: 16,
+            unsigned_values: false,
+            offset: this.offset,
+        });
+        // the largest absolute shift of each axis so far, the band of all rows for its window, the lengths of that
+        // window and the first frame that the band corrects; the corrected frames of a new band write their sums and
+        // largest values again
+        const largest = [0, 0];
+        let band = null;
+        let bandLengths = [];
+        let bandStart = 0;
+        let restart = true;
+        const encodeCorrected = (encoder, rows, start, stop) => {
+            corrected.encode(encoder, rows, start, stop, restart);
+            restart = false;
+        };
+        const onBatch = async (rawFrames, start, n, shifts) => {
+            const encoder = this._newEncoder();
+            raw.encode(encoder, rawFrames, start, start + n, start === 0);
+            this._submit(encoder);
+            const values = await pollUntil(shifts);
+            this._shifts.set(values, start * this._shiftsPerFrame);
+            values.forEach((value, i) => {
+                largest[i % 2] = Math.max(largest[i % 2], Math.abs(value));
+            });
+            this._setLargestShifts(largest);
+            const lengths = this._rigid ? this._getWindowLengths(height) : [];
+            if (band === null || lengths.some((length, i) => length !== bandLengths[i])) {
+                band = this._prepareBand(0, height, [0, nFrames], null, encodeCorrected);
+                bandLengths = lengths;
+                bandStart = start;
+                restart = true;
+            }
+            await this._correctFrames(band, rawFrames, start, start, start + n);
+        };
+        const result = await this._motionCorrector.motionCorrect(this._movie, { onProgress, onBatch, metrics });
+        // the frames that a window of other lengths corrected
+        if (bandStart > 0) {
+            this._motionCorrector.destroy();
+            await this._correctBand(0, height, [0, bandStart], null, encodeCorrected);
+        }
+        const [rawSums, rawMaxima, correctedSums, correctedMaxima] = await readBuffers(
+            [raw.sums, raw.maxima, corrected.sums, corrected.maxima].map((buffer) => [buffer, Float32Array, nPixels])
+        );
+        const getMean = (sums) => sums.map((sum) => sum / nFrames);
+        return {
+            result,
+            projections: {
+                raw: { mean: getMean(rawSums), max: rawMaxima },
+                corrected: { mean: getMean(correctedSums), max: correctedMaxima },
+            },
+        };
     }
 }

@@ -1,5 +1,5 @@
 // masknmf's highpassed reference frames of the one-photon motion correction (_highpass_relu of its pipelines): each
-// raw frame convolved with CaImAn's highpass kernel (compute_highpass_filter_kernel), whose nonzero taps are taps,
+// raw frame convolved with masknmf's highpass kernel (compute_highpass_filter_kernel), whose nonzero taps are taps,
 // with torch's reflect padding at the edges of the frame (row -1 is row 1, row height is row height - 2), then its
 // values below 0 set to 0. The template and the shifts come from these frames, and the shifts apply to the raw frames.
 //

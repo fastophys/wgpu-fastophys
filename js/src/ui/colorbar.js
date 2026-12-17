@@ -63,6 +63,21 @@ export class Colorbar {
         this.draw();
     }
 
+    /** the range [min, max] of the values that the bar spans */
+    get range() {
+        return [this._min, this._max];
+    }
+
+    /**
+     * a new range [min, max] of the values that the bar spans, with the contrast limits [vmin, vmax], by default the
+     * range; drawn at once, without onChange
+     */
+    setRange([min, max], [vmin, vmax] = [min, max]) {
+        [this._min, this._max] = [min, max];
+        [this._vmin, this._vmax] = [vmin, vmax];
+        this.draw();
+    }
+
     /** the lower contrast limit, at least the bottom of the axis */
     get vmin() {
         return Math.max(this._vmin, this._axis()[0]);

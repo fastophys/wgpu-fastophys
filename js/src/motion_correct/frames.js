@@ -104,7 +104,7 @@ export class MotionCorrectedFrames {
 
 /**
  * Frames of a raw movie highpassed as masknmf highpasses the frames of the template and of the shifts of its one-photon
- * motion correction (_highpass_relu): CaImAn's highpass kernel of sigma (getHighpassTaps) with reflect padding, the
+ * motion correction (_highpass_relu): masknmf's highpass kernel of sigma (getHighpassTaps) with reflect padding, the
  * values below 0 set to 0, by highpass_frames.wgsl, the kernel of the motion correction. For the tab of the motion
  * correction: frame t into the r32float texture frame, and the highpassed frames of the rolling mean (RollingFrames).
  */

@@ -68,6 +68,7 @@ import { TiffMovie } from "./io/tiff.js";
 import { ScanImageTiff, isScanImageTiff } from "./io/scanimage_tiff.js";
 import { AviMovie, Hdf5Movie, ZarrMovie } from "./io/array_movie.js";
 import {
+    MotionCorrectionProjections,
     PiecewiseRigidMotionCorrector,
     RigidMotionCorrector,
     constructMocoTemplate,
@@ -88,7 +89,9 @@ import { CompressionFilters, FILTERS_SHADERS } from "./compress/filters.js";
 import { REGION_TRACES_SHADERS, RegionTraces } from "./compress/region_traces.js";
 import { DEMIXING_FRAMES_SHADERS, DemixingFrames } from "./demix/frames.js";
 import { DEMIXER_SHADERS, Demixer, NoSignalsDetectedError } from "./demix/demixer.js";
+import { DECONVOLUTION_SHADERS, Deconvolver } from "./demix/deconvolution.js";
 import { SignalBuffers } from "./demix/hals.js";
+import { pairwiseSum, quantile } from "./core/arrays.js";
 import { exportDemixingResults } from "./demix/results.js";
 import { componentAtPixel } from "./ui/rois.js";
 import { Colorbar } from "./ui/colorbar.js";
@@ -145,9 +148,11 @@ const crosshairSwitch = document.getElementById("crosshair");
 const titlesBox = document.getElementById("image-titles");
 const frameControls = viewer.querySelector(".frame-controls");
 const canvas = document.getElementById("canvas");
-// the canvas of the images, the canvases of their colorbars and the polygon of the lasso over it
+// the canvas of the images, the canvases of their colorbars, the polygon of the lasso over it, and the label of the
+// row and the column of the pixel of the crosshair
 const imagesBox = document.getElementById("images");
 const lassoPath = document.getElementById("lasso-path");
+const crosshairLabel = document.getElementById("crosshair-pixel");
 // the boxes of the plots: the shifts of the motion correction (shiftPlots), the traces of the region (regionPlots)
 // and the traces of the chosen signals (signalPlots)
 const shiftPlotsBox = document.getElementById("shift-plots");
@@ -169,11 +174,24 @@ const startDialog = new StartDialog(document.getElementById("start-dialog"), {
 });
 const firstVisitDialog = new FirstVisitDialog(document.getElementById("first-visit"));
 const abortDialog = new AbortDialog(document.getElementById("abort-dialog"));
+// the dialog of index.html for a browser without a WebGPU adapter, which listAdapters opens, and the dialog that asks
+// for Safari on a Mac, which an inline script of index.html opens at the load of the page
+const noWebgpuDialog = document.getElementById("no-webgpu");
+const useSafariDialog = document.getElementById("use-safari");
 
 // the exceptions that no code of the page catches, also those of promises, in the error dialog; the console shows them
 // too. An error of the dialog itself goes to the console only
 window.addEventListener("error", (event) => showUncaughtError(event.error ?? event.message));
 window.addEventListener("unhandledrejection", (event) => showUncaughtError(event.reason));
+// Firefox 153 on Linux crashed at a reload when its parent process dropped the queue of the device before the textures
+// that the WebGPU canvases of the page share with the compositor ("Queue[Id(2,1)] does not exist" in
+// wgpu_vksemaphore_destroy). When the page goes away, the canvases give their textures back first; a page that Firefox
+// keeps for the back button keeps them. A canvas with a 2D context has no WebGPU context.
+window.addEventListener("pagehide", (event) => {
+    if (!event.persisted) {
+        document.querySelectorAll("canvas").forEach((element) => element.getContext("webgpu")?.unconfigure());
+    }
+});
 
 /** an exception that no code of the page catches, in the error dialog */
 function showUncaughtError(error) {
@@ -242,6 +260,8 @@ const PATCH_OUTLINE = [255, 255, 255, 255];
 const PATCH_HIGHLIGHT = [106, 165, 255, 255];
 // the background of a highlighted subplot, --hover of theme.css
 const HIGHLIGHT = "#232833";
+// the color of the fit of a deconvolved signal in the signal plots, over its trace
+const FIT_COLOR = "#ffffff";
 // the farthest that the pointer of a click on an image goes from its press, in CSS pixels; a longer move is a drag
 const CLICK_DISTANCE = 4;
 // the colors of the row and the column shifts, those of masknmf's MotionCorrectionVis, and of the traces of the region
@@ -262,8 +282,8 @@ const FRAME_BATCH_SIZE = 300;
 const MAX_ROLLING_WINDOW = 99;
 const ROLLING_BYTES = 2 ** 28;
 const ROLLING_PIXEL_BYTES = 12;
-// the card of each step of the pipelines (PIPELINES of parameters.js) by its key in parameters.js: its title and the
-// id of its run button
+// the card of each step of the pipelines (PIPELINES of parameters.js) by its key in parameters.js: its title, the id
+// of its run button, and for a step without a tab of its own the step whose tab shows its results
 const STEP_CARDS = {
     motionCorrection: { title: "Motion correction", runId: "motion-correct" },
     compression: { title: "Compression", runId: "compress" },
@@ -271,6 +291,7 @@ const STEP_CARDS = {
     initialization: { title: "Initialization", runId: "initialize" },
     filteredDemixing: { title: "Filtered demixing", runId: "demix-filtered" },
     demixing: { title: "Demixing", runId: "demix" },
+    deconvolution: { title: "Deconvolution", runId: "deconvolve", tab: "demixing" },
 };
 // the localStorage keys of the values of the cards of each pipeline, which the next visit shows again, and of the
 // pipeline of the last movie, the first choice of the start dialog
@@ -330,11 +351,11 @@ let plotsHeight = 0;
 const view = uniform(new THREE.Vector4(0, 0, 1, 1));
 // the pointer position and the view at the start of a drag that pans the images
 let panStart = null;
-// the cards of the steps by step (see createSteps), the button of the motion correction that saves it, and the button
-// of the demixing that saves its results
+// the cards of the steps by step (see createSteps), the button of the motion correction that exports it, and the
+// button of the demixing that exports its results
 const cards = {};
-let saveButton = null;
-let saveResultsButton = null;
+let exportButton = null;
+let exportResultsButton = null;
 // the pipeline of the cards (a key of PIPELINES), of the last movie or the stored choice, and its steps in their order
 let pipeline = loadPipeline();
 let stepOrder = PIPELINES[pipeline].steps;
@@ -416,8 +437,18 @@ let demixer = null;
 let superpixels = null;
 // the signals of the filtered demixing on the CPU (copySignals), for the one-photon demixing and a new run of it
 let filteredSignals = null;
+// the projections of the movie images by the step whose run computed them, then by the name of the image: { mean, max }
+// of the raw and the motion corrected movie (MotionCorrectionProjections), { max } of the frames of the other steps
+// (DemixingFrames.computeMaxImages), Float32Arrays [height * width] on the CPU, for a new run of a later step
+let projectionImages = {};
+// the switches of the projections that are on, "kind name" each: kind "mean" or "max" and the name of the image
+// (getProjections), at most one kind for each image; they stay on across the tabs and the runs of a movie
+const projectionSwitches = new Set();
 // the signals shown: of the superpixel initialization, then of the demixer during and after the passes
 let signals = null;
+// the deconvolution of the signals of the last demixing, { deconvolver, signals }: its Deconvolver, whose outputs stay
+// on the GPU, and the signals that it deconvolved; or null
+let deconvolution = null;
 // the contours, the centers and the values of a of rois.signals, for the overlays and the picking: those of the signals
 // shown once updateRois has computed them
 let rois = null;
@@ -441,7 +472,8 @@ let chosenSignals = [];
 let hoveredSignal = null;
 // the buffer of the lines of the signal plots: rows of n_frames_padded values, the trace of each chosen signal in the
 // units of the compressed movie, then with the compressed switch the mean of the compressed movie over the support of
-// each (updateSignalPlots); or null
+// each, then after the deconvolution of the signals the fit b + c of each and its spikes s in the same units
+// (updateSignalPlots); or null
 let signalLines = null;
 // the overlay of the superpixels, an RGBA texture over the image of the local correlation image of the initialization,
 // and its texture
@@ -469,10 +501,12 @@ function showStatus(text) {
  * Two preferences give the same adapter if its information, limits and features are the same: Firefox gives no names
  * of adapters, but their limits differ. An entry shows the name that the browser gives, and the preference if there are
  * two entries. Its value is the preference. Returns the entries, { powerPreference, label, configKey } each, configKey
- * the key of the stored config of the adapter
+ * the key of the stored config of the adapter. Without an adapter, the status says so and the WebGPU notice opens
  */
 async function listAdapters() {
     if (navigator.gpu === undefined) {
+        // the inline script of index.html opened the WebGPU notice
+        showStatus("this browser has no WebGPU");
         power.disabled = true;
         return [];
     }
@@ -500,6 +534,13 @@ async function listAdapters() {
     }
     power.replaceChildren(...adapters.map(({ powerPreference, label }) => new Option(label, powerPreference)));
     power.disabled = adapters.length === 0;
+    if (adapters.length === 0) {
+        showStatus("this browser gives no WebGPU adapter");
+        // on a Mac, the open Safari notice says what to do
+        if (!useSafariDialog.open) {
+            noWebgpuDialog.showModal();
+        }
+    }
     const defaultAdapter = loadDefaultAdapter();
     if (adapters.some(({ powerPreference }) => powerPreference === defaultAdapter)) {
         power.value = defaultAdapter;
@@ -546,7 +587,7 @@ async function prepareTuning(adapters) {
  */
 async function createDevice(powerPreference) {
     if (navigator.gpu === undefined) {
-        throw new Error("this browser has no WebGPU, see the guides below");
+        throw new Error("this browser has no WebGPU");
     }
     if (powerPreference === "") {
         throw new Error("this browser gives no WebGPU adapter");
@@ -654,15 +695,14 @@ function viewPixel(height, width) {
 }
 
 /**
- * a plane that shows the view of a r32float GPUTexture [height, width] with the colormap of that name from vmin to
- * vmax, row 0 at the top, one texel per pixel with textureLoad, so that the texture needs no filtering. The texture
- * node of the colormap (colormapNode) takes another colormap, see setImageColormap
+ * the material of the view of a r32float GPUTexture [height, width] with the colormap of that name from the uniform
+ * vmin to the uniform vmax, row 0 at the top, one texel per pixel with textureLoad, so that the texture needs no
+ * filtering: { material, colormapNode }, the texture node of the colormap, which takes another colormap (see
+ * setImageColormap)
  */
-function createImage(gpuTexture, height, width, colormap) {
+function createImageMaterial(gpuTexture, height, width, colormap, vmin, vmax) {
     const frameTexture = new THREE.ExternalTexture(gpuTexture);
     frameTexture.type = THREE.FloatType;
-    const vmin = uniform(0);
-    const vmax = uniform(1);
     const value = textureLoad(frameTexture, viewPixel(height, width)).r;
     const material = new THREE.MeshBasicNodeMaterial();
     const colormapNode = texture(
@@ -670,8 +710,109 @@ function createImage(gpuTexture, height, width, colormap) {
         vec2(clamp(value.sub(vmin).div(vmax.sub(vmin)), 0, 1), 0.5)
     );
     material.colorNode = colormapNode;
+    return { material, colormapNode };
+}
+
+/**
+ * a plane that shows the view of a r32float GPUTexture [height, width] with the colormap of that name from vmin to
+ * vmax (createImageMaterial), and the material of the texture (frameMaterial), which the plane shows in place of a
+ * projection (showProjection)
+ */
+function createImage(gpuTexture, height, width, colormap) {
+    const vmin = uniform(0);
+    const vmax = uniform(1);
+    const { material, colormapNode } = createImageMaterial(gpuTexture, height, width, colormap, vmin, vmax);
     const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, height), material);
-    return { mesh, vmin, vmax, colormap, colormapNode };
+    return { mesh, vmin, vmax, colormap, colormapNode, frameMaterial: material, projection: null, frameColorbar: null };
+}
+
+/**
+ * the projections that the switches of the image name offer in the active tab, [kind, values] each: the mean and the
+ * max in the tab of the motion correction, the max in the other tabs, values from projectionImages, once a run
+ * computed them
+ */
+function getProjections(name) {
+    const kinds = activeTab === "motionCorrection" ? ["mean", "max"] : ["max"];
+    const projections = [];
+    for (const kind of kinds) {
+        for (const stepProjections of Object.values(projectionImages)) {
+            const values = stepProjections[name]?.[kind];
+            if (values !== undefined) {
+                projections.push([kind, values]);
+                break;
+            }
+        }
+    }
+    return projections;
+}
+
+/**
+ * The image name with the projection of its switch that is on in the active tab, or with its frames: the material of
+ * its plane, and the range and the contrast limits of its colorbar, the min and the max of the projection, or those
+ * of the frames as they were before the first projection. The projection goes into a texture and a material of the
+ * image (image.projection) when it is shown, in place of the one before.
+ */
+function showProjection(name) {
+    const image = images[name];
+    // a name of the row before the images of the tab are added again (clearImages)
+    if (image === undefined) {
+        return;
+    }
+    const shown = getProjections(name).find(([kind]) => projectionSwitches.has(`${kind} ${name}`))?.[1] ?? null;
+    const { colorbar } = image;
+    if (shown === null) {
+        if (image.frameColorbar !== null) {
+            image.mesh.material = image.frameMaterial;
+            colorbar.setRange(image.frameColorbar.range, image.frameColorbar.limits);
+            [image.vmin.value, image.vmax.value] = [colorbar.vmin, colorbar.vmax];
+            image.frameColorbar = null;
+        }
+        return;
+    }
+    // a projection of a new run, or of another tab, replaces the one before
+    let replaced = null;
+    if (image.projection?.values !== shown) {
+        replaced = image.projection;
+        image.projection = createProjection(shown, image);
+    }
+    if (image.mesh.material !== image.projection.material) {
+        image.frameColorbar ??= { range: colorbar.range, limits: [colorbar.vmin, colorbar.vmax] };
+        image.mesh.material = image.projection.material;
+        colorbar.setRange(image.projection.range);
+        [image.vmin.value, image.vmax.value] = image.projection.range;
+    }
+    if (replaced !== null) {
+        replaced.material.dispose();
+        replaced.texture.destroy();
+    }
+}
+
+/**
+ * the projection values of image, a Float32Array [height * width], in an r32float texture with a material of the
+ * image's uniforms and colormap: { values, texture, material, colormapNode, range }, range the min and the max of the
+ * values
+ */
+function createProjection(values, image) {
+    const [height, width] = [movie.height, movie.width];
+    const gpuTexture = createTexture({
+        size: [width, height],
+        format: "r32float",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture({ texture: gpuTexture }, values, { bytesPerRow: 4 * width }, [width, height]);
+    const { material, colormapNode } = createImageMaterial(
+        gpuTexture,
+        height,
+        width,
+        image.colormap,
+        image.vmin,
+        image.vmax
+    );
+    let [min, max] = [Infinity, -Infinity];
+    for (const value of values) {
+        [min, max] = [Math.min(min, value), Math.max(max, value)];
+    }
+    return { values, texture: gpuTexture, material, colormapNode, range: [min, max] };
 }
 
 /** an RGBA overlay [height, width] over the images, its pixels in data, row 0 at the top */
@@ -735,6 +876,9 @@ function setImageColormap(name, colormap) {
     const image = images[name];
     image.colormap = colormap;
     image.colormapNode.value = getColormapTexture(colormap);
+    if (image.projection !== null) {
+        image.projection.colormapNode.value = image.colormapNode.value;
+    }
     image.colorbar.setColormap(COLORMAPS[colormap]);
     colormapChoices[name] = colormap;
     try {
@@ -776,21 +920,53 @@ function placeImages() {
             image.colorbar.draw();
         }
     }
-    const titles = imageNames.map((name, i) => {
+    const headings = imageNames.map((name, i) => {
+        const heading = document.createElement("span");
+        heading.className = "image-heading";
+        heading.style.left = `${(100 * i * slot) / (n * slot)}%`;
+        heading.style.width = `${(100 * movie.width) / (n * slot)}%`;
         const title = document.createElement("span");
         title.className = "image-title";
         title.textContent = name === "movie" && !raw ? "Movie" : IMAGE_TITLES[name];
-        title.style.left = `${(100 * i * slot) / (n * slot)}%`;
-        title.style.width = `${(100 * movie.width) / (n * slot)}%`;
-        return title;
+        heading.append(title);
+        // a switch for each projection of the image in this tab, once a run computed it. One switch of an image at a
+        // time is on: a switch that goes on turns the others off, also those of the other tabs
+        const inputs = getProjections(name).map(([kind]) => {
+            const input = document.createElement("input");
+            Object.assign(input, { type: "checkbox", className: "switch", id: `projection-${kind}-${name}` });
+            input.checked = projectionSwitches.has(`${kind} ${name}`);
+            const label = document.createElement("label");
+            label.className = "projection-switch";
+            label.append(kind, input);
+            heading.append(label);
+            return [kind, input];
+        });
+        for (const [kind, input] of inputs) {
+            input.addEventListener("change", () => {
+                for (const other of ["mean", "max"]) {
+                    projectionSwitches.delete(`${other} ${name}`);
+                }
+                for (const [, otherInput] of inputs) {
+                    otherInput.checked = otherInput === input && input.checked;
+                }
+                if (input.checked) {
+                    projectionSwitches.add(`${kind} ${name}`);
+                }
+                showProjection(name);
+                render();
+            });
+        }
+        showProjection(name);
+        return heading;
     });
-    titlesBox.replaceChildren(...titles);
+    titlesBox.replaceChildren(...headings);
 }
 
 /**
  * With the crosshair switch, the crosshair over the images of the active tab at the pixel of the field of view under the
  * pointer (crosshairPointer): in each image a horizontal and a vertical line through the center of that pixel, across
- * the whole image, at the pixel of the view after a pan or a zoom. Hidden without the pointer over an image. The pixel
+ * the whole image, at the pixel of the view after a pan or a zoom, and the row and the column of that pixel in
+ * crosshairLabel at the top right of the image under the pointer. Hidden without the pointer over an image. The pixel
  * "col,row" in the data-crosshair attribute of the image box, for the tests.
  */
 function drawCrosshair() {
@@ -802,6 +978,7 @@ function drawCrosshair() {
         if (crosshair !== null) {
             crosshair.visible = false;
         }
+        crosshairLabel.hidden = true;
         delete imagesBox.dataset.crosshair;
         return;
     }
@@ -822,11 +999,15 @@ function drawCrosshair() {
     }
     const [col, row] = getViewPixel(at);
     imagesBox.dataset.crosshair = `${col},${row}`;
+    const slot = movie.width + colorbarSpan;
+    // the right side of the label 4 CSS pixels left of the right side of the image under the pointer
+    crosshairLabel.textContent = `row ${row}, col ${col}`;
+    crosshairLabel.style.right = `calc(${100 - (100 * (at.index * slot + movie.width)) / (n * slot)}% + 4px)`;
+    crosshairLabel.hidden = false;
     // the center of the pixel in fractions of the width and the height of the images, in the view
     const { x, y, z, w } = view.value;
     const fx = Math.min(Math.max((col + 0.5 - x) / z, 0), 1);
     const fy = Math.min(Math.max((row + 0.5 - y) / w, 0), 1);
-    const slot = movie.width + colorbarSpan;
     const positions = crosshair.geometry.attributes.position;
     for (let i = 0; i < n; i++) {
         const left = (i - n / 2) * slot;
@@ -858,7 +1039,8 @@ function render() {
  * as wide; the plots as wide as the viewer
  */
 function resize() {
-    if (movie === null) {
+    // no images yet: while loadMovie reads the frames of a new movie, a resize of the plots calls this
+    if (movie === null || imageNames.length === 0) {
         return;
     }
     const n = imageNames.length;
@@ -1175,7 +1357,7 @@ function setPlaybackEnabled(enabled) {
 
 /**
  * the cards of the steps of the pipeline in the panel at the left, in place of those of another pipeline, with the
- * values of the last visit (getStepValues), and the save button of the motion correction
+ * values of the last visit (getStepValues), and the export buttons of the motion correction and of the demixing
  */
 function createSteps() {
     const stepValues = getStepValues(pipeline);
@@ -1186,6 +1368,7 @@ function createSteps() {
         initialization: initialize,
         filteredDemixing: demixFiltered,
         demixing: pipeline === "onePhoton" ? demixUnfiltered : demix,
+        deconvolution: deconvolve,
     };
     for (const step of Object.keys(cards)) {
         cards[step].remove();
@@ -1209,18 +1392,19 @@ function createSteps() {
             onChange: (values, key) => changeValues(step, values, key),
         });
     });
-    saveButton = cards.motionCorrection.addButton({
-        id: "save-motion-correction",
-        label: "Save",
-        onClick: saveMotionCorrection,
+    exportButton = cards.motionCorrection.addButton({
+        id: "export-motion-correction",
+        label: "Export",
+        onClick: downloadMotionCorrection,
     });
-    saveButton.title = "download masknmf's HDF5 file of the motion correction";
-    saveResultsButton = cards.demixing.addButton({
-        id: "save-demixing",
-        label: "Save",
-        onClick: saveDemixingResults,
+    exportButton.title = "download masknmf's HDF5 file of the motion correction";
+    exportResultsButton = cards.demixing.addButton({
+        id: "export-demixing",
+        label: "Export",
+        onClick: downloadDemixingResults,
     });
-    saveResultsButton.title = "download masknmf's HDF5 file of the demixing results";
+    exportResultsButton.title =
+        "download masknmf's HDF5 file of the demixing results, with the deconvolution after its run";
     patchOption = cards.motionCorrection.addOption({
         id: "show-patches",
         label: "show patches",
@@ -1313,7 +1497,7 @@ function changeValues(step, values, key) {
 }
 
 /**
- * the status, the run button and the controls of each card, the save button and the patch switch of the motion
+ * the status, the run button and the controls of each card, the export buttons, the patch switch of the motion
  * correction, the tab bar, and the movie in the top bar, for the state of the pipeline
  */
 function updateSteps() {
@@ -1335,8 +1519,8 @@ function updateSteps() {
         card.setRunnable(canRun(step));
         card.setDisabled(step === running || card.status === "skipped");
     }
-    saveButton.disabled = running !== null || motionCorrection === null || motionCorrection.template === null;
-    saveResultsButton.disabled = running !== null || runs.demixing === null;
+    exportButton.disabled = running !== null || motionCorrection === null || motionCorrection.template === null;
+    exportResultsButton.disabled = running !== null || runs.demixing === null;
     patchOption.row.hidden = cards.motionCorrection.values.kind !== "piecewise rigid";
     updateTabs();
     showMovieInfo();
@@ -1396,11 +1580,11 @@ function showStepProgress(card, text, value = null, max = 1) {
 
 /**
  * A run of step with run(values, card), the function of the step, with the values of its card: the tab of the step
- * active, prepareRun first, then the status and the progress in its card, then the values of the run in runs and the
- * layout of the tab again: the values of the card after the run, as a loaded motion correction sets its kind. run
- * returns { status, detail, message }: the text of the status bar, the text after the status of the card, and the
- * message of the card. A confirmed abort stops the run (abortStep): the card then shows "aborted", without a result.
- * Returns the outcome of the run: "done", "error", "aborted" or "no signals".
+ * active (STEP_CARDS), prepareRun first, then the status and the progress in its card, then the values of the run in
+ * runs and the layout of the tab again: the values of the card after the run, as a loaded motion correction sets its
+ * kind. run returns { status, detail, message }: the text of the status bar, the text after the status of the card,
+ * and the message of the card. A confirmed abort stops the run (abortStep): the card then shows "aborted", without a
+ * result. Returns the outcome of the run: "done", "error", "aborted" or "no signals".
  */
 async function runStep(step, run) {
     const card = cards[step];
@@ -1410,7 +1594,7 @@ async function runStep(step, run) {
     // a run frees and makes again the textures of the frames: the playback pauses
     setPlaying(false);
     updateSteps();
-    setActiveTab(step);
+    setActiveTab(STEP_CARDS[step].tab ?? step);
     card.setMessage();
     try {
         await prepareRun(step, card);
@@ -1474,13 +1658,16 @@ async function abortStep(step) {
  * movie, the motion correction, the compression, the filtered compressions and the signals of the filtered demixing;
  * for the demixing after the initialization the initialization, which runs again with the values of its last run,
  * with its progress in card, and for a later step its local correlation image and its superpixels. An initialization
- * before a pass only removes the last one (removeInitialization): initializeSignals does not change the demixer.
+ * before a pass only removes the last one (removeInitialization): initializeSignals does not change the demixer. A
+ * deconvolution only removes the last one (removeDeconvolution): it reads the signals of the demixing and does not
+ * change them.
  */
 async function prepareRun(step, card) {
     const index = stepOrder.indexOf(step);
     const initialization = runs.initialization;
     for (const later of stepOrder.slice(index)) {
         runs[later] = null;
+        delete projectionImages[later];
     }
     if (index === 0) {
         motionCorrection = null;
@@ -1499,7 +1686,9 @@ async function prepareRun(step, card) {
     if (index <= stepOrder.indexOf("filteredDemixing")) {
         filteredSignals = null;
     }
-    if (step === "initialization" && gpuStep === index) {
+    if (step === "deconvolution") {
+        removeDeconvolution();
+    } else if (step === "initialization" && gpuStep === index) {
         removeInitialization();
     } else if (gpuStep >= index) {
         await clearImages();
@@ -1550,6 +1739,14 @@ function removeInitialization() {
     }
 }
 
+/** removes the last deconvolution: its lines from the signal plots and its outputs on the GPU, for a new one */
+function removeDeconvolution() {
+    const old = deconvolution;
+    deconvolution = null;
+    updateSignalPlots();
+    old?.deconvolver.destroy();
+}
+
 /**
  * the device on the first drop, then the movie of openMovie() of the file or folder name, its first frame and the vmin
  * and vmax of its image, then the start dialog (chooseStart)
@@ -1586,6 +1783,7 @@ async function loadMovie(name, openMovie) {
                     ...MOTION_CORRECTED_FRAMES_SHADERS,
                     ...DEMIXER_SHADERS,
                     ...REGION_TRACES_SHADERS,
+                    ...DECONVOLUTION_SHADERS,
                 ]),
             ]);
             renderer = new THREE.WebGPURenderer({ canvas, device, antialias: false });
@@ -1595,7 +1793,7 @@ async function loadMovie(name, openMovie) {
             shiftPlots = await LinePlots.create(shiftPlotsBox, device, {
                 ...plotOptions,
                 unit: " px",
-                onHover: (key) => hoverPatch(key === null || key === "mean" ? null : Number(key)),
+                onHover: (key) => hoverPatch(/^\d+$/.test(key ?? "") ? Number(key) : null),
             });
             regionPlots = await LinePlots.create(regionPlotsBox, device, { ...plotOptions, onHover: () => {} });
             // the subplot and the series of a chosen signal have its index as key, see updateSignalPlots
@@ -1631,11 +1829,12 @@ async function loadMovie(name, openMovie) {
             }
         }
         movieRange = [vmin, vmax];
-        // the largest odd window of the rolling mean whose caches fit in ROLLING_BYTES
+        // the largest odd window of the rolling mean whose caches fit in ROLLING_BYTES; each movie starts with the
+        // window 1, its frames as they are
         const frameBytes = ROLLING_PIXEL_BYTES * movie.height * movie.width;
         const fit = Math.min(MAX_ROLLING_WINDOW, Math.floor(ROLLING_BYTES / frameBytes));
         rollingWindow.max = String(Math.max(1, fit % 2 === 0 ? fit - 1 : fit));
-        rollingWindow.value = String(Math.min(Number(rollingWindow.value), Number(rollingWindow.max)));
+        rollingWindow.value = "1";
         addMovieImage();
 
         cards.compression.setValues({ frameRate: movie.frameRate });
@@ -1740,7 +1939,7 @@ async function clearImages() {
     destroyComputations();
     movieTexture = corrected = rolling = shiftTraces = vectors = compressionBuffers = globalFrames = demixer = null;
     highpassed = null;
-    regionTraces = signals = rois = hoveredSignal = signalLines = null;
+    regionTraces = signals = rois = hoveredSignal = signalLines = deconvolution = null;
     demixingTabs.filteredDemixing = demixingTabs.demixing = null;
     superpixelOverlay = localCorrelationTexture = null;
     patchOverlay = regionOverlay = templateTexture = hoveredPatch = null;
@@ -1752,6 +1951,13 @@ async function clearImages() {
 /** removes the image with that name: its mesh and overlays from the scene, and its colorbar */
 function removeImage(name) {
     const image = images[name];
+    // the material of the frames or of the projection that the plane does not show, and the texture of the projection
+    for (const material of [image.frameMaterial, image.projection?.material]) {
+        if (material !== undefined && material !== image.mesh.material) {
+            material.dispose();
+        }
+    }
+    image.projection?.texture.destroy();
     for (const mesh of [image.mesh, ...image.overlays]) {
         scene.remove(mesh);
         mesh.geometry.dispose();
@@ -1771,6 +1977,8 @@ async function clearMovie() {
     movie.destroy?.();
     movie = movieName = movieRange = firstStep = motionCorrection = compression = region = movieTrace = null;
     filtered = filteredSignals = superpixels = null;
+    projectionImages = {};
+    projectionSwitches.clear();
     for (const step of stepOrder) {
         runs[step] = null;
         cards[step].setMessage();
@@ -1924,32 +2132,69 @@ async function computeTemplate(corrector, numIterations, card) {
 
 /**
  * masknmf's motion correction of the raw movie with values, the values of its card, rigid or piecewise rigid: the
- * template and the shifts of the frames, with the progress in card, then shown (showMotionCorrection)
+ * template and the shifts of the frames, with the progress in card, then shown (showMotionCorrection). In the same read
+ * of the movie, the mean and the max projections of the raw and the motion corrected movie into projectionImages
+ * (MotionCorrectionProjections), if the raw frames of a batch fit one part of the corrector (getEstimationBytes). With
+ * the metrics switch, also the metrics of the motion correction (MotionCorrectionMetrics), summed up in the message
+ * of the card.
  */
 async function motionCorrect(values, card) {
     const start = performance.now();
     const corrector = createMotionCorrector(values);
+    const onProgress = (nDone, nFrames) => {
+        const text = `motion correction: the shifts of ${nDone} of ${nFrames} frames`;
+        showStepProgress(card, text, nDone, nFrames);
+    };
+    const { metrics } = values;
     let result;
+    let projections = null;
     try {
         await computeTemplate(corrector, values.templatePasses, card);
-        result = await corrector.motionCorrect(movie, {
-            onProgress: (nDone, nFrames) => {
-                const text = `motion correction: the shifts of ${nDone} of ${nFrames} frames`;
-                showStepProgress(card, text, nDone, nFrames);
-            },
-        });
+        if (corrector.getEstimationBytes(movie) === null) {
+            result = await corrector.motionCorrect(movie, { onProgress, metrics });
+        } else {
+            const correction = new MotionCorrectionProjections(movie, corrector);
+            try {
+                ({ result, projections } = await correction.motionCorrect({ onProgress, metrics }));
+            } finally {
+                correction.destroy();
+            }
+        }
     } finally {
         // its GPU buffers freed before those of the motion corrected frames
         corrector.destroy();
     }
+    if (projections !== null) {
+        projectionImages.motionCorrection = { movie: projections.raw, corrected: projections.corrected };
+    }
     const seconds = (performance.now() - start) / 1000;
     await showMotionCorrection(result);
     const patches = result.patchGrid === undefined ? "" : `, ${result.patchGrid.join(" x ")} patches`;
+    const summary = result.metrics === null ? "" : `. ${getMetricsSummary(result.metrics)}`;
     return {
         status: `motion corrected, ${values.kind}${patches}`,
         detail: `${seconds.toFixed(1)} s`,
-        message: `${values.kind}${patches}`,
+        message: `${values.kind}${patches}${summary}`,
     };
+}
+
+/**
+ * the metrics of a motion correction (MotionCorrectionMetrics.finish) in a sentence: the mean correlation of the frames
+ * with the template, the crispness of the mean image and the mean norm of the residual optical flow, raw and motion
+ * corrected
+ */
+function getMetricsSummary({ nFrames, nFlow, correlations, crispness, flowNorms }) {
+    const means = (values, n) => [0, 1].map((version) => pairwiseSum(values, version * n, n) / n);
+    const pair = ([raw, corrected], format) => `${format(raw)} → ${format(corrected)}`;
+    const correlation = pair(means(correlations, nFrames), (value) => value.toFixed(3));
+    const crisp = pair([crispness[0], crispness[2]], (value) =>
+        value.toLocaleString("en-US", { maximumSignificantDigits: 4 })
+    );
+    const flow = pair(means(flowNorms, nFlow), (value) => value.toPrecision(3));
+    return (
+        `Raw → corrected: mean correlation with the template ${correlation}, crispness ${crisp}, ` +
+        `mean flow norm ${flow} px`
+    );
 }
 
 /**
@@ -2051,7 +2296,8 @@ async function updateHighpass() {
 
 /**
  * the subplots of the shift plots: the shifts of the motion correction, the mean over the patches for piecewise rigid
- * shifts, then the shifts of each chosen patch, its index as the key of its subplot
+ * shifts, then the shifts of each chosen patch, its index as the key of its subplot, then with metrics their subplots
+ * (getMetricsSubplots)
  */
 function updateShiftPlots() {
     if (motionCorrection === null) {
@@ -2064,6 +2310,7 @@ function updateShiftPlots() {
     ];
     const piecewise = motionCorrection.patchGrid !== undefined;
     const nColumns = piecewise ? motionCorrection.patchGrid[1] : 1;
+    const { metrics = null } = motionCorrection;
     shiftPlots.setSubplots([
         { key: "mean", title: piecewise ? "mean shifts of the patches" : "shifts", series: getSeries(shiftTraces) },
         ...chosenPatches.map((patch) => ({
@@ -2071,8 +2318,38 @@ function updateShiftPlots() {
             title: `patch: row ${Math.floor(patch / nColumns) + 1}, column ${(patch % nColumns) + 1}`,
             series: getSeries(getPatchShifts(motionCorrection, patch)),
         })),
+        ...(metrics === null ? [] : getMetricsSubplots(metrics)),
     ]);
     shiftPlots.setFrame(t);
+}
+
+/**
+ * the subplots of the metrics of a motion correction (MotionCorrectionMetrics.finish), raw and motion corrected in the
+ * colors of before and after: the correlation of each frame with the template, and the norm of the residual optical
+ * flow of the averaged frame of each frame
+ */
+function getMetricsSubplots({ nFrames, nFlow, correlations, flowNorms }) {
+    const getSeries = (valueAt) =>
+        ["raw", "motion corrected"].map((name, version) => ({
+            name,
+            color: REGION_COLORS[version],
+            values: Float32Array.from({ length: nFrames }, (_, frame) => valueAt(version, frame)),
+        }));
+    // averaged frame j has the frames from j nFrames / nFlow on
+    const averagedFrame = (frame) => Math.min(nFlow - 1, Math.floor((frame * nFlow) / nFrames));
+    return [
+        {
+            key: "correlation",
+            title: "correlation with the template",
+            unit: "",
+            series: getSeries((version, frame) => correlations[version * nFrames + frame]),
+        },
+        {
+            key: "flow",
+            title: "residual optical flow, norm",
+            series: getSeries((version, frame) => flowNorms[version * nFlow + averagedFrame(frame)]),
+        },
+    ];
 }
 
 /** the row and the column shift of each frame of patch, of piecewise rigid shifts: [rows, columns] */
@@ -2337,11 +2614,12 @@ function openMotionCorrection(file) {
         }
         await showMotionCorrection(result);
         const kind = result.patchGrid === undefined ? "rigid" : "piecewise rigid";
-        card.setValues({ kind });
+        card.setValues({ kind, metrics: result.metrics !== null });
+        const summary = result.metrics === null ? "" : `. ${getMetricsSummary(result.metrics)}`;
         return {
             status: `${file.name}: the ${kind} motion correction of ${movie.nFrames} frames`,
             detail: "loaded",
-            message: `${kind}, from ${file.name}`,
+            message: `${kind}, from ${file.name}${summary}`,
         };
     });
 }
@@ -2357,28 +2635,30 @@ function downloadHdf5(bytes, suffix) {
 }
 
 /** masknmf's HDF5 file of the motion correction (exportMotionCorrection), downloaded */
-async function saveMotionCorrection() {
+async function downloadMotionCorrection() {
     try {
         downloadHdf5(await exportMotionCorrection(motionCorrection), "_motion_correction.hdf5");
     } catch (error) {
         console.error(error);
         showStatus(`error: ${error.message}`);
-        errorDialog.show("Could not save the motion correction", error);
+        errorDialog.show("Could not export the motion correction", error);
     }
 }
 
 /**
- * masknmf's HDF5 file of the DemixingResults of the last pass (Demixer.getResults, exportDemixingResults),
- * downloaded with the name of the export of the Python version
+ * masknmf's HDF5 file of the DemixingResults of the last pass (Demixer.getResults, exportDemixingResults), after a
+ * deconvolution of its signals with the group of the deconvolution, downloaded with the name of the export of the
+ * Python version
  */
-async function saveDemixingResults() {
+async function downloadDemixingResults() {
     try {
-        const bytes = await exportDemixingResults(await demixer.getResults());
+        const deconvolved = deconvolution?.signals === signals ? await deconvolution.deconvolver.getResults() : null;
+        const bytes = await exportDemixingResults(await demixer.getResults(), deconvolved);
         downloadHdf5(bytes, `_${pipeline === "onePhoton" ? "1p" : "2p"}_results.hdf5`);
     } catch (error) {
         console.error(error);
         showStatus(`error: ${error.message}`);
-        errorDialog.show("Could not save the results", error);
+        errorDialog.show("Could not export the results", error);
     }
 }
 
@@ -2484,11 +2764,43 @@ async function compress(values, card) {
         runs.motionCorrection = { values: correctionValues, detail: "in the compression" };
     }
     await showCompression(result);
+    const [maxImages, projectionSeconds] = await computeMaxImages(demixingTabs.demixing.frames, card);
+    projectionImages.compression = { compressed: { max: maxImages.pmd } };
     return {
         status: `compressed, rank ${result.rank}`,
-        detail: `${seconds.toFixed(1)} s`,
+        detail: `${(seconds + projectionSeconds).toFixed(1)} s`,
         message: `rank ${result.rank}`,
     };
+}
+
+/**
+ * the max projections of frames, a DemixingFrames (computeMaxImages), with the progress in card after prefix:
+ * [images, seconds], images as computeMaxImages gives them and the seconds that they took, which the console shows
+ */
+async function computeMaxImages(frames, card, prefix = "") {
+    const start = performance.now();
+    const images = await frames.computeMaxImages((done, nFrames) =>
+        showStepProgress(card, `${prefix}max projections, ${done} of ${nFrames} frames`, done, nFrames)
+    );
+    const seconds = (performance.now() - start) / 1000;
+    console.log(`${prefix}max projections: ${seconds.toFixed(2)} s`);
+    return [images, seconds];
+}
+
+/**
+ * the max projections of the AC, residual and fluctuating background frames of the demixing tab of step, after its
+ * last pass, into projectionImages by the names of their images (DEMIXING_IMAGES), with the progress in card; returns
+ * the seconds that they took
+ */
+async function computeDemixingMaxImages(step, card) {
+    const [images, seconds] = await computeMaxImages(demixingTabs[step].frames, card);
+    const [, ac, residual, background] = DEMIXING_IMAGES[step];
+    projectionImages[step] = {
+        [ac]: { max: images.ac },
+        [residual]: { max: images.residual },
+        [background]: { max: images.background },
+    };
+    return seconds;
 }
 
 /**
@@ -2549,8 +2861,16 @@ async function filterCompression(values, card) {
         values.filterSigma
     );
     filters.destroy();
-    const seconds = (performance.now() - start) / 1000;
+    let seconds = (performance.now() - start) / 1000;
     await showFilters({ globalRemoved, highpassed }, { globalRemoved: globalBuffers, highpassed: highpassBuffers });
+    const [globalImages, globalSeconds] = await computeMaxImages(globalFrames, card, "global signal removed: ");
+    const [highpassedImages, highpassedSeconds] = await computeMaxImages(
+        demixingTabs.filteredDemixing.frames,
+        card,
+        "highpassed: "
+    );
+    projectionImages.filters = { globalRemoved: { max: globalImages.pmd }, highpassed: { max: highpassedImages.pmd } };
+    seconds += globalSeconds + highpassedSeconds;
     return {
         status: "filtered the compression",
         detail: `${seconds.toFixed(1)} s`,
@@ -2898,7 +3218,8 @@ function chooseSignal(signal, add) {
  * "overlay" and a legend of the signals. Their lines read signalLines on the GPU: the trace of each signal in the units
  * of the compressed movie of its demixing (writeSignalLines), and with the compressed switch under it the mean of that
  * compressed movie over the support of its footprint, masknmf's compression_array_roi_averages, in its color mixed
- * halfway to white.
+ * halfway to white. After the deconvolution of the signals, the fit b + c of each over its trace in FIT_COLOR, and its
+ * spikes s in its color mixed halfway to white, in the same units.
  */
 function updateSignalPlots() {
     const old = signalLines;
@@ -2911,7 +3232,9 @@ function updateSignalPlots() {
     const n = chosenSignals.length;
     const { nFramesPadded } = compressionBuffers;
     const compressed = compressedSwitch.checked;
-    signalLines = createEmptyBuffer(4 * (compressed ? 2 : 1) * n * nFramesPadded);
+    const fitRow = getFitRow();
+    const nRows = (compressed ? 2 : 1) * n + (fitRow === null ? 0 : 2 * n);
+    signalLines = createEmptyBuffer(4 * nRows * nFramesPadded);
     writeSignalLines();
     if (compressed) {
         demixingTabs[signalTab].traces.writeCompressedMeans(
@@ -2920,13 +3243,21 @@ function updateSignalPlots() {
             n
         );
     }
-    // the series of each chosen signal: its mean of the compressed movie under its trace, both with its key
+    // the series of each chosen signal: its mean of the compressed movie under its trace, its fit and its spikes, all
+    // with its key
     const signalSeries = chosenSignals.map((chosen, i) => {
         const [key, color] = [String(chosen.signal), getSignalColor(chosen)];
-        const trace = { key, name: `signal ${chosen.signal}`, color, offset: i * nFramesPadded };
-        const offset = (n + i) * nFramesPadded;
-        const mean = { key, name: "compressed", color: getLightColor(color), offset, underlay: true };
-        return compressed ? [mean, trace] : [trace];
+        const series = [{ key, name: `signal ${chosen.signal}`, color, offset: i * nFramesPadded }];
+        if (compressed) {
+            const offset = (n + i) * nFramesPadded;
+            series.unshift({ key, name: "compressed", color: getLightColor(color), offset, underlay: true });
+        }
+        if (fitRow !== null) {
+            series.push({ key, name: "fit", color: FIT_COLOR, offset: (fitRow + i) * nFramesPadded });
+            const offset = (fitRow + n + i) * nFramesPadded;
+            series.push({ key, name: "spikes", color: getLightColor(color), offset });
+        }
+        return series;
     });
     const overlay = overlaySwitch.checked;
     const subplots = overlay
@@ -2944,7 +3275,8 @@ function updateSignalPlots() {
 
 /**
  * the traces of the chosen signals into the first rows of signalLines, each times the mean of the values of its
- * footprint on its support, as masknmf's viewer scales them, so that they have the units of the compressed movie
+ * footprint on its support, as masknmf's viewer scales them, so that they have the units of the compressed movie;
+ * after the deconvolution of the signals, from getFitRow on their fits b + c, then their spikes s, with these scales
  */
 function writeSignalLines() {
     if (signalLines === null) {
@@ -2952,7 +3284,26 @@ function writeSignalLines() {
     }
     const indices = chosenSignals.map(({ signal }) => signal);
     const scales = indices.map(getFootprintMean);
-    demixingTabs[signalTab].traces.writeScaledTraces(signals.buffers.temporalDemixed, indices, scales, signalLines);
+    const { traces } = demixingTabs[signalTab];
+    traces.writeScaledTraces(signals.buffers.temporalDemixed, indices, scales, signalLines);
+    const fitRow = getFitRow();
+    if (fitRow !== null) {
+        const { deconvolver } = deconvolution;
+        const baselines = indices.map((signal, i) => scales[i] * deconvolver.parameters.b[signal]);
+        traces.writeScaledTraces(deconvolver.calcium, indices, scales, signalLines, fitRow, baselines);
+        traces.writeScaledTraces(deconvolver.spikes, indices, scales, signalLines, fitRow + indices.length);
+    }
+}
+
+/**
+ * the row of signalLines of the fit of the first chosen signal, after their traces and with the compressed switch
+ * their means; null without a deconvolution of the signals shown
+ */
+function getFitRow() {
+    if (deconvolution?.signals !== signals) {
+        return null;
+    }
+    return (compressedSwitch.checked ? 2 : 1) * chosenSignals.length;
 }
 
 /** the entries of the footprint of signal with a value other than 0, its support, in the values of rois */
@@ -3219,7 +3570,8 @@ async function initializePass(values, card, prefix) {
  * sign of the initialization, see runPass
  */
 async function demix(values, card) {
-    const seconds = await runPass({ ...values, sign: runs.initialization.values.sign }, card);
+    let seconds = await runPass({ ...values, sign: runs.initialization.values.sign }, card);
+    seconds += await computeDemixingMaxImages("demixing", card);
     return {
         status: `demixed, ${signals.nSignals} signals`,
         detail: `${seconds.toFixed(1)} s`,
@@ -3249,6 +3601,7 @@ async function demixFiltered(values, card) {
         }
         seconds += await runPass({ ...nmfValues, sign: initialization.sign }, card, prefix);
     }
+    seconds += await computeDemixingMaxImages("filteredDemixing", card);
     filteredSignals = await copySignals(signals, demixingTabs.filteredDemixing.buffers);
     return {
         status: `filtered demixing, ${signals.nSignals} signals`,
@@ -3318,11 +3671,64 @@ async function demixUnfiltered(values, card) {
             passes = 2;
         }
     }
+    seconds += await computeDemixingMaxImages("demixing", card);
     return {
         status: `demixed, ${signals.nSignals} signals`,
         detail: `${seconds.toFixed(1)} s`,
         message: `${signals.nSignals} signals after ${passes} ${passes === 1 ? "pass" : "passes"}`,
     };
+}
+
+/**
+ * oasis's deconvolve of the traces of the signals of the demixing (Deconvolver), with values, the values of its card:
+ * the AR process of its model, with the decay time, and the rise time for AR(2), at the frame rate of the compression,
+ * or with the coefficients of each trace estimated without the decay time, with the progress in card. Then the fit and
+ * the spikes of the chosen signals in the signal plots, and for estimated coefficients the median of the decay times
+ * of the traces in the card, and of their rise times for AR(2) (oasis's ar1_to_tau and ar2_to_tau).
+ */
+async function deconvolve(values, card) {
+    const start = performance.now();
+    const { frameRate } = runs.compression.values;
+    const order = values.model === "AR(2)" ? 2 : 1;
+    const deconvolver = new Deconvolver(signals.nSignals, movie.nFrames, compressionBuffers.nFramesPadded);
+    try {
+        await deconvolver.deconvolve(signals.buffers.temporalDemixed, {
+            order,
+            decayTime: values.decayTime,
+            riseTime: order === 2 && values.decayTime !== null ? values.riseTime : null,
+            frameRate,
+            onProgress: (done, total) => showStepProgress(card, `deconvolving ${total} signals`, done, total),
+        });
+    } catch (error) {
+        deconvolver.destroy();
+        throw error;
+    }
+    deconvolution = { deconvolver, signals };
+    updateSignalPlots();
+    const seconds = (performance.now() - start) / 1000;
+    const result = {
+        status: `deconvolved, ${signals.nSignals} signals`,
+        detail: `${seconds.toFixed(1)} s`,
+        message: `${signals.nSignals} signals`,
+    };
+    if (values.decayTime === null) {
+        const { g } = deconvolver.parameters;
+        const tau = (root) => -1 / (Math.log(root) * frameRate);
+        if (order === 1) {
+            const decayTimes = Float64Array.from(g, tau);
+            result.message = `median decay time ${quantile(decayTimes, 0.5).toFixed(2)} s`;
+        } else {
+            // equal roots can give g0^2 + 4 g1 slightly below 0 in float32
+            const roots = Array.from({ length: signals.nSignals }, (_, i) => {
+                const half = Math.sqrt(Math.max(0, g[2 * i] ** 2 + 4 * g[2 * i + 1])) / 2;
+                return [g[2 * i] / 2 + half, g[2 * i] / 2 - half];
+            });
+            const decay = quantile(Float64Array.from(roots, ([d]) => tau(d)), 0.5).toFixed(2);
+            const rise = quantile(Float64Array.from(roots, ([, r]) => tau(r)), 0.5).toFixed(2);
+            result.message = `median decay time ${decay} s, rise time ${rise} s`;
+        }
+    }
+    return result;
 }
 
 /**
@@ -3497,13 +3903,18 @@ function hoverImages(event) {
 
 createSteps();
 // the hash of the kernels of the tuner, which a stored config must have; the entries of the device menu and the tuning
-// of their adapters, after the first-visit dialog if one has no stored config, which the first drop waits for; a
-// change of the menu sets the default adapter
+// of their adapters, after the close of the Safari notice and after the first-visit dialog if one has no stored config,
+// which the first drop waits for; a change of the menu sets the default adapter
 const kernelsHashed = preloadShaders(TUNING_SHADERS).then(async () =>
     setKernelHash(await hashShaders(TUNING_SHADERS))
 );
 const adaptersListed = listAdapters();
-const adaptersTuned = Promise.all([adaptersListed, kernelsHashed]).then(([adapters]) => prepareTuning(adapters));
+const safariNoticeClosed = useSafariDialog.open
+    ? new Promise((resolve) => useSafariDialog.addEventListener("close", resolve, { once: true }))
+    : null;
+const adaptersTuned = Promise.all([adaptersListed, kernelsHashed, safariNoticeClosed]).then(([adapters]) =>
+    prepareTuning(adapters)
+);
 power.addEventListener("change", () => storeDefaultAdapter(power.value));
 tuningButton.addEventListener("click", async () => showTuning(tuningPanel, await adaptersListed));
 // the stored configs removed, the reload tunes all adapters again
@@ -3543,6 +3954,19 @@ document.addEventListener("drop", (event) => {
         errorDialog.show("Could not open the dropped file or folder", error);
     });
 });
+// at the load of the page, Firefox's session restore puts the values of the last session in the fields of the viewer
+// and sends their input and change events: without a movie, these events stop at the viewer
+for (const type of ["input", "change"]) {
+    viewer.addEventListener(
+        type,
+        (event) => {
+            if (movie === null) {
+                event.stopPropagation();
+            }
+        },
+        { capture: true }
+    );
+}
 slider.addEventListener("input", () => showFrame(Number(slider.value)));
 // the playback: play or pause, a frame back or forward, and the stepper of the frame rate
 playButton.addEventListener("click", () => setPlaying(!playing));

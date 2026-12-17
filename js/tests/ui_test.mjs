@@ -3,13 +3,18 @@
 // dialog, the playback, the cards of the steps and the checks of their
 // values, the abort of a pass and of a compression of a raw movie (two-photon pipeline), the
 // compression and its steps, the region of the compression with its traces, an initialization without signals, the
-// initialization and the pass with their progress bars, the save of the HDF5 file of the results of the pass, a new
-// initialization, the movie options and the crosshair of
-// the demixing, the colorbars, the choice of signals and their plots, pan and zoom, a new run of the pass, a drop
-// of the movie again, which clears the page, and the events of the usage counts of the page. For a raw
-// movie also its motion correction: its run, the motion corrected image, the shifts, the save of the HDF5 file and its
-// drop in a new Firefox; the compression without a run of the motion correction in another new Firefox, and the
-// compression of the raw movie as it is, a start with the compression, in a third one. The one-photon pipeline also
+// initialization and the pass with their progress bars, the switch of the max projection of the residual, the export
+// of the HDF5 file of the results of the pass, a new initialization, the movie options and the crosshair of
+// the demixing, the colorbars, the choice of signals and their plots, pan and zoom, a new run of the pass, the
+// deconvolution with the fit and the spikes of a chosen signal, the export of its results, a new run of it with a given
+// decay time and one with AR(2), a drop of the movie again, which clears the page, and the events of the usage counts
+// of the page. For a raw
+// movie also its motion correction: its run, the motion corrected image, the mean and max switches of the projections
+// of the raw and the motion corrected movie, the shifts, the export of the HDF5 file and its drop in a new Firefox, a
+// run with the metrics switch, with the summary of the metrics, their subplots and their group in the exported file;
+// the compression without a run of the motion
+// correction in another new Firefox, and the compression of the raw movie as it is, a start with the compression, in a
+// third one. The one-photon pipeline also
 // runs its filters, with their tab, and its filtered demixing before the demixing. Usage, from the root of the
 // repository:
 //
@@ -86,11 +91,11 @@ let page = await newPage(browser, {
     errors,
 });
 await page.goto(PAGE_URL ?? `${server.url}js/`);
-check("the WebGPU notice is hidden", await page.evaluate(() => document.getElementById("no-webgpu").hidden));
 const copyright = await page.textContent("footer");
 const expectedCopyright = `© ${new Date().getFullYear()} Kushal Kolar, Amol Pasarkar`;
 check("the copyright notice has the current year", copyright === expectedCopyright, copyright);
 await page.waitForFunction(() => document.getElementById("power").options.length > 0, null, { timeout: 10000 });
+check("the WebGPU notice is closed", await page.evaluate(() => !document.getElementById("no-webgpu").open));
 const devices = await page.evaluate(() => [...document.getElementById("power").options].map(({ text }) => text));
 check("the device menu lists each adapter once", new Set(devices).size === devices.length, devices.join(", "));
 
@@ -103,6 +108,7 @@ const dialogShown = await page
     .catch(() => false);
 const firstVisit = await page.evaluate(() => ({
     text: document.getElementById("first-visit").textContent,
+    warning: document.querySelector("#first-visit .dialog-warning")?.textContent ?? "",
     choices: [...document.querySelectorAll("#first-visit .choice")].map((choice) => choice.dataset.power),
     tuning: !document.getElementById("tuning-overlay").hidden,
 }));
@@ -113,6 +119,11 @@ check(
         firstVisit.text.includes("This takes about 30 seconds per GPU.") &&
         firstVisit.choices.length === devices.length,
     firstVisit.choices.join(", ")
+);
+check(
+    "the first visit warns in a box that the app can crash the browser",
+    firstVisit.warning.startsWith("Note: This app is unpolished and might crash your browser."),
+    firstVisit.warning
 );
 // the adapter of POWER, else the last entry, so that the menu after the reload shows a choice
 const defaultAdapter = firstVisit.choices.includes(POWER) ? POWER : firstVisit.choices.at(-1);
@@ -262,6 +273,19 @@ const opened = await openMovie();
 check("the movie opens", / frames of \d+ x \d+ pixels$/.test(opened), opened);
 check("tune again is disabled after the first drop", await page.isDisabled("#tune-again"));
 check("compress is enabled after the start dialog", await page.isEnabled("#compress"));
+// the collapsed section of the start dialog with what the published site counts (start_dialog.js)
+check(
+    "the start dialog has the collapsed section Usage analytics",
+    await page.evaluate(() => {
+        const section = document.querySelector("#start-dialog #usage-analytics");
+        return (
+            section !== null &&
+            !section.open &&
+            section.querySelector("summary").textContent === "Usage analytics" &&
+            section.textContent.includes("Your movie data and metadata are never transmitted.")
+        );
+    })
+);
 const [, nFramesText, dtype, heightText, widthText] = /: (\d+) (\w+) frames of (\d+) x (\d+) pixels/.exec(opened) ?? [];
 const nFrames = Number(nFramesText);
 const [movieHeight, movieWidth] = [Number(heightText), Number(widthText)];
@@ -313,10 +337,12 @@ check(
     JSON.stringify(startStatuses)
 );
 // the cards and the tabs of the steps of the pipeline, and the highpass of the motion correction of its defaults: on
-// with a sigma of 5 px for the one-photon pipeline, off for the two-photon one
+// with a sigma of 5 px for the one-photon pipeline, off for the two-photon one. The deconvolution has a card and shows
+// its results in the tab of the demixing
 const pipelineSteps = onePhoton
     ? ["motionCorrection", "compression", "filters", "initialization", "filteredDemixing", "demixing"]
     : ["motionCorrection", "compression", "initialization", "demixing"];
+const pipelineCards = [...pipelineSteps, "deconvolution"];
 const shownTabs = await page.evaluate(() =>
     [...document.querySelectorAll("#tabs button")]
         .filter((button) => !button.hidden || button.dataset.tab === "motionCorrection")
@@ -329,7 +355,7 @@ const highpass = {
 };
 check(
     `the ${PIPELINE} pipeline has the cards and the tabs of its steps and the highpass of its motion correction`,
-    Object.keys(startStatuses).join() === pipelineSteps.join() &&
+    Object.keys(startStatuses).join() === pipelineCards.join() &&
         shownTabs.join() === pipelineSteps.join() &&
         highpass.on === onePhoton &&
         highpass.sigma === "5",
@@ -386,6 +412,33 @@ const getColorbars = () =>
             .sort((a, b) => a.left - b.left)
     );
 const countImages = () => page.evaluate(() => document.querySelectorAll(".colorbar").length);
+// the pixels of the visible colorbars, from left to right, as data URLs
+const getColorbarPictures = () =>
+    page.evaluate(() =>
+        [...document.querySelectorAll(".colorbar")]
+            .filter((colorbar) => !colorbar.hidden)
+            .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)
+            .map((colorbar) => colorbar.toDataURL())
+    );
+// the switch of the projection kind of the image name in the active tab: its label, whether a click changes the pixels
+// of the visible colorbars, which then show the range of the projection, and whether a second click gives them back
+const checkProjectionSwitch = async (kind, name) => {
+    const id = `projection-${kind}-${name}`;
+    const label = await page.evaluate((id) => document.getElementById(id)?.parentElement.textContent ?? null, id);
+    if (label === null) {
+        return { label };
+    }
+    const before = await getColorbarPictures();
+    await page.click(`#${id}`);
+    const shown = await getColorbarPictures();
+    await page.click(`#${id}`);
+    const after = await getColorbarPictures();
+    return {
+        label,
+        changed: shown.some((picture, i) => picture !== before[i]),
+        restored: after.every((picture, i) => picture === before[i]),
+    };
+};
 // image i of the active tab, in the layout after two frames: the images grow or shrink when the plots of the tab change
 // their height (getPlotsHeight of main.js). The images are as wide as the first one, which starts at the left of the
 // canvas
@@ -528,6 +581,33 @@ if (raw) {
             layout.slider >= layout.viewer - 1,
         `${layout.titles.join(", ")}; ${layout.plots}, ${layout.slider} of ${layout.viewer} px`
     );
+    const meanSwitch = await checkProjectionSwitch("mean", "corrected");
+    check(
+        "the mean switch of the motion corrected movie shows its mean projection with its range, and the frames again",
+        meanSwitch.label === "mean" && meanSwitch.changed && meanSwitch.restored,
+        JSON.stringify(meanSwitch)
+    );
+    // the max switches of the raw and the motion corrected movie, and one switch of an image at a time: the max switch
+    // turns the mean switch off, and without both the colorbars show the frames again
+    const maxSwitches = [await checkProjectionSwitch("max", "movie"), await checkProjectionSwitch("max", "corrected")];
+    const framePictures = await getColorbarPictures();
+    await page.click("#projection-mean-corrected");
+    const meanPictures = await getColorbarPictures();
+    await page.click("#projection-max-corrected");
+    const maxPictures = await getColorbarPictures();
+    const correctedSwitches = await page.evaluate(() =>
+        ["mean", "max"].map((kind) => document.getElementById(`projection-${kind}-corrected`).checked)
+    );
+    await page.click("#projection-max-corrected");
+    const backPictures = await getColorbarPictures();
+    check(
+        "the max switches of the raw and the motion corrected movie work, and the max switch turns the mean switch off",
+        maxSwitches.every((maxSwitch) => maxSwitch.label === "max" && maxSwitch.changed && maxSwitch.restored) &&
+            correctedSwitches.join() === "false,true" &&
+            maxPictures[1] !== meanPictures[1] &&
+            backPictures.every((picture, i) => picture === framePictures[i]),
+        `${JSON.stringify(maxSwitches)}; mean, max on: ${correctedSwitches.join()}`
+    );
     const plots = await getShiftPlots();
     check(
         "the shift plots show the mean row and column shift",
@@ -634,14 +714,36 @@ if (raw) {
         `${evenWindow} frames for 4`
     );
     const download = page.waitForEvent("download");
-    await page.click("#save-motion-correction");
+    await page.click("#export-motion-correction");
     const saved = await download;
     savedPath = join(downloads, saved.suggestedFilename());
     await saved.saveAs(savedPath);
     check(
-        "save motion correction downloads masknmf's HDF5 file",
+        "export of the motion correction downloads masknmf's HDF5 file",
         savedPath.endsWith("_motion_correction.hdf5") && statSync(savedPath).size > 0,
         `${saved.suggestedFilename()}, ${statSync(savedPath).size} bytes`
+    );
+    // a new run with the metrics switch: the summary of the metrics in the message of the card, their subplots below
+    // those of the shifts, and their group in the exported file
+    await page.check("#motion-correction-metrics");
+    await page.click("#motion-correct");
+    await waitForStatus(page, "^motion corrected|error", MOTION_CORRECTION_TIMEOUT);
+    const metricsMessage = await page.textContent('.step[data-step="motionCorrection"] .step-message');
+    const metricsKeys = (await getShiftPlots()).keys;
+    const metricsDownload = page.waitForEvent("download");
+    await page.click("#export-motion-correction");
+    const metricsPath = join(downloads, `metrics_${(await metricsDownload).suggestedFilename()}`);
+    await (await metricsDownload).saveAs(metricsPath);
+    const summary = new RegExp(
+        "Raw → corrected: mean correlation with the template -?\\d\\.\\d{3} → -?\\d\\.\\d{3}, " +
+            "crispness [\\d.,]+ → [\\d.,]+, mean flow norm [\\d.e+-]+ → [\\d.e+-]+ px$"
+    );
+    check(
+        "the metrics switch adds the summary of the metrics to the message, their subplots and their exported group",
+        summary.test(metricsMessage) &&
+            metricsKeys.slice(-2).join() === "correlation,flow" &&
+            readFileSync(metricsPath).includes("flow_norms"),
+        `${metricsMessage}; ${metricsKeys.join()}`
     );
 }
 
@@ -890,13 +992,19 @@ check(
     log.some(({ status }) => /^(pass \d+ of \d+: )?iteration \d+, \d+ signals/.test(status))
 );
 check("the card of the demixing is done", (await getStatuses()).demixing === "done");
+const maxSwitch = await checkProjectionSwitch("max", "residual");
+check(
+    "the max switch of the residual shows its max projection with its range, and the frames again",
+    maxSwitch.label === "max" && maxSwitch.changed && maxSwitch.restored,
+    JSON.stringify(maxSwitch)
+);
 const resultsDownload = page.waitForEvent("download");
-await page.click("#save-demixing");
+await page.click("#export-demixing");
 const savedResults = await resultsDownload;
 const resultsPath = join(downloads, savedResults.suggestedFilename());
 await savedResults.saveAs(resultsPath);
 check(
-    "save of the demixing downloads masknmf's HDF5 file of its results",
+    "export of the demixing downloads masknmf's HDF5 file of its results",
     resultsPath.endsWith(`_${onePhoton ? "1p" : "2p"}_results.hdf5`) &&
         readFileSync(resultsPath).subarray(0, 8).equals(HDF5_SIGNATURE),
     `${savedResults.suggestedFilename()}, ${statSync(resultsPath).size} bytes`
@@ -958,9 +1066,16 @@ check(
     `${withBackground}; ${backgroundOnly}; ${restoredTitles}`
 );
 // the crosshair: with its switch, the pointer over an image puts it at the pixel under the pointer in all images, give
-// or take a row and a column where the pointer is coarser than the pixels; it goes when the pointer leaves the images,
-// and without the switch
+// or take a row and a column where the pointer is coarser than the pixels, and the row and the column of the pixel in
+// its label at the top right of the image under the pointer; both go when the pointer leaves the images, and without
+// the switch
 const getCrosshair = () => page.evaluate(() => document.getElementById("images").dataset.crosshair ?? "");
+const getCrosshairLabel = () =>
+    page.evaluate(() => {
+        const label = document.getElementById("crosshair-pixel");
+        const { left, right, top } = label.getBoundingClientRect();
+        return { hidden: label.hidden, text: label.textContent, left, right, top };
+    });
 const crossImage = await getImageRect(1);
 const [crossCol, crossRow] = [Math.floor(movieWidth / 3), Math.floor(movieHeight / 4)];
 const moveToCross = () =>
@@ -970,13 +1085,16 @@ const moveToCross = () =>
     );
 await moveToCross();
 const crosshairWithout = await getCrosshair();
+const labelWithout = await getCrosshairLabel();
 const plainCompressed = await page.screenshot({ clip: await getImageRect(0) });
 await page.click("#crosshair");
 await moveToCross();
 const crosshairPixel = await getCrosshair();
+const crossLabel = await getCrosshairLabel();
 const crossedCompressed = await page.screenshot({ clip: await getImageRect(0) });
 await page.mouse.move(crossImage.x + crossImage.width / 2, crossImage.y - 30);
 const crosshairLeft = await getCrosshair();
+const labelLeft = await getCrosshairLabel();
 await page.click("#crosshair");
 const [shownCol, shownRow] = crosshairPixel.split(",").map(Number);
 check(
@@ -987,6 +1105,20 @@ check(
         !crossedCompressed.equals(plainCompressed) &&
         crosshairLeft === "",
     `${crosshairPixel}, expected ${crossCol},${crossRow}`
+);
+const crossImageRight = crossImage.x + crossImage.width;
+check(
+    "the label of the crosshair gives its row and column at the top right of the image under the pointer",
+    labelWithout.hidden &&
+        !crossLabel.hidden &&
+        crossLabel.text === `row ${shownRow}, col ${shownCol}` &&
+        crossLabel.left > crossImage.x &&
+        crossLabel.right < crossImageRight &&
+        crossLabel.right > crossImageRight - 10 &&
+        crossLabel.top >= crossImage.y &&
+        crossLabel.top < crossImage.y + 10 &&
+        labelLeft.hidden,
+    `"${crossLabel.text}", right ${crossLabel.right - crossImageRight}, top ${crossLabel.top - crossImage.y}`
 );
 const canvas = await page.locator("#canvas").boundingBox();
 // the handles of a colorbar at the ends of the range, before any change
@@ -1223,14 +1355,109 @@ check(
     `${demixedAgain}, ${nAgain} images`
 );
 
-// a drop of a movie clears the movie before: the same movie again
+// the deconvolution of the signals of the pass, oasis's deconvolve, in the tab of the demixing: its card done with the
+// median of the decay times that it estimates, the fit and the spikes of a chosen signal in its subplot, and the group
+// of the deconvolution in the HDF5 file of the results; then a new run with a given decay time, which keeps the
+// demixing, its signals and the chosen signal
+first = (await getLog()).length;
+await page.click("#deconvolve");
+await waitForLog("^deconvolved|error", first, DEMIXING_TIMEOUT);
+const deconvolved = await getStatus(page);
+const decayMessage = await page.textContent('.step[data-step="deconvolution"] .step-message');
+check(
+    "the deconvolution ends in the tab of the demixing, with the median decay time in its card",
+    deconvolved === demixed.replace("demixed", "deconvolved") &&
+        (await isSelected("demixing")) &&
+        (await getStatuses()).deconvolution === "done" &&
+        /^median decay time \d+\.\d{2} s$/.test(decayMessage),
+    `${deconvolved}; ${decayMessage}`
+);
+const getSeriesNames = async () =>
+    (
+        await page.evaluate(() =>
+            [...document.querySelectorAll("#signal-plots .line-plot-value")].map((name) => name.textContent)
+        )
+    ).join();
+let deconvolvedKey = null;
+for (const point of grid) {
+    const { keys } = await chooseAt(...(await atAc(point)));
+    if (keys.length === 1) {
+        deconvolvedKey = keys[0];
+        break;
+    }
+}
+const seriesNames = await getSeriesNames();
+check(
+    "the subplot of a chosen signal shows its trace, its fit and its spikes",
+    deconvolvedKey !== null && seriesNames === `signal ${deconvolvedKey},fit,spikes`,
+    seriesNames
+);
+const deconvolutionDownload = page.waitForEvent("download");
+await page.click("#export-demixing");
+const savedDeconvolution = await deconvolutionDownload;
+const deconvolutionPath = join(downloads, `deconvolved${savedDeconvolution.suggestedFilename()}`);
+await savedDeconvolution.saveAs(deconvolutionPath);
+check(
+    "export of the demixing after the deconvolution adds the group of the deconvolution to the HDF5 file",
+    readFileSync(deconvolutionPath).includes("Deconvolution"),
+    `${statSync(deconvolutionPath).size} bytes`
+);
+await page.click(`${getField("deconvolution", "decayTime")} input.switch`);
+first = (await getLog()).length;
+await page.click("#deconvolve");
+await waitForLog("^deconvolved|error", first, DEMIXING_TIMEOUT);
+const givenDeconvolved = await getStatus(page);
+const givenStatuses = await getStatuses();
+const givenKeys = (await getSignalPlots()).keys.join();
+const givenNames = await getSeriesNames();
+check(
+    "a new deconvolution with a given decay time keeps the demixing, its signals and the chosen signal",
+    givenDeconvolved === deconvolved &&
+        givenStatuses.demixing === "done" &&
+        givenStatuses.deconvolution === "done" &&
+        (await countImages()) === nImages &&
+        givenKeys === deconvolvedKey &&
+        givenNames === seriesNames,
+    `${givenDeconvolved}; ${givenKeys}; ${givenNames}`
+);
+// AR(2) with the times estimated (the WASM module in Web Workers): the rise time shows only with a given decay time
+await page.click('#deconvolution-model [data-value="AR(2)"]');
+const riseShown = await page.isVisible(getField("deconvolution", "riseTime"));
+await page.click(`${getField("deconvolution", "decayTime")} input.switch`);
+const riseHidden = await page.isHidden(getField("deconvolution", "riseTime"));
+first = (await getLog()).length;
+await page.click("#deconvolve");
+await waitForLog("^deconvolved|error", first, DEMIXING_TIMEOUT);
+const ar2Deconvolved = await getStatus(page);
+const ar2Message = await page.textContent('.step[data-step="deconvolution"] .step-message');
+check(
+    "AR(2) deconvolves the signals with their decay and rise times estimated, in the subplot of the chosen signal",
+    riseShown &&
+        riseHidden &&
+        ar2Deconvolved === deconvolved &&
+        /^median decay time \d+\.\d{2} s, rise time \d+\.\d{2} s$/.test(ar2Message) &&
+        (await getSeriesNames()) === seriesNames,
+    `${ar2Deconvolved}; ${ar2Message}`
+);
+
+// a drop of a movie clears the movie before: the same movie again, after a window of the rolling mean of 5 frames,
+// which the new movie sets back to 1
+await page.evaluate(() => {
+    document.getElementById("rolling-window").value = "5";
+});
 const reopened = await openMovie();
 const cleared = await page.evaluate(() => ({
     colorbars: document.querySelectorAll(".colorbar").length,
     demix: document.getElementById("demix").disabled,
     statuses: [...document.querySelectorAll("#steps .step")].map((card) => card.dataset.status),
     plots: document.querySelectorAll("#region-plots .line-plot-label, #signal-plots .line-plot-label").length,
+    rollingWindow: document.getElementById("rolling-window").value,
 }));
+check(
+    "a new movie sets the window of the rolling mean back to 1",
+    cleared.rollingWindow === "1",
+    cleared.rollingWindow
+);
 check(
     "a new drop clears the movie, the region and the chosen signals, and opens the new movie",
     / frames of \d+ x \d+ pixels$/.test(reopened) &&

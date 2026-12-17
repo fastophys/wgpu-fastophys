@@ -35,18 +35,6 @@
                 <button id="tuning" disabled>tuning</button>
             </span>
         </header>
-        <div id="no-webgpu" hidden>
-            This browser has no WebGPU. Firefox or Chrome are recommended: get the latest version of Firefox or Chrome.
-            Guides to turn on WebGPU:
-            <a href="https://enablegpu.com/guides/firefox/" target="_blank" rel="noopener">Firefox</a>,
-            <a href="https://enablegpu.com/guides/chrome/" target="_blank" rel="noopener">Chrome</a>,
-            <a href="https://enablegpu.com/guides/safari/" target="_blank" rel="noopener">Safari</a>,
-            <a href="https://enablegpu.com/guides/edge/" target="_blank" rel="noopener">Edge</a>.
-        </div>
-        <!-- not in main.js, so that a browser that cannot load its modules also shows the notice -->
-        <script>
-            document.getElementById("no-webgpu").hidden = navigator.gpu !== undefined;
-        </script>
         <div class="workspace">
             <!-- the cards of the steps of the pipeline, see steps.js and createSteps in main.js -->
             <aside id="steps"></aside>
@@ -56,11 +44,6 @@
                     <span>
                         a raw or a motion corrected movie: a TIFF or HDF5 file, a zarr folder, or a Miniscope folder of
                         AVI files
-                    </span>
-                    <!-- what src/analytics.js sends, see there -->
-                    <span class="drop-note">
-                        Your movie stays on your computer. This site counts anonymous usage with Umami, without
-                        cookies: the steps you run and the rounded size of each movie.
                     </span>
                 </div>
                 <div id="viewer" hidden>
@@ -190,6 +173,9 @@
                         <canvas id="canvas"></canvas>
                         <!-- the polygon of a drag with the lasso, see startPan in main.js -->
                         <svg id="lasso-path" hidden><polygon /></svg>
+                        <!-- the row and the column of the pixel of the crosshair, at the top right of the image under
+                             the pointer, see drawCrosshair in main.js -->
+                        <span id="crosshair-pixel" hidden></span>
                     </div>
                     <!-- the frame index above the slider -->
                     <div class="frame-controls">
@@ -235,6 +221,52 @@
         <dialog id="abort-dialog"></dialog>
         <!-- the errors with their stack traces and a copy button, see error_dialog.js -->
         <dialog id="error-dialog"></dialog>
+        <!-- the Safari notice: the script after the WebGPU notice opens it on a Mac in a browser other than Safari -->
+        <dialog id="use-safari">
+            <div class="dialog-title">Please use Safari</div>
+            <div class="dialog-body">
+                <p>On Mac, this web app only works in Safari. Open this page in the latest version of Safari.</p>
+            </div>
+            <form method="dialog" class="dialog-footer">
+                <button class="primary" autofocus>Close</button>
+            </form>
+        </dialog>
+        <!-- the WebGPU notice: the script after it opens it in a browser without WebGPU, listAdapters in main.js in a
+             browser that gives no adapter; not with the Safari notice, which says what to do on a Mac -->
+        <dialog id="no-webgpu">
+            <div class="dialog-title">WebGPU is not available</div>
+            <div class="dialog-body">
+                <p>No WebGPU adapter was detected in this browser. This web app needs WebGPU to run on your GPU.</p>
+                <p>
+                    On Linux and Windows, Firefox is recommended: this web app runs faster in Firefox than in Chrome.
+                    On Mac, the web app only works in Safari. Get the latest version of Firefox or Safari.
+                </p>
+                <p>
+                    On Linux, Firefox needs WebGPU turned on: open <code>about:config</code>, set
+                    <code>dom.webgpu.enabled</code> and <code>gfx.webgpu.ignore-blocklist</code> to <code>true</code>,
+                    then restart Firefox.
+                </p>
+                <div class="dialog-note">
+                    Guides to turn on WebGPU:
+                    <a href="https://enablegpu.com/guides/firefox/" target="_blank" rel="noopener">Firefox</a>,
+                    <a href="https://enablegpu.com/guides/chrome/" target="_blank" rel="noopener">Chrome</a>,
+                    <a href="https://enablegpu.com/guides/safari/" target="_blank" rel="noopener">Safari</a>,
+                    <a href="https://enablegpu.com/guides/edge/" target="_blank" rel="noopener">Edge</a>.
+                </div>
+            </div>
+            <form method="dialog" class="dialog-footer">
+                <button class="primary" autofocus>Close</button>
+            </form>
+        </dialog>
+        <!-- not in main.js, so that a browser that cannot load its modules also shows the notices; Safari's vendor, as
+             IS_SAFARI in gpu.js tests it -->
+        <script>
+            if (navigator.userAgent.includes("Macintosh") && navigator.vendor !== "Apple Computer, Inc.") {
+                document.getElementById("use-safari").showModal();
+            } else if (navigator.gpu === undefined) {
+                document.getElementById("no-webgpu").showModal();
+            }
+        </script>
         <!-- the tuning of the kernels of the adapters without a stored config, see tuneAdapters in main.js -->
         <div id="tuning-overlay" hidden>
             <div>determining the kernel parameters for the detected GPUs</div>

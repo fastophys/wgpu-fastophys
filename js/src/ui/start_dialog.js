@@ -3,7 +3,8 @@
 // parameters.js) and its first step: the motion correction of a raw movie, or the compression of a motion corrected
 // movie. Only a movie of 8-bit or 16-bit integers can start with the motion correction. A movie smaller than the
 // smallest movie of the chosen pipeline and first step (getMovieLimits) shows the error dialog when the dialog opens
-// and at each choice, and cannot start.
+// and at each choice, and cannot start. Below the choices, the collapsed section "Usage analytics" says what the
+// published site counts (analytics.js).
 
 import { getMovieLimits, PIPELINES } from "./parameters.js";
 
@@ -70,6 +71,22 @@ export class StartDialog {
             compression: createChoice("start-compression", "Compression", "The movie is motion corrected already"),
         };
         this._note = create("div", "dialog-note");
+        // what the published site counts (analytics.js), a collapsed section
+        const usageAnalytics = create(
+            "details",
+            "dialog-note",
+            create("summary", "", "Usage analytics"),
+            create(
+                "p",
+                "",
+                "The only things we count are the number of times pipeline steps are run, the number of successful " +
+                    "runs, and the dimensions of the movie, rounded to the nearest 100 pixels (in space) and the " +
+                    "nearest 500 frames. This helps us understand if the web app is being used successfully, and " +
+                    "the usage numbers help us with grants that allow us to keep developing these tools for the " +
+                    "community. Your movie data and metadata are never transmitted."
+            )
+        );
+        usageAnalytics.id = "usage-analytics";
         this._movieSection = create(
             "div",
             "dialog-body",
@@ -79,7 +96,8 @@ export class StartDialog {
             create("div", "choices", this._pipelines.twoPhoton, this._pipelines.onePhoton),
             create("div", "field-label", "start with"),
             create("div", "choices", this._choices.motionCorrection, this._choices.compression),
-            this._note
+            this._note,
+            usageAnalytics
         );
         this._movieSection.style.padding = "0";
 
@@ -101,7 +119,13 @@ export class StartDialog {
         for (const [pipeline, button] of Object.entries(this._pipelines)) {
             button.addEventListener("click", () => this._choosePipeline(pipeline));
         }
-        this._frameRateInput.addEventListener("input", () => this._update(false));
+        // at the load of the page, Firefox's session restore puts the frame rate of the last session in the field and
+        // sends an input event, before the dialog has a movie
+        this._frameRateInput.addEventListener("input", () => {
+            if (this._movie !== null) {
+                this._update(false);
+            }
+        });
     }
 
     /**

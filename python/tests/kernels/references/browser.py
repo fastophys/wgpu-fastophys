@@ -215,17 +215,19 @@ def get_region_means_views(inputs: KernelInputs) -> dict[str, View]:
 
 def get_weighted_rows(inputs: KernelInputs) -> dict[str, np.ndarray]:
     """
-    region_trace[first_value + t] = region_base[t] + the sum over the terms j of the dispatch of weights[j] matrix[
-    components[j], t], for t below n_frames: the terms x of terms, from its term z on, first_value its y
+    region_trace[first_value + t] = region_base[t] + constant + the sum over the terms j of the dispatch of weights[j]
+    matrix[components[j], t], for t below n_frames: the terms x of terms, from its term z on, first_value its y, and
+    the f32 constant the bits of its w
     """
     n_frames, n_frames_padded = inputs.constants["n_frames"], inputs.constants["n_frames_padded"]
     n_terms, first_value, first_term = (int(word) for word in inputs.before["terms"][:3])
+    constant = float(np.asarray(inputs.before["terms"][3:4], dtype=np.uint32).view(np.float32)[0])
     terms = slice(first_term, first_term + n_terms)
     rows = inputs.before["matrix"].reshape(-1, n_frames_padded)[inputs.before["components"][terms], :n_frames]
     weights = inputs.before["weights"][terms].astype(np.float64)
     trace = inputs.before["region_trace"].astype(np.float64)
     region_base = inputs.before["region_base"][:n_frames].astype(np.float64)
-    trace[first_value : first_value + n_frames] = region_base + weights @ rows.astype(np.float64)
+    trace[first_value : first_value + n_frames] = region_base + constant + weights @ rows.astype(np.float64)
     return {"region_trace": trace}
 
 

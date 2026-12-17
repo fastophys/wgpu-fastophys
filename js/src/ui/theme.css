@@ -158,13 +158,6 @@ canvas {
     color: var(--text);
 }
 
-/* the usage counts of the published site, below the description of the movies */
-.drop-note {
-    max-width: 520px;
-    margin-top: 12px;
-    font-size: 12px;
-}
-
 #viewer {
     display: flex;
     flex-direction: column;
@@ -245,15 +238,34 @@ canvas {
     height: 18px;
 }
 
-.image-title {
+/* the title of an image above it, and the switch of its projection, "mean" or "max" (placeImages) */
+.image-heading {
     position: absolute;
     top: 0;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 10px;
+    height: 100%;
+}
+
+.image-title {
+    min-width: 0;
     overflow: hidden;
     color: var(--text-muted);
     font-size: 12.5px;
-    text-align: center;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.projection-switch {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 5px;
+    color: var(--text-muted);
+    font-size: 12px;
+    cursor: pointer;
 }
 
 #frame {
@@ -285,6 +297,21 @@ canvas {
 /* the cursor over the images of the compression with the lasso switch (layoutTab) */
 #images.lasso canvas {
     cursor: crosshair;
+}
+
+/* the row and the column of the pixel of the crosshair, at the top right of the image under the pointer, its right
+   side placed by drawCrosshair (main.js) */
+#crosshair-pixel {
+    position: absolute;
+    top: 4px;
+    padding: 1px 5px;
+    color: var(--text);
+    background: rgba(14, 16, 20, 0.75);
+    border-radius: 3px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    pointer-events: none;
 }
 
 /* the tabs of the steps at the top of the viewer, and the switch of the template at their right */
@@ -414,6 +441,7 @@ canvas {
     pointer-events: none;
 }
 
+/* the label of a subplot: one row of 14 px in the band at its top, above the lines (LABEL_HEIGHT of line_plots.js) */
 .line-plot-label {
     position: absolute;
     left: 0;
@@ -421,8 +449,11 @@ canvas {
     box-sizing: border-box;
     padding: 6px 12px;
     display: flex;
+    align-items: flex-start;
     gap: 14px;
     font-size: 12px;
+    line-height: 14px;
+    white-space: nowrap;
     font-variant-numeric: tabular-nums;
     border-top: 1px solid var(--border);
 }
@@ -494,19 +525,10 @@ canvas {
     border-radius: 1px;
 }
 
-.line-plot-high,
-.line-plot-low {
-    position: absolute;
-    right: 12px;
+/* the range of a subplot, at the right end of the row of its label */
+.line-plot-range {
+    margin-left: auto;
     color: var(--text-muted);
-}
-
-.line-plot-high {
-    top: 6px;
-}
-
-.line-plot-low {
-    bottom: 6px;
 }
 
 /* the colormap menu of a colorbar (colormap_menu.js), at the pointer */
@@ -942,7 +964,7 @@ progress::-webkit-progress-value {
     gap: 8px;
 }
 
-/* the dialogs: the start of the pipeline, the first visit and the tuning panel */
+/* the dialogs: the start of the pipeline, the first visit, the Safari and WebGPU notices and the tuning panel */
 dialog {
     color: var(--text);
     background: var(--panel);
@@ -956,12 +978,21 @@ dialog::backdrop {
 }
 
 #start-dialog,
-#first-visit {
+#first-visit,
+#use-safari,
+#no-webgpu {
     width: min(560px, 92vw);
     padding: 0;
 }
 
-#first-visit p {
+/* the first-visit dialog, 100 px wider than the other dialogs */
+#first-visit {
+    width: min(660px, 92vw);
+}
+
+#first-visit p,
+#use-safari p,
+#no-webgpu p {
     margin: 0;
     line-height: 1.45;
 }
@@ -1083,13 +1114,26 @@ dialog::backdrop {
     color: var(--text-muted);
 }
 
-#no-webgpu {
-    margin: 12px 16px 0;
-    padding: 10px 14px;
-    border: 1px solid var(--danger);
+/* a warning in a dialog, in the colors of a warning: the first-visit dialog (first_visit_dialog.js) */
+.dialog-warning {
+    padding: 10px 12px;
+    border: 1px solid var(--warning);
     border-radius: var(--radius-small);
+    background: var(--warning-soft);
+    color: var(--text);
 }
 
+/* what the published site counts, a collapsed section of the start dialog (start_dialog.js) */
+#usage-analytics summary {
+    cursor: pointer;
+}
+
+#usage-analytics p {
+    margin: 6px 0 0;
+    line-height: 1.45;
+}
+
+/* the WebGPU notice, a dialog of index.html */
 #no-webgpu a {
     color: var(--accent);
 }

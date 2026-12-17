@@ -1,6 +1,6 @@
 // Farnebäck's dense optical flow from a template to each image of a group: OpenCV's calcOpticalFlowFarneback(template,
-// image, None, 0.5, 3, 100, 15, 5, 0.24, 0) (optflowgf.cpp), with the arguments of CaImAn's
-// compute_metrics_motion_correction. Each dispatch runs one step for all params.x images of the group. For each level
+// image, None, 0.5, 3, 100, 15, 5, 0.24, 0) (optflowgf.cpp), with the arguments of the residual optical flow of the
+// metrics of a motion correction. Each dispatch runs one step for all params.x images of the group. For each level
 // of the pyramid, from the coarsest one:
 //
 // blur_rows: OpenCV's Gaussian of the level along the rows of each image at full resolution, 2 radius + 1 taps, with
@@ -30,8 +30,8 @@
 // group_rows rows of a tile of tile_cols columns of one image, with the 5 planes of their column sums in workgroup
 // memory.
 
-// the input of blur_rows (the images [image, rows, cols]), resize_level (their row blurs) and polynomial_expansion
-// (the level images [image, height, width])
+// the input of blur_rows (the images [image, rows, cols], from image params.z on), resize_level (their row blurs) and
+// polynomial_expansion (the level images [image, height, width])
 @group(0) @binding(0)
 var<storage, read> values: array<f32>;
 // the output of blur_rows, resize_level and polynomial_expansion ([image, 5, height, width])
@@ -65,14 +65,15 @@ var<storage, read_write> column_sums: array<f32>;
 // the level in box_rows_solve
 @group(0) @binding(9)
 var<storage, read_write> flow: array<f32>;
-// x: the images of the dispatch; y: 1 in the last iteration of box_rows_solve
+// x: the images of the dispatch; y: 1 in the last iteration of box_rows_solve; z: the first image of the input of
+// blur_rows
 @group(0) @binding(10)
 var<uniform> params: vec4<u32>;
 
-// CaImAn's poly_n, 5: the radius of the polynomial expansion, and the side of a square with the pixels around it
+// poly_n, 5: the radius of the polynomial expansion, and the side of a square with the pixels around it
 const expansion_radius: u32 = 5u;
 const expansion_side: u32 = 26u;
-// CaImAn's winsize, 100: OpenCV's window of 2 * 50 + 1 values, its scale 1 / 100^2, and the constant of the solve
+// winsize, 100: OpenCV's window of 2 * 50 + 1 values, its scale 1 / 100^2, and the constant of the solve
 const half_window: u32 = 50u;
 const window: u32 = 101u;
 const box_scale: f32 = 1e-4;
@@ -136,8 +137,8 @@ fn blur_rows(
         return;
     }
     let x = index % source_width;
-    let row = index - x;
-    var sum = weights[0] * values[index];
+    let row = params.z * n_source + index - x;
+    var sum = weights[0] * values[row + x];
     for (var i = 1u; i <= radius; i++) {
         let left = reflect_101(i32(x) - i32(i), source_width);
         let right = reflect_101(i32(x) + i32(i), source_width);

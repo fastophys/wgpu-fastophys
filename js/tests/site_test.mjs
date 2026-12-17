@@ -1,5 +1,6 @@
-// The site of build_site.py: it holds no documentation, no tests and no npm files, every folder holds an index.html,
-// and the page loads the script of Umami only in a site built with the ID of a website. On Python's http.server, which
+// The site of build_site.py: it holds no documentation, no tests, no npm files and no Rust crate, it holds the files
+// that the workers load, every folder holds an index.html, and the page loads the script of Umami only in a site built
+// with the ID of a website. On Python's http.server, which
 // lists the files of a folder without an index.html, every folder opens the page of js/. Usage, from the root of the
 // repository:
 //
@@ -55,18 +56,25 @@ check(
 );
 
 const { folders, files } = walk(site);
-const NPM_FILES = ["js/package.json", "js/package-lock.json", "js/build_vendor.mjs", "js/build_site.py"];
+const NPM_FILES = [
+    "js/package.json",
+    "js/package-lock.json",
+    "js/build_vendor.mjs",
+    "js/build_oasis.mjs",
+    "js/build_site.py",
+];
 const unwanted = files.filter(
-    (file) => file.endsWith(".md") || /^js\/(docs|tests)\//.test(file) || NPM_FILES.includes(file)
+    (file) => file.endsWith(".md") || /^js\/(docs|tests|oasis)\//.test(file) || NPM_FILES.includes(file)
 );
 check(
-    "the site holds no documentation, no tests and no npm files",
+    "the site holds no documentation, no tests, no npm files and no Rust crate",
     unwanted.length === 0,
     unwanted.slice(0, 3).join(", ")
 );
 const withoutIndex = folders.filter((folder) => !existsSync(join(site, folder, "index.html")));
 check("every folder holds an index.html", withoutIndex.length === 0, withoutIndex.join(", "));
-// the files of the readers of HDF5 files and zarr folders, which the page loads only in its workers
+// the files of the readers of HDF5 files and zarr folders and of the AR(2) deconvolution, which the page loads only in
+// its workers
 const readers = [
     "js/src/io/hdf5_worker.js",
     "js/src/io/zarr_worker.js",
@@ -75,9 +83,16 @@ const readers = [
     "js/vendor/zarrita-storage.LICENSE",
     "js/vendor/numcodecs.LICENSE",
     "js/node_modules/h5wasm/dist/esm/hdf5_hl.js",
+    "js/src/demix/oasis_worker.js",
+    "js/vendor/oasis.wasm",
+    "js/vendor/oasis.LICENSE",
 ];
 const missing = readers.filter((file) => !files.includes(file));
-check("the site holds the readers of HDF5 files and zarr folders", missing.length === 0, missing.join(", "));
+check(
+    "the site holds the readers of HDF5 files and zarr folders and the module of the AR(2) deconvolution",
+    missing.length === 0,
+    missing.join(", ")
+);
 
 const server = await serve(site);
 const browser = await launchFirefox();

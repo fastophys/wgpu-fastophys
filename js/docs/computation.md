@@ -1,8 +1,9 @@
 # The computations of the browser version
 
 The computations repeat the Python version in `../../python/w_uphoria/` module by module. They run masknmf's pipeline of
-`run_pipeline_2p.py`: the compression of the movie, then one pass of the demixing. They run on the WebGPU device of
-`gpu.js`, with the WGSL kernels of `../../kernels/`.
+`run_pipeline_2p.py`: the compression of the movie, then one pass of the demixing. Then the deconvolution of the
+traces of the signals repeats oasis's `deconvolve`, without a Python version (`Deconvolver`). They run on the WebGPU
+device of `gpu.js`, with the WGSL kernels of `../../kernels/`.
 
 This file describes the objects that the UI uses, their data, the GPU helpers, the tests and the performance.
 `../../docs/pipeline.md` describes the algorithms and the kernels, for both versions.
@@ -19,6 +20,7 @@ This file describes the objects that the UI uses, their data, the GPU helpers, t
 | `PiecewiseRigidMotionCorrector` | `motion_correction.js` | `new PiecewiseRigidMotionCorrector(options)` | The template, the patches, and the shaders and buffers of the piecewise rigid motion correction. | Until `destroy()` |
 | `MotionCorrection` | `motion_correction.js` | `compress` with `motionCorrection`, `MotionCorrectedFrames`, `RegionTraces.getMovieTrace`, or `new MotionCorrection(movie, motionCorrection)` | The shifts of a raw movie, and the shaders and buffers that make its motion corrected frames. | Until `destroy()`. `compress` and `getMovieTrace` destroy their objects at their end. |
 | `MotionCorrectionWithEstimation` | `motion_correction.js` | `compress` with `motionCorrector` | A `MotionCorrection` whose shifts a motion corrector estimates in its first motion correction read. | As `MotionCorrection` |
+| `MotionCorrectionProjections` | `motion_correction.js` | `motionCorrect` of `main.js` | A `MotionCorrection` whose shifts a motion corrector estimates, and the sums and the largest values of the pixels of the raw and the motion corrected frames. | As `MotionCorrection` |
 | `SplineDetrender` | `detrender.js` | `new SplineDetrender(nFrames, options)` | The Gaussian weights, the values of the B-spline basis at each frame, the Cholesky factor of the band of BᵀB. | Until `destroy()` |
 | `Compressor` | `compressor.js` | `new Compressor(options)` | The shaders and buffers of the compression. | `compress` frees its buffers at its end. |
 | Compression result | `compressor.js` | `await compressor.compress(movie)` | U, V and the images on the CPU. | The page |
@@ -29,6 +31,7 @@ This file describes the objects that the UI uses, their data, the GPU helpers, t
 | `RollingFrames` | `motion_correct/frames.js` | `new RollingFrames(movie, motionCorrection, window)` | The caches of the raw and the motion corrected frames of a rolling mean, and a `MotionCorrection`. | Until `destroy()` |
 | `Demixer` | `demixer.js` | `await Demixer.create(compressionBuffers, compression, options)` | The correlation images, the ring model, HALS, the current signals. | The page |
 | `SignalBuffers` | `hals.js` | The `Demixer` | The footprints, traces, static baseline, ring term and index structures. | Until JavaScript collects the object |
+| `Deconvolver` | `deconvolution.js` | `new Deconvolver(nSignals, nFrames, nFramesPadded)` | The calcium and the spikes of the signals on the GPU, b, g, sn and lam of each signal also on the CPU. | Until `destroy()` |
 
 The `Demixer` does not destroy the buffers of old `SignalBuffers`. So the UI can still read an old object after the
 `Demixer` replaced it.
@@ -151,13 +154,13 @@ repeats `RigidMotionCorrector` of `../../python/w_uphoria/motion_correct/_correc
 | Method | Result |
 |---|---|
 | `async computeTemplate(movie, options)` | masknmf's `compute_template`. The first template is the median of the first 500 frames. Then `numIterations` (3) times, the template becomes the median of the means of `numSplitsPerIteration` (10) chunks of `numFramesPerSplit` (200) frames, each motion corrected with the template. `PythonRandom(seed)` selects the chunks as masknmf's `random.sample` does after `random.seed(seed)`. The default seed is 0. `onProgress(step, nSteps)` comes after each chunk. |
-| `async motionCorrect(movie, { onProgress, onBatch })` | masknmf's `motion_correct`. It works on `batchSize` frames at a time. It computes the template first if there is none. It returns `{ shifts, template, height, width, maxShifts, batchSize }`, the content of masknmf's HDF5 file of the motion correction. `shifts` is a `Float32Array` `[nFrames * 2]`: the shift of each frame in rows, then in columns. `onBatch(raw, start, n, shifts)`, if given, runs for each batch once the GPU work of the next batch is submitted. `raw` is the GPU buffer of the raw frames of the batch, and `shifts` a promise of their shifts. `MotionCorrectionWithEstimation` uses it. |
+| `async motionCorrect(movie, { onProgress, onBatch, metrics })` | masknmf's `motion_correct`. It works on `batchSize` frames at a time. It computes the template first if there is none. It returns `{ shifts, template, height, width, maxShifts, batchSize, metrics }`, the content of masknmf's HDF5 file of the motion correction, with `metrics` the metrics of the motion correction if `metrics` is true (see `MotionCorrectionMetrics`), else `null`. `shifts` is a `Float32Array` `[nFrames * 2]`: the shift of each frame in rows, then in columns. `onBatch(raw, start, n, shifts)`, if given, runs for each batch once the GPU work of the next batch is submitted. `raw` is the GPU buffer of the raw frames of the batch, and `shifts` a promise of their shifts. `MotionCorrectionWithEstimation` uses it. |
 | `getEstimationBytes(movie)` | The bytes of the GPU buffers of `motionCorrect` with `onBatch`: the template, the shifts, the raw frames of two batches, the buffers of the estimation of a batch, and the `MAP_WRITE` buffers of the uploads. `null` if the raw frames of a batch do not fit one part: `onBatch` needs them in one buffer. |
 
 | Function | Result |
 |---|---|
-| `async exportMotionCorrection(result)` | The bytes of masknmf's HDF5 file of the motion correction, as the `export` of masknmf's `RigidRegistrationArray` writes it, or of its `PiecewiseRigidRegistrationArray` for a result with `patchGrid`. h5wasm writes the file in its memory file system. masknmf's `from_hdf5` reads it. |
-| `async loadMotionCorrection(bytes)` | The result of `motionCorrect` from the bytes of masknmf's HDF5 file of a rigid or piecewise rigid motion correction, as `from_hdf5` reads it. `template` is `null` if the file has no group of the strategy. |
+| `async exportMotionCorrection(result)` | The bytes of masknmf's HDF5 file of the motion correction, as the `export` of masknmf's `RigidRegistrationArray` writes it, or of its `PiecewiseRigidRegistrationArray` for a result with `patchGrid`. h5wasm writes the file in its memory file system. masknmf's `from_hdf5` reads it. A result with `metrics` also gets the group `metrics`, with the names of the Python version, which masknmf does not read. |
+| `async loadMotionCorrection(bytes)` | The result of `motionCorrect` from the bytes of masknmf's HDF5 file of a rigid or piecewise rigid motion correction, as `from_hdf5` reads it. `template` is `null` if the file has no group of the strategy, and `metrics` `null` if it has no group `metrics`. |
 
 The page loads h5wasm only in these two functions, through the import map of `index.html`.
 
@@ -194,6 +197,7 @@ not fit (`getFittingConstant`). Both give the same results. With 32 KiB of workg
 | The three subpixel rounds of precision 0.1, 0.01 and 0.001 | `subpixel_shifts.wgsl` |
 | The first template, and the median of the means of the chunks | `pixel_median.wgsl` |
 | The motion corrected frames of a chunk and their mean | `apply_rigid_shifts.wgsl`, then `chunk_mean.wgsl` |
+| The metrics, with the metrics switch | `apply_rigid_shifts.wgsl`, `motion_metrics.wgsl` and `farneback.wgsl`, see `MotionCorrectionMetrics` |
 
 masknmf computes the subpixel rounds in complex128. The kernels compute them in float32 as the differences of the
 cross-correlation to the center of each grid. These differences have the same maximum, and float32 gives them with
@@ -338,6 +342,82 @@ shifts, they took 15% less: 16.18 s instead of 19.13 s. The template takes 4.7 s
 the RTX 3080 need 4 and 2 reads for this movie, so they estimate the shifts first. On 2,000 frames, which need one
 read, the time of the shifts and the compression with rigid shifts fell by 36% on the RTX A1000 and by 49% on the RTX
 3080.
+
+### `MotionCorrectionProjections`
+
+`new MotionCorrectionProjections(movie, motionCorrector)` takes a raw movie and a `RigidMotionCorrector` or a
+`PiecewiseRigidMotionCorrector` with its template. `motionCorrect({ onProgress })` runs `motionCorrector.motionCorrect`
+with `onBatch` and returns `{ result, projections }`: the result of `motionCorrect`, and `{ raw, corrected }`, each
+`{ mean, max }`, `Float32Array`s `[height * width]`. The raw movie is read once for the shifts and the projections, as
+in `MotionCorrectionWithEstimation`:
+
+- `frame_projections.wgsl` adds the raw frames of each batch to the sum and the largest value of each pixel.
+- Each batch is corrected from the GPU buffer of the shift estimation, in int16 values as `correctRows` gives them to
+  the compression. `frame_projections.wgsl` adds these values to the sums and the largest values of the motion
+  corrected movie.
+- Each batch uses masknmf's window of the largest shifts so far, and the values depend on the lengths of the window. A
+  new window starts the sums and the largest values of the motion corrected movie again. After the last batch, the
+  frames before the last change of the window are read and corrected again in the last window. So the projections are
+  those of the frames of a `MotionCorrection` with all shifts, rounded to int16. On the 2p crop of the kernel tests
+  (1,000 frames, the window grew at frame 600), the max equals at each pixel the max of the int16 values of
+  `correctFrames`, and the mean differs from their mean by 2.4e-4 at most. From the float32 values of `correctFrames`,
+  the max differs by 0.5 at most.
+- The motion corrector needs the raw frames of a batch in one part (`getEstimationBytes`). Else `main.js` runs
+  `motionCorrect` without the projections.
+
+`motionCorrect({ onProgress, metrics })` passes `metrics` to `motionCorrector.motionCorrect`.
+
+## `MotionCorrectionMetrics`: `metrics.js`
+
+The metrics of a motion correction of the NoRMCorre paper (section 2.2), computed in the read of the shifts. It repeats
+`MotionCorrectionMetrics` of `../../python/w_uphoria/motion_correct/_metrics.py`. `motionCorrect(movie, { metrics:
+true })` of a motion corrector creates it with `MotionCorrectionMetrics.create(template, height, width, border,
+nFrames, rawUnsigned, rawBits, rawFloat)`. The border is the largest shift of a pixel (`maxPixelShifts`): rows and
+columns that the metrics leave out at each edge. The frames are the reference frames of the
+corrector: the raw frames, or the highpassed frames of a one-photon movie (`rawFloat`). After the shifts of each
+batch, `_encodeMetrics` corrects the reference frames of the batch on masknmf's window of the whole frame
+(`_prepareCorrection`), and `prepareBatch` and `encodePart` add the raw and the corrected frames of each part:
+
+- `frame_statistics` of `motion_metrics.wgsl`: the sums of each frame for its correlation with the template, the sums
+  of each pixel for the correlation image, and each frame times its weights into the frames averaged over time
+  (`getAreaWeights`: OpenCV's INTER_AREA from `nFrames` to `floor(0.2 nFrames)` frames).
+- `correlation_image` at the end of each chunk of the correlation image (chunks of 1,500 frames above 3,000 frames).
+- When the last frame of a group of averaged frames is in, `_encodeFlows`: `FarnebackFlow` from the template to each
+  averaged frame of the group, then `flow_statistics` and `frame_statistics_reduce`, the squared norm and the summed
+  magnitude of each flow and the summed magnitude of each pixel, in the order of the flows. The groups alternate
+  between two buffers of averaged frames. A group has as many averaged frames as the buffers of the flows hold in 64
+  MiB (`FLOW_GROUP_BYTES`, 256 MiB in the Python version; the results do not depend on the groups). The flows of a
+  group go in submissions of their own, of `getSubmissionUnits` flows: in Safari a group can take several. The last
+  group, if smaller, comes in `finish`.
+
+`await finish()` returns the results and frees the buffers: `{ nFrames, nFlow, rows, cols, border, correlations,
+meanImages, correlationImages, crispness, flowNorms, flowMagnitudes, flowMagnitudeImages }`, `rows` and `cols` those
+of the crop, each array with the raw frames first and the motion corrected frames second. `correlations` has one value
+per frame, `crispness` the crispness of the mean image and of the correlation image, `flowNorms` the Frobenius norm of
+each flow, `flowMagnitudes` the mean
+magnitude of the displacements of each flow, and `flowMagnitudeImages` the mean over the flows of the magnitude at each
+pixel. `motionCorrect` returns them as `metrics`.
+
+`FarnebackFlow` (`flow.js`) repeats `FarnebackFlow` of `_flow.py`: OpenCV's `calcOpticalFlowFarneback` with the
+arguments of the residual optical flow (pyr_scale 0.5, 3 levels, winsize 100, 15 iterations, poly_n 5, poly_sigma
+0.24), in float32, see `farneback.wgsl`. `await FarnebackFlow.create(template, [rows, cols], nImages)` computes the
+levels and the polynomial expansions of the template. `encode(encoder, images, n, firstImage)` encodes the flows from
+the template to the `n` images from image `firstImage` on, and returns the buffer of the flows `[n, 2, rows, cols]`.
+
+On the ci crops of the kernel tests (1,000 frames, 200 averaged frames) in Firefox, on the RTX A1000 and the Radeon
+780M, the exported metrics agreed with the formulas of the metrics in NumPy and with the flow path in OpenCV
+(`cv2.resize` with INTER_AREA, then `cv2.calcOpticalFlowFarneback`) on the CPU, masknmf correcting the frames with the
+exported shifts. The larger value of the two GPUs:
+
+| | 2p, raw | 2p, motion corrected | 1p, raw | 1p, motion corrected |
+|---|---|---|---|---|
+| correlations, largest difference | 2.6e-8 | 6.0e-4 | 4.6e-8 | 9.4e-8 |
+| crispness of the mean image, relative | 1.1e-9 | 7.6e-6 | 6.8e-10 | 2.2e-9 |
+| flow norms, largest relative difference | 7.5e-7 | 1.6e-5 | 9.7e-7 | 2.9e-6 |
+
+The motion corrected frames of the 2p crop differ from masknmf's by the guard band of the window. An 8-bit copy of the
+2p crop agreed as well. With the submissions of Safari, the metrics were the same, bit for bit. On the highpassed
+frames of the one-photon pipeline, OpenCV's constant 1e-3 in the solve keeps the flow near 0 (0.02 px).
 
 ## `Compressor`: `compressor.js`
 
@@ -490,6 +570,7 @@ fields of view, the sums over the pixels of a cell differ, and the results diffe
 | `t` | The frame. A new value computes the three frames of `t` on the GPU. |
 | `setSignals(signals)` | Uses the buffers of `signals` (`SignalBuffers` or `null`) and computes frame `t` again. Call it after each change of the signals. |
 | `async computeVminVmax(nSamples = 10)` | The minimum and maximum of `nSamples` PMD frames spread over the movie. It sets `t` to 0 at its end. |
+| `async computeMaxImages(onProgress = null)` | The max projections, the largest value of each pixel over all frames, `Float32Array`s `[height * width]`. Without signals, of the PMD frames: `{ pmd }`. With signals, of the AC, residual and fluctuating background frames: `{ ac, residual, background }`. The entry points `pmd_frames_max` and `demixing_frames_max` of `demixing_frames_bounds.wgsl` compute the values with the operations of `demixing_frames_bounds` in the same order, so the maxima are those of the frames of the viewer, bit for bit. A dispatch computes 64 frames (`FRAMES_PER_DISPATCH`) in groups, 16 frames of the PMD or 8 of the others for each read of U, and keeps the largest values in registers until its end. Before each dispatch of `demixing_frames_max`, `ring_frames` computes the ring term of its frames on each column of U, as `ring_frame.wgsl` computes it. The dispatches go in submissions of at most 16, `onProgress(frames, nFrames)` after each. |
 | `async getFrame()` | The PMD frame, a readback. |
 
 The frames have the units of the compression, with no rescaling: `demixing_frames.wgsl` computes U V[:, t],
@@ -675,7 +756,7 @@ correlation image. The generator then ends without a value.
 | Function | Result |
 |---|---|
 | `async getDemixingResults(compressionResults, signals, correlation, localCorrelation)` | The arguments of masknmf's `DemixingResults` constructor by their names, as `get_demixing_results` gives them: a tensor as `{ values, shape }`, a sparse tensor as `{ rows, cols, values, shape }` with its entries sorted by row, then column. Without a ring term, the factorized ring term is zeros of rank 1. Without a detrender of the compression, there is no trend basis. |
-| `async exportDemixingResults(results)` | The bytes of masknmf's HDF5 file of the results, as the `export` of masknmf's `DemixingResults` writes it: each tensor with the attribute `layout` "strided", each sparse tensor as a group with the attribute `layout` "sparse_coo" and its `indices` (int64), `values` and `size`. h5wasm writes the file in its memory file system, so the page holds the whole file. masknmf's `from_hdf5` reads it. |
+| `async exportDemixingResults(results, deconvolution = null)` | The bytes of masknmf's HDF5 file of the results, as the `export` of masknmf's `DemixingResults` writes it: each tensor with the attribute `layout` "strided", each sparse tensor as a group with the attribute `layout` "sparse_coo" and its `indices` (int64), `values` and `size`. With `deconvolution`, the results of `Deconvolver.getResults`, also the group `Deconvolution` with `c`, `s`, `b`, `g`, `sn` and `lam`, each with the attribute `layout` "strided". h5wasm writes the file in its memory file system, so the page holds the whole file. masknmf's `from_hdf5` reads it. |
 
 ## `SignalBuffers`: `hals.js`
 
@@ -702,6 +783,83 @@ The main index structures:
 | `groupPtr`, `groupSignals` | The groups of signals that a HALS update updates together. |
 
 `computeSignalStructures` in `hals.js` lists all structures.
+
+## `Deconvolver`: `deconvolution.js`
+
+The deconvolution repeats `deconvolve` of oasis 0.3.2 with its defaults, for the trace y of each signal of the last
+pass (`temporalDemixed`). It gives the spikes s >= 0 and the calcium c of an AR(1) process, c[t] = g c[t - 1] + s[t],
+or of an AR(2) process, c[t] = g0 c[t - 1] + g1 c[t - 2] + s[t], and the baseline b >= 0. The Python version has no
+deconvolution. AR(1) runs on the GPU in float32 with these steps of oasis, so that |y - b - c|^2 = sn^2 n_frames with
+the smallest sum of s:
+
+| Value | oasis | Kernels |
+|---|---|---|
+| sn, the noise | `GetSn`: the power spectral density of scipy's `welch`, its mean over the frequencies above 0.25 and below 0.5 of the frame rate | `trace_noise.wgsl` |
+| g | `estimate_time_constant` for p = 1: the least squares fit to 11 lags of the autocovariance, times 0.98. A g above 1 becomes 0.95, a g below 0 becomes 0.15, each plus a normal deviate of standard deviation 0.01 without a seed, as in oasis: the results of such a trace change from run to run. With a decay time: g = exp(-1 / (decay time x frame rate)) (`tau_to_ar1`). | `trace_decay.wgsl` |
+| b, c, s, lam | `constrained_oasisAR1` with `optimize_b`, `b_nonneg` and `max_iter` 5: b starts at the 15th percentile of y (`nanpercentile`, a radix select), then at most 5 updates of b and of the Lagrange multiplier lam | `oasis_ar1.wgsl` |
+
+| Member | Description |
+|---|---|
+| `nSignals` | The number of signals. |
+| `async deconvolve(traces, { order, decayTime, riseTime, frameRate, onProgress })` | The deconvolution of `traces` `[nSignals, nFramesPadded]`, a storage buffer, with an AR process of `order` 1 or 2: with g of `decayTime` in s at `frameRate`, for order 2 with `riseTime` too (oasis's `tau_d` and `tau_r`), or with g of each trace estimated for a `decayTime` of `null`. `onProgress(done, total)` after each wait for the GPU, or for a batch of AR(2). An exception of `onProgress` stops the deconvolution. |
+| `calcium`, `spikes` | The buffers of c and s `[nSignals, nFramesPadded]`, 0 at the padded frames. |
+| `parameters` | `{ b, g, sn, lam }` after `deconvolve`, `Float32Array`s of `nSignals` values, g of `2 * nSignals` values for AR(2), g0 and g1 of each signal. |
+| `async getResults()` | Readback for the HDF5 file: `{ c, s, b, g, sn, lam }`, each `{ values, shape }`: c and s `[n_frames, n_signals]`, g `[n_signals]` or `[n_signals, 2]` for AR(2), b, sn and lam `[n_signals]`. |
+| `destroy()` | Frees the GPU buffers at once. |
+
+The signals run in groups whose pools fit 256 MiB (`MAX_POOL_BYTES`), 16 bytes per frame of each signal: for example
+512 signals of 32,768 frames. One invocation per signal merges its pools, frame by frame, on a stack in a storage
+buffer. The merges run in chunks of frames or pools, one chunk per submission, sized by `getSubmissionUnits`. The
+state of each signal stays in a buffer between the chunks, so the chunks do not change the results. After the sums of
+each update, a readback of the states gives the most pools of the signals whose updates go on, and stops the updates
+when none goes on.
+
+The deconvolution ran on traces of `temporalDemixed` of the kernel tests (`../../docs/pipeline.md`, Section 10):
+208 and 97 traces of 1,000 frames of the 2p and 1p crops, the 2p traces with a positive baseline added, 326 traces of
+11,796 frames, and 8 copies of 133 traces of 23,711 frames (two groups). The results were compared with oasis's
+`deconvolve` in float64, with the g of the GPU for a trace whose g oasis draws at random:
+
+| Value | RTX A1000 vs oasis (float64), at most | oasis's float32 version (`constrained_oasisAR1_f32`) vs float64, at most |
+|---|---|---|
+| sn, g | 1.7e-7, 3.3e-7 of the value | |
+| b | 3.8e-5 of the value | 8.4e-6 |
+| lam | 2.2e-4 of the value | 1.9e-4 |
+| c | 4.7e-6 of the largest value of the trace | 3.3e-6 |
+| s | 4.0e-5 of the largest value of the trace | 3.1e-5 |
+
+Both put the spikes on the same share of the frames: 5.5% for the 2p crop, 8.5% for the 1p crop. The Radeon 780M
+differed from the RTX A1000 by 6.4e-7 of the largest value of c at most. Merges in chunks of 97
+frames or pools, and the sizes of the submissions in Safari, gave the results of one chunk, bit for bit. On the
+RTX A1000, the deconvolution took 0.04 s for 208 traces of 1,000 frames and 0.46 s for 1,064 traces of 23,711 frames.
+
+### AR(2)
+
+With AR(2), `deconvolve` runs oasis's `constrained_onnlsAR2` with `max_iter` 1, so the updates of its loop do not run:
+
+1. sn by `GetSn`, and g by `estimate_time_constant` for p = 2 or by `tau_to_ar2`. The estimate fits 2 coefficients to
+   13 lags of the autocovariance by least squares, takes the real parts of the roots of z^2 - g0 z - g1, replaces a
+   root above 1 by 0.95 and one below 0 by 0.15, each plus a normal deviate of standard deviation 0.01, and multiplies
+   the roots by 0.98.
+2. `constrained_oasisAR1` on the trace decimated by 5 frames, then `oasisAR1` on the trace with its lam.
+3. The mask: the frames from 2 before to 1 after each spike of step 2 above a tenth of the largest.
+4. `onnls`: Lawson and Hanson's NNLS of the masked frames in windows of max(200, -5 / log(d)) frames, at most the
+   trace, each 100 frames after the one before, then one update of b and lam.
+
+Its NNLS needs float64. A port in float32 differed from oasis by 15% of the largest spike of the median trace of the 1p
+crop, and by 91% at most, and the float32 estimate of g by up to 11%. WGSL has no float64. So the Rust crate `oasis/`
+repeats oasis's code in float64, compiled to WebAssembly (`vendor/oasis.wasm`, `build_oasis.mjs`), and
+`oasis_worker.js` runs it in Web Workers: up to 8 workers, in batches of 16 traces, on the traces read back in parts of
+at most 64 MiB. The calcium and the spikes of each batch go into their buffers on the GPU. JavaScript draws the 2
+deviates of each trace with `Math.random`, and the module takes them as arguments, so that `oasis_test.mjs` gives it
+numpy's draws.
+
+The module keeps oasis's order of operations: numpy's pairwise sums for `np.sum` and `np.mean`, Python's slices in the
+last window of `onnls`, and the partial pivoting of LAPACK for the inverses of `_nnls`. oasis raises an error for traces
+of 51 to 99 frames, and the module returns the same error. On the traces of the AR(1) tests, also with given times
+(0.5 s and 0.05 s) and on crops of 20 to 201 frames, it differed from oasis by 5.9e-8 of the largest value of c and s
+of a trace at most, the rounding of its float32 outputs, with the same spike frames and the errors for the same traces.
+g differed by 1.8e-9, sn by 5.1e-16, b by 1.8e-12 and lam by 4.2e-11 of their values at most. On 133 traces of 23,711
+frames, oasis took 8.6 s, the module in Node 4.0 s on one core, and the page in Firefox 0.75 s with 8 workers.
 
 ## The GPU helpers: `gpu.js`
 
@@ -952,10 +1110,10 @@ step in the Python version (`../../python/w_uphoria/`) on the same data and comp
 compression, compare the line that `logChecksums` writes to the console with the Python `Compressor`: the rank and the
 sums.
 
-The folder `tests/` holds the tests of the UI, see `CLAUDE.md`. `ui_test.mjs` runs the compression and a pass, but it
-does not compare their results with the Python version. With a raw movie, it compares the shifts canvas in three
-cases. The cases are the run of the motion correction, the drop of the saved HDF5 file, and the compression without a
-run of the motion correction.
+The folder `tests/` holds the tests of the UI, see `CLAUDE.md`. `ui_test.mjs` runs the compression, a pass and the
+deconvolution, but it does not compare their results with the Python version or with oasis. With a raw movie, it
+compares the shifts canvas in three cases. The cases are the run of the motion correction, the drop of the exported
+HDF5 file, and the compression without a run of the motion correction.
 
 ## Performance
 
@@ -967,6 +1125,7 @@ Measured on a Radeon 780M in Firefox, with a movie of 11,796 frames of 512 x 512
 | From the start of the initialization to "demixed", measured as one step before the cards | 15.0 to 15.7 s: about 4 s for the initialization and the first iteration, and 4 s for the end of the pass |
 | 40 iterations | About 7.2 s |
 | Local correlation image with the detrender | 2.8 s of GPU time, 4.8 s on an RTX A1000. A pass computes it twice: in the initialization and in the outputs. |
+| Projections | On the raw movie below, 2 runs of each step with and without the projections, in Firefox. The mean and the max of the raw and the motion corrected movie added 2.0 s to the motion correction on the Radeon 780M, and 0.2 s on the RTX A1000, whose reads of the file hide them. The max projections took 0.27 s after the compression and 0.77 s after the demixing on the Radeon 780M, and 0.17 to 0.21 s and 0.46 to 0.54 s on the RTX A1000. The version before, 4 frames per dispatch, took 2.7 s and 4.2 s on the Radeon 780M, and 3.9 s and 4.1 s on the RTX A1000. On the first 6,000 frames, its loop over the 4 pixels of an invocation, which read the accumulator variables with the index of the loop, took the PMD max from 0.66 s to 1.87 s on the RTX A1000. The ring term, which each cell computed again for its columns, took 0.34 s of the 1.84 s of the demixing max on the Radeon 780M. With one dispatch per frame, which read all of U for each frame, the max projections took 14.8 s and 18.0 s on the Radeon 780M, and 4.7 s and 6.6 s on the RTX A1000. |
 | Motion correction | The raw movie: 11,796 frames of 512 x 512 int16 pixels, a file of 6.2 GB. The template took 7.2 s and the shifts 8.0 s on the Radeon 780M. The RTX A1000 took 4.9 s and 6.4 s, the RTX 3080 5.0 s and 8.4 s. The read of the file takes most of this time: Firefox read it at 1.2 GB/s in the test container. The Python version takes 3.9 s and 4.3 s on the Radeon 780M. A movie of 1,000 frames of 2,048 x 2,048 pixels took 75 s and 12 s on the Radeon 780M. The RTX A1000 took 44 s and 8.4 s, the RTX 3080 31 s and 5.8 s. The piecewise rigid motion correction of the raw movie took 8.6 s and 12.2 s on the Radeon 780M. The RTX A1000 took 6.5 s and 10.3 s. The Python version takes 5.5 s and 11.3 s on the Radeon 780M. For 1,000 frames of 2,048 x 2,048 pixels, the piecewise rigid motion correction took 96 s and 29 s on the Radeon 780M. The RTX A1000 took 67 s and 26 s. |
 
 Before the splits of `block_sketch` and the sums of `noise_projection` in registers, on an Apple M4 (10 GPU cores) in WebKit 27.2, the engine of Safari 27.2, with the raw test movie and its rigid motion

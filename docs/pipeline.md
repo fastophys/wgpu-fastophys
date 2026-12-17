@@ -3532,6 +3532,7 @@ the methods that run the kernels, and the sections that describe them.
 | `maximin`, `subtract_trend` | | `SplineDetrender.encode` | 1.8, 4, 5 |
 | `neighbor_average`, `neighbor_correlations`, `residual_traces`, `subtract_ring`, `trace_statistics` | | `LocalCorrelationImage.compute` | 5, 6.6 |
 | `normal` | | `Compressor._encode_normal`, `FluctuatingBaseline._encode_omega`, `CompressionFilters._encode_omega` | 4, 6.2 |
+| `oasis_ar1` | `select_counts`, `select_digit`, `select_next`, `initial_baseline`, `merge_frames`, `merge_pools`, `residual_sums`, `fit_sums`, `shift_sums`, `update_baseline`, `check_fit`, `update_shift`, `outputs` | `Deconvolver` of the browser version (`js/src/demix/deconvolution.js`), oasis's `constrained_oasisAR1`; no Python code loads it | |
 | `patch_shifts` | `patch_peaks`, `patch_integer_shifts` | `PiecewiseRigidMotionCorrector._estimate_patch_shifts` | 3.4 |
 | `pixel_median` | | `RigidMotionCorrector._encode_median` | 3.2 |
 | `pixel_statistics` | | `Compressor._encode_pixel_statistics` | 4 |
@@ -3560,6 +3561,8 @@ the methods that run the kernels, and the sections that describe them.
 | `temporal_hals_partials`, `temporal_hals_w` | | `HALS.temporal_update` | 6.4 |
 | `temporal_hals_projection` | `temporal_hals_ring_w`, `temporal_hals_projection` | `HALS.temporal_update` | 6.4 |
 | `tile_frames` | | `Compressor._write_tiled_movie`, `MotionCorrection._prepare_tiles` | 2.1, 3.5, 4 |
+| `trace_decay` | `frame_sums`, `lag_sums`, `decay_estimate` | `Deconvolver` of the browser version, oasis's `estimate_time_constant`; no Python code loads it | |
+| `trace_noise` | `noise_segments`, `noise_totals` | `Deconvolver` of the browser version, oasis's `GetSn`; no Python code loads it | |
 | `trace_products` | | `CorrelationImages.update_residual`, `expand_masks`, `Demixer._select_pure_superpixels` | 5, 6.5 |
 | `trace_statistics_unrolled` | `trace_statistics` | In place of `trace_statistics` if the kernel config gives it | 1.8 |
 | `trace_statistics_workgroup` | | `LocalCorrelationImage.compute` on GPUs without subgroups of 32 or more, and the browser version | 1.8, 5 |
@@ -3764,7 +3767,9 @@ most 1e-6 times the largest magnitude of the expected values of the binding. Int
 values have different magnitudes, such as the fields of a struct, gives a scale for each value. Where the kernel makes
 a free choice, the reference takes it from the expected outputs: the sign of a column of a QR factorization at a zero
 pivot, the position of a maximum among values within float32 rounding of it, and the int16 of a value within float32
-rounding of a half integer.
+rounding of a half integer. The references of the merges and of the updates of the deconvolution (`deconvolution.py`)
+repeat the float32 steps of their kernels: a merge of two pools is a decision on float32 values, and an update takes
+differences of sums that cancel.
 
 ### 10.6 Viewers
 
@@ -3798,14 +3803,25 @@ and the subgroup size probe.
 KERNELS=data/kernel_tests/kernels/ci/2p [POWER=low-power] node js/tests/kernel_test.mjs
 ```
 
-18 kernels run only in the browser version: the `*_bounds` kernels of its cells of 16 × 16 pixels, `region_means` and
-`weighted_rows` of `region_traces.wgsl`, and `frame_mean_texture` of the rolling mean. `js/tests/kernel_capture.mjs`
-records them as `make_kernel_files.py` does: it runs the page through its UI on a crop, from the motion correction to
-the demixing pass, and appends the wrapper of `ComputeShader.encode` to the `gpu.js` that the page loads, so `js/src/`
+36 kernels run only in the browser version: the `*_bounds` kernels of its cells of 16 × 16 pixels, `region_means` and
+`weighted_rows` of `region_traces.wgsl`, `frame_mean_texture` of the rolling mean, and the 18 entry points of the
+deconvolution in `trace_noise.wgsl`, `trace_decay.wgsl` and `oasis_ar1.wgsl`. `js/tests/kernel_capture.mjs` records
+them as `make_kernel_files.py` does: it runs the page through its UI on a crop, from the motion correction to the
+deconvolution, and appends the wrapper of `ComputeShader.encode` to the `gpu.js` that the page loads, so `js/src/`
 stays as it is. It writes a kernel file for each of them into the folder of the movie, beside the files of the Python
 version, and `test_kernels.py` and `test_reference.py` also run on these files. `GPU` gives the attribute `gpu` of the
 files, because Firefox doesn't give the name of the device. Run `write_views.py` after it.
 
 ```
 MOVIE=2p GPU=amd_radeon_780m_radv_phoenix [SET=ci] [POWER=low-power] node js/tests/kernel_capture.mjs
+```
+
+The AR(2) deconvolution of the browser version is no WGSL kernel: the WASM module `js/vendor/oasis.wasm`, built from
+the Rust crate `js/oasis/`, runs it in float64. `make_oasis_files.py` writes the traces of the expected final output
+of the pipeline on a crop, with oasis's `deconvolve` of each with AR(2) and the deviates of its random draws, into
+`data/kernel_tests/oasis/<set>/<movie>.h5`, and `js/tests/oasis_test.mjs` runs the module on them in Node.
+
+```
+PYTHONPATH=python:python/tests/kernels python python/tests/kernels/make_oasis_files.py --set ci --movie 2p
+OASIS=data/kernel_tests/oasis/ci node js/tests/oasis_test.mjs
 ```

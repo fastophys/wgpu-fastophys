@@ -205,6 +205,13 @@ export function pairwiseSum(values, start = 0, n = values.length) {
     return pairwiseSum(values, start, half) + pairwiseSum(values, start + half, n - half);
 }
 
+/** x rounded to the nearest integer, ties to even (Python's round, cvRound and f64_roundToInt of softfloat) */
+export function roundHalfEven(x) {
+    const floor = Math.floor(x);
+    const fraction = x - floor;
+    return fraction > 0.5 || (fraction === 0.5 && floor % 2 !== 0) ? floor + 1 : floor;
+}
+
 /** np.argmax(values): the index of the first largest value, or of the first nan */
 export function argmax(values) {
     let best = 0;

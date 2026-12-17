@@ -1,15 +1,15 @@
 // The kernel files of the kernels that only the browser version runs (KERNELS: the *_bounds kernels of its cells of
-// 16 x 16 pixels, region_traces.wgsl and the rolling mean of frame_texture.wgsl), captured in runs of the page
-// js/index.html through its UI on a crop of a test movie (python/tests/kernels/kernel_data.py), as
-// make_kernel_files.py captures the Python version: a run that counts the dispatches of each kernel, then a run that
-// captures the middle one with its bindings before and after (kernels/gpu_capture.js, appended to the gpu.js that the
-// page loads, so that js/src/ stays as it is). The rolling mean is captured at its first dispatch, since the number of
-// its dispatches follows the rendering. The file of each kernel, in the format of store.py, goes to
-// data/kernel_tests/kernels/<set>/<movie>/<kernel>.h5, beside those of the Python version. The steps: the motion
-// correction and a rolling mean of 5 frames in its tab, the compression and a region of one pixel in its tab, the
-// filters of the one-photon pipeline, the initialization, the filtered demixing of the one-photon pipeline and the
-// demixing pass. The kernel config is that of the tuning with the original kernel files, as make_kernel_files.py runs
-// them. Usage, from the root of the repository:
+// 16 x 16 pixels, region_traces.wgsl, the rolling mean of frame_texture.wgsl and the kernels of the deconvolution),
+// captured in runs of the page js/index.html through its UI on a crop of a test movie
+// (python/tests/kernels/kernel_data.py), as make_kernel_files.py captures the Python version: a run that counts the
+// dispatches of each kernel, then a run that captures the middle one with its bindings before and after
+// (kernels/gpu_capture.js, appended to the gpu.js that the page loads, so that js/src/ stays as it is). The rolling mean
+// is captured at its first dispatch, since the number of its dispatches follows the rendering. The file of each kernel,
+// in the format of store.py, goes to data/kernel_tests/kernels/<set>/<movie>/<kernel>.h5, beside those of the Python
+// version. The steps: the motion correction and a rolling mean of 5 frames in its tab, the compression and a region of
+// one pixel in its tab, the filters of the one-photon pipeline, the initialization, the filtered demixing of the
+// one-photon pipeline, the demixing pass and the deconvolution. The kernel config is that of the tuning with the
+// original kernel files, as make_kernel_files.py runs them. Usage, from the root of the repository:
 //
 //     MOVIE=2p|1p GPU=<gpu> [SET=ci] [POWER=low-power] node js/tests/kernel_capture.mjs
 //
@@ -42,6 +42,24 @@ const KERNELS = [
     "spatial_hals_bounds.spatial_hals_bounds_u_diff",
     "standard_image_bitmasks_bounds.standard_image_bitmasks_bounds",
     "temporal_hals_w_bounds.temporal_hals_w_bounds",
+    "trace_noise.noise_segments",
+    "trace_noise.noise_totals",
+    "trace_decay.frame_sums",
+    "trace_decay.lag_sums",
+    "trace_decay.decay_estimate",
+    "oasis_ar1.select_counts",
+    "oasis_ar1.select_digit",
+    "oasis_ar1.select_next",
+    "oasis_ar1.initial_baseline",
+    "oasis_ar1.merge_frames",
+    "oasis_ar1.merge_pools",
+    "oasis_ar1.residual_sums",
+    "oasis_ar1.fit_sums",
+    "oasis_ar1.shift_sums",
+    "oasis_ar1.update_baseline",
+    "oasis_ar1.check_fit",
+    "oasis_ar1.update_shift",
+    "oasis_ar1.outputs",
 ];
 // the kernels captured at their first dispatch, not at the middle one
 const FIRST_DISPATCH = ["frame_texture.frame_mean_texture"];
@@ -152,6 +170,7 @@ async function runSteps() {
         await runStep("#demix-filtered", "^filtered demixing|no signals|error");
     }
     await runStep("#demix", "^demixed|no signals|error");
+    await runStep("#deconvolve", "^deconvolved|error");
     return nFrames;
 }
 

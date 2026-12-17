@@ -80,14 +80,16 @@ export class RegionTraces extends GPUComputation {
 
     /**
      * The traces of signals into out from row row on, rows of n_frames_padded values: in row row + i the row signals[i]
-     * of traces, the traces of the signals [n_signals, n_frames_padded], times scales[i]. Submits the work.
+     * of traces, the traces of the signals [n_signals, n_frames_padded], times scales[i], plus constants[i] if given.
+     * Submits the work.
      */
-    writeScaledTraces(traces, signals, scales, out, row = 0) {
+    writeScaledTraces(traces, signals, scales, out, row = 0, constants = null) {
         const { nFramesPadded } = this._compressionBuffers;
         const terms = signals.map((signal, i) => ({
             components: Uint32Array.of(signal),
             weights: Float32Array.of(scales[i]),
             offset: (row + i) * nFramesPadded,
+            constant: constants?.[i] ?? 0,
         }));
         this._encodeWeightedRows("scaled", traces, terms, this._getZeros(), out);
     }
@@ -163,9 +165,9 @@ export class RegionTraces extends GPUComputation {
 
     /**
      * Sums of the rows of matrix, rows of n_frames_padded values, with weighted_rows of region_traces.wgsl, one
-     * dispatch per trace: for each { components, weights, offset } of traces, the sum of weights[j] times the row
-     * components[j], plus base, into out from the value offset on. key names the shader of the buffers. Submits the
-     * work.
+     * dispatch per trace: for each { components, weights, offset, constant } of traces, the sum of weights[j] times the
+     * row components[j], plus base and constant (0 if not given), into out from the value offset on. key names the
+     * shader of the buffers. Submits the work.
      */
     _encodeWeightedRows(key, matrix, traces, base, out) {
         const nFrames = this._compression.shape[0];
@@ -173,13 +175,15 @@ export class RegionTraces extends GPUComputation {
         const nTerms = traces.reduce((total, trace) => total + trace.components.length, 0);
         const components = new Uint32Array(Math.max(1, nTerms));
         const weights = new Float32Array(Math.max(1, nTerms));
-        // the terms of each dispatch, the first value of its trace, and its first term
+        // the terms of each dispatch, the first value of its trace, its first term, and the bits of its constant
         const rows = [];
         let first = 0;
         for (const trace of traces) {
             components.set(trace.components, first);
             weights.set(trace.weights, first);
-            rows.push(new Uint32Array([trace.components.length, trace.offset, first, 0]));
+            const row = new Uint32Array([trace.components.length, trace.offset, first, 0]);
+            new Float32Array(row.buffer)[3] = trace.constant ?? 0;
+            rows.push(row);
             first += trace.components.length;
         }
         const buffers = {

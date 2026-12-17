@@ -21,18 +21,19 @@ images and the plots, and 2D canvases for the colorbars.
 | Tuning panel | `tuning-panel`, with `tune-again` | A modal `dialog` with the stored config of each adapter, see `tuning_panel.js`. "tune again" removes the stored configs and reloads the page. It is disabled after the first drop. |
 | Movie | `movie-info` | In the top bar: the name of the movie, its frames, frame size and dtype, and the frame rate of the card of the compression. |
 | Status | `status` | In the top bar: the state, the step, the iteration, or an error. |
-| WebGPU notice | `no-webgpu` | A box with guides to turn on WebGPU. An inline script shows it when the browser has no `navigator.gpu`. |
+| WebGPU notice | `no-webgpu` | A modal `dialog` for a browser without a WebGPU adapter. It recommends Firefox on Linux and Windows, where the web app runs faster than in Chrome, and Safari on Mac, the only browser that runs it there. It gives the settings of `about:config` that turn on WebGPU in Firefox on Linux, and links to guides for Firefox, Chrome, Safari and Edge. An inline script opens it when the browser has no `navigator.gpu`. `listAdapters` opens it when the browser gives no adapter. Neither opens it while the Safari notice is open. |
+| Safari notice | `use-safari` | A modal `dialog` on a Mac in a browser other than Safari: "On Mac, this web app only works in Safari. Open this page in the latest version of Safari." An inline script opens it at each load of the page: the user agent has `Macintosh`, and `navigator.vendor` is not Safari's `Apple Computer, Inc.`, the test of `IS_SAFARI` in `gpu.js`. The tuning and its first-visit dialog wait for its close. |
 | Panel of the steps | `steps` | The cards of the steps at the left, see "The cards of the steps". |
 | Main area | `main` | The drop zone, or the viewer of the movie. |
-| Drop zone | `drop` | Visible while no movie is open. A drop anywhere on the page opens a file or a folder, see `openDrop`. The class `over` highlights it while a drag is over the page. Its note says what the published site counts, see "Usage counts". |
+| Drop zone | `drop` | Visible while no movie is open. A drop anywhere on the page opens a file or a folder, see `openDrop`. The class `over` highlights it while a drag is over the page. |
 | Viewer | `viewer` | The tab bar, the image box, the slider and the plots. Visible while a movie is open. |
 | Tab bar | class `viewer-bar`, with `tabs` (`tab-motion-correction`, `tab-compression`, `tab-initialization`, `tab-demixing`) | One tab for each step, see "The tabs". |
 | Options row | class `view-options`, below the tab bar and above the titles, with the options of each tab, class `tab-options`: `show-template`, `rolling-window`, `lasso`, `superpixel-radius`, `superpixel-alpha`, `show-contours`, `overlay-signals`, `show-compressed` | The options of the view of the active tab, see "The tabs". It keeps its height in every tab, so the images keep their size. |
-| Image titles | `image-titles` | The title of each image of the active tab, above it, class `image-title`, see `placeImages`. |
+| Image titles | `image-titles` | The title of each image of the active tab, above it, class `image-title` in a heading of class `image-heading`, see `placeImages`. Once a run computed the projections of a movie image, its heading also has a switch for each projection, `projection-<kind>-<name>` in a label of class `projection-switch`: "mean" and "max" in the tab of the motion correction, "max" in the other tabs, see "Projections". |
 | First-visit dialog | `first-visit`, with the choices of the adapters (class `choice`, `data-power`) and `begin-tuning` | A modal `dialog` before the tuning of adapters without a stored config, see "The first-visit dialog". |
-| Start dialog | `start-dialog`, with `dataset`, `start-frame-rate`, `start-motion-correction`, `start-compression` and `start` | A modal `dialog` after a drop, see `start_dialog.js`: the dataset menu of a file or folder with several arrays, then the frame rate and the first step. |
+| Start dialog | `start-dialog`, with `dataset`, `start-frame-rate`, `start-motion-correction`, `start-compression`, `usage-analytics` and `start` | A modal `dialog` after a drop, see `start_dialog.js`: the dataset menu of a file or folder with several arrays, then the frame rate and the first step. Below them, the collapsed section "Usage analytics" says what the published site counts, see "Usage counts". |
 | Error dialog | `error-dialog`, with `copy-error` and `close-error` | A modal `dialog` with the errors of the page and their stack traces, see "An error: the error dialog". |
-| Image box | `images` | Holds the image canvas, the colorbar canvases and the polygon of a drag with the lasso (`lasso-path`, an SVG element). Its CSS position is `relative`. With the class `lasso`, the cursor over the images is a crosshair. |
+| Image box | `images` | Holds the image canvas, the colorbar canvases, the polygon of a drag with the lasso (`lasso-path`, an SVG element) and the label of the crosshair (`crosshair-pixel`). Its CSS position is `relative`. With the class `lasso`, the cursor over the images is a crosshair. |
 | Image canvas | `canvas` | The WebGPU canvas of three.js. It shows the images of the active tab in one row. Its attribute `data-vectors` holds the number of vectors that it shows, for the tests. |
 | Colorbar canvases | class `colorbar` | One 2D canvas per image, at the right of the image, in absolute position. `addImage` creates them. |
 | Shift plots | `shift-plots` | The plots of the shifts of the motion correction (`LinePlots` of `line_plots.js`), in the tab of the motion correction after a run. At most 3 subplots in view, more in a scroll. |
@@ -47,8 +48,8 @@ images and the plots, and 2D canvases for the colorbars.
 `index.html` loads geotiff.js and ml-matrix as UMD scripts, with the globals `GeoTIFF` and `mlMatrix`. An import map
 gives three.js to the modules as `three/webgpu` and `three/tsl`.
 
-The inline scripts of the WebGPU notice and of the copyright notice are not in `main.js` on purpose. A browser that
-cannot load the modules of the page also shows the WebGPU notice and the year.
+The inline scripts of the Safari and WebGPU notices and of the copyright notice are not in `main.js` on purpose. A
+browser that cannot load the modules of the page also shows the notices and the year.
 
 ## The cards of the steps
 
@@ -57,10 +58,11 @@ steps, in the order of `STEPS`:
 
 | Step | Title | Run button | Function of the run |
 |---|---|---|---|
-| `motionCorrection` | Motion correction | `motion-correct`, and the save button `save-motion-correction` | `motionCorrect` |
+| `motionCorrection` | Motion correction | `motion-correct`, and the export button `export-motion-correction` | `motionCorrect` |
 | `compression` | Compression | `compress` | `compress` |
 | `initialization` | Initialization | `initialize` | `initialize` |
-| `demixing` | Demixing | `demix`, and the save button `save-demixing` | `demix` |
+| `demixing` | Demixing | `demix`, and the export button `export-demixing` | `demix` |
+| `deconvolution` | Deconvolution | `deconvolve` | `deconvolve` |
 
 A card has a header with its number, title and status, a form with the basic fields and an advanced section, a line
 for messages, a progress bar, its run button, and "defaults", which sets the defaults of the step.
@@ -78,6 +80,7 @@ iteration:
 | Filters | the global signal filter, or the highpass, which submits all its batches at once |
 | Initialization | the local correlation image and its peaks, or the pure superpixels |
 | Demixing passes | the current iteration; the loop closes the generator of the pass |
+| Deconvolution | the current wait for the GPU of a group of signals: the estimates, the merges, or the sums of an update |
 
 The card then shows "aborted", without a result, as after an error: the next run of any step frees the GPU memory
 first. A run whose last progress report came before the abort ends normally.
@@ -114,8 +117,8 @@ The status of a card is in its header:
 `canRun(step)` enables the run button of a step when a movie is open, the start dialog chose the first step, no step
 runs, and the values of the card have no errors. The motion correction also needs a raw movie that starts with it.
 The compression of a raw movie without a run of the motion correction needs valid values in the card of the motion
-correction, because it estimates the shifts with them. The initialization needs the result of the compression, and
-the demixing the result of the initialization.
+correction, because it estimates the shifts with them. The initialization needs the result of the compression, the
+demixing the result of the initialization, and the deconvolution the result of the demixing.
 
 After each change of a value, `storeValues` writes the values of the cards into `localStorage` (`VALUES_KEY`), without
 the frame rate. `createSteps` reads them at the next load (`loadStoredValues`). A new kind of motion correction sets
@@ -123,21 +126,22 @@ the template passes of masknmf for that kind (`TEMPLATE_PASSES`): 3 for rigid, 1
 
 ## The tabs
 
-The tab bar at the top of the viewer has one tab for each step. The main area shows the images and plots of the
-active tab only (`layoutTab`):
+The tab bar at the top of the viewer has one tab for each step but the deconvolution, whose results show in the tab of
+the demixing (`tab` of `STEP_CARDS`). The main area shows the images and plots of the active tab only (`layoutTab`):
 
 | Tab | Images (`getTabImages`) | Below the images |
 |---|---|---|
 | Motion correction | The raw movie. After a run also the motion corrected frames, and the template with the template switch. The patches of the motion correction over the raw and the motion corrected movie. | The shift plots, after a run |
 | Compression | The movie that the compression read: the motion corrected frames, or the movie. Then the compressed frames. The region over both. | The plot of the region, after a run |
 | Initialization | The local correlation image with its superpixels. Before it, the compressed frames. | None |
-| Demixing | The compressed, AC, residual and fluctuating background frames that the movie options choose, with the contours of the signals. | The signal plots |
+| Demixing | The compressed, AC, residual and fluctuating background frames that the movie options choose, with the contours of the signals. | The signal plots, with the fit and the spikes of each signal after the deconvolution |
 
 - The tab of the motion correction shows only for a raw movie that does not start with the compression
   (`getFirstTab`). Else the first tab is the compression.
 - `updateTabs` enables the first tab, the tabs of the steps with a result, and the tab of the running step. If the
   active tab is disabled, the first tab becomes active.
-- A run activates the tab of its step (`runStep`). A click on a tab activates it (`setActiveTab`).
+- A run activates the tab of its step (`runStep`), the tab of the demixing for the deconvolution. A click on a tab
+  activates it (`setActiveTab`).
 - All tabs share the view, the slider and the frame.
 - The template switch creates the image of the template at its first use (`addTemplateImage`): the template of the
   motion correction, with the colormap of the movie over the range of the template. A loaded file without a template
@@ -148,16 +152,17 @@ The row below the tab bar shows the options of the view of the active tab, once 
 
 | Tab | Options |
 |---|---|
-| Motion correction | The template switch (`show-template`). The window of the rolling mean (`rolling-window`), an odd number of frames, 1 by default: the raw and the motion corrected movie show the mean of the frames around the frame, see "The rolling mean". An even number becomes the odd number after it. These options show also before the first run. |
+| Motion correction | The template switch (`show-template`). The window of the rolling mean (`rolling-window`), an odd number of frames, 1 by default and again at each new movie (`loadMovie`): the raw and the motion corrected movie show the mean of the frames around the frame, see "The rolling mean". An even number becomes the odd number after it. These options show also before the first run. |
 | Compression | The lasso switch (`lasso`): a drag on an image draws a polygon around the pixels of the region, in place of a pan. |
 | Initialization | The radius r of the squares of the superpixels, 0 to 10 pixels, 2 by default: squares of 2 r + 1 pixels. The alpha of their colors, 0 to 1. `drawSuperpixels` draws the squares again at each change. |
 | Demixing | The "movie options" button (`movie-options-button`): it opens a menu with a switch for each image of the demixing tabs (`changeMovieOptions`): compressed, demixed reconstruction, residual and fluctuating background (U q0 q1[:, t], the ring term of the frame, 0 without a ring term). The first three are on by default. The last switch that is on cannot be turned off. Both demixing tabs use the same switches. Escape or a press outside the menu closes it. The contour switch (`show-contours`): the contours of the signals over the images of the tab, on by default. The overlay switch (`overlay-signals`): the traces of the chosen signals in one subplot with a legend, in place of one subplot each. The compressed switch (`show-compressed`): under each trace, the mean of the compressed movie over the support of the footprint, see "The signal plots". |
 
 The crosshair switch (`crosshair`) is at the end of the row in every tab. With it, the pointer over an image draws a
 crosshair in every image of the tab: a horizontal and a vertical line through the center of the pixel under the
-pointer, across the whole image (`drawCrosshair`, three.js line segments). `render` draws it again, so it follows a pan
-or a zoom. It goes when the pointer leaves the images. The image box holds the pixel in its `data-crosshair` attribute,
-"col,row", for the tests.
+pointer, across the whole image (`drawCrosshair`, three.js line segments). At the top right of the image under the
+pointer, the label `crosshair-pixel` gives the row and the column of that pixel, from 0: "row 12, col 34". `render`
+draws both again, so they follow a pan or a zoom. They go when the pointer leaves the images. The image box holds the
+pixel in its `data-crosshair` attribute, "col,row", for the tests.
 
 Each overlay shows in the tab of its step only (`placeImages`): the patches in the tab of the motion correction, the
 region in the tab of the compression, and the contours in the tab of the demixing.
@@ -170,7 +175,7 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | Variable | Holds | Set by |
 |---|---|---|
 | `adaptersListed` | A promise of the entries of the device menu: `{ powerPreference, label, configKey }` each. | `listAdapters`, at the load of the page |
-| `adaptersTuned` | A promise that resolves when the tuning ends, after the first-visit dialog if it shows. | `prepareTuning`, at the load of the page |
+| `adaptersTuned` | A promise that resolves when the tuning ends, after the close of the Safari notice and the first-visit dialog if they show. | `prepareTuning`, at the load of the page |
 | `device` | The `GPUDevice` of the computations and of three.js. | `loadMovie`, at the first drop |
 | `renderer` | The `THREE.WebGPURenderer` of the image canvas, on `device`. | `loadMovie`, at the first drop |
 | `scene`, `camera` | The three.js scene and its `OrthographicCamera`. | `loadMovie`. `resize` sets the left and right of the camera. |
@@ -178,7 +183,7 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `opening` | `true` while `loadMovie` opens a movie. | `loadMovie` |
 | `raw`, `imageNames` | Whether the movie is a raw movie, of 8-bit or 16-bit integers. The names of the images of the row: `RAW_IMAGE_NAMES` for a raw movie, else `IMAGE_NAMES`. | `loadMovie` |
 | `movieTexture`, `movieRange` | The `r32float` texture of the movie frame that the movie image shows, and the contrast range of the movie image. | `addMovieImage`, `loadMovie`. `showFrame` writes the texture. |
-| `cards`, `saveButton`, `saveResultsButton` | The `StepCard` of each step by step, the save button of the card of the motion correction, and the save button of the card of the demixing. | `createSteps` |
+| `cards`, `exportButton`, `exportResultsButton` | The `StepCard` of each step by step, the export button of the card of the motion correction, and the export button of the card of the demixing. | `createSteps` |
 | `firstStep` | The first step of the start dialog: `"motionCorrection"` or `"compression"`, or `null` before the dialog. | `chooseStart` |
 | `running` | The step that runs, or `null`. | `runStep` |
 | `runs` | The last run of each step by step: `{ values, detail }`, the values of the card at the run and the text after the status. `null` without a result. | `runStep`, `prepareRun`, and `compress` for the shifts that it estimates |
@@ -190,6 +195,8 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `requestedTrace`, `tracing` | The region whose trace before the compression `setRegion` asked for during the computation of another one, and the promise of those computations. | `setRegion`, `computeMovieTraces` |
 | `lasso` | A drag with the lasso: the index of its image in the row, its points in the field of view and on the page, or `null`. | `startPan`, `pan`, `endPress` |
 | `corrected` | The `MotionCorrectedFrames` of the motion correction. | `showMotionCorrection` |
+| `projectionImages` | The projections of the movie images, by the step whose run computed them, then by the name of the image: `{ mean, max }` of the raw and the motion corrected movie, `{ max }` of the others, `Float32Array`s on the CPU. See "Projections". | `motionCorrect`, `compress`, `filterCompression`, `computeDemixingMaxImages`; `prepareRun` and `clearMovie` remove them |
+| `projectionSwitches` | The switches of the projections that are on, `"kind name"` each, see "Projections". | The switches of `placeImages`, `clearMovie` |
 | `rolling` | The `RollingFrames` of the tab of the motion correction with a window of more than one frame, or `null`. | `showMovieFrames`, `clearImages` |
 | `shiftTraces` | `[rows, columns]`, two `Float32Array`s: the row and the column shift of each frame. For piecewise rigid shifts, the mean over the patches. | `showMotionCorrection` |
 | `vectors` | `{ lines, centers }` of piecewise rigid shifts: the `LineSegments` of the vectors, and the center `[row, column]` of each patch. Else `null`. | `showMotionCorrection` |
@@ -205,6 +212,7 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `frames` | The `DemixingFrames`. | `showCompression` |
 | `demixer` | The `Demixer`, after the first initialization. | `computeInitialization` |
 | `signals` | The `SignalBuffers` that the AC and residual images show. | `showSignals` |
+| `deconvolution` | `{ deconvolver, signals }` of the last deconvolution: its `Deconvolver`, whose outputs stay on the GPU, and the `SignalBuffers` that it deconvolved, or `null`. | `deconvolve`, `removeDeconvolution`, `clearImages` |
 | `rois` | `{ signals, contours, centers, values }` of the signals of the last contours. | `updateRois` |
 | `chosenSignals`, `hoveredSignal` | The chosen signals in the order of their choice, `{ signal, color }` each, `color` the index of its color in `GLASBEY_LIGHT`, and the chosen signal under the pointer, or `null`. | `chooseSignal`, `hoverSignal`, `showSignals`, `clearImages` |
 | `signalLines` | The buffer of the lines of the signal plots, see "The signal plots", or `null`. | `updateSignalPlots`, `clearImages` |
@@ -227,7 +235,7 @@ different GPUs differ.
 
 | Adapters | Entries of the device menu |
 |---|---|
-| None, or no WebGPU | None. `listAdapters` disables the menu. |
+| None, or no WebGPU | None. `listAdapters` disables the menu, and the status says that the browser has no WebGPU or no adapter. Without an adapter, `listAdapters` opens the WebGPU notice, unless the Safari notice is open. Without WebGPU, the inline script of the notices opened one of them before. |
 | One | One entry: the name of the adapter, or "the only adapter" if the browser gives no name. |
 | Two | "high performance" and "low power", each with the name of its adapter if the browser gives one. |
 
@@ -241,14 +249,16 @@ change of the menu stores its value as the new default adapter.
 
 ### The first-visit dialog: `prepareTuning(adapters)`
 
-If one or more adapters have no stored config, `prepareTuning` first shows the first-visit dialog
-(`first_visit_dialog.js`, `first-visit`). The tuning waits for its begin button:
+`prepareTuning` starts after the close of the Safari notice, if it shows. If one or more adapters have no stored config,
+`prepareTuning` first shows the first-visit dialog (`first_visit_dialog.js`, `first-visit`). The tuning waits for its
+begin button:
 
 | Part | Content |
 |---|---|
+| Warning | At the top, in an orange box (class `dialog-warning`, the colors `--warning` and `--warning-soft` of `theme.css`): "Note: This app is unpolished and might crash your browser. If you have important unsaved work open in other browser windows/tabs you might lose it." |
 | Text | "GPU kernel parameters must be tuned the first time you use this web app. This determines the optimal performance parameters for your specific hardware. This takes about 30 seconds per GPU." and "Please close any programs or browser tabs that are currently using the GPU before you begin tuning." |
 | Default GPU | One choice for each entry of the device menu, the entry of the menu chosen first. Its title is the text of the entry: the name of the GPU where the browser gives one, as Chrome does, else the power preference, as in Firefox. Its text: "usually the integrated GPU" for low power, "often the dedicated GPU" for high performance, "the only GPU that this browser gives" for one entry. |
-| Firefox | In other browsers: "We recommend Firefox: it reads movie files about 2.5 times faster than Chrome." |
+| Firefox | In other browsers, except on a Mac: "We recommend Firefox: it reads movie files about 2.5 times faster than Chrome." |
 | Begin (`begin-tuning`) | Closes the dialog. Its choice becomes the entry of the device menu and the default adapter in `localStorage`. Then `tuneAdapters` tunes. |
 
 Escape does not close the dialog. A visit with a stored config for each adapter shows no dialog, also without a default
@@ -409,6 +419,9 @@ change the demixer, which keeps the local correlation image of the last `madThre
 `SignalBuffers` of the last initialization when it collects them. A new run of the motion correction drops the motion
 correction on the CPU. A new run of the motion correction or of the compression drops the compression on the CPU.
 
+A new deconvolution only removes the last one (`removeDeconvolution`): its lines in the signal plots and its outputs
+on the GPU. It reads the traces of the demixing and does not change them, so the demixing keeps its GPU memory.
+
 ### An error: the error dialog
 
 An error of the page opens the error dialog (`error_dialog.js`, `error-dialog`), so that the user sees it without the
@@ -421,7 +434,7 @@ dialog selects the text. "Close" or Escape closes the dialog and empties it. The
 | An error of a run of a step (`runStep`), except a `NoSignalsDetectedError` and an abort | the title of the card and "failed", for example "Compression failed" |
 | An uncaptured WebGPU error, and the loss of the device (`createDevice`) | "WebGPU error", "The WebGPU device was lost" |
 | An error of the tuning of an adapter (`tuneAdapters`) | "Could not tune the kernels of" the adapter, with a note: the kernels use their default parameters until the next visit |
-| An error of the opening of a movie, of a drop, of the highpassed image, of a save or of the traces of a region | "Could not open the movie", for example |
+| An error of the opening of a movie, of a drop, of the highpassed image, of an export or of the traces of a region | "Could not open the movie", for example |
 | An error of the contours of new signals (`showSignals`), which does not stop the step | "Could not compute the contours of the signals" |
 | An exception that no code of the page catches, also in a promise | "Unexpected error" |
 | A movie too small for the pipeline and the first step of the start dialog, with no error text: a note with the limits and the size of the movie | "This movie is too small for the" pipeline "pipeline" |
@@ -439,10 +452,20 @@ such as the start dialog after a drop: `show` opens it again when the focus is o
    the kind of the card chooses. Both get masknmf's `frame_batch_size` of 300 (`FRAME_BATCH_SIZE`).
 2. `computeTemplate(corrector, values.templatePasses, card)` runs `corrector.computeTemplate(movie, { numIterations })`.
    The progress bar of the card moves without a value during the first template, then counts the steps.
-3. `corrector.motionCorrect(movie)` estimates the shifts. The progress bar counts the frames.
+3. `MotionCorrectionProjections(movie, corrector).motionCorrect()` estimates the shifts. In the same read of the raw
+   movie, it computes the mean and the max projections of the raw and the motion corrected movie, into
+   `projectionImages.motionCorrection` by the names of their images, `movie` and `corrected`. The frames before the
+   last change of masknmf's window are read again. If the raw frames of a batch do not fit one part of the corrector
+   (`getEstimationBytes`), `corrector.motionCorrect(movie)` estimates the shifts without the projections. The progress
+   bar counts the frames. With the metrics switch of the card (`metrics`), both pass `metrics: true` to the corrector,
+   which computes the metrics of the motion correction in the same read (`MotionCorrectionMetrics`, see
+   `computation.md`) into `result.metrics`. The metrics make the run several times slower.
 4. `corrector.destroy()` frees the GPU buffers of the corrector.
 5. `showMotionCorrection(result)` shows the result.
-6. The status shows "motion corrected, rigid", or "motion corrected, piecewise rigid, R x C patches".
+6. The status shows "motion corrected, rigid", or "motion corrected, piecewise rigid, R x C patches". With the metrics,
+   the message of the card ends with their summary (`getMetricsSummary`), raw then corrected: "Raw → corrected: mean
+   correlation with the template 0.721 → 0.766, crispness 28,840 → 38,660, mean flow norm 552 → 91.9 px". The
+   crispness is that of the mean image, and the flow norm the mean of the norms of the flows of the averaged frames.
 
 `showMotionCorrection(result)` does these steps:
 
@@ -460,15 +483,20 @@ its group `RigidRegistrationArray` or `PiecewiseRigidRegistrationArray`. For exa
 `RigidRegistrationArray.export` writes such a file in Python. Without such a movie, the status shows "name holds a
 motion correction: start its raw movie with the motion correction". If the file has a template of another size than
 the movie, the card shows an error. Else `showMotionCorrection` shows it, the card gets the kind of its shifts and
-the status "done · loaded", and the status shows "name: the rigid motion correction of N frames".
+the status "done · loaded", and the status shows "name: the rigid motion correction of N frames". A file of the export
+with the group `metrics` also gives the metrics: the switch of the card turns on, the message ends with their summary,
+and the shift plots show their subplots.
 `MotionCorrection` checks the number of frames. A later file replaces the motion correction, and the results after
 it.
 
-### Save of the motion correction: `saveMotionCorrection()`
+### Export of the motion correction: `downloadMotionCorrection()`
 
-`exportMotionCorrection(motionCorrection)` gives the bytes of masknmf's HDF5 file. The page downloads them as
-`<movie name>_motion_correction.hdf5`. `updateSteps` disables the save button without a motion correction, and for a
-loaded file without a template.
+`exportMotionCorrection(motionCorrection)` gives the bytes of masknmf's HDF5 file. With the metrics, the file also
+has the group `metrics`, which masknmf does not read: `correlations`, `mean_images`, `correlation_images`, `crispness`,
+`flow_norms`, `flow_magnitudes` and `flow_magnitude_images`, each with the raw frames at index 0 and the motion
+corrected frames at index 1, and `border`, the rows and the columns left out at each edge. The names are those of the
+Python version. The page downloads them as `<movie name>_motion_correction.hdf5`. `updateSteps` disables the export
+button without a motion correction, and for a loaded file without a template.
 
 ### The compression: `compress(values, card)`
 
@@ -489,6 +517,9 @@ loaded file without a template.
    the minimum and maximum of 10 PMD frames: the contrast range of the compressed, AC and residual images. `addImage`
    adds these three images, which show the textures `frames.pmd`, `frames.ac` and `frames.residual`, and the contour
    overlay of the AC and residual images.
+7. `computeMaxImages(frames, card)` computes the max projection of the compressed movie
+   (`DemixingFrames.computeMaxImages`) into `projectionImages.compression`, with the progress in the card. The console
+   shows its time, which the time of the run includes.
 
 ### The initialization: `initialize(values, card)`
 
@@ -514,7 +545,11 @@ superpixels.
    of the initialization, with the values of the card and the `sign` of the last run of the initialization.
 3. After each `await iterations.next()`, `main.js` updates the UI. See the next section.
 4. When the generator ends, `main.js` computes the contours of the final signals and waits for them.
-5. The status shows "demixed, n signals". The progress bar disappears. `main.js` destroys the detrender.
+5. `computeDemixingMaxImages("demixing", card)` computes the max projections of the AC, residual and fluctuating
+   background frames of the final signals into `projectionImages.demixing`. The one-photon pipeline does the same after
+   its filtered demixing (`projectionImages.filteredDemixing`), and after its filters for the frames without the global
+   signal and the highpassed frames (`projectionImages.filters`). The time of the run includes them.
+6. The status shows "demixed, n signals". The progress bar disappears. `main.js` destroys the detrender.
 
 Errors stop the pass. A `NoSignalsDetectedError` shows "no signals: ...", other errors "error: ...". A new run of the
 demixing runs the pass again from the same initialization, see "A run of a step".
@@ -531,12 +566,32 @@ demixing runs the pass again from the same initialization, see "A run of a step"
 `demixer.signals` is a new object after each change of the support of the footprints or of the number of signals:
 merges, deletions, mask expansions and despeckle. The values of `a` and `c` change in place in the other iterations.
 
-### Save of the demixing results: `saveDemixingResults()`
+### The deconvolution: `deconvolve(values, card)`
+
+1. `new Deconvolver(nSignals, nFrames, nFramesPadded)` for the signals of the last pass (`deconvolution.js`).
+2. `deconvolver.deconvolve(signals.buffers.temporalDemixed, { order, decayTime, riseTime, frameRate, onProgress })`
+   runs oasis's `deconvolve` on the trace of each signal, with the model of the card: AR(1) on the GPU, AR(2) in Web
+   Workers. The decay time of the card, and for AR(2) its rise time, give g at the frame rate of the compression.
+   Without the decay time, the deconvolution estimates g of each trace. The progress bar counts the signals.
+3. `deconvolution` keeps the `Deconvolver` and the signals that it deconvolved. Its outputs stay on the GPU.
+   `updateSignalPlots` adds the fit and the spikes of the chosen signals to the signal plots.
+4. The status shows "deconvolved, n signals". For estimated coefficients, the message of the card shows the median of
+   the decay times of the traces, and for AR(2) of their rise times, as oasis's `ar1_to_tau` and `ar2_to_tau` give
+   them. For given times, it shows the number of signals.
+
+The card has three fields: the model, AR(1) or AR(2); the decay time, optional; and the rise time, which shows only for
+AR(2) with a given decay time, as oasis takes a rise time only with a decay time.
+
+An error or an abort destroys the outputs of the run. The demixing keeps its results.
+
+### Export of the demixing results: `downloadDemixingResults()`
 
 `demixer.getResults()` reads back masknmf's `DemixingResults` of the last pass, and `exportDemixingResults` gives the
-bytes of its HDF5 file. The page downloads them as `<movie name>_2p_results.hdf5`, or `<movie name>_1p_results.hdf5`
-with the one-photon pipeline: the names of the export of the Python version. `updateSteps` disables the save button
-while a step runs and without a run of the demixing.
+bytes of its HDF5 file. After a deconvolution of these signals, the file also holds the group `Deconvolution`
+(`Deconvolver.getResults`): oasis's `c` and `s` `[n_frames, n_signals]`, and `b`, `g`, `sn` and `lam` `[n_signals]`.
+The page downloads the bytes as `<movie name>_2p_results.hdf5`, or `<movie name>_1p_results.hdf5` with the one-photon
+pipeline: the names of the export of the Python version. `updateSteps` disables the export button while a step runs and
+without a run of the demixing.
 
 ### A new frame: `showFrame(t)`
 
@@ -576,7 +631,9 @@ texture, a uniform or a mesh must call `render()`.
 
 ### Images
 
-`createImage(gpuTexture, height, width, colormap)` returns `{ mesh, vmin, vmax, colormap }`:
+`createImage(gpuTexture, height, width, colormap)` returns `{ mesh, vmin, vmax, colormap, colormapNode, frameMaterial,
+projection, frameColorbar }`. `createImageMaterial` makes the material of the plane, `frameMaterial`. `projection` and
+`frameColorbar` hold the projection of the image, see "Projections".
 
 - `mesh` is a plane of `width` x `height` units with a `MeshBasicNodeMaterial`.
 - Its color node reads the texel of the pixel `viewPixel(height, width)` with `textureLoad`, so no filtering occurs.
@@ -594,6 +651,40 @@ texture, a uniform or a mesh must call `render()`.
 | `initialized` | `localCorrelationTexture` | `showSuperpixels`, at each initialization | gray | Minimum and maximum of the image | Superpixels |
 | `ac` | `frames.ac` | `DemixingFrames` | plasma | As `compressed` | Contours |
 | `residual` | `frames.residual` | `DemixingFrames` | plasma | As `compressed` | Contours |
+
+### Projections
+
+A run computes the projections of the movie images on the CPU, into `projectionImages` by its step and by the name of
+the image:
+
+| Run | Images | Projections |
+|---|---|---|
+| Motion correction | `movie`, `corrected` | The mean and the max, in the read of the shifts (`MotionCorrectionProjections`) |
+| Compression | `compressed` | The max, after the run (`DemixingFrames.computeMaxImages`) |
+| Filters, one-photon pipeline | `globalRemoved`, `highpassed` | The max, after the run |
+| Demixing, filtered demixing | `ac`, `residual`, `background`; `filteredAc`, `filteredResidual`, `filteredBackground` | The max of the signals at the end of the run |
+
+`getProjections(name)` gives the projections of an image in the active tab: the mean and the max in the tab of the
+motion correction, the max in the other tabs. Once a run computed them, `placeImages` adds a switch for each to the
+title of the image, "mean" before "max". `projectionSwitches` holds the switches that are on, by kind and image. One
+switch of an image at a time is on: a switch that goes on turns the other one off. The max switch of `corrected` is
+the same switch in the tab of the motion correction and in the tab of the compression. The switches stay on across
+the tabs and the runs. A new movie sets them off. The highpassed raw movie, the template and the local correlation
+image have no switch.
+
+`showProjection(name)`, which `placeImages` calls for each image of the tab, shows the projection of an image whose
+switch is on:
+
+- `createProjection` writes the projection into an `r32float` texture and makes a material of it with the uniforms
+  and the colormap of the image, when it is shown. It replaces the projection of the image before, for example the
+  mean when the max switch goes on. A change of the colormap applies to both materials.
+- The plane shows that material, so the playback does not change it. The colorbar spans the min and the max of the
+  projection, and these are its contrast limits.
+- With the switch off, the plane shows the frames again, and the colorbar gets back the range and the contrast limits
+  that it had before the first projection.
+
+A new run of a step removes the projections of that step and of the later steps (`prepareRun`). Their switches
+disappear until the run computes them again.
 
 ### Overlays
 
@@ -732,6 +823,8 @@ labels show the names of the signals but no values:
 |---|---|
 | One per chosen signal | Its trace, row `i` of `temporalDemixed`, times the mean of the values of its footprint on its support, as masknmf's demixing viewer scales a trace ("lam to scale"): the units of the compressed movie (`writeSignalLines`, `writeScaledTraces` of `RegionTraces`). |
 | One per chosen signal, with the compressed switch | The mean of the compressed movie U V without rescaling over the support of its footprint, masknmf's `compression_array_roi_averages` (`writeCompressedMeans`): a line in the color of the signal mixed halfway to white, under its trace (`underlay`), in the same subplot and range. |
+| One per chosen signal, after the deconvolution of the signals shown | The fit b + c of its deconvolution, `calcium` of the `Deconvolver` times the scale of its trace plus that scale times b (the constant of `writeScaledTraces`): a white line over its trace, named `fit`, in the same subplot and range (`getFitRow`). |
+| One per chosen signal, after the deconvolution | Its spikes s, `spikes` of the `Deconvolver` times the scale of its trace: a line in the color of the signal mixed halfway to white, named `spikes`, in the same subplot and range. |
 
 The support of a footprint is its entries with a value other than 0, in the values of the last contours (`rois`).
 After each iteration of the pass, `writeSignalLines` writes the scaled traces again, and `signalPlots.refresh()`
@@ -757,7 +850,7 @@ three.js draws with a `WebGPURenderer` of their own, on the device of the comput
 
 | Member | Use |
 |---|---|
-| `setSubplots(subplots, { buffer, nFrames, subplotHeight })` | The subplots from the top, `{ key, title, series, legend }` each. With `legend` true, the names of the series are in a legend at the top right of the subplot, each after a line in the color of its series, in place of the row of the title. A series is `{ key, name, color, values }` with its values on the CPU, one per frame, or `{ key, name, color, offset, getValue }` with its values from `offset` on in `buffer`, a storage buffer of f32 of the computations. `getValue(t)`, if given, gives the value at frame `t` for the label. The key of a series is optional. A series with `underlay` true draws under the other series and has no name in the label or the legend; a highlight of its key marks it with the other series of that key. The range of a subplot spans the values of its series. |
+| `setSubplots(subplots, { buffer, nFrames, subplotHeight })` | The subplots from the top, `{ key, title, series, legend, unit }` each, `unit` the text after its values, by default the `unit` of the plots. With `legend` true, the names of the series are in a legend at the top right of the subplot, each after a line in the color of its series, in place of the row of the title. A series is `{ key, name, color, values }` with its values on the CPU, one per frame, or `{ key, name, color, offset, getValue }` with its values from `offset` on in `buffer`, a storage buffer of f32 of the computations. `getValue(t)`, if given, gives the value at frame `t` for the label. The key of a series is optional. A series with `underlay` true draws under the other series and has no name in the label or the legend; a highlight of its key marks it with the other series of that key. The range of a subplot spans the values of its series. |
 | `refresh()` | The ranges and the lines again, after the values in `buffer` changed. |
 | `setFrame(t)` | The white line of each subplot at frame `t`, and the value of each series at `t` in its label. |
 | `setHighlighted(key)` | The subplot of `key` with the background `highlight` behind it, or the series of `key` drawn over the other series of its subplot, which are dimmed. None for `null`. The attribute `data-highlighted` of `element` holds the key, for the tests. |
@@ -779,8 +872,11 @@ The plots draw all lines from storage buffers on the GPU, so that a line of `buf
   each 64 frames of each series, then those of the series of each subplot. A flat range becomes one unit below and
   above its value.
 
-HTML labels over the canvas give the title, the name of each series with its value at the frame, if it has one, and the
-range of a subplot without a series of `buffer`. A click or a drag on a subplot calls `onFrame` with the frame under the
+An HTML label in a band at the top of each subplot gives its title, the name of each series with its value at the
+frame, if it has one, and at the right end the range of a subplot without a series of `buffer`, "low to high". The band
+is `LABEL_HEIGHT` (24) CSS pixels high, and the lines and the white line of the frame stay below it, so no line crosses
+the text. A legend can reach below the band, on its own background. A click or a drag on a subplot calls `onFrame`
+with the frame under the
 pointer. The pointer over a subplot calls `onHover` with its key, over the name or the legend entry of a series with a
 key with that key, and `null` outside them. The highlight plane of a subplot has the render order -1, and the white
 lines 2: three.js sorts objects of the same render order by their materials, and the materials of the lines are older
@@ -790,9 +886,13 @@ than those of the planes.
 
 `updateShiftPlots()` gives `shiftPlots` the subplots of the motion correction: first the mean shifts (`shiftTraces`),
 the row shift in orange and the column shift in blue as in masknmf's `MotionCorrectionVis`; then the shifts of each
-chosen patch (`getPatchShifts`), with the index of the patch as key. `showFrame` moves their white lines. The plots
-take the height of their subplots, at most `MAX_SUBPLOTS` (3) subplots, and more subplots scroll. The images of the
-tab take the height that the plots leave, so they shrink when the subplot of a patch comes and grow when it goes.
+chosen patch (`getPatchShifts`), with the index of the patch as key; then with metrics their two subplots
+(`getMetricsSubplots`), the raw frames in blue and the motion corrected frames in orange, the colors of before and
+after of the region plots: `correlation`, the correlation of each frame with the template, without a unit (the `unit`
+of its subplot), and `flow`, the norm of the flow of the averaged frame that holds each frame. `showFrame` moves their
+white lines. The plots take the height of their subplots, at most `MAX_SUBPLOTS` (3) subplots, and more subplots
+scroll. The images of the tab take the height that the plots leave, so they shrink when the subplot of a patch comes
+and grow when it goes.
 
 ### The patches
 
@@ -978,7 +1078,8 @@ gives the steps to turn the counts on.
 
 `step` is the title of the card in lowercase, `motion correction` for example. `pipeline` is `2p` or `1p`. A drop of
 a file of a motion correction runs `runStep` too, but sends no event. The events hold no file names, no error messages
-and no values of the movie. The note of the drop zone in `index.html` tells the visitors what the site counts.
+and no values of the movie. The collapsed section "Usage analytics" of the start dialog (`start_dialog.js`) tells the
+visitors what the site counts.
 
 ## How to extend the UI
 

@@ -1,0 +1,16 @@
+[package]
+name = "oasis"
+version = "0.1.0"
+edition = "2021"
+description = "oasis 0.3.2's AR(2) deconvolve in float64 for the browser version, a port of its Python code"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

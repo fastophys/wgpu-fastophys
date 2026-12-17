@@ -201,7 +201,7 @@ class RigidMotionCorrector(RawFrameUploader):
         fft_columns.wgsl. None for the cross-correlation fft2(frames) conj(fft2(template)).
     reference_highpass_sigma: float | None
         the sigma of masknmf's highpass filter of the frames that the template and the shifts come from, the
-        reference_highpass_sigma of its SpatialHighpassMotionCorrectionConfig (5 in its one-photon pipeline): CaImAn's
+        reference_highpass_sigma of its SpatialHighpassMotionCorrectionConfig (5 in its one-photon pipeline): masknmf's
         kernel, then the values below 0 set to 0, see highpass_frames.wgsl. The shifts apply to the raw frames. None
         for the raw frames.
     """
@@ -287,8 +287,8 @@ class RigidMotionCorrector(RawFrameUploader):
         given, is called for each batch once its GPU work is submitted: raw is the buffer of the raw frames of the batch
         (all rows, see _upload), and shifts the shifts of its frames [n, 2], read back first. The browser version calls
         it once the GPU work of the next batch is submitted. on_batch needs the raw frames of a batch in one part, see
-        get_estimation_bytes. With metrics, CaImAn's metrics of the motion correction of the reference frames of each
-        batch once its shifts are estimated, into metrics (MotionCorrectionMetrics).
+        get_estimation_bytes. With metrics, the metrics of the motion correction of the reference frames of each batch
+        once its shifts are estimated, into metrics (MotionCorrectionMetrics).
         """
         if self._template is None:
             self.compute_template(reference_movie)
@@ -331,7 +331,7 @@ class RigidMotionCorrector(RawFrameUploader):
 
     def compute_metrics(self, reference_movie, shifts: np.ndarray) -> MotionCorrectionMetrics:
         """
-        CaImAn's metrics of the motion correction of the raw reference_movie [n_frames, height, width] with its shifts,
+        The metrics of the motion correction of the raw reference_movie [n_frames, height, width] with its shifts,
         those of motion_correct ([n_frames, 2], or of the patches [n_frames, patch rows, patch columns, 2]), and the
         template, after motion_correct: a read of the movie in batches. The same metrics as motion_correct with
         metrics, into metrics, see MotionCorrectionMetrics.

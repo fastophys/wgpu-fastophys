@@ -1,6 +1,7 @@
 {
   "scripts": {
-    "vendor": "node build_vendor.mjs"
+    "vendor": "node build_vendor.mjs",
+    "oasis": "node build_oasis.mjs"
   },
   "dependencies": {
     "geotiff": "^3.0.5",

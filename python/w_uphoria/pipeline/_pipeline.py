@@ -155,8 +155,8 @@ class CalciumPipeline(ABC):
         shifts. Sets registration, masknmf's registration array, which compress compresses, and shift_mask, masknmf's
         shift mask (construct_moco_template): 0 on the rows and columns at the edges into which the shifts move pixels
         from outside the frames and on the exclude_border_radius pixels at the edges, 1 on the others, with which
-        compress weights the pixels. With metrics, CaImAn's metrics of the motion correction during the shift
-        estimation, into motion_correction_metrics (see compute_motion_correction_metrics).
+        compress weights the pixels. With metrics, the metrics of the motion correction of the NoRMCorre paper during
+        the shift estimation, into motion_correction_metrics (see compute_motion_correction_metrics).
         """
         corrector = self._create_corrector()
         self.registration = corrector.motion_correct(self._movie, metrics=metrics)
@@ -172,7 +172,7 @@ class CalciumPipeline(ABC):
 
     def compute_motion_correction_metrics(self):
         """
-        CaImAn's metrics of the motion correction of motion_correct after it, from the template and the shifts of
+        The metrics of the motion correction of motion_correct after it, from the template and the shifts of
         registration: a read of the raw movie. Sets motion_correction_metrics (MotionCorrectionMetrics), the metrics of
         motion_correct with metrics.
         """

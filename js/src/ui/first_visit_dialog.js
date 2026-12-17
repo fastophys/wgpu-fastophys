@@ -1,7 +1,7 @@
 // The dialog of a visit with GPUs without stored kernel parameters, before their tuning (prepareTuning in main.js): it
-// explains the tuning, asks the user to close the programs that use the GPU, recommends Firefox in other browsers, and
-// asks for the default GPU, the entry that the device menu shows at each visit. A modal dialog that only its begin
-// button closes.
+// warns that the app can crash the browser, explains the tuning, asks the user to close the programs that use the GPU,
+// recommends Firefox in other browsers except on a Mac, and asks for the default GPU, the entry that the device menu
+// shows at each visit. A modal dialog that only its begin button closes.
 
 /** an element of tag with the class name and the children */
 function create(tag, className = "", ...children) {
@@ -51,13 +51,21 @@ export class FirstVisitDialog {
             });
         }
         showChoice();
-        const firefox = navigator.userAgent.includes("Firefox");
+        // not on a Mac, where only Safari runs the web app (the Safari notice of index.html)
+        const userAgent = navigator.userAgent;
+        const recommendFirefox = !userAgent.includes("Firefox") && !userAgent.includes("Macintosh");
         const beginButton = create("button", "primary", "Begin");
         beginButton.type = "button";
         beginButton.id = "begin-tuning";
         const body = create(
             "div",
             "dialog-body",
+            create(
+                "p",
+                "dialog-warning",
+                "Note: This app is unpolished and might crash your browser. If you have important unsaved work open " +
+                    "in other browser windows/tabs you might lose it."
+            ),
             create(
                 "p",
                 "",
@@ -76,9 +84,9 @@ export class FirstVisitDialog {
                 "dialog-note",
                 "The device menu shows the default GPU at each visit. A change in the device menu sets a new default."
             ),
-            ...(firefox
-                ? []
-                : [create("p", "", "We recommend Firefox: it reads movie files about 2.5 times faster than Chrome.")])
+            ...(recommendFirefox
+                ? [create("p", "", "We recommend Firefox: it reads movie files about 2.5 times faster than Chrome.")]
+                : [])
         );
         const title = create("div", "dialog-title", "Tune the GPU kernels");
         this._dialog.replaceChildren(title, body, create("div", "dialog-footer", beginButton));

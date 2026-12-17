@@ -40,8 +40,9 @@ also counts the pipelines that start. `src/analytics.js` sends these events. The
   shell.
 - Ad blockers such as uBlock Origin block the requests to `umami.is`. So the counts are lower limits, but ratios such
   as one-photon against two-photon stay useful.
-- The events hold no file names, no paths, no error messages and no values of the movies. The note of the drop zone in
-  `index.html` tells visitors what the site counts. Change the note when you count a new kind of thing.
+- The events hold no file names, no paths, no error messages and no values of the movies. The collapsed section
+  "Usage analytics" of the start dialog (`src/ui/start_dialog.js`) tells visitors what the site counts. Change its
+  text when you count a new kind of thing.
 
 ## Turn off the counts
 

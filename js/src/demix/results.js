@@ -69,9 +69,11 @@ export async function getDemixingResults(compressionResults, signals, correlatio
  * masknmf's Serializer: the group DemixingResults with shape (int64), a dataset of float32 values for each tensor with
  * the attribute layout "strided" of a torch tensor, and for each sparse tensor a group with the attribute layout
  * "sparse_coo" that holds its indices [2, n_entries] (int64) and values, both "strided", and its size (int64).
- * Written with h5wasm in its memory file system.
+ * With deconvolution, the results of Deconvolver.getResults, also the group Deconvolution: oasis's c and s
+ * [n_frames, n_signals], g [n_signals] or [n_signals, 2] for AR(2), b, sn and lam [n_signals], float32 datasets with
+ * the attribute layout "strided". Written with h5wasm in its memory file system.
  */
-export async function exportDemixingResults(results) {
+export async function exportDemixingResults(results, deconvolution = null) {
     const { default: h5wasm } = await import("h5wasm");
     const { FS } = await h5wasm.ready;
     const name = `demixing_results_${performance.now()}.hdf5`;
@@ -99,6 +101,14 @@ export async function exportDemixingResults(results) {
                 .create_dataset({ name: "values", data: values, shape: [values.length], dtype: "<f" })
                 .create_attribute("layout", "strided");
             sparse.create_dataset({ name: "size", data: int64(shape), shape: [2], dtype: "<q" });
+        }
+        if (deconvolution !== null) {
+            const deconvolved = file.create_group("Deconvolution");
+            for (const [key, { values, shape }] of Object.entries(deconvolution)) {
+                deconvolved
+                    .create_dataset({ name: key, data: values, shape, dtype: "<f" })
+                    .create_attribute("layout", "strided");
+            }
         }
     } finally {
         file.close();
