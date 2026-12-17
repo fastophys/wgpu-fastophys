@@ -1,6 +1,6 @@
 # wgpu-fastophys
 
-Very fast optical physiology analysis using highly optimized GPU kernels written in WGSL. Run and entire calcium imaging motion correction & source extraction pipeline in seconds, even on an integrated GPU!
+Very fast optical physiology analysis using highly optimized GPU kernels written in WGSL so it runs on [wgpu](https://github.com/gfx-rs/wgpu). Run an entire calcium imaging motion correction & source extraction pipeline in seconds, even on an integrated GPU!
 
 Static web app at: https://fast-ophys.org/
 
