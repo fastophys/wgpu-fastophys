@@ -4,9 +4,11 @@ repository: the page of js/ (index.html, src/ and vendor/) without the documenta
 js/, the WGSL kernels of kernels/ that src/core/gpu.js loads from ../../../kernels/, and the files that js/index.html
 loads from js/node_modules/ with the modules that they import and the licenses of their packages. At the top and in
 every other folder without one, an index.html that opens js/, so that no web server lists the files of a folder: only
-the page of js/ can be browsed. The files that the page loads stay public, as a browser must load them. With the
-environment variable UMAMI_WEBSITE_ID, the ID of a website of Umami Cloud, the page also loads the script of Umami,
-which counts the usage of the site (src/analytics.js).
+the page of js/ can be browsed. The files that the page loads stay public, as a browser must load them. At the top, an
+.htaccess file gives every file the header "Cache-Control: no-store" on an Apache web server with mod_headers, so that
+browsers keep no copy and each visit loads the current files. With the environment variable UMAMI_WEBSITE_ID, the ID
+of a website of Umami Cloud, the page also loads the script of Umami, which counts the usage of the site
+(src/analytics.js).
 
 Usage: [UMAMI_WEBSITE_ID=id] python js/build_site.py [destination], from anywhere; the destination is site/ in the
 repository by default. The destination of an earlier run is replaced, any other one must be new or empty.
@@ -24,6 +26,13 @@ PAGE = REPOSITORY / "js"
 # the modules that a JavaScript module imports by a relative path: import ... from "./x.js", export ... from "./x.js",
 # import "./x.js"
 RELATIVE_IMPORT = re.compile(r"""\b(?:from|import)\s*["'](\.\.?/[^"']+)["']""")
+# the configuration of Apache for the site: the header "Cache-Control: no-store" on every file, so that each visit
+# loads the current files, also after a deploy; without mod_headers, Apache skips it, and other web servers ignore it
+HTACCESS = """# build_site.py: browsers keep no copy of the files, so each visit loads the current files of the site
+<IfModule mod_headers.c>
+    Header set Cache-Control "no-store"
+</IfModule>
+"""
 # the script of Umami Cloud, and the form of the ID of a website: a UUID
 UMAMI_SCRIPT = "https://cloud.umami.is/script.js"
 UMAMI_WEBSITE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -107,6 +116,7 @@ def main():
         if not (folder / "index.html").exists():
             url = Path(os.path.relpath(destination / "js", folder)).as_posix()
             (folder / "index.html").write_text(get_redirect(f"{url}/"), encoding="utf-8")
+    (destination / ".htaccess").write_text(HTACCESS, encoding="utf-8")
     n_files = sum(1 for path in destination.rglob("*") if path.is_file())
     n_bytes = sum(path.stat().st_size for path in destination.rglob("*") if path.is_file())
     print(f"{destination}: {n_files} files, {n_bytes / 2**20:.1f} MiB, open js/ or the top of the site")

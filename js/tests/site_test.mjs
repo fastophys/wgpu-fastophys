@@ -1,6 +1,7 @@
 // The site of build_site.py: it holds no documentation, no tests, no npm files and no Rust crate, it holds the files
-// that the workers load, every folder holds an index.html, and the page loads the script of Umami only in a site built
-// with the ID of a website. On Python's http.server, which
+// that the workers load, every folder holds an index.html, the .htaccess at the top gives every file the header
+// Cache-Control: no-store, and the page loads the script of Umami only in a site built with the ID of a website. On
+// Python's http.server, which
 // lists the files of a folder without an index.html, every folder opens the page of js/. Usage, from the root of the
 // repository:
 //
@@ -62,6 +63,7 @@ const NPM_FILES = [
     "js/build_vendor.mjs",
     "js/build_oasis.mjs",
     "js/build_site.py",
+    "js/serve.mjs",
 ];
 const unwanted = files.filter(
     (file) => file.endsWith(".md") || /^js\/(docs|tests|oasis)\//.test(file) || NPM_FILES.includes(file)
@@ -73,6 +75,13 @@ check(
 );
 const withoutIndex = folders.filter((folder) => !existsSync(join(site, folder, "index.html")));
 check("every folder holds an index.html", withoutIndex.length === 0, withoutIndex.join(", "));
+// the header of every file on an Apache web server, so that each visit loads the current files
+const htaccess = existsSync(join(site, ".htaccess")) ? readFileSync(join(site, ".htaccess"), "utf8") : "";
+check(
+    "the .htaccess at the top gives every file the header Cache-Control: no-store",
+    htaccess.includes('Header set Cache-Control "no-store"'),
+    htaccess
+);
 // the files of the readers of HDF5 files and zarr folders and of the AR(2) deconvolution, which the page loads only in
 // its workers
 const readers = [

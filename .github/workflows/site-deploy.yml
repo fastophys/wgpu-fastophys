@@ -53,7 +53,8 @@ jobs:
           port: ${{ secrets.PORT }}
           key: ${{ secrets.WEB_KEY }}
           passphrase: ${{ secrets.WEB_PASS }}
-          source: "site/*"
+          # .htaccess by name too: the no-store header of every file (build_site.py), in case * skips dotfiles
+          source: "site/*,site/.htaccess"
           # without strip_components it creates the dir site within public_html_fast-ophys on the server
           strip_components: 1
           target: /home/${{ secrets.WEB_USER }}/public_html_fast-ophys/
@@ -79,7 +80,7 @@ jobs:
           port: ${{ secrets.PORT }}
           key: ${{ secrets.WEB_KEY }}
           passphrase: ${{ secrets.WEB_PASS }}
-          source: "site/*"
+          source: "site/*,site/.htaccess"
           strip_components: 1
           target: /home/${{ secrets.WEB_USER }}/public_html_fast-ophys/ver/${{ steps.preview.outputs.dir }}/
           # empty ver/<branch>/ first, so files removed on the branch don't linger in the preview

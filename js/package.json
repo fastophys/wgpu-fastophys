@@ -1,5 +1,6 @@
 {
   "scripts": {
+    "serve": "node serve.mjs",
     "vendor": "node build_vendor.mjs",
     "oasis": "node build_oasis.mjs"
   },
