@@ -28,9 +28,9 @@ from masknmf.motion_correction.rigid_strategy import RigidMotionCorrector as Mas
 from masknmf.motion_correction.spatial_filters import compute_highpass_filter_kernel
 from masknmf.pipelines._base import _highpass_relu
 
-from w_uphoria.core import select_adapter
-from w_uphoria.core._gpu import read_buffer
-from w_uphoria.motion_correct import PiecewiseRigidMotionCorrector, RigidMotionCorrector
+from w_fastophys.core import select_adapter
+from w_fastophys.core._gpu import read_buffer
+from w_fastophys.motion_correct import PiecewiseRigidMotionCorrector, RigidMotionCorrector
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

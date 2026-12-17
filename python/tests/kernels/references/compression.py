@@ -10,7 +10,7 @@ the references compute each step with numpy in float64, from the inputs of its k
 import numpy as np
 import scipy.sparse
 
-from w_uphoria.core._tiles import TILE_WIDTH
+from w_fastophys.core._tiles import TILE_WIDTH
 
 from references.common import KernelInputs, Reference, View
 

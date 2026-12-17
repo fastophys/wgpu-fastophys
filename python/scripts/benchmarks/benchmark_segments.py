@@ -14,10 +14,10 @@ import pygfx
 
 import fastplotlib as fpl
 
-from w_uphoria.core import select_adapter, ComputeShader
-from w_uphoria.core._gpu import create_empty_buffer
-from w_uphoria.core._roofline import measure_bandwidth, time_compute_passes
-from w_uphoria.compress import CompressionBuffers
+from w_fastophys.core import select_adapter, ComputeShader
+from w_fastophys.core._gpu import create_empty_buffer
+from w_fastophys.core._roofline import measure_bandwidth, time_compute_passes
+from w_fastophys.compress import CompressionBuffers
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

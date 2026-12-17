@@ -25,11 +25,11 @@ from masknmf.demixing import regression_update
 from masknmf.demixing.signal_demixer import DemixingState, _compute_hals_schedule
 from masknmf.demixing.background_estimation import RingModel
 
-from w_uphoria.core import select_adapter
-from w_uphoria.core._gpu import read_buffer
-from w_uphoria.compress import get_compression, CompressionBuffers, Compressor
-from w_uphoria.demix import SignalBuffers, FluctuatingBaseline
-from w_uphoria.demix._background import ring_taps
+from w_fastophys.core import select_adapter
+from w_fastophys.core._gpu import read_buffer
+from w_fastophys.compress import get_compression, CompressionBuffers, Compressor
+from w_fastophys.demix import SignalBuffers, FluctuatingBaseline
+from w_fastophys.demix._background import ring_taps
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

@@ -17,9 +17,9 @@ import torch
 
 import fastplotlib as fpl
 
-from w_uphoria.core import select_adapter, _shader
-from w_uphoria.compress import CompressionBuffers
-from w_uphoria.demix import SignalBuffers, HALS
+from w_fastophys.core import select_adapter, _shader
+from w_fastophys.compress import CompressionBuffers
+from w_fastophys.demix import SignalBuffers, HALS
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

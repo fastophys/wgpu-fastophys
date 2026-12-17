@@ -1,7 +1,7 @@
 # The computations of the browser version
 
-The computations repeat the Python version in `../../python/w_uphoria/` module by module. They run masknmf's pipeline of
-`run_pipeline_2p.py`: the compression of the movie, then one pass of the demixing. Then the deconvolution of the
+The computations repeat the Python version in `../../python/w_fastophys/` module by module. They run masknmf's pipeline
+of `run_pipeline_2p.py`: the compression of the movie, then one pass of the demixing. Then the deconvolution of the
 traces of the signals repeats oasis's `deconvolve`, without a Python version (`Deconvolver`). They run on the WebGPU
 device of `gpu.js`, with the WGSL kernels of `../../kernels/`.
 
@@ -111,7 +111,7 @@ and at 1.70 GiB/s from the TIFF file.
 ## `ScanImageTiff`: `scanimage_tiff.js`
 
 The raw movie of a ScanImage BigTIFF file, for the motion correction. It repeats
-`../../python/w_uphoria/io/_scanimage_tiff.py`.
+`../../python/w_fastophys/io/_scanimage_tiff.py`.
 
 | Member | Description |
 |---|---|
@@ -143,7 +143,7 @@ ScanImage's header. The UI opens such a file as a `ScanImageTiff`, and other fil
 ## `RigidMotionCorrector`: `motion_correction.js`
 
 masknmf's rigid motion correction of a raw movie: the template, and the shift of each frame onto the template. It
-repeats `RigidMotionCorrector` of `../../python/w_uphoria/motion_correct/_correctors.py`.
+repeats `RigidMotionCorrector` of `../../python/w_fastophys/motion_correct/_correctors.py`.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -206,8 +206,8 @@ enough precision. Section 3 of `../../docs/pipeline.md` describes the math and t
 ## `PiecewiseRigidMotionCorrector`: `motion_correction.js`
 
 masknmf's piecewise rigid motion correction of a raw movie: the template, and the shift of each patch of each frame onto
-the template. It repeats `PiecewiseRigidMotionCorrector` of `../../python/w_uphoria/motion_correct/_correctors.py`, and
-extends `RigidMotionCorrector`.
+the template. It repeats `PiecewiseRigidMotionCorrector` of `../../python/w_fastophys/motion_correct/_correctors.py`,
+and extends `RigidMotionCorrector`.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -268,7 +268,7 @@ the patch shifts were equal.
 ## `MotionCorrection`: `motion_correction.js`
 
 The motion corrected frames of a raw movie on the GPU, for the compression. It repeats `MotionCorrection` of
-`../../python/w_uphoria/motion_correct/_correction.py`. `new MotionCorrection(movie, motionCorrection)` takes a raw
+`../../python/w_fastophys/motion_correct/_correction.py`. `new MotionCorrection(movie, motionCorrection)` takes a raw
 movie and the result of `motionCorrect` or `loadMotionCorrection`. It uses `shifts`, and `patchGrid` for the piecewise
 rigid motion correction.
 
@@ -370,7 +370,7 @@ in `MotionCorrectionWithEstimation`:
 ## `MotionCorrectionMetrics`: `metrics.js`
 
 The metrics of a motion correction of the NoRMCorre paper (section 2.2), computed in the read of the shifts. It repeats
-`MotionCorrectionMetrics` of `../../python/w_uphoria/motion_correct/_metrics.py`. `motionCorrect(movie, { metrics:
+`MotionCorrectionMetrics` of `../../python/w_fastophys/motion_correct/_metrics.py`. `motionCorrect(movie, { metrics:
 true })` of a motion corrector creates it with `MotionCorrectionMetrics.create(template, height, width, border,
 nFrames, rawUnsigned, rawBits, rawFloat)`. The border is the largest shift of a pixel (`maxPixelShifts`): rows and
 columns that the metrics leave out at each edge. The frames are the reference frames of the
@@ -579,7 +579,7 @@ The frames have the units of the compression, with no rescaling: `demixing_frame
 ## `MotionCorrectedFrames`: `motion_correct/frames.js`
 
 Frame t of a raw movie with masknmf's motion correction, for the UI. It repeats `MotionCorrectedFrames` of
-`../../python/w_uphoria/motion_correct/_viz.py`.
+`../../python/w_fastophys/motion_correct/_viz.py`.
 
 | Member | Description |
 |---|---|
@@ -1008,8 +1008,8 @@ adapter compiles about 190 pipelines for these parameters. With empty shader cac
 | `removeKernelConfig(key)` | Removes the stored config. |
 
 A new version of the browser changes the user agent, and so the key. The page then tunes again. Increase
-`TUNING_VERSION` in `kernel_config.js` and `../../python/w_uphoria/core/_kernel_config.py` when a tuned kernel or a list
-of candidates changes. The keys then change, and the old configs are not used.
+`TUNING_VERSION` in `kernel_config.js` and `../../python/w_fastophys/core/_kernel_config.py` when a tuned kernel or a
+list of candidates changes. The keys then change, and the old configs are not used.
 
 ### The tuner
 
@@ -1106,7 +1106,7 @@ local correlation image, the footprints and the traces were equal, bit for bit, 
 1.0e-3 at most.
 
 The tests that compared the two versions are not in the repository. To test a change of a computation, run the same
-step in the Python version (`../../python/w_uphoria/`) on the same data and compare the arrays. After a change of the
+step in the Python version (`../../python/w_fastophys/`) on the same data and compare the arrays. After a change of the
 compression, compare the line that `logChecksums` writes to the console with the Python `Compressor`: the rank and the
 sums.
 

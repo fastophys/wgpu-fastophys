@@ -1,4 +1,4 @@
-// The WebGPU helpers of python/w_uphoria/core/ for the ported computations: the shared device, buffers, shaders from
+// The WebGPU helpers of python/w_fastophys/core/ for the ported computations: the shared device, buffers, shaders from
 // the WGSL files of kernels/, ComputeShader, GPUComputation and GEMM
 
 import { getKernelConfig } from "./kernel_config.js";
@@ -120,7 +120,7 @@ export function nextPowerOfTwo(n) {
     return 2 ** (32 - Math.clz32(n - 1));
 }
 
-// the movie is stored in tiles of TILE_WIDTH pixels of a row, see python/w_uphoria/core/_tiles.py
+// the movie is stored in tiles of TILE_WIDTH pixels of a row, see python/w_fastophys/core/_tiles.py
 export const TILE_WIDTH = 16;
 
 /** the pixels of a row of a movie in tiles, width rounded up to a multiple of TILE_WIDTH */

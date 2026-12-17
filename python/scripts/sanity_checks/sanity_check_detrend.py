@@ -30,10 +30,10 @@ from scipy.ndimage import maximum_filter1d, minimum_filter1d
 import fastplotlib as fpl
 from masknmf.compression.preprocessing import MaximinSplineDetrend, geometric_knot_positions
 
-from w_uphoria.core import select_adapter, SplineDetrender
-from w_uphoria.core._gpu import create_buffer, read_buffer, round_up
-from w_uphoria.core._tiles import TILE_WIDTH, get_tiled_width, untile_movie
-from w_uphoria.compress import get_compression, Compressor
+from w_fastophys.core import select_adapter, SplineDetrender
+from w_fastophys.core._gpu import create_buffer, read_buffer, round_up
+from w_fastophys.core._tiles import TILE_WIDTH, get_tiled_width, untile_movie
+from w_fastophys.compress import get_compression, Compressor
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

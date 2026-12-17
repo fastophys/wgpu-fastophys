@@ -9,7 +9,7 @@ kernel config of that GPU.
 import pytest
 import wgpu
 
-from w_uphoria.core._gpu import get_subgroup_size
+from w_fastophys.core._gpu import get_subgroup_size
 
 from kernel_data import get_kernel_path
 from references import REFERENCES

@@ -1,5 +1,5 @@
 // The parameters of the kernels that depend on the GPU, in the KernelConfig of the device, as
-// python/w_uphoria/core/_kernel_config.py. The tuner (tuning.js) measures them for each adapter at the first visit of
+// python/w_fastophys/core/_kernel_config.py. The tuner (tuning.js) measures them for each adapter at the first visit of
 // the page and stores the config of each adapter in localStorage, under a key of the adapter. A config holds the hash
 // of the kernels that its tuning ran (hashShaders of TUNING_SHADERS): after a change of one of them, the page does not
 // use it and tunes the adapter again. Without a config, the parameters are the values of the kernels before the

@@ -1,7 +1,7 @@
 from scipy import sparse
 import fastplotlib as fpl
 
-from w_uphoria.core import SpMVImage
+from w_fastophys.core import SpMVImage
 
 from pathlib import Path
 import masknmf

@@ -1,4 +1,4 @@
-// masknmf's fluctuating_baseline_update on the GPU, as python/w_uphoria/demix/_background.py: the ring model of the
+// masknmf's fluctuating_baseline_update on the GPU, as python/w_fastophys/demix/_background.py: the ring model of the
 // fluctuating background, the factorized ring term (q0, q1) of the background U q0 q1 that HALS reads, and its
 // reassignment to the signals (FluctuatingBaseline). Unlike the Python version, the QR and the eigendecompositions run
 // on the GPU (linalg.js) and the products of their results are float32 GEMMs, so that Q and the eigenvectors stay on

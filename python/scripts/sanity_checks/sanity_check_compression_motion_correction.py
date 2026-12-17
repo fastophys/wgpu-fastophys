@@ -27,13 +27,13 @@ import pygfx
 import fastplotlib as fpl
 from masknmf.motion_correction.moco_preprocessing import construct_moco_template
 
-from w_uphoria.core import select_adapter
-from w_uphoria.core._gpu import create_empty_buffer, read_buffer
-from w_uphoria.core._tiles import get_tiled_width, untile_movie
-from w_uphoria.io import ScanImageTiff
-from w_uphoria.motion_correct import MotionCorrection, PiecewiseRigidMotionCorrector, RigidMotionCorrector
-from w_uphoria.compress import _compressor, Compressor
-from w_uphoria.pipeline._pipeline import get_spline_detrender
+from w_fastophys.core import select_adapter
+from w_fastophys.core._gpu import create_empty_buffer, read_buffer
+from w_fastophys.core._tiles import get_tiled_width, untile_movie
+from w_fastophys.io import ScanImageTiff
+from w_fastophys.motion_correct import MotionCorrection, PiecewiseRigidMotionCorrector, RigidMotionCorrector
+from w_fastophys.compress import _compressor, Compressor
+from w_fastophys.pipeline._pipeline import get_spline_detrender
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

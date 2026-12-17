@@ -3,7 +3,7 @@ requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "w-uphoria"
+name = "w-fastophys"
 version = "0.1.0"
 description = "masknmf's motion correction, compression and demixing of calcium imaging movies on the GPU with WebGPU"
 dependencies = [
@@ -20,4 +20,4 @@ dependencies = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["w_uphoria*"]
+include = ["w_fastophys*"]

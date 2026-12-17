@@ -28,10 +28,10 @@ from masknmf.demixing.signal_demixer import (
     merge_components,
 )
 
-from w_uphoria.core import select_adapter
-from w_uphoria.core._gpu import read_buffer, round_up
-from w_uphoria.compress import get_compression, CompressionBuffers, Compressor
-from w_uphoria.demix import SignalBuffers, CorrelationImages, SignalMerger
+from w_fastophys.core import select_adapter
+from w_fastophys.core._gpu import read_buffer, round_up
+from w_fastophys.compress import get_compression, CompressionBuffers, Compressor
+from w_fastophys.demix import SignalBuffers, CorrelationImages, SignalMerger
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

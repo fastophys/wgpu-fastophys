@@ -52,16 +52,16 @@ from masknmf.compression.decomposition import (
 from masknmf.compression.preprocessing import MaximinSplineDetrend
 from masknmf.motion_correction.moco_preprocessing import construct_moco_template
 
-from w_uphoria.core import select_adapter, SplineDetrender
-from w_uphoria.core._gpu import (
+from w_fastophys.core import select_adapter, SplineDetrender
+from w_fastophys.core._gpu import (
     create_empty_buffer,
     dispatch_grid,
     load_shader,
     read_buffer,
     set_constants_and_resources,
 )
-from w_uphoria.compress import Compressor
-from w_uphoria.compress._compressor import N_OVERSAMPLES, N_SIMULATIONS, get_seeds, get_block_starts
+from w_fastophys.compress import Compressor
+from w_fastophys.compress._compressor import N_OVERSAMPLES, N_SIMULATIONS, get_seeds, get_block_starts
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

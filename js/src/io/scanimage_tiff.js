@@ -1,8 +1,8 @@
 // A ScanImage BigTIFF file of raw frames, read lazily from a File with File.slice, as
-// python/w_uphoria/io/_scanimage_tiff.py: the frames of one channel, [nFrames, height, width] 8-bit or 16-bit integers.
-// ScanImage writes the IFD and the description of each page in a fixed size, so the pages follow each other at a
-// constant stride. open checks the IFDs of the second and the last page against the first, readFrames the IFD of each
-// page that it reads. Files of one plane and one scan field only. With several saved channels, the pages of the
+// python/w_fastophys/io/_scanimage_tiff.py: the frames of one channel, [nFrames, height, width] 8-bit or 16-bit
+// integers. ScanImage writes the IFD and the description of each page in a fixed size, so the pages follow each other
+// at a constant stride. open checks the IFDs of the second and the last page against the first, readFrames the IFD of
+// each page that it reads. Files of one plane and one scan field only. With several saved channels, the pages of the
 // channels alternate.
 
 // the number after the header of ScanImage's BigTIFF files, followed by the version of ScanImage's header, the length

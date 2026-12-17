@@ -1,4 +1,4 @@
-// The frames of the compression viewer, as MotionCorrectedFrames of python/w_uphoria/motion_correct/_viz.py: frame t
+// The frames of the compression viewer, as MotionCorrectedFrames of python/w_fastophys/motion_correct/_viz.py: frame t
 // of a raw movie motion corrected on the GPU (MotionCorrection of motion_correction.js). Also, for the tab of the
 // motion correction, the frames highpassed as the one-photon motion correction highpasses them (HighpassedFrames) and
 // the rolling mean of the raw, the motion corrected and the highpassed frames (RollingFrames), which the Python version
@@ -32,7 +32,7 @@ export const MOTION_CORRECTED_FRAMES_SHADERS = [
 
 /**
  * Frame t of a raw movie motion corrected on the GPU, as MotionCorrectedFrames of
- * python/w_uphoria/motion_correct/_viz.py: masknmf's motion corrected frame of the shifts of a motion correction
+ * python/w_fastophys/motion_correct/_viz.py: masknmf's motion corrected frame of the shifts of a motion correction
  * (MotionCorrection.correctFrames), computed into the r32float texture frame, which the viewer shows.
  */
 export class MotionCorrectedFrames {

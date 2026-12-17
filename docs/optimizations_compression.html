@@ -238,7 +238,7 @@ img.figure { display: block; max-width: 100%; height: auto; margin: 1.5em auto 0
 </ul></nav>
 <main>
 <h1 id="optimizations-of-the-compression">Optimizations of the Compression</h1>
-<p>This document compares the compression of the WGSL pipeline, <code>Compressor</code> in <code>python/w_uphoria/compress/_compressor.py</code>,
+<p>This document compares the compression of the WGSL pipeline, <code>Compressor</code> in <code>python/w_fastophys/compress/_compressor.py</code>,
 with masknmf's PyTorch compression, <code>compression_routine</code> in <code>masknmf/compression/decomposition.py</code>, and explains where
 the kernels save time. Section 1 presents the largest gains. Sections 2, 3 and 4 explain how the kernels use registers
 and local memory, how they use workgroup memory, and how they fuse steps that masknmf runs as separate operations.

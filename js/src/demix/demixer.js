@@ -1,4 +1,4 @@
-// masknmf's superpixel initialization and demixing loop on the GPU, as python/w_uphoria/demix/_demixer.py: Demixer,
+// masknmf's superpixel initialization and demixing loop on the GPU, as python/w_fastophys/demix/_demixer.py: Demixer,
 // and masknmf's despeckle of the footprints
 
 import {

@@ -1,4 +1,4 @@
-// masknmf's filters of a compression (masknmf.demixing.filters) on the GPU, as python/w_uphoria/compress/_filters.py:
+// masknmf's filters of a compression (masknmf.demixing.filters) on the GPU, as python/w_fastophys/compress/_filters.py:
 // CompressionFilters. The QR and the SVD of the randomized SVD of the global signal filter run on the CPU in float64:
 // a Householder QR (getHouseholderQ) and the SVD of ml-matrix, which index.html loads as the global mlMatrix. numpy's
 // LAPACK routines of the Python version round in another order, so the filtered compressions of the two versions

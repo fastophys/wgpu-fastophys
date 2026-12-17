@@ -4,8 +4,8 @@ from tqdm import tqdm
 
 import fastplotlib as fpl
 
-from w_uphoria.core import select_adapter
-from w_uphoria.compress import load_compression, CompressionBuffers, UVImage
+from w_fastophys.core import select_adapter
+from w_fastophys.compress import load_compression, CompressionBuffers, UVImage
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

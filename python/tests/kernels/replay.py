@@ -11,8 +11,8 @@ import numpy as np
 import pygfx
 import wgpu
 
-from w_uphoria.core import ComputeShader
-from w_uphoria.demix import _background
+from w_fastophys.core import ComputeShader
+from w_fastophys.demix import _background
 
 from kernel_data import REPOSITORY
 from store import TEXEL_FORMATS, Dispatch

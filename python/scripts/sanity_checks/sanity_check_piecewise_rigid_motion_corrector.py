@@ -26,10 +26,10 @@ from masknmf.motion_correction.piecewise_rigid_strategy import (
     PiecewiseRigidMotionCorrector as MasknmfPiecewiseRigidMotionCorrector,
 )
 
-from w_uphoria.core import select_adapter
-from w_uphoria.io import ScanImageTiff
-from w_uphoria.motion_correct import PiecewiseRigidMotionCorrector
-from w_uphoria.motion_correct._correctors import get_patch_starts
+from w_fastophys.core import select_adapter
+from w_fastophys.io import ScanImageTiff
+from w_fastophys.motion_correct import PiecewiseRigidMotionCorrector
+from w_fastophys.motion_correct._correctors import get_patch_starts
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

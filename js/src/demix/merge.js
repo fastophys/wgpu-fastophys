@@ -1,4 +1,4 @@
-// masknmf's merge of signals (merge_components) on the GPU, as python/w_uphoria/demix/_merge.py: SignalMerger
+// masknmf's merge of signals (merge_components) on the GPU, as python/w_fastophys/demix/_merge.py: SignalMerger
 
 import {
     GPUComputation,

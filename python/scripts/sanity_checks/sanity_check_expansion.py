@@ -30,12 +30,12 @@ from masknmf.demixing.signal_demixer import (
     _evaluate_global_residual_correlation,
 )
 
-from w_uphoria.core import select_adapter
-from w_uphoria.core._gpu import read_buffer
-from w_uphoria.compress import get_compression, CompressionBuffers, Compressor
-from w_uphoria.compress._buffers import compute_cell_tiles
-from w_uphoria.demix import SignalBuffers, FluctuatingBaseline, CorrelationImages, SignalMerger
-from w_uphoria.demix._correlation import dilate_supports
+from w_fastophys.core import select_adapter
+from w_fastophys.core._gpu import read_buffer
+from w_fastophys.compress import get_compression, CompressionBuffers, Compressor
+from w_fastophys.compress._buffers import compute_cell_tiles
+from w_fastophys.demix import SignalBuffers, FluctuatingBaseline, CorrelationImages, SignalMerger
+from w_fastophys.demix._correlation import dilate_supports
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

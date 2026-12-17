@@ -1,8 +1,8 @@
-// The tuner of the kernel config of the adapter (kernel_config.js), as python/w_uphoria/tuning.py. For each parameter,
-// it runs the kernels of its candidate values on generated data, measures their GPU time with timestamp queries, and
-// compares their outputs bit for bit with those of the default value. It keeps the fastest candidate with equal bits,
-// so that the results do not depend on the tuning. It also measures hardware values that WebGPU does not give
-// (hardware_probes.wgsl): the workgroups that run at the same time, the L2 size and the read bandwidth, and in a
+// The tuner of the kernel config of the adapter (kernel_config.js), as python/w_fastophys/tuning.py. For each
+// parameter, it runs the kernels of its candidate values on generated data, measures their GPU time with timestamp
+// queries, and compares their outputs bit for bit with those of the default value. It keeps the fastest candidate with
+// equal bits, so that the results do not depend on the tuning. It also measures hardware values that WebGPU does not
+// give (hardware_probes.wgsl): the workgroups that run at the same time, the L2 size and the read bandwidth, and in a
 // worker, on a device of its own, the memory of the buffers that the compression uploads through (measureUploadBytes).
 // main.js runs it once per adapter, at the first visit of the page.
 
@@ -56,7 +56,7 @@ export const TUNING_SHADERS = [
     ]),
 ];
 
-// the grid of maximin.wgsl, as python/w_uphoria/tuning.py: the windows in tiles, of the compression, are 40 s, and in
+// the grid of maximin.wgsl, as python/w_fastophys/tuning.py: the windows in tiles, of the compression, are 40 s, and in
 // rows, of the demixing, 20 s, for 10, 20 and 40 Hz, each with the Gaussian of its frame rate. The frame counts, and
 // the segment lengths besides the default, bounded by the workgroup memory of the device
 const MAXIMIN_WINDOWS = new Map([

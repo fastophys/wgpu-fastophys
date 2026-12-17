@@ -28,10 +28,10 @@ from masknmf.demixing.demixing_arrays import SignalsArray
 from masknmf.pipelines.twophoton_calcium.twophoton_population_imaging import TwoPhotonCalciumPipeline
 from masknmf.visualization.imgui import component_at_pixel
 
-from w_uphoria.core import select_adapter
-from w_uphoria.compress import get_compression, CompressionBuffers, Compressor
-from w_uphoria.demix import Demixer, DemixingFrames
-from w_uphoria.pipeline._pipeline import get_parameters, get_spline_detrender
+from w_fastophys.core import select_adapter
+from w_fastophys.compress import get_compression, CompressionBuffers, Compressor
+from w_fastophys.demix import Demixer, DemixingFrames
+from w_fastophys.pipeline._pipeline import get_parameters, get_spline_detrender
 
 # the NVIDIA RTX A1000, through Vulkan
 adapter = next(

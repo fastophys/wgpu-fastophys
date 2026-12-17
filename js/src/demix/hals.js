@@ -1,4 +1,4 @@
-// masknmf's HALS updates on the GPU, as python/w_uphoria/demix/_buffers.py and _hals.py: the index structures of the
+// masknmf's HALS updates on the GPU, as python/w_fastophys/demix/_buffers.py and _hals.py: the index structures of the
 // spatial footprints a and of the kernels, SignalBuffers and HALS.
 
 import {

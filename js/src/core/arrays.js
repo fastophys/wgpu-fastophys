@@ -69,7 +69,7 @@ export function repeat(values, counts) {
 }
 
 /**
- * concatenated_ranges of python/w_uphoria/demix/_buffers.py: the concatenation of arange(start, start + length) for
+ * concatenated_ranges of python/w_fastophys/demix/_buffers.py: the concatenation of arange(start, start + length) for
  * each pair
  */
 export function concatenatedRanges(starts, lengths) {

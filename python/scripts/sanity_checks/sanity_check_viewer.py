@@ -23,9 +23,9 @@ from masknmf.demixing.demixing_arrays.fluctuating_background_array import Fluctu
 from masknmf.demixing.demixing_arrays.residual_array import ResidualArray
 from masknmf.demixing.demixing_arrays.static_baseline import StaticBackgroundArray
 
-from w_uphoria.core import select_adapter
-from w_uphoria.compress import load_compression, CompressionBuffers
-from w_uphoria.demix import Demixer, DemixingFrames
+from w_fastophys.core import select_adapter
+from w_fastophys.compress import load_compression, CompressionBuffers
+from w_fastophys.demix import Demixer, DemixingFrames
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

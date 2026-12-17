@@ -10,7 +10,7 @@ import pandas as pd
 import masknmf
 import fastplotlib as fpl
 
-from w_uphoria.core import SpMVImage
+from w_fastophys.core import SpMVImage
 
 adapter = fpl.enumerate_adapters()[1]
 print(adapter.info.device)

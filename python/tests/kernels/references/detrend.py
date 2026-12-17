@@ -6,7 +6,7 @@ import numpy as np
 import scipy.linalg
 from scipy.ndimage import correlate1d, maximum_filter1d, minimum_filter1d
 
-from w_uphoria.core._tiles import TILE_WIDTH
+from w_fastophys.core._tiles import TILE_WIDTH
 
 from references.common import KernelInputs, Reference, View
 

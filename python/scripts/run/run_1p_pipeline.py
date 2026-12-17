@@ -24,9 +24,9 @@ from imgui_bundle import imgui
 from masknmf.demixing.demixing_arrays import SignalsArray
 from masknmf.visualization.imgui import component_at_pixel
 
-from w_uphoria.core import select_adapter
-from w_uphoria.demix import DemixingFrames
-from w_uphoria.pipeline import OnePhotonPipeline
+from w_fastophys.core import select_adapter
+from w_fastophys.demix import DemixingFrames
+from w_fastophys.pipeline import OnePhotonPipeline
 
 # if WGPU can't find an adapter it will raise, or it will give you a LLVM CPU adapter which you don't want
 # if you have multiple GPUs you can select it using the int index, here the GPU at index 0 is selected.

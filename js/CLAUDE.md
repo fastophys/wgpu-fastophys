@@ -187,7 +187,7 @@ them. `ui_test.mjs` does not compare the results with the Python version.
 ## Files
 
 All JavaScript files of `src/` are ES modules. Each module of the computations repeats one or more modules of the Python
-package in `../python/w_uphoria/`. The table gives their paths in that folder.
+package in `../python/w_fastophys/`. The table gives their paths in that folder.
 
 | File | Role | Python counterpart |
 |---|---|---|
@@ -326,9 +326,9 @@ only when it collects the objects of the page.
 - Add each new WGSL file to the `*_SHADERS` list of its module. `preloadShaders` fetches only the files of these
   lists.
 - A tuned value must give the same results, bit for bit, as the default value. Add a new variant of a kernel to the
-  tuners of both versions (`tuning.js`, `../python/w_uphoria/tuning.py`), with a bit check against the default.
+  tuners of both versions (`tuning.js`, `../python/w_fastophys/tuning.py`), with a bit check against the default.
 - After a change of a kernel that the tuner times, or of a list of candidates, increase `TUNING_VERSION` in
-  `kernel_config.js` and `../python/w_uphoria/core/_kernel_config.py`. The stored configs are then tuned again.
+  `kernel_config.js` and `../python/w_fastophys/core/_kernel_config.py`. The stored configs are then tuned again.
 - Avoid readbacks in the UI between two iterations of `demix`. A readback waits for all GPU work that came before it.
 - After each yield of `demix`, read `demixer.signals`. If it is a new object, call `frames.setSignals` with it and
   compute its contours again, as `showSignals` in `main.js` does.

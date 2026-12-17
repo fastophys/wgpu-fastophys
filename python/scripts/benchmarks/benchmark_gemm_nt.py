@@ -17,15 +17,15 @@ import pygfx
 
 import fastplotlib as fpl
 
-from w_uphoria.core import select_adapter
-from w_uphoria.core._gpu import (
+from w_fastophys.core import select_adapter
+from w_fastophys.core._gpu import (
     load_shader,
     create_buffer,
     create_empty_buffer,
     read_buffer,
     set_constants_and_resources,
 )
-from w_uphoria.core._roofline import measure_fma_throughput, time_compute_passes
+from w_fastophys.core._roofline import measure_fma_throughput, time_compute_passes
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

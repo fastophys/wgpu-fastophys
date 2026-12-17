@@ -1,5 +1,5 @@
 // masknmf's compression of a motion corrected movie (CompressStrategy, pmd_decomposition) on the GPU, see Compressor, as
-// python/w_uphoria/compress/_compressor.py, the factorizations of the blocks included (block_qr.wgsl, block_pca.wgsl,
+// python/w_fastophys/compress/_compressor.py, the factorizations of the blocks included (block_qr.wgsl, block_pca.wgsl,
 // block_svd.wgsl).
 
 import {
@@ -159,7 +159,7 @@ export function getBlockStarts(fovSize, blockSize) {
  * The bytes of GPU memory that device can allocate, at most maxBytes: buffers of bufferBytes until one cannot be
  * allocated, then of half that size down to MIN_MEASURED_BYTES, freed again. The device reports a buffer that it cannot
  * allocate as an out-of-memory error in an error scope. As measure_device_memory of
- * python/w_uphoria/compress/_compressor.py.
+ * python/w_fastophys/compress/_compressor.py.
  */
 export async function measureDeviceMemory(device, bufferBytes, maxBytes) {
     const buffers = [];
@@ -186,7 +186,7 @@ export async function measureDeviceMemory(device, bufferBytes, maxBytes) {
 /**
  * The entries per block of each level of the tree of block_qr.wgsl's TSQR of B^T [nFrames, nColumns]: the leaves of at
  * most QR_MAX_ROWS frames, then the parents of QR_MAX_ROWS / nColumns children each, up to the root. As
- * get_tsqr_levels of python/w_uphoria/compress/_compressor.py.
+ * get_tsqr_levels of python/w_fastophys/compress/_compressor.py.
  */
 export function getTsqrLevels(nFrames, nColumns) {
     const fanIn = Math.floor(QR_MAX_ROWS / nColumns);
@@ -243,7 +243,7 @@ export function getBatchedDecompositionBytes(nBlocks, nPixels, rank, nFramesPadd
  * rows, parts, width of a part), in budgetBytes: two for a row group and the next one. It has as few parts as fit in
  * one binding of bindingBytes each, at most maxParts, the same number of consecutive columns of blocks in each, the
  * last one at most. The bytes are those of the residentGroups row groups and of the other buffers of a stage. As
- * get_movie_layout of python/w_uphoria/compress/_compressor.py.
+ * get_movie_layout of python/w_fastophys/compress/_compressor.py.
  */
 export function getMovieLayout(
     rowStarts,
@@ -326,7 +326,7 @@ export function getMovieLayout(
  * The row groups of each motion correction read, the indices of each: as many consecutive row groups as fit in
  * budgetBytes with the largest of their stages, groupBytes and stageBytes of each row group, at least one. One
  * MotionCorrection.correct fills the row groups of a read (see Compressor._decomposeMovie). As
- * get_motion_correction_reads of python/w_uphoria/compress/_compressor.py.
+ * get_motion_correction_reads of python/w_fastophys/compress/_compressor.py.
  */
 export function getMotionCorrectionReads(groupBytes, stageBytes, budgetBytes) {
     const reads = [];

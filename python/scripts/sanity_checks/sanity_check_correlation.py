@@ -26,10 +26,10 @@ from masknmf.demixing.signal_demixer import (
     pixel_batch_size_from_frame_batch_size,
 )
 
-from w_uphoria.core import select_adapter
-from w_uphoria.compress import get_compression, CompressionBuffers, Compressor
-from w_uphoria.compress._buffers import compute_cell_tiles
-from w_uphoria.demix import CorrelationImages
+from w_fastophys.core import select_adapter
+from w_fastophys.compress import get_compression, CompressionBuffers, Compressor
+from w_fastophys.compress._buffers import compute_cell_tiles
+from w_fastophys.demix import CorrelationImages
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

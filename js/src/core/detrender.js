@@ -1,5 +1,5 @@
 // masknmf's maximin spline detrending (MaximinSplineDetrend) on the GPU, see SplineDetrender, as
-// python/w_uphoria/core/_detrend.py.
+// python/w_fastophys/core/_detrend.py.
 
 import {
     GPUComputation,

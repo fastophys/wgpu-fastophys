@@ -1,5 +1,5 @@
 // masknmf's DemixingResults from the GPU buffers at the end of a pass (getDemixingResults), as
-// python/w_uphoria/demix/_results.py, and its HDF5 file (exportDemixingResults).
+// python/w_fastophys/demix/_results.py, and its HDF5 file (exportDemixingResults).
 
 import { countingArgsort } from "../core/arrays.js";
 

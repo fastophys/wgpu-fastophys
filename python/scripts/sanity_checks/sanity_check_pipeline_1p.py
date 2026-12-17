@@ -30,8 +30,8 @@ from masknmf.motion_correction.moco_preprocessing import construct_moco_template
 from masknmf.pipelines.configs.compression_configs import CompressConfig
 from masknmf.pipelines.onephoton_calcium.onephoton_calcium_population_imaging import OnePhotonCalciumPipeline
 
-from w_uphoria.core import select_adapter
-from w_uphoria.pipeline import OnePhotonPipeline
+from w_fastophys.core import select_adapter
+from w_fastophys.pipeline import OnePhotonPipeline
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)
@@ -79,7 +79,7 @@ for _ in pipeline.demix_filtered():
 for _ in pipeline.demix_unfiltered():
     pass
 seconds = time.perf_counter() - start
-pipeline.export(folder / "w_uphoria.hdf5")
+pipeline.export(folder / "w_fastophys.hdf5")
 
 # masknmf with the default seed and with seed 1
 configs = OnePhotonCalciumPipeline.default_configs()
@@ -112,7 +112,7 @@ others = pd.DataFrame(
     {
         "run": ["OnePhotonPipeline", "masknmf, seed 1"],
         "seconds": [seconds, results[1][1]],
-        "path": [folder / "w_uphoria.hdf5", results[1][0]],
+        "path": [folder / "w_fastophys.hdf5", results[1][0]],
     }
 )
 table = pd.DataFrame(

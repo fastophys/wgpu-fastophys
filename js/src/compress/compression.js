@@ -1,4 +1,4 @@
-// The compression on the GPU, as python/w_uphoria/compress/_buffers.py: U and its local projector as one dense tile
+// The compression on the GPU, as python/w_fastophys/compress/_buffers.py: U and its local projector as one dense tile
 // per cell (computeCellTiles), the blocks of pixels that support the columns of U (computeBlocks), and V and the images
 // (CompressionBuffers).
 
@@ -152,7 +152,7 @@ export function createTemporalBuffer(v, rank, nFrames) {
  * spatialCompressedLocalProjector: { cellColPtr, cellCols, tiles }, see computeCellTiles), the blocks of the columns of
  * U (see computeBlocks), V [rank, n_frames_padded] (temporalCompressed), the mean image and the noise image
  * (noiseVarianceImage, masknmf's name for the noise std image), as CompressionBuffers of
- * python/w_uphoria/compress/_buffers.py
+ * python/w_fastophys/compress/_buffers.py
  */
 export class CompressionBuffers {
     /** compression: the result of Compressor.compress */

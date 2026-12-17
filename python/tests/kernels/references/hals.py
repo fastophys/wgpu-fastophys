@@ -10,7 +10,7 @@ inside its updates, so the references compute them with numpy and scipy, in floa
 import numpy as np
 import scipy.sparse
 
-from w_uphoria.demix._buffers import concatenated_ranges
+from w_fastophys.demix._buffers import concatenated_ranges
 
 from references.common import KernelInputs, Reference, View
 

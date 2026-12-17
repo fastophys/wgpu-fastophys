@@ -1,10 +1,10 @@
 # How the WGSL masknmf pipeline runs
 
-This document explains how the code in `python/w_uphoria/` and `kernels/` runs masknmf on the GPU with WebGPU. masknmf
+This document explains how the code in `python/w_fastophys/` and `kernels/` runs masknmf on the GPU with WebGPU. masknmf
 processes a calcium imaging movie in four steps: motion correction, compression, initialization and demixing. Its
 one-photon pipeline combines these steps (Section 7). For each step, this document presents the math, the WGSL kernels
 that perform it, and the Python classes that run these kernels. It names each Python module by its path in
-`python/w_uphoria/`, for example `core/_gpu.py`.
+`python/w_fastophys/`, for example `core/_gpu.py`.
 
 The first two parts present the concepts that the rest of the document relies on.
 [Compute Shaders](#compute-shaders) explains how a kernel is executed by invocations organized into workgroups, and

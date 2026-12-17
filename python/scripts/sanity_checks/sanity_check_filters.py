@@ -30,8 +30,8 @@ import fastplotlib as fpl
 from masknmf.compression import CompressionArray
 from masknmf.demixing.filters import filter_global_signal_compression_array, spatial_filter_compressed_array
 
-from w_uphoria.core import select_adapter
-from w_uphoria.compress import get_compression, CompressionBuffers, Compressor, CompressionFilters
+from w_fastophys.core import select_adapter
+from w_fastophys.compress import get_compression, CompressionBuffers, Compressor, CompressionFilters
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

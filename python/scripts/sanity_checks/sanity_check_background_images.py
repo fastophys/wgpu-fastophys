@@ -21,10 +21,10 @@ import torch
 import fastplotlib as fpl
 from masknmf.demixing.signal_demixer import _compute_standard_correlation_image
 
-from w_uphoria.core import select_adapter
-from w_uphoria.core._gpu import read_buffer
-from w_uphoria.compress import get_compression, CompressionBuffers, Compressor
-from w_uphoria.demix import SignalBuffers, FluctuatingBaseline, CorrelationImages
+from w_fastophys.core import select_adapter
+from w_fastophys.core._gpu import read_buffer
+from w_fastophys.compress import get_compression, CompressionBuffers, Compressor
+from w_fastophys.demix import SignalBuffers, FluctuatingBaseline, CorrelationImages
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

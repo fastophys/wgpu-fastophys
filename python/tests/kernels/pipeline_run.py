@@ -7,8 +7,8 @@ at once.
 
 import numpy as np
 
-from w_uphoria.compress import _compressor
-from w_uphoria.pipeline import OnePhotonPipeline, TwoPhotonPipeline
+from w_fastophys.compress import _compressor
+from w_fastophys.pipeline import OnePhotonPipeline, TwoPhotonPipeline
 
 from kernel_data import Movie
 

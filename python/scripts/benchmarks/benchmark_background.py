@@ -18,10 +18,10 @@ from wgpu.backends.wgpu_native._ffi import lib
 
 import fastplotlib as fpl
 
-from w_uphoria.core import select_adapter
-from w_uphoria.core._roofline import _TimestampEncoder
-from w_uphoria.compress import load_compression, CompressionBuffers
-from w_uphoria.demix import SignalBuffers, FluctuatingBaseline
+from w_fastophys.core import select_adapter
+from w_fastophys.core._roofline import _TimestampEncoder
+from w_fastophys.compress import load_compression, CompressionBuffers
+from w_fastophys.demix import SignalBuffers, FluctuatingBaseline
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

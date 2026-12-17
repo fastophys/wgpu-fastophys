@@ -1,4 +1,4 @@
-// masknmf's correlation images on the GPU, as python/w_uphoria/demix/_correlation.py: CorrelationImages, and the
+// masknmf's correlation images on the GPU, as python/w_fastophys/demix/_correlation.py: CorrelationImages, and the
 // dilated supports of masknmf's merge test and mask expansion
 
 import {

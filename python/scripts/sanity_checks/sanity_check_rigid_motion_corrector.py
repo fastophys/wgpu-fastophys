@@ -22,11 +22,11 @@ import fastplotlib as fpl
 import masknmf
 from masknmf.motion_correction.rigid_strategy import RigidMotionCorrector as MasknmfRigidMotionCorrector
 
-from w_uphoria.core import select_adapter
-from w_uphoria.core._gpu import read_buffer
-from w_uphoria.io import ScanImageTiff
-from w_uphoria.motion_correct import RigidMotionCorrector
-from w_uphoria.motion_correct._correctors import TEMPLATE_FRAMES
+from w_fastophys.core import select_adapter
+from w_fastophys.core._gpu import read_buffer
+from w_fastophys.io import ScanImageTiff
+from w_fastophys.motion_correct import RigidMotionCorrector
+from w_fastophys.motion_correct._correctors import TEMPLATE_FRAMES
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

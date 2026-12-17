@@ -27,11 +27,11 @@ from masknmf.motion_correction.piecewise_rigid_strategy import PiecewiseRigidReg
 from masknmf.motion_correction.rigid_strategy import RigidMotionCorrector as MasknmfRigidMotionCorrector
 from masknmf.motion_correction.rigid_strategy import RigidRegistrationArray
 
-from w_uphoria.core import select_adapter
-from w_uphoria.core._gpu import create_empty_buffer, read_buffer
-from w_uphoria.core._tiles import get_tiled_width, untile_movie
-from w_uphoria.io import ScanImageTiff
-from w_uphoria.motion_correct import MotionCorrection
+from w_fastophys.core import select_adapter
+from w_fastophys.core._gpu import create_empty_buffer, read_buffer
+from w_fastophys.core._tiles import get_tiled_width, untile_movie
+from w_fastophys.io import ScanImageTiff
+from w_fastophys.motion_correct import MotionCorrection
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

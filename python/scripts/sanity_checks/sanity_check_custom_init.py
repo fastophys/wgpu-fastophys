@@ -27,9 +27,9 @@ from masknmf.demixing.demixing_utils import color_and_get_tensors, construct_gra
 from masknmf.demixing.regression_update import alternating_least_squares_affine_fit
 from masknmf.demixing.signal_demixer import process_custom_signals
 
-from w_uphoria.core import select_adapter
-from w_uphoria.compress import get_compression, CompressionBuffers, Compressor
-from w_uphoria.demix import Demixer
+from w_fastophys.core import select_adapter
+from w_fastophys.compress import get_compression, CompressionBuffers, Compressor
+from w_fastophys.demix import Demixer
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)

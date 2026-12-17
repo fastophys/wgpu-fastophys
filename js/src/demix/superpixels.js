@@ -1,4 +1,4 @@
-// masknmf's pure superpixels (superpixel_init), as python/w_uphoria/demix/_superpixels.py: the superpixels of each
+// masknmf's pure superpixels (superpixel_init), as python/w_fastophys/demix/_superpixels.py: the superpixels of each
 // patch and the selection of the pure ones by successive projection from the Gram matrix of their traces
 
 import { argmax, bincount, concatenatedRanges, countingArgsort, getPointers, sortedUnique } from "../core/arrays.js";

@@ -1,6 +1,6 @@
 // Farnebäck's dense optical flow on the GPU, OpenCV's calcOpticalFlowFarneback with the arguments of the residual
 // optical flow of the metrics of the motion correction (the NoRMCorre paper), from a template to groups of images, as
-// python/w_uphoria/motion_correct/_flow.py: see FarnebackFlow
+// python/w_fastophys/motion_correct/_flow.py: see FarnebackFlow
 
 import {
     GPUComputation,

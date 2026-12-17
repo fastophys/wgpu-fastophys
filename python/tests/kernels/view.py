@@ -14,7 +14,7 @@ import argparse
 import numpy as np
 
 import fastplotlib as fpl
-from w_uphoria.core import select_adapter
+from w_fastophys.core import select_adapter
 
 from kernel_data import MOVIES, SETS, get_kernel_path
 from references import REFERENCES, VIEWS

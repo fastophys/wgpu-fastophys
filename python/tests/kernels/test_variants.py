@@ -10,7 +10,7 @@ import pygfx
 import pytest
 import wgpu
 
-from w_uphoria.tuning import RING_TILES
+from w_fastophys.tuning import RING_TILES
 
 from kernel_data import MOVIES, get_kernel_path, list_kernel_files
 from references import REFERENCES

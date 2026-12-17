@@ -42,14 +42,14 @@ import wgpu
 
 import fastplotlib as fpl
 
-from w_uphoria.core import ComputeShader, select_adapter
-from w_uphoria.core._gpu import dispatch_grid, get_subgroup_size
-from w_uphoria.core._kernel_config import get_kernel_config, set_kernel_config
-from w_uphoria.core._linalg import BlockJacobiEigh
-from w_uphoria.compress import UVImage
-from w_uphoria.demix import DemixingFrames
-from w_uphoria.demix import _background
-from w_uphoria.motion_correct import MotionCorrectedFrames
+from w_fastophys.core import ComputeShader, select_adapter
+from w_fastophys.core._gpu import dispatch_grid, get_subgroup_size
+from w_fastophys.core._kernel_config import get_kernel_config, set_kernel_config
+from w_fastophys.core._linalg import BlockJacobiEigh
+from w_fastophys.compress import UVImage
+from w_fastophys.demix import DemixingFrames
+from w_fastophys.demix import _background
+from w_fastophys.motion_correct import MotionCorrectedFrames
 
 from kernel_data import (
     MOVIES,
@@ -67,7 +67,7 @@ from replay import compose
 from store import TEXEL_FORMATS, Binding, Dispatch, KernelFile, get_dtype, get_kernel_name, parse_bindings
 
 KERNELS_DIR = REPOSITORY / "kernels"
-PACKAGE_DIR = REPOSITORY / "python" / "w_uphoria"
+PACKAGE_DIR = REPOSITORY / "python" / "w_fastophys"
 # the word in the keys of the shader objects (see get_shader_key) of the simulated noise blocks of the roughness
 # thresholds of the compression, which are not movie data: a kernel that runs on movie data is captured on movie data
 SIMULATION = "simulation"

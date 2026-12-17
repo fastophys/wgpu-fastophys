@@ -1,7 +1,7 @@
-// The frames of the demixing viewer, as DemixingFrames of python/w_uphoria/demix/_viz.py: frame t of masknmf's PMD, AC,
-// residual and fluctuating background arrays without rescaling, computed by demixing_frames_bounds.wgsl into textures
-// from the cell tiles of U and from V (CompressionBuffers of compression.js) and from the buffers of the signals
-// (SignalBuffers of hals.js). The Python version has no fluctuating background frame.
+// The frames of the demixing viewer, as DemixingFrames of python/w_fastophys/demix/_viz.py: frame t of masknmf's PMD,
+// AC, residual and fluctuating background arrays without rescaling, computed by demixing_frames_bounds.wgsl into
+// textures from the cell tiles of U and from V (CompressionBuffers of compression.js) and from the buffers of the
+// signals (SignalBuffers of hals.js). The Python version has no fluctuating background frame.
 
 import {
     createEmptyBuffer,

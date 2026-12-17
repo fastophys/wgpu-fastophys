@@ -1,4 +1,4 @@
-// masknmf's motion correction of a raw movie on the GPU, as python/w_uphoria/motion_correct/_correctors.py and
+// masknmf's motion correction of a raw movie on the GPU, as python/w_fastophys/motion_correct/_correctors.py and
 // _correction.py: the template and the rigid shifts of its frames (RigidMotionCorrector) or of their patches
 // (PiecewiseRigidMotionCorrector)
 

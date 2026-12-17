@@ -29,22 +29,22 @@ import numpy as np
 import pygfx
 import scipy.sparse as sp
 
-from w_uphoria.compress import Compressor, _compressor
-from w_uphoria.core import ComputeShader
-from w_uphoria.core._gpu import (
+from w_fastophys.compress import Compressor, _compressor
+from w_fastophys.core import ComputeShader
+from w_fastophys.core._gpu import (
     create_buffer,
     create_empty_buffer,
     dispatch_grid,
     load_shader,
     set_constants_and_resources,
 )
-from w_uphoria.core._linalg import QR, BlockJacobiEigh
-from w_uphoria.core._spmv import SpMVImage
-from w_uphoria.demix import LocalCorrelationImage
-from w_uphoria.demix import _local_correlation
-from w_uphoria.motion_correct import PiecewiseRigidMotionCorrector, RigidMotionCorrector, _correction
-from w_uphoria.motion_correct._correction import get_twiddles
-from w_uphoria.tuning import BitCheck
+from w_fastophys.core._linalg import QR, BlockJacobiEigh
+from w_fastophys.core._spmv import SpMVImage
+from w_fastophys.demix import LocalCorrelationImage
+from w_fastophys.demix import _local_correlation
+from w_fastophys.motion_correct import PiecewiseRigidMotionCorrector, RigidMotionCorrector, _correction
+from w_fastophys.motion_correct._correction import get_twiddles
+from w_fastophys.tuning import BitCheck
 
 from replay import compose
 

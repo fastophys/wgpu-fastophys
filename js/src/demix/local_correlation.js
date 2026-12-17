@@ -1,5 +1,5 @@
 // masknmf's local correlation image (get_local_correlation_structure) on the GPU, as
-// python/w_uphoria/demix/_local_correlation.py: LocalCorrelationImage
+// python/w_fastophys/demix/_local_correlation.py: LocalCorrelationImage
 
 import {
     GPUComputation,

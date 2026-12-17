@@ -1,5 +1,5 @@
 // The metrics of a motion correction of the NoRMCorre paper (section 2.2), computed batch by batch in the shift pass
-// of a motion corrector, as python/w_uphoria/motion_correct/_metrics.py: see MotionCorrectionMetrics
+// of a motion corrector, as python/w_fastophys/motion_correct/_metrics.py: see MotionCorrectionMetrics
 
 import {
     GPUComputation,

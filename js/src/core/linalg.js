@@ -1,4 +1,4 @@
-// Factorizations of one dense matrix at a time on the GPU, as python/w_uphoria/core/_linalg.py, for the ring model of
+// Factorizations of one dense matrix at a time on the GPU, as python/w_fastophys/core/_linalg.py, for the ring model of
 // the demixer: the Q of a QR (qr.wgsl) and the eigendecomposition of a symmetric matrix (jacobi_eigh.wgsl). Each is set
 // up with setArguments and recorded with encode, as GEMM.
 

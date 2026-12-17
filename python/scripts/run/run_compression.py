@@ -14,10 +14,10 @@ from fastplotlib.ui import ImguiColorbar
 from imgui_bundle import imgui
 import masknmf
 
-from w_uphoria.core import select_adapter
-from w_uphoria.motion_correct import MotionCorrectedFrames
-from w_uphoria.compress import get_compression, CompressionBuffers, Compressor
-from w_uphoria.demix import DemixingFrames
+from w_fastophys.core import select_adapter
+from w_fastophys.motion_correct import MotionCorrectedFrames
+from w_fastophys.compress import get_compression, CompressionBuffers, Compressor
+from w_fastophys.demix import DemixingFrames
 
 # if WGPU can't find an adapter it will raise, or it will give you a LLVM CPU adapter which you don't want
 # if you have multiple GPUs you can select it using the int index, here the GPU at index 0 is selected.

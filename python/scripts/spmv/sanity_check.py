@@ -5,7 +5,7 @@ from tqdm import tqdm
 import masknmf
 import fastplotlib as fpl
 
-from w_uphoria.core import SpMVImage
+from w_fastophys.core import SpMVImage
 
 adapter = fpl.enumerate_adapters()[0]
 print(adapter.info.device)
