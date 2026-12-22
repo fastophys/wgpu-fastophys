@@ -24,6 +24,11 @@ This file describes the objects that the UI uses, their data, the GPU helpers, t
 | `SplineDetrender` | `detrender.js` | `new SplineDetrender(nFrames, options)` | The Gaussian weights, the values of the B-spline basis at each frame, the Cholesky factor of the band of BᵀB. | Until `destroy()` |
 | `Compressor` | `compressor.js` | `new Compressor(options)` | The shaders and buffers of the compression. | `compress` frees its buffers at its end. |
 | Compression result | `compressor.js` | `await compressor.compress(movie)` | U, V and the images on the CPU. | The page |
+| `OutOfCoreCompressor` | `out_of_core/compressor.js` | `new OutOfCoreCompressor(options)` | The options of the out-of-core compression. | `compress` frees its buffers at its end. |
+| `OutOfCoreCompression` | `out_of_core/compressor.js` | `await compressor.compress(movie, vWriter, options)` | U, the images and the trend on the CPU, the columns of V in its file, and the `File` of V once the page can read it. | The page |
+| `OutOfCoreDetrender` | `out_of_core/trend.js` | `new OutOfCoreDetrender(nFrames, options)` | The window, the Gaussian weights, the B-spline basis and the band factors of masknmf's detrender, for the out-of-core compression. | The page |
+| `FolderVWriter`, `DownloadVWriter` | `out_of_core/v_file.js` | `compressOutOfCore` of `main.js` | The file of V that the out-of-core compression writes: in a folder, or as a download. | One compression |
+| `OutOfCoreFrames` | `out_of_core/frames.js` | `new OutOfCoreFrames(compression)` | U on the GPU with V of one frame, and the texture of the PMD frame. | The page |
 | `CompressionBuffers` | `compression.js` | `new CompressionBuffers(compression)` | U in cell tiles, V and the images on the GPU. | The page |
 | `DemixingFrames` | `demix/frames.js` | `new DemixingFrames(compressionBuffers)` | The PMD, AC and residual textures. | The page |
 | `MotionCorrectedFrames` | `motion_correct/frames.js` | `new MotionCorrectedFrames(movie, motionCorrection)` | A `MotionCorrection` of a raw movie and the texture of its motion corrected frame. | The page |
@@ -504,6 +509,87 @@ groups plus one.
 |---|---|
 | `getTimings()` | Seconds of the last `compress`: `movie` (wait for rows), `gpu` (wait for stages), `reads` and `uploads`. |
 | `getLayout()` | The layout of the last `compress`: `availableBytes`, `rowsOfBlocks`, `parts`, `partWidth`, `bytes`, `reads`, the number of motion correction reads, else `null`, and `estimationInRead`: with `motionCorrector`, whether the read estimated the shifts, else `null`. |
+
+## `OutOfCoreCompressor`: `out_of_core/compressor.js`
+
+The compression of a movie whose blocks of all frames do not fit in the GPU memory, as `OutOfCoreCompressor` of the
+Python version (`../../python/w_fastophys/out_of_core/`, `../../docs/out_of_core/out_of_core_svd.pdf`). It reads the
+movie twice, in chunks of frames, so the GPU memory does not depend on the number of frames. V is exact: the second
+read projects the frames onto the spatial basis of each block. Its kernels are in `../../kernels/out_of_core/`, apart
+from those of `Compressor`.
+
+`new OutOfCoreCompressor(options)` takes `blockSizes`, `maxComponents`, `simConf`, `maxConsecutiveFailures` and
+`pixelWeighting` as `Compressor`, and `streamingChunkFrames`, the frames of the movie and of V that the GPU holds at
+once. With `null`, `getStreamingLayout` gives a chunk half of the free GPU memory, for which a band of the rows of a
+block of the ring buffer fits in one storage binding. A given chunk that does not fit the bindings stops the
+compression with an error that gives the largest chunk. The width of a
+block must be a multiple of 4, because `block_gram.wgsl` reads 4 pixels of a row at once. Each pixel is always divided
+by its noise, as with `computeNormalizer`.
+
+`await compressor.compress(movie, vWriter, { seed, detrender, motionCorrection, motionCorrector, onProgress })` does
+these steps:
+
+1. The decompositions of 250 blocks of simulated noise give the roughness thresholds (`getRoughnessStatistics` of
+   `thresholds.js`).
+2. The first read (`FirstRead` of `first_read.js`) adds each chunk to these sums: the Gram matrix of each block, the
+   start sketch of each block, the sums of each pixel, and with `detrender`, an `OutOfCoreDetrender`, the sums of the
+   trend. The frames go into a ring buffer, less an offset: the template of the motion correction, else the median of
+   the first 500 frames. Frame t goes into slot t modulo the slots of the ring buffer, over the oldest frame. The ring
+   buffer holds the chunk and, with a detrender, the frames before and after it that the envelope of the detrender
+   needs. The Gram matrices stay on the GPU if they fit beside a chunk, else their parts go in turn through one buffer
+   of 256 MiB (`CYCLED_GRAM_BYTES`). The CPU adds them in float64.
+3. `GramDecomposition` (`gram_decomposition.js`) runs masknmf's decomposition of each block from its Gram matrix, on
+   the GPU.
+4. The second read (`SecondRead` of `second_read.js`) computes the temporal components of all candidate components of
+   each block, chunk by chunk, and gives them to `vWriter.write`. `TemporalSums` adds their roughness sums.
+5. masknmf's rank selection keeps the components below the thresholds, and `compress` assembles U and its local
+   projector on the CPU.
+
+The ring buffer of the first read and the frames of a chunk of the second read are in bands of rows (`FrameBands` of
+`bands.js`). A band holds some rows of all slots, `[slots, rows of the band, width]`, in a storage buffer of its own:
+
+```
+frame of 300 rows, blocks of 32 rows, bands of 150 rows:
+
+rows   0 to 149: band 0, storage buffer 0, [slots, 150, width]
+rows 150 to 299: band 1, storage buffer 1, [slots, 150, width]
+```
+
+A band has as many rows as fit in one storage binding, and at least the rows of a block, so a block lies in at most 2
+bands. The kernels per block (`block_gram.wgsl`, `block_sketch.wgsl` and `block_projection.wgsl`) run one dispatch for
+each band, for the blocks whose first row is in it, with the buffers of the band and of the next band. The kernels per
+pixel run one dispatch for each band. So the frames need no more than the GPU memory: only a band of the rows of a
+block of all slots must fit in one binding.
+
+With `motionCorrection`, both reads correct the raw movie on the GPU. With `motionCorrector`, the first read estimates
+piecewise rigid shifts (`OutOfCoreMotionCorrection` of `motion_correction.js`), and a read of its own estimates rigid
+shifts before the first read, because masknmf's window of rigid shifts depends on the largest shift of all frames.
+
+`compress` returns an `OutOfCoreCompression`:
+
+| Field or method | Content |
+|---|---|
+| `shape`, `rank`, `u`, `uLocalProjector`, `meanImage`, `noiseStdImage`, `motionCorrection` | As in the result of `Compressor.compress`. |
+| `vFileColumns`, `vColumns` | The values of a row of the file of V, one for each candidate component, and the columns of the kept components. |
+| `trendCoefficients`, `detrender` | With a detrender: the coefficients of the trend of each pixel, and the `OutOfCoreDetrender`. |
+| `streamingChunkFrames` | The frames of a chunk of the compression. |
+| `vFile` | The `File` of V once the page can read it, else `null`. `main.js` sets it. |
+| `readV(first, last)` | The frames `first` to `last` of V, `[last - first, rank]` float32, from `vFile`. |
+| `fitsGpuBinding()` | Whether V `[rank, nFrames]` fits in one storage binding, as `CompressionBuffers` holds it. |
+| `toCompression()` | The result of `Compressor.compress`, with V read from `vFile`, for the steps after the compression. |
+
+The file of V holds float32 values `[nFrames, vFileColumns]`, one row for each frame, for all candidate components of
+all blocks. `vWriter` is one of the writers of `v_file.js`. Neither uses the browser storage:
+
+| Writer | Browser | Where V goes |
+|---|---|---|
+| `FolderVWriter(directory, name)` | Chromium (`showDirectoryPicker`) | The file `name` in a folder that the user chooses. After `close`, `file` is the `File` that the page reads. |
+| `DownloadVWriter(name)` | Firefox and Safari | A download, which the service worker `v_download_worker.js` streams: the page sends the next chunk each time the stream needs more data. The user then opens the downloaded file. `prepare` registers the worker before the reads and sends it a message every 10 s from then on, because the browser stops a worker without events after about 30 s, and a stopped worker loses its downloads. The first chunk starts the download once the worker answers that it holds the port of the download. |
+
+`OutOfCoreFrames` (`out_of_core/frames.js`) shows the compressed frames of an `OutOfCoreCompression` whose V does not
+fit in a binding: `show(t)` reads the row of V of frame t from the file and computes the PMD frame with the kernels of
+`DemixingFrames`. Its `computeMaxImages` reads V in chunks of at most 256 MiB. `RegionTraces.getFileCompressedTrace`
+computes the trace of a region after the compression from V read in chunks.
 
 ## `SplineDetrender`: `detrender.js`
 
@@ -1105,6 +1191,45 @@ local correlation image, the footprints and the traces were equal, bit for bit, 
 6.4e-4 at most, and by 1.2e-5 at most at its last row and column. On 256 x 256 pixels, it differed from masknmf's by
 1.0e-3 at most.
 
+The out-of-core compression ran in both versions on a crop of the two-photon test movie, 11,796 frames of 300 x 400
+pixels, with the detrender of the two-photon pipeline and chunks of 1,000 frames. Both versions gave rank 7,155 and
+8,640 columns of V, with the same kept columns and the same entries of U. The browser version differed from the Python
+version on the same GPU by these parts of the largest value, about as much as the Python version on the Radeon 780M
+differed from the Python version on the RTX A1000:
+
+| Array | RTX A1000 | Radeon 780M | Python, RTX A1000 against Radeon 780M |
+|---|---|---|---|
+| U | 1.9e-4 | 1.9e-4 | 2.2e-4 |
+| Local projector | 1.7e-4 | 1.8e-4 | 2.0e-4 |
+| V, all candidates | 5.0e-5 | 7.1e-5 | 8.8e-5 |
+
+The mean images were equal, the noise images differed by 3.8e-8 and the trend coefficients by 7.7e-7. On the RTX
+A1000, the file of V that Firefox downloaded through the UI differed from the V of the Python version by 5.0e-5 too.
+
+On a crop of the one-photon test movie, 23,711 frames of 352 x 400 pixels, with the detrender of the one-photon
+pipeline (a window of 15 s, knots every 10 s, "line" edges) at 20 Hz, both versions gave rank 8,557 and 10,080 columns
+of V, with the same kept columns and the same entries of U:
+
+| Array | RTX A1000 | Radeon 780M | Python, RTX A1000 against Radeon 780M |
+|---|---|---|---|
+| U | 2.0e-4 | 1.6e-4 | 6.4e-5 |
+| Local projector | 1.8e-4 | 1.4e-4 | 5.2e-5 |
+| V, all candidates | 1.1e-5 | 7.7e-6 | 7.8e-6 |
+
+The trend coefficients differed by 6.9e-7 and the noise images by 8.7e-8 on both GPUs, where the two GPUs gave equal
+values in the Python version. The probable cause is the Gaussian weights of the detrender, of which some differ by 1
+float32 step (see "Differences from the Python version"); the test did not use the weights of the Python version.
+
+The bands of rows (`FrameBands`) gave the same results, bit for bit, as the 4 storage buffers of frames before them, on
+the two-photon crop on the RTX A1000. With chunks of 3,000 frames, fixed thresholds and bindings of 2 GiB, 1 GiB and
+400 MB, the ring buffer of the first read was in 2, 3 and 7 bands, and the frames of the second read in 1, 2 and 4
+bands. U, V, the images and the trend coefficients were equal, bit for bit, on the RTX A1000 and on the Radeon 780M.
+The compression took 24.7 to 25.3 s on the RTX A1000 and 34.2 s on the Radeon 780M, with each of the 3 bindings.
+
+`OutOfCoreFrames` gave the PMD frames and the max projection of the compression in memory (`toCompression`), bit for
+bit, on a crop of 1,000 frames of the two-photon test movie, on both GPUs. The trace of a region from the file differed
+from `getCompressedTrace` by 1.3e-7 of its largest value at most.
+
 The tests that compared the two versions are not in the repository. To test a change of a computation, run the same
 step in the Python version (`../../python/w_fastophys/`) on the same data and compare the arrays. After a change of the
 compression, compare the line that `logChecksums` writes to the console with the Python `Compressor`: the rank and the
@@ -1164,3 +1289,5 @@ These points keep the UI fast:
 | Phase ramps of the motion correction | torch, complex128 | Computed in float64 in JavaScript, then rounded to float32. They gave the same float32 values. |
 | Random selection of the chunks of the template | Python's `random.Random(seed).sample` | `PythonRandom`, which repeats CPython's Mersenne Twister and its `sample`. It gives the same chunks. |
 | Export of the motion correction | The `export` of masknmf's `RigidRegistrationArray` or `PiecewiseRigidRegistrationArray`, with h5py | `exportMotionCorrection`, with h5wasm. The files have the same groups, datasets, types and attributes. |
+| File of V of the out-of-core compression | A path, which the scripts give (`v_folder`), read with numpy's `memmap` | A file in a folder that the user chooses in Chromium, else a download in Firefox and Safari, which the user opens again. Read with `File.slice`. |
+| Steps after the out-of-core compression | The filters out of core (`OutOfCoreFilters`). The demixing needs V in one storage binding (`get_gpu_compression`). | All later steps need V in one storage binding: the page then reads V into the GPU memory. Else the compressed frames, their max projection and the traces of a region come from the file, and the later steps cannot run. |

@@ -143,20 +143,13 @@ class CompressionFilters(GPUComputation):
         n_frames, n_frames_padded = compression.n_frames, compression.n_frames_padded
         n_columns = compression.rank
         columns4 = round_up(n_columns, 4)
-        # masknmf's Gaussian, computed by torch in float32, normalized along each axis
-        radius = int(3 * filter_sigma)
-        coordinates = torch.arange(-radius, radius + 1, dtype=torch.float32)
-        gauss = torch.exp(-0.5 * (coordinates**2) / (filter_sigma**2))
-        weights = create_buffer(device, (gauss / gauss.sum()).numpy())
+        radius, weights = self._get_highpass_weights(filter_sigma)
 
         batch = max(8, min(round_up(n_frames, 8), MAX_FRAMES_BYTES // (4 * n_pixels) // 8 * 8))
         phi = self._buffer("highpass_phi", 4 * n_columns * batch)
-        frames = self._buffer("highpass_frames", 4 * batch * n_pixels)
-        blurred = self._buffer("highpass_blurred", 4 * batch * n_pixels)
         projection = self._buffer("highpass_projection", 4 * n_columns * batch)
         projection_t = self._buffer("highpass_projection_t", 4 * batch * columns4)
         v_new_t = create_empty_buffer(device, 4 * n_frames_padded * columns4)
-        projector = compression.spatial_compressed_local_projector
         for first in range(0, n_frames, batch):
             n = min(batch, n_frames - first)
             encoder = self._new_encoder()
@@ -171,25 +164,7 @@ class CompressionFilters(GPUComputation):
                 },
             )
             gather.encode(encoder, -(-batch // 256), *dispatch_grid(n_columns))
-            self._encode_cell_spmm(encoder, compression, phi, frames, batch)
-            for entry_point in ("blur_rows", "highpass"):
-                if ("highpass", entry_point) not in self._shaders:
-                    self._shaders[("highpass", entry_point)] = load_shader("highpass.wgsl", entry_point)
-                shader = self._shaders[("highpass", entry_point)]
-                set_constants_and_resources(
-                    shader,
-                    {"height": height, "width": width, "radius": radius},
-                    {
-                        0: frames,
-                        1: compression.mean_image,
-                        2: compression.noise_variance_image,
-                        3: weights,
-                        4: blurred,
-                    },
-                )
-                shader.set_uniform(5, np.array([n, 0, 0, 0], dtype=np.uint32))
-                shader.encode(encoder, *dispatch_grid(-(-n * n_pixels // 256)))
-            self._encode_projection(encoder, compression, projector, frames, batch, batch, projection)
+            self._encode_highpass(encoder, compression, phi, n, batch, radius, weights, projection)
             self._encode_transpose(encoder, "highpass_projection", projection, n_columns, batch, projection_t, columns4)
             encoder.copy_buffer_to_buffer(projection_t, 0, v_new_t, 4 * first * columns4, 4 * n * columns4)
             self._submit(encoder)
@@ -208,6 +183,57 @@ class CompressionFilters(GPUComputation):
         v_filtered = self._encode_rows_subtraction(compression, v_new, -means[:, None].astype(np.float32), rows)
         noise = torch.ones((height, width), dtype=torch.float32)
         return self._get_filtered(compression, compression_results, v_filtered, means, noise)
+
+    def _get_highpass_weights(self, filter_sigma: float) -> tuple[int, wgpu.GPUBuffer]:
+        """the radius of masknmf's Gaussian of width filter_sigma, and its weights, as torch computes them in float32,
+        normalized along each axis"""
+        device = pygfx.renderers.wgpu.get_shared().device
+        radius = int(3 * filter_sigma)
+        coordinates = torch.arange(-radius, radius + 1, dtype=torch.float32)
+        gauss = torch.exp(-0.5 * (coordinates**2) / (filter_sigma**2))
+        return radius, create_buffer(device, (gauss / gauss.sum()).numpy())
+
+    def _encode_highpass(
+        self,
+        encoder: wgpu.GPUCommandEncoder,
+        compression: CompressionBuffers,
+        phi: wgpu.GPUBuffer,
+        n: int,
+        batch: int,
+        radius: int,
+        weights: wgpu.GPUBuffer,
+        projection: wgpu.GPUBuffer,
+    ):
+        """
+        projection [n_columns, batch] = U_proj^T x^T of the frames x of U phi, phi [n_columns, batch], rescaled
+        (frame * noise + mean), filtered with masknmf's highpass kernel of the Gaussian of radius and weights
+        (_get_highpass_weights) and clipped at 0, see filter_spatial_highpass; its first n columns are those of n
+        frames
+        """
+        height, width = compression.fov_shape
+        n_pixels = height * width
+        frames = self._buffer("highpass_frames", 4 * batch * n_pixels)
+        blurred = self._buffer("highpass_blurred", 4 * batch * n_pixels)
+        self._encode_cell_spmm(encoder, compression, phi, frames, batch)
+        for entry_point in ("blur_rows", "highpass"):
+            if ("highpass", entry_point) not in self._shaders:
+                self._shaders[("highpass", entry_point)] = load_shader("highpass.wgsl", entry_point)
+            shader = self._shaders[("highpass", entry_point)]
+            set_constants_and_resources(
+                shader,
+                {"height": height, "width": width, "radius": radius},
+                {
+                    0: frames,
+                    1: compression.mean_image,
+                    2: compression.noise_variance_image,
+                    3: weights,
+                    4: blurred,
+                },
+            )
+            shader.set_uniform(5, np.array([n, 0, 0, 0], dtype=np.uint32))
+            shader.encode(encoder, *dispatch_grid(-(-n * n_pixels // 256)))
+        projector = compression.spatial_compressed_local_projector
+        self._encode_projection(encoder, compression, projector, frames, batch, batch, projection)
 
     def _get_filtered(
         self,

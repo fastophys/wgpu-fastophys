@@ -63,6 +63,13 @@ export function createUploadBuffer(nbytes) {
     );
 }
 
+/** a buffer of nbytes that the GPU copies to and the CPU maps for reading, for readbacks that reuse their buffer */
+export function createReadbackBuffer(nbytes) {
+    return trackResource(
+        device.createBuffer({ size: nbytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+    );
+}
+
 const shaderSources = new Map();
 
 /**
@@ -488,7 +495,9 @@ export function loadShader(
     if (fft) {
         wgsl = wgsl + getShaderSource("fft.wgsl");
     }
-    return new ComputeShader(wgsl, { entryPoint: entryPoint ?? filename.replace(/\.wgsl$/, ""), label });
+    // the entry point of the file's name without its folder, as the stem of the Python version
+    const stem = filename.replace(/^.*\//, "").replace(/\.wgsl$/, "");
+    return new ComputeShader(wgsl, { entryPoint: entryPoint ?? stem, label });
 }
 
 /**
@@ -629,21 +638,38 @@ export class ComputeShader {
         this._uniformRows = new Map();
         this._shaderModule = null;
         this._pipeline = null;
-        // one bind group per row of the uniforms that have a row per dispatch
+        // one bind group per row of the uniforms that have a row per dispatch, and per buffer of the resources that
+        // have a buffer per dispatch
         this._bindGroups = null;
     }
 
-    /** a GPUBuffer or GPUTexture at a binding of group 0, a buffer with clear cleared to zeros before each encode */
+    /**
+     * a GPUBuffer or GPUTexture at a binding of group 0, a buffer with clear cleared to zeros before each encode; or an
+     * array of GPUBuffers with one per dispatch: encode binds the one given by uniformEntry, as the row of a uniform
+     * with a row per dispatch
+     */
     setResource(index, resource, { clear = false } = {}) {
         const old = this._resources.get(index);
         if (old?.kind === "uniform") {
             throw new Error(`binding index ${index} is already used as a uniform, choose a different index`);
         }
-        if (clear && !(resource instanceof GPUBuffer)) {
+        if (Array.isArray(resource)) {
+            if (resource.length === 0 || !resource.every((buffer) => buffer instanceof GPUBuffer)) {
+                throw new Error("a resource with one buffer per dispatch must be an array of GPUBuffers");
+            }
+            if (clear) {
+                throw new Error("can only clear a single buffer");
+            }
+        } else if (clear && !(resource instanceof GPUBuffer)) {
             throw new Error("can only clear a buffer, not a texture");
         }
-        if (old?.resource === resource && old?.clear === clear) {
+        const same = (a, b) =>
+            a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => x === b[i]));
+        if (same(old?.resource, resource) && old?.clear === clear) {
             return;
+        }
+        if (Array.isArray(resource)) {
+            resource = [...resource];
         }
         if (resource == null) {
             this._resources.delete(index);
@@ -702,7 +728,9 @@ export class ComputeShader {
 
     _getBindings(entry) {
         const bindings = [];
-        for (const [index, { resource, kind }] of this._resources) {
+        for (const [index, { resource: value, kind }] of this._resources) {
+            // buffer `entry` of a resource with one buffer per dispatch
+            const resource = Array.isArray(value) ? value[value.length > 1 ? entry : 0] : value;
             if (kind === "uniform") {
                 // row `entry` of a uniform with a row per dispatch, otherwise its only row
                 const { nRows, stride, rowSize } = this._uniformRows.get(index);
@@ -749,11 +777,20 @@ export class ComputeShader {
             });
         }
 
-        // one bind group per row of the uniforms that have a row per dispatch
+        // one bind group per row of the uniforms that have a row per dispatch and per buffer of the resources that have
+        // a buffer per dispatch
         if (this._bindGroups === null) {
-            const nEntries = new Set([...this._uniformRows.values()].map(({ nRows }) => nRows).filter((n) => n > 1));
+            const nEntries = new Set([
+                ...[...this._uniformRows.values()].map(({ nRows }) => nRows).filter((n) => n > 1),
+                ...[...this._resources.values()]
+                    .filter(({ resource }) => Array.isArray(resource) && resource.length > 1)
+                    .map(({ resource }) => resource.length),
+            ]);
             if (nEntries.size > 1) {
-                throw new Error("uniforms with a row per dispatch must have the same number of rows");
+                throw new Error(
+                    "uniforms with a row per dispatch and resources with a buffer per dispatch must have the same " +
+                        "number of rows and buffers"
+                );
             }
             const layout = this._pipeline.getBindGroupLayout(0);
             this._bindGroups = Array.from({ length: nEntries.size === 0 ? 1 : [...nEntries][0] }, (_, entry) =>
@@ -765,7 +802,8 @@ export class ComputeShader {
 
     /**
      * record the dispatch into a command encoder as one compute pass, so that several dispatches can be submitted
-     * together. uniformEntry is the row of the uniforms that have a row per dispatch.
+     * together. uniformEntry is the row of the uniforms that have a row per dispatch, and the buffer of the resources
+     * that have a buffer per dispatch.
      */
     encode(encoder, nx, ny = 1, nz = 1, uniformEntry = 0) {
         const bindGroup = this._checkBindGroups()[uniformEntry];

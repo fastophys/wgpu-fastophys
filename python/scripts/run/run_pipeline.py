@@ -2,7 +2,8 @@
 Interactive compression and demixing of a motion corrected movie on the GPU: masknmf's compression with the
 CompressStrategy defaults when compress is pressed (Compressor), then superpixel initialization and demixing passes
 viewed while they run (Demixer), as in run_compression.py and run_demixer.py. initialize signals and demix signals use
-masknmf's defaults.
+masknmf's defaults. With v_folder, compress runs out of core and writes V to a file there; the demixing then needs V in
+the GPU memory.
 
 On top: the frames of the movie, the frames of masknmf's PMD array of the compression, the local correlation image of
 the last initialization with its superpixels (red) and pure superpixels (green), and the frames of masknmf's AC and
@@ -11,6 +12,7 @@ image to show its trace below, outside the signals to clear it.
 """
 
 import time
+from pathlib import Path
 
 import numpy as np
 import tifffile
@@ -25,6 +27,7 @@ from masknmf.visualization.imgui import component_at_pixel
 from w_fastophys.core import select_adapter
 from w_fastophys.compress import get_compression, CompressionBuffers, Compressor
 from w_fastophys.demix import Demixer, DemixingFrames
+from w_fastophys.out_of_core import OutOfCoreCompressor
 
 # if WGPU can't find an adapter it will raise, or it will give you a LLVM CPU adapter which you don't want
 # if you have multiple GPUs you can select it using the int index, here the GPU at index 0 is selected.
@@ -37,6 +40,11 @@ select_adapter(adapter)
 movie_path = "/home/kushal/repos/wgpu-kernels-private/data/msCam_MC.tiff"
 movie = tifffile.memmap(movie_path, mode="r")[:, :960]
 n_frames, height, width = movie.shape
+# optional, for movies whose frames do not fit in the GPU memory: the folder of the file of V of the out-of-core
+# compression (OutOfCoreCompressor), None to compress in the GPU memory, and the frames of a chunk of V, None for the
+# default from the free GPU memory
+v_folder = None
+streaming_chunk_frames = None
 
 image_names = ["movie", "pmd", "initialized", "ac", "residual"]
 figure = fpl.Figure(
@@ -240,11 +248,21 @@ def update():
         request = "compressing"
     elif request == "compressing":
         start = time.perf_counter()
-        # a Compressor of its own, so that its buffers are released before the demixing
-        pmd = Compressor().compress(movie)
-        seconds = time.perf_counter() - start
-        show_compression(pmd)
-        status = f"compressed in {seconds:.1f} s, rank {pmd.compression_rank}"
+        if v_folder is None:
+            # a Compressor of its own, so that its buffers are released before the demixing
+            pmd = Compressor().compress(movie)
+            seconds = time.perf_counter() - start
+            show_compression(pmd)
+            status = f"compressed in {seconds:.1f} s, rank {pmd.compression_rank}"
+        else:
+            compressor = OutOfCoreCompressor(streaming_chunk_frames=streaming_chunk_frames)
+            out_of_core = compressor.compress(movie, Path(v_folder) / "v.bin")
+            seconds = time.perf_counter() - start
+            status = f"compressed out of core in {seconds:.1f} s, rank {out_of_core.rank}"
+            if out_of_core.fits_gpu_binding():
+                show_compression(out_of_core.to_compression_array())
+            else:
+                status += "; V does not fit in the GPU memory for the demixing"
         request = None
     elif request == "initialize":
         status = "initializing..."

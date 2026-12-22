@@ -114,6 +114,19 @@ check(
     missing.length === 0,
     missing.join(", ")
 );
+// the kernels of kernels/ and of kernels/out_of_core/, which src/core/gpu.js loads, and the service worker of the
+// downloads of the out-of-core compression
+const kernels = ["kernels", "kernels/out_of_core"].flatMap((folder) =>
+    readdirSync(join(REPOSITORY, folder))
+        .filter((name) => name.endsWith(".wgsl"))
+        .map((name) => `${folder}/${name}`)
+);
+const missingKernels = [...kernels, "js/src/out_of_core/v_download_worker.js"].filter((file) => !files.includes(file));
+check(
+    "the site holds the kernels, those of the out-of-core compression too, and the service worker of its downloads",
+    missingKernels.length === 0,
+    `${kernels.length} kernels; missing: ${missingKernels.slice(0, 5).join(", ")}`
+);
 
 const server = await serve(site);
 const browser = await launchFirefox();

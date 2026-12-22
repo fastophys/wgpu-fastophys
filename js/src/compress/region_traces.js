@@ -11,7 +11,14 @@
 // the traces of signals times a scale, and masknmf's compression_array_roi_averages, the mean of U V without rescaling
 // over the support of a footprint, both with weighted_rows.
 
-import { GPUComputation, dispatchGrid, readBuffer, setConstantsAndResources, writeBuffer } from "../core/gpu.js";
+import {
+    GPUComputation,
+    dispatchGrid,
+    readBuffer,
+    roundUp,
+    setConstantsAndResources,
+    writeBuffer,
+} from "../core/gpu.js";
 import { bincount, getPointers } from "../core/arrays.js";
 import { MOTION_CORRECTION_SHADERS, MotionCorrection } from "../motion_correct/motion_correction.js";
 
@@ -76,6 +83,68 @@ export class RegionTraces extends GPUComputation {
             return value;
         };
         return { buffer: trace, getValue };
+    }
+
+    /**
+     * The trace of the compressed movie over the region pixels as getCompressedTrace gives it, for an out-of-core
+     * compression whose V stays in its file (an OutOfCoreCompression as the compression of the constructor): the sums
+     * of w_j V[j, t] from the chunks of V read from its file on the CPU, plus the mean and the trend of the region, the
+     * trend from the basis of its detrender. onProgress(nDone, nFrames), if given, runs after each chunk.
+     */
+    async getFileCompressedTrace(pixels, onProgress = null) {
+        const compression = this._compression;
+        const { meanImage, trendCoefficients, detrender, streamingChunkFrames, rank } = compression;
+        const [nFrames, height, width] = compression.shape;
+        const n = pixels.length;
+        const { components, weights } = this._getColumnWeights(pixels, true);
+        // the mean of the region and its trend in each frame: the coefficients of the trend summed over the region
+        // times the basis less its mean over the frames, which has 4 nonzero functions at each frame
+        let meanSum = 0;
+        for (const pixel of pixels) {
+            meanSum += meanImage[pixel];
+        }
+        const base = new Float64Array(nFrames).fill(meanSum / n);
+        if (trendCoefficients !== null) {
+            const basisRank = detrender.rank;
+            const trendSums = new Float64Array(basisRank);
+            for (let r = 0; r < basisRank; r++) {
+                for (const pixel of pixels) {
+                    trendSums[r] += trendCoefficients[r * height * width + pixel];
+                }
+            }
+            const [first, values] = detrender.getFrameBasis(0, nFrames);
+            const basisMeans = new Float64Array(basisRank);
+            for (let t = 0; t < nFrames; t++) {
+                for (let i = 0; i < 4; i++) {
+                    basisMeans[first[t] + i] += values[4 * t + i] / nFrames;
+                }
+            }
+            const constant = trendSums.reduce((total, sum, r) => total - (sum / n) * basisMeans[r], 0);
+            for (let t = 0; t < nFrames; t++) {
+                let value = constant;
+                for (let i = 0; i < 4; i++) {
+                    value += (trendSums[first[t] + i] / n) * values[4 * t + i];
+                }
+                base[t] += value;
+            }
+        }
+        const trace = new Float32Array(roundUp(nFrames, 4));
+        for (let start = 0; start < nFrames; start += streamingChunkFrames) {
+            const stop = Math.min(start + streamingChunkFrames, nFrames);
+            const rows = await compression.readV(start, stop);
+            for (let t = start; t < stop; t++) {
+                let value = base[t];
+                const offset = (t - start) * rank;
+                for (let j = 0; j < components.length; j++) {
+                    value += weights[j] * rows[offset + components[j]];
+                }
+                trace[t] = value;
+            }
+            onProgress?.(stop, nFrames);
+        }
+        const buffer = this._buffer("file trace", trace.byteLength);
+        writeBuffer(buffer, trace);
+        return { buffer, getValue: (t) => trace[t] };
     }
 
     /**

@@ -28,9 +28,15 @@ from ..compress._compressor import Compressor
 from ..compress._filters import CompressionFilters
 from ..demix._demixer import Demixer
 from ..motion_correct._correctors import PiecewiseRigidMotionCorrector, RigidMotionCorrector
+from ..out_of_core import OutOfCoreCompression, OutOfCoreCompressor, OutOfCoreDetrender, OutOfCoreFilters
 
 
-def get_spline_detrender(
+def get_spline_detrender(n_frames: int, frame_rate: float, *args, **kwargs) -> SplineDetrender:
+    """masknmf's spline_detrender of its pipelines, of the parameters of get_spline_parameters"""
+    return SplineDetrender(n_frames, **get_spline_parameters(n_frames, frame_rate, *args, **kwargs))
+
+
+def get_spline_parameters(
     n_frames: int,
     frame_rate: float,
     window_seconds: float,
@@ -39,11 +45,12 @@ def get_spline_detrender(
     geometric_first_seconds: float | None = None,
     geometric_growth: float = 1.5,
     edge_mode: str = "mirror",
-) -> SplineDetrender:
+) -> dict:
     """
-    masknmf's spline_detrender of its pipelines, the window, the knot spacing and the smoothing in seconds: knots every
-    knot_seconds, or with geometric_first_seconds dense at the start (geometric_knot_positions), the first one
-    geometric_first_seconds in and each gap geometric_growth times the last, at most knot_seconds
+    The parameters of masknmf's spline_detrender of its pipelines after the frames, for SplineDetrender and
+    OutOfCoreDetrender, from the window, the knot spacing and the smoothing in seconds: knots every knot_seconds, or
+    with geometric_first_seconds dense at the start (geometric_knot_positions), the first one geometric_first_seconds
+    in and each gap geometric_growth times the last, at most knot_seconds
     """
     if int(window_seconds * frame_rate) < 3:
         raise ValueError(
@@ -63,14 +70,25 @@ def get_spline_detrender(
         # a recording too short for any knot keeps the uniform ones
         if positions:
             knot_positions, num_knots = positions, len(positions)
-    return SplineDetrender(
-        n_frames,
-        num_knots=num_knots,
-        knot_positions=knot_positions,
-        window=int(window_seconds * frame_rate),
-        sigma=max(2.0, sigma_seconds * frame_rate),
-        edge_mode=edge_mode,
-    )
+    return {
+        "num_knots": num_knots,
+        "knot_positions": knot_positions,
+        "window": int(window_seconds * frame_rate),
+        "sigma": max(2.0, sigma_seconds * frame_rate),
+        "edge_mode": edge_mode,
+    }
+
+
+def get_gpu_compression(compression: OutOfCoreCompression) -> tuple[CompressionBuffers, dict] | None:
+    """
+    An out-of-core compression in the GPU memory, for the steps after it such as the demixing: its CompressionBuffers
+    and its results (get_compression of OutOfCoreCompression.to_compression_array), or None if its V does not fit in
+    one binding
+    """
+    if not compression.fits_gpu_binding():
+        return None
+    results = get_compression(compression.to_compression_array())
+    return CompressionBuffers(results), results
 
 
 def get_parameters(config: SuperpixelInitConfig | NMFConfig, detrender: SplineDetrender) -> dict:
@@ -97,10 +115,13 @@ class CalciumPipeline(ABC):
     ``compress`` compresses the movie, or after motion_correct its registration array weighted by the shift mask, with
     a spline detrender and filters the compression, ``demix_filtered`` runs the demixing passes on the filtered
     compression, ``demix_unfiltered`` those on the compression, the first from the signals of the filtered passes, and
-    ``export`` writes the results of the last pass. Not ported: the denoised compression (the Compressor compresses as
+    ``export`` writes the results of the last pass. compress optionally runs out of core, for movies whose frames do
+    not fit in the GPU memory: the compression and its filters then write V to files, and the demixing runs on their
+    copies in the GPU memory if V fits. Not ported: the denoised compression (the Compressor compresses as
     CompressStrategy does), the raw traces (estimate_temporal_demixed_raw), the infill of bad frames and negative
-    indicators. A subclass gives the configs of its pipeline, its filters, and the arguments of get_spline_detrender
-    after the frames and the frame rate of the detrenders of its run, compression_detrender and demixing_detrender.
+    indicators. A subclass gives the configs of its pipeline, its filters in the GPU memory and out of core, and the
+    arguments of get_spline_parameters after the frames and the frame rate of the detrenders of its run,
+    compression_detrender and demixing_detrender.
 
     Parameters
     ----------
@@ -116,7 +137,7 @@ class CalciumPipeline(ABC):
         of signals of a group
     """
 
-    # the arguments of get_spline_detrender after the frames and the frame rate, of the compression and the demixing
+    # the arguments of get_spline_parameters after the frames and the frame rate, of the compression and the demixing
     compression_detrender: dict
     demixing_detrender: dict
 
@@ -130,13 +151,15 @@ class CalciumPipeline(ABC):
 
         # masknmf's registration array and shift mask of motion_correct, the metrics of the motion correction
         # (MotionCorrectionMetrics) of motion_correct with metrics or of compute_motion_correction_metrics,
-        # (CompressionBuffers, compression results) of compress, the demixer of the current demixing and the results of
-        # demix_unfiltered
+        # (CompressionBuffers, compression results) of compress, the OutOfCoreCompressions of an out-of-core compress,
+        # the demixer of the current demixing and the results of demix_unfiltered
         self.registration = None
         self.shift_mask = None
         self.motion_correction_metrics = None
         self.compression = None
         self.filtered_compression = None
+        self.out_of_core_compression = None
+        self.out_of_core_filtered_compression = None
         self.demixer = None
         self.results = None
 
@@ -147,6 +170,12 @@ class CalciumPipeline(ABC):
     @abstractmethod
     def _filter(self, compression: CompressionBuffers, results: dict, seed: int) -> tuple[CompressionBuffers, dict]:
         """the filtered compression of a compression and its results, in the same two forms"""
+
+    @abstractmethod
+    def _filter_out_of_core(
+        self, compression: OutOfCoreCompression, v_folder: Path, seed: int
+    ) -> OutOfCoreCompression:
+        """the filtered compression of an out-of-core compression, the files of its V in v_folder"""
 
     def motion_correct(self, exclude_border_radius: int = 0, metrics: bool = False):
         """
@@ -182,10 +211,15 @@ class CalciumPipeline(ABC):
         self.motion_correction_metrics = corrector.compute_metrics(self._movie, self.registration.shifts.cpu().numpy())
         corrector.destroy()
 
-    def compress(self, seed: int = 0):
+    def compress(self, seed: int = 0, v_folder: str | Path | None = None, streaming_chunk_frames: int | None = None):
         """
         masknmf's compression of the movie, or after motion_correct of its registration array weighted by the shift
-        mask, with the compression detrender, and its filtered compression
+        mask, with the compression detrender, and its filtered compression. With v_folder, out of core
+        (OutOfCoreCompressor, OutOfCoreFilters): the movie is read twice in chunks of streaming_chunk_frames frames, by
+        default from the free GPU memory, and the files of V of the compression and of its filtered compression go to
+        v_folder, v.bin and v_highpassed.bin. out_of_core_compression and out_of_core_filtered_compression hold them,
+        and compression and filtered_compression their copies in the GPU memory for the demixing, or None if V does not
+        fit in a binding (get_gpu_compression).
         """
         config = self._configs["compress_config"]
         dataset = self._movie if self.registration is None else self.registration
@@ -193,6 +227,10 @@ class CalciumPipeline(ABC):
         weighting = config.pixel_weighting
         if self.shift_mask is not None:
             weighting = self.shift_mask if weighting is None else weighting * self.shift_mask
+        if v_folder is not None:
+            self._compress_out_of_core(dataset, weighting, seed, Path(v_folder), streaming_chunk_frames)
+            return
+        self.out_of_core_compression = self.out_of_core_filtered_compression = None
         compressor = Compressor(
             block_sizes=config.block_sizes,
             max_components=config.max_components,
@@ -208,9 +246,34 @@ class CalciumPipeline(ABC):
         self.compression = (CompressionBuffers(results), results)
         self.filtered_compression = self._filter(*self.compression, seed)
 
+    def _compress_out_of_core(
+        self, dataset, weighting: np.ndarray | None, seed: int, v_folder: Path, streaming_chunk_frames: int | None
+    ):
+        """compress out of core, see compress"""
+        config = self._configs["compress_config"]
+        if not config.compute_normalizer:
+            raise ValueError("the out-of-core compression divides each pixel by its noise std, as compute_normalizer")
+        compressor = OutOfCoreCompressor(
+            block_sizes=config.block_sizes,
+            max_components=config.max_components,
+            sim_conf=config.sim_conf,
+            max_consecutive_failures=config.max_consecutive_failures,
+            pixel_weighting=weighting,
+            streaming_chunk_frames=streaming_chunk_frames,
+        )
+        n_frames = self._movie.shape[0]
+        detrender = OutOfCoreDetrender(
+            n_frames, **get_spline_parameters(n_frames, self._frame_rate, **self.compression_detrender)
+        )
+        self.out_of_core_compression = compressor.compress(dataset, v_folder / "v.bin", seed=seed, detrender=detrender)
+        self.out_of_core_filtered_compression = self._filter_out_of_core(self.out_of_core_compression, v_folder, seed)
+        self.compression = get_gpu_compression(self.out_of_core_compression)
+        self.filtered_compression = get_gpu_compression(self.out_of_core_filtered_compression)
+
     def demix_filtered(self) -> Iterator[tuple[int, int]]:
         """the passes of masknmf's filtered_demixing_config on the filtered compression, a generator of (pass,
         iteration) after each iteration"""
+        self._check_gpu_compression(self.filtered_compression)
         self.demixer = Demixer(*self.filtered_compression, self._frame_batch_size)
         yield from self._run_passes(self._configs["filtered_demixing_config"].DemixingConfigs)
 
@@ -226,6 +289,7 @@ class CalciumPipeline(ABC):
         a = torch.sparse_coo_tensor(a.indices()[:, nonzero], a.values()[nonzero], a.shape).coalesce()
         passes = self._configs["unfiltered_demixing_config"].DemixingConfigs
         first = dataclasses.replace(passes[0], InitConfig=CustomInitConfig(a, signals.get_c(), c_nonneg=True))
+        self._check_gpu_compression(self.compression)
         self.demixer = Demixer(*self.compression, self._frame_batch_size)
         yield from self._run_passes([first, *passes[1:]])
         self.results = self.demixer.get_results()
@@ -233,6 +297,17 @@ class CalciumPipeline(ABC):
     def export(self, path: str | Path):
         """masknmf's DemixingResults of demix_unfiltered to the hdf5 file path"""
         self.results.export(path)
+
+    def _check_gpu_compression(self, compression: tuple[CompressionBuffers, dict] | None):
+        """raises if the demixing has no compression in the GPU memory"""
+        if compression is not None:
+            return
+        if self.out_of_core_compression is None:
+            raise ValueError("the demixing needs the compression of compress")
+        raise ValueError(
+            "the demixing runs in the GPU memory, and V of the out-of-core compression does not fit in a binding: "
+            f"rank {self.out_of_core_compression.rank} and {self.out_of_core_compression.shape[0]} frames"
+        )
 
     def _create_corrector(self, template: np.ndarray | None = None) -> RigidMotionCorrector:
         """
@@ -314,6 +389,21 @@ class OnePhotonPipeline(CalciumPipeline):
         )
         return filters.filter_spatial_highpass(*filtered, self._configs["spatial_highpass_config"].filter_sigma)
 
+    def _filter_out_of_core(
+        self, compression: OutOfCoreCompression, v_folder: Path, seed: int
+    ) -> OutOfCoreCompression:
+        filters = OutOfCoreFilters()
+        global_config = self._configs["global_filter_config"]
+        global_removed = filters.filter_global_signal(
+            compression, v_folder / "v_global_removed.bin", global_config.rank, global_config.num_oversamples, seed=seed
+        )
+        highpassed = filters.filter_spatial_highpass(
+            global_removed, v_folder / "v_highpassed.bin", self._configs["spatial_highpass_config"].filter_sigma
+        )
+        # the V of the global signal filter is only read by the highpass
+        global_removed.v_path.unlink()
+        return highpassed
+
 
 class TwoPhotonPipeline(CalciumPipeline):
     """
@@ -335,4 +425,11 @@ class TwoPhotonPipeline(CalciumPipeline):
     def _filter(self, compression: CompressionBuffers, results: dict, seed: int) -> tuple[CompressionBuffers, dict]:
         return CompressionFilters().filter_spatial_highpass(
             compression, results, self._configs["spatial_highpass_config"].filter_sigma
+        )
+
+    def _filter_out_of_core(
+        self, compression: OutOfCoreCompression, v_folder: Path, seed: int
+    ) -> OutOfCoreCompression:
+        return OutOfCoreFilters().filter_spatial_highpass(
+            compression, v_folder / "v_highpassed.bin", self._configs["spatial_highpass_config"].filter_sigma
         )

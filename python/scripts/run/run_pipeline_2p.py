@@ -4,7 +4,8 @@ masknmf's TwoPhotonCalciumPipeline, without its spatial highpass and its passes 
 compresses the movie with the compression detrender (Compressor), demix runs the first of masknmf's passes on the
 compression with the superpixel initialization of its config instead of the signals of the highpassed passes, viewed
 while it runs (Demixer), and export writes masknmf's DemixingResults of the pass next to the movie. The frame rate sets
-the windows of the detrenders.
+the windows of the detrenders. With v_folder, compress runs out of core and writes V to a file there; the demixing then
+needs V in the GPU memory.
 
 On top: the frames of the movie, the compressed frames, the local correlation image of the superpixel initialization
 with its superpixels (red) and pure superpixels (green), and the frames of masknmf's AC and residual arrays. The
@@ -31,7 +32,8 @@ from masknmf.visualization.imgui import component_at_pixel
 from w_fastophys.core import select_adapter
 from w_fastophys.compress import get_compression, CompressionBuffers, Compressor
 from w_fastophys.demix import Demixer, DemixingFrames
-from w_fastophys.pipeline._pipeline import get_parameters, get_spline_detrender
+from w_fastophys.out_of_core import OutOfCoreCompressor, OutOfCoreDetrender
+from w_fastophys.pipeline._pipeline import get_parameters, get_spline_detrender, get_spline_parameters
 
 # the NVIDIA RTX A1000, through Vulkan
 adapter = next(
@@ -49,6 +51,11 @@ movie = tifffile.memmap(movie_path, mode="r")
 frame_rate = 19.6568
 n_frames, height, width = movie.shape
 results_path = movie_path.with_name(f"{movie_path.stem}_2p_results.hdf5")
+# optional, for movies whose frames do not fit in the GPU memory: the folder of the file of V of the out-of-core
+# compression (OutOfCoreCompressor), None to compress in the GPU memory, and the frames of a chunk of V, None for the
+# default from the free GPU memory
+v_folder = None
+streaming_chunk_frames = None
 # the configs of masknmf's TwoPhotonCalciumPipeline. The pass is the first of its passes on the compression, which the
 # pipeline initializes with the signals of its passes on the spatially highpassed compression, here with the superpixel
 # initialization of its config, its mad_correlation_threshold 0.7 instead of 0.8
@@ -282,17 +289,31 @@ def update():
         # a Compressor and a detrender of their own, so that their buffers are released before the demixing. Blocks of
         # 32 x 32 pixels: masknmf's 20 x 20 start every 10 pixels, so that the side of the cells of U divides 10, and
         # the kernels need a multiple of 4 (see CompressionBuffers)
-        compressed = Compressor(
-            block_sizes=(32, 32),
-            max_components=config.max_components,
-            sim_conf=config.sim_conf,
-            max_consecutive_failures=config.max_consecutive_failures,
-            compute_normalizer=config.compute_normalizer,
-            detrender=get_spline_detrender(n_frames, frame_rate, 40, 25, 0.3),
-        ).compress(movie)
-        compression_seconds = time.perf_counter() - start
-        show_compression(get_compression(compressed))
-        status = f"compressed, rank {compressed.compression_rank}"
+        settings = {
+            "block_sizes": (32, 32),
+            "max_components": config.max_components,
+            "sim_conf": config.sim_conf,
+            "max_consecutive_failures": config.max_consecutive_failures,
+        }
+        if v_folder is None:
+            compressed = Compressor(
+                **settings,
+                compute_normalizer=config.compute_normalizer,
+                detrender=get_spline_detrender(n_frames, frame_rate, 40, 25, 0.3),
+            ).compress(movie)
+            compression_seconds = time.perf_counter() - start
+            show_compression(get_compression(compressed))
+            status = f"compressed, rank {compressed.compression_rank}"
+        else:
+            compressor = OutOfCoreCompressor(**settings, streaming_chunk_frames=streaming_chunk_frames)
+            detrender = OutOfCoreDetrender(n_frames, **get_spline_parameters(n_frames, frame_rate, 40, 25, 0.3))
+            out_of_core = compressor.compress(movie, Path(v_folder) / "v.bin", detrender=detrender)
+            compression_seconds = time.perf_counter() - start
+            status = f"compressed out of core, rank {out_of_core.rank}"
+            if out_of_core.fits_gpu_binding():
+                show_compression(get_compression(out_of_core.to_compression_array()))
+            else:
+                status += "; V does not fit in the GPU memory for the demixing"
         request = None
     elif request == "demix":
         status = "initializing..."

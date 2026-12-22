@@ -218,7 +218,8 @@ class CompressionBuffers:
     ----------
     compression: str | Path | dict
         path to the demixing results file, or the compression results as load_compression returns them (see also
-        get_compression)
+        get_compression). With "v" None, the buffers hold U, its local projector and the images without V, for the
+        products of U of the out-of-core filters (OutOfCoreFilters).
 
     """
 
@@ -230,7 +231,7 @@ class CompressionBuffers:
         n_frames, height, width = compression["shape"]
         self._fov_shape = (height, width)
         self._n_frames = n_frames
-        self._rank = compression["v"].shape[0]
+        self._rank = compression["u"].shape[1]
 
         cell_size, cell_col_ptr, cell_cols, tiles = compute_cell_tiles(
             compression["u"], self.fov_shape
@@ -300,9 +301,11 @@ class CompressionBuffers:
 
         # pad time to a multiple of 4 so rows of V can be read with vec4 loads
         self._n_frames_padded = -(-n_frames // 4) * 4
-        v = np.zeros((self.rank, self.n_frames_padded), dtype=np.float32)
-        v[:, :n_frames] = compression["v"].numpy()
-        self._temporal_compressed = create_storage_buffer(device, v)
+        self._temporal_compressed = None
+        if compression["v"] is not None:
+            v = np.zeros((self.rank, self.n_frames_padded), dtype=np.float32)
+            v[:, :n_frames] = compression["v"].numpy()
+            self._temporal_compressed = create_storage_buffer(device, v)
 
         self._mean_image = create_storage_buffer(
             device, np.ascontiguousarray(compression["mean_img"].numpy(), np.float32)
@@ -391,8 +394,8 @@ class CompressionBuffers:
         return self._spatial_compressed_local_projector
 
     @property
-    def temporal_compressed(self) -> wgpu.GPUBuffer:
-        """V, [rank, n_frames_padded]"""
+    def temporal_compressed(self) -> wgpu.GPUBuffer | None:
+        """V, [rank, n_frames_padded], None without V"""
         return self._temporal_compressed
 
     @property

@@ -59,7 +59,7 @@ steps, in the order of `STEPS`:
 | Step | Title | Run button | Function of the run |
 |---|---|---|---|
 | `motionCorrection` | Motion correction | `motion-correct`, and the export button `export-motion-correction` | `motionCorrect` |
-| `compression` | Compression | `compress` | `compress` |
+| `compression` | Compression | `compress`, and `open-v-file`, "Open V file", after an out-of-core compression whose V the browser downloaded | `compress` |
 | `initialization` | Initialization | `initialize` | `initialize` |
 | `demixing` | Demixing | `demix`, and the export button `export-demixing` | `demix` |
 | `deconvolution` | Deconvolution | `deconvolve` | `deconvolve` |
@@ -118,7 +118,10 @@ The status of a card is in its header:
 runs, and the values of the card have no errors. The motion correction also needs a raw movie that starts with it.
 The compression of a raw movie without a run of the motion correction needs valid values in the card of the motion
 correction, because it estimates the shifts with them. The initialization needs the result of the compression, the
-demixing the result of the initialization, and the deconvolution the result of the demixing.
+demixing the result of the initialization, and the deconvolution the result of the demixing. After an out-of-core
+compression, the step after the compression also needs the open file of V, V in the GPU memory, and at most 32,768
+frames (`getOutOfCoreBlock`). Without V in the GPU memory, or with more frames, its card says: "This step needs V in
+GPU memory and at most 32,768 frames."
 
 After each change of a value, `storeValues` writes the values of the cards into `localStorage` (`VALUES_KEY`), without
 the frame rate. `createSteps` reads them at the next load (`loadStoredValues`). A new kind of motion correction sets
@@ -189,7 +192,10 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `runs` | The last run of each step by step: `{ values, detail }`, the values of the card at the run and the text after the status. `null` without a result. | `runStep`, `prepareRun`, and `compress` for the shifts that it estimates |
 | `gpuStep` | The index in `STEP_ORDER` of the last step that ran on the GPU since `clearImages`, -1 after it. | `prepareRun`, `clearImages` |
 | `motionCorrection` | The motion correction of the raw movie: the result of `motionCorrect`, of `compress` or of `loadMotionCorrection`, on the CPU, or `null`. | `showMotionCorrection`, `prepareRun` |
-| `compression`, `compressionBuffers` | The result of `compress` on the CPU, and its `CompressionBuffers` on the GPU. | `showCompression`, `prepareRun` |
+| `compression`, `compressionBuffers` | The result of `compress` on the CPU, and its `CompressionBuffers` on the GPU. After an out-of-core compression, the result of `toCompression` if V fits in one storage binding, else the `OutOfCoreCompression`, once its file of V is open. | `showCompression`, `prepareRun` |
+| `outOfCoreCompression`, `outOfCoreFrames`, `fileTrace` | The `OutOfCoreCompression` of the last out-of-core compression, or `null`. While V stays in its file: the `OutOfCoreFrames` of the compressed image, and the trace of the region after the compression, `{ pixels, buffer, getValue }`. | `compressOutOfCore`, `showFileCompression`, `computeMovieTraces`; `prepareRun`, `clearImages` and `clearMovie` remove them |
+| `vFolder`, `vFileButton`, `openingVFile` | The folder of the files of V that the click of the run chose in Chromium, else `null`. The button "Open V file", and `true` while `openVFile` opens the file. | `chooseVFolder`, `createSteps`, `openVFile` |
+| `blockedStep` | The step whose card shows why it cannot run after an out-of-core compression, or `null`. | `updateSteps` |
 | `region`, `movieTrace` | The region of the compression tab, the indices of its pixels in the field of view as a sorted `Uint32Array`, or `null`, and the last trace of the movie before the compression, `{ pixels, values }`. Both stay for a new run of a later step. | `setRegion`, `computeMovieTraces`, `prepareRun`, `clearMovie` |
 | `regionOverlay`, `regionTraces` | The overlay of the region over the images of the compression, and the `RegionTraces` of the compression. | `showCompression` |
 | `requestedTrace`, `tracing` | The region whose trace before the compression `setRegion` asked for during the computation of another one, and the promise of those computations. | `setRegion`, `computeMovieTraces` |
@@ -521,6 +527,36 @@ button without a motion correction, and for a loaded file without a template.
    (`DemixingFrames.computeMaxImages`) into `projectionImages.compression`, with the progress in the card. The console
    shows its time, which the time of the run includes.
 
+### The out-of-core compression: `compressOutOfCore(values, card)`
+
+The switch "out-of-core" in the first row of the card of the compression, off by default, runs the compression out of
+core: `compress` calls `compressOutOfCore`. Its help text: "Compresses the movie in chunks of frames and saves V to a
+file. Use it for movies too large for the GPU memory." The advanced field "streaming chunk frames" shows with the
+switch on. Off, its default, the compression takes a chunk from the free GPU memory. Out of core, the blocks need a
+multiple of 4 columns, and "compute normalizer" must be on (`checkStep`).
+
+1. In Chromium, the click of the run asks for a folder (`chooseVFolder`, `showDirectoryPicker`) while the click still
+   allows a file dialog. A close of the dialog without a folder cancels the run.
+2. `compressOutOfCore` runs `OutOfCoreCompressor.compress` with the values of the card, an `OutOfCoreDetrender` of the
+   compression detrender of the pipeline (`getSplineParameters`), and the motion correction as `compress` gives it. V
+   goes to the file `<movie>_v.bin`: in the folder (`FolderVWriter`), else to a download (`DownloadVWriter`). Before
+   the reads, `prepare` registers the service worker of the download, so that a window without service workers, such
+   as a private window, stops the run at once. The download starts at the first chunk of V. An error or an abort ends
+   the download as failed.
+3. After a download, the card says "Open the V file you just downloaded to view the compressed movie and run the next
+   steps." and shows the button "Open V file". The tab of the compression shows the movie alone until then. A click
+   opens a file dialog with a new hidden file input (`chooseVFile`), because Firefox opens one file dialog of an input
+   at a time. `openVFile` checks the size of the file: for another size, the card shows the
+   error, for example "wrong_v.bin has 1,024 bytes, but the V file of this compression has 407,669,760 bytes."
+4. With the file of V, `showOutOfCoreCompression` shows the compression. If V fits in one storage binding
+   (`fitsGpuBinding`), `toCompression` reads V into a compression in memory, which `showCompression` shows as after
+   `compress`, and all later steps can run on it. Else `showFileCompression` shows it from the file: `OutOfCoreFrames`
+   computes the compressed frame of each frame from its row of V, the region traces after the compression come from
+   the file (`fileTrace`), and the later steps cannot run (`getOutOfCoreBlock`). Then `computeMaxImages` computes the
+   max projection of the compressed movie, from the file if V stays there.
+
+The page writes V only into the folder or the download, never into the browser storage.
+
 ### The initialization: `initialize(values, card)`
 
 `computeInitialization(values, card)` does these steps:
@@ -599,7 +635,8 @@ without a run of the demixing.
    computes the motion corrected frame t, if there is a motion correction. `device.queue.writeTexture` writes frame t
    into the movie texture. In the tab of the motion correction with a rolling window of more than one frame, `rolling`
    writes the rolling means into both textures instead, see "The rolling mean".
-2. `frames.t = t` makes `DemixingFrames` compute the PMD, AC and residual frames of frame t on the GPU.
+2. `frames.t = t` makes `DemixingFrames` compute the PMD, AC and residual frames of frame t on the GPU. With V of an
+   out-of-core compression in its file, `outOfCoreFrames.show(t)` first reads the row of V of frame t.
 3. `render()` shows the images, and `setFrame(t)` of each `LinePlots` moves its white line and its values to frame t.
 
 ### The rolling mean: `RollingFrames`
@@ -940,7 +977,7 @@ of 220 CSS pixels with two traces, the mean over the region in each frame, both 
 | Trace | Color | Source |
 |---|---|---|
 | Before compression | Blue | `movieTrace`, once `computeMovieTraces` has it: the rows of the region read from the file, or for a raw movie with a motion correction its motion corrected rows |
-| After compression | Orange | `getCompressedTrace` of `regionTraces`: the line reads its buffer on the GPU, and the label its value from V on the CPU |
+| After compression | Orange | `getCompressedTrace` of `regionTraces`: the line reads its buffer on the GPU, and the label its value from V on the CPU. With V of an out-of-core compression in its file, `fileTrace`, once `computeMovieTraces` has it from `getFileCompressedTrace`, which reads V in chunks. |
 
 The trace before the compression takes a new read of the rows of the region in all frames. `setRegion` asks for it
 (`requestedTrace`), and `computeMovieTraces` computes the traces that it asks for one after the other, the last one
@@ -1138,6 +1175,8 @@ does not offer it: a new run of the initialization or of the demixing starts fro
 - The UI reads the first saved channel of a ScanImage file.
 - One pass. No export of the results, which is masknmf's `DemixingResults`.
 - A new run of a step discards the results of the steps after it.
+- After an out-of-core compression whose V does not fit in one storage binding, the later steps cannot run. The page
+  has no filters and no demixing out of core.
 - The colorbars change the contrast limits only.
 - The images of one tab in one row, one to three. In a small window the images are small.
 - The plots have no zoom of the time axis.
