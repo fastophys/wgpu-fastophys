@@ -36,8 +36,14 @@
             </span>
         </header>
         <div class="workspace">
-            <!-- the cards of the steps of the pipeline, see steps.js and createSteps in main.js -->
-            <aside id="steps"></aside>
+            <!-- the About and Tutorial buttons, then the cards of the steps of the pipeline, which createSteps in main.js
+                 adds (steps.js) -->
+            <aside id="steps">
+                <div class="help-buttons">
+                    <button id="about-button" type="button">About</button>
+                    <button id="tutorial-button" type="button">Tutorial</button>
+                </div>
+            </aside>
             <main id="main">
                 <div id="drop">
                     <span class="drop-title">Drop a movie here</span>
@@ -212,7 +218,7 @@
         <footer class="footer">
             © <span id="copyright-year"></span> Kushal Kolar, Amol Pasarkar · Free for noncommercial use, including
             academic research · <a href="../LICENSE.txt" target="_blank" rel="noopener">License</a> ·
-            <a href="https://github.com/fastophys/stupid-fast-ophys" target="_blank" rel="noopener">Source code</a>
+            <a href="https://github.com/fastophys/wgpu-fastophys" target="_blank" rel="noopener">Source code</a>
         </footer>
         <!-- not in main.js, so that a browser that cannot load its modules also shows the year -->
         <script>
@@ -227,6 +233,47 @@
         <dialog id="abort-dialog"></dialog>
         <!-- the errors with their stack traces and a copy button, see error_dialog.js -->
         <dialog id="error-dialog"></dialog>
+        <!-- the About dialog of the About button (main.js); its links open in a new tab, so that a run goes on -->
+        <dialog id="about">
+            <div class="dialog-title">About</div>
+            <div class="dialog-body">
+                <p>
+                    This is a WGPU implementation of the masknmf demixing pipeline. It uses your local GPU to run the
+                    motion correction, compression and demixing steps fast, with very efficient kernels written in WGSL.
+                </p>
+                <p>
+                    Source code:
+                    <a href="https://github.com/fastophys/wgpu-fastophys" target="_blank" rel="noopener"
+                        >github.com/fastophys/wgpu-fastophys</a
+                    >
+                </p>
+                <p><strong>Current limitations</strong></p>
+                <ol>
+                    <li>
+                        Voltage and glutamate imaging analysis aren't available yet. Use the PyTorch implementation:
+                        <a href="https://github.com/fastophys/fastophys" target="_blank" rel="noopener"
+                            >github.com/fastophys/fastophys</a
+                        >.
+                    </li>
+                    <li>
+                        We recommend the Python implementation for large movies (&gt;~32,000 frames). The web app can
+                        also do out-of-core processing, but you run into browser I/O limits, i.e. the browser cannot
+                        read from your filesystem as fast as your SSD can natively read it.
+                    </li>
+                    <li>No multi-session registration. Use the PyTorch implementation for now.</li>
+                </ol>
+                <p>
+                    If you have questions or issues, post on
+                    <a href="https://github.com/fastophys/wgpu-fastophys/issues" target="_blank" rel="noopener"
+                        >GitHub</a
+                    >
+                    or email <a href="mailto:kck9126@nyu.edu">kck9126@nyu.edu</a>.
+                </p>
+            </div>
+            <form method="dialog" class="dialog-footer">
+                <button class="primary" autofocus>Close</button>
+            </form>
+        </dialog>
         <!-- the Safari notice: the script after the WebGPU notice opens it on a Mac in a browser other than Safari -->
         <dialog id="use-safari">
             <div class="dialog-title">Please use Safari</div>

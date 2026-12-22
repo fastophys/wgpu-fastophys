@@ -1,7 +1,10 @@
 // The UI of the browser version on a movie, in a headed Firefox with WebGPU: the first-visit dialog and the tuning of
-// the kernels, the error dialog of an uncaught exception with its copy button, the drop of the movie and the start
+// the kernels, the About dialog and the start, Previous and end of the tutorial, the error dialog of an uncaught
+// exception with its copy button, the drop of the movie and the start
 // dialog, the playback, the cards of the steps and the checks of their
-// values, the abort of a pass and of a compression of a raw movie (two-photon pipeline), the
+// values, the abort of a pass and of a compression of a raw movie (two-photon pipeline), the lock of the out-of-core
+// switch for a movie with more frames than a lower limit, the out-of-core compression
+// with the download of its file of V, a file of another size and the opened file, the
 // compression and its steps, the region of the compression with its traces, an initialization without signals, the
 // initialization and the pass with their progress bars, the switch of the max projection of the residual, the export
 // of the HDF5 file of the results of the pass, a new initialization, the movie options and the crosshair of
@@ -14,7 +17,8 @@
 // run with the metrics switch, with the summary of the metrics, their subplots and their group in the exported file;
 // the compression without a run of the motion
 // correction in another new Firefox, and the compression of the raw movie as it is, a start with the compression, in a
-// third one. The one-photon pipeline also
+// third one. Then, in a new Firefox, the out-of-core compression with V in its file: its compressed frames, the traces
+// of a pixel and the blocked step after it. The one-photon pipeline also
 // runs its filters, with their tab, and its filtered demixing before the demixing. Usage, from the root of the
 // repository:
 //
@@ -38,7 +42,7 @@
 // URL, the test serves the repository with Python's http.server. With URL, it opens the page there, for example on a
 // site of build_site.py. On Linux without a display, run it with xvfb-run.
 
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -106,7 +110,7 @@ check(
     "the footer has the copyright of the current year, and links to the license and the source code",
     footer.text === expectedFooter &&
         footer.links.join() ===
-            "License ../LICENSE.txt _blank,Source code https://github.com/fastophys/stupid-fast-ophys _blank",
+            "License ../LICENSE.txt _blank,Source code https://github.com/fastophys/wgpu-fastophys _blank",
     `${footer.text}; ${footer.links.join(", ")}`
 );
 await page.waitForFunction(() => document.getElementById("power").options.length > 0, null, { timeout: 10000 });
@@ -184,6 +188,63 @@ check(
         !reloaded.dialog &&
         reloaded.menu === defaultAdapter,
     `${reloadSeconds.toFixed(1)} s, ${reloaded.menu}`
+);
+
+// the About and Tutorial buttons side by side above the cards: About opens its dialog with the links to the source
+// code, the PyTorch implementation, the issues and the email, and "Close" closes it; Tutorial shows the first step
+// without Previous, then the download of the example movie after Next with Previous, the first step again after
+// Previous, and "End tutorial" removes it
+const helpButtons = await page.evaluate(() => {
+    const [about, tutorial] = ["about-button", "tutorial-button"].map((id) =>
+        document.getElementById(id).getBoundingClientRect()
+    );
+    return (
+        Math.abs(about.top - tutorial.top) < 1 &&
+        about.right < tutorial.left &&
+        about.bottom < document.querySelector(".step").getBoundingClientRect().top
+    );
+});
+await page.click("#about-button");
+const aboutLinks = await page.evaluate(() =>
+    [...document.querySelectorAll("#about[open] a")].map((link) => link.getAttribute("href"))
+);
+await page.click("#about .dialog-footer button");
+const aboutClosed = await page.evaluate(() => !document.getElementById("about").open);
+check(
+    "the About button opens the About dialog with its links, and Close closes it",
+    helpButtons &&
+        aboutLinks.join() ===
+            "https://github.com/fastophys/wgpu-fastophys,https://github.com/fastophys/fastophys," +
+                "https://github.com/fastophys/wgpu-fastophys/issues,mailto:kck9126@nyu.edu" &&
+        aboutClosed,
+    aboutLinks.join(", ")
+);
+// the counter of the step that shows, with ", Previous" if its Previous button shows
+const getTutorialStep = () =>
+    page.evaluate(() => {
+        const counter = document.querySelector("#tutorial .tutorial-counter")?.textContent ?? "";
+        return document.getElementById("tutorial-previous")?.hidden === false ? `${counter}, Previous` : counter;
+    });
+await page.click("#tutorial-button");
+const firstStep = await getTutorialStep();
+await page.click("#tutorial-next");
+const secondStep = await getTutorialStep();
+const download = await page.evaluate(
+    () => document.querySelector("#tutorial .tutorial-text a")?.getAttribute("href") ?? ""
+);
+await page.click("#tutorial-previous");
+const previousStep = await getTutorialStep();
+await page.click("#tutorial-end");
+const tutorialEnded = await page.evaluate(() => document.getElementById("tutorial") === null);
+check(
+    "the Tutorial button starts the tutorial, Next shows the download of the example movie, Previous the first step " +
+        "again, and End removes it",
+    /^1 of \d+$/.test(firstStep) &&
+        /^2 of \d+, Previous$/.test(secondStep) &&
+        download === "https://users.flatironinstitute.org/~kkolar/yu_xin_2p.tif" &&
+        previousStep === firstStep &&
+        tutorialEnded,
+    `${firstStep}; ${secondStep}; ${download}; ${previousStep}`
 );
 
 // the error dialog: an exception that no code of the page catches shows its stack trace, the copy button copies it, and
@@ -762,12 +823,180 @@ if (raw) {
     );
 }
 
-// the compression
+// the out-of-core compression: the switch in the first row of the card, off, with its help text, and the field of the
+// chunk only with it on; a run whose file of V the page downloads through its service worker, the message and the
+// button "Open V file", a file of another size, then the downloaded file: the compressed frames, and the step after the
+// compression enabled if V fits in one storage binding and the frames in the local correlation image, else its message
+const compressionCard = '.step[data-step="compression"]';
+const chunkField = getField("compression", "streamingChunkFrames");
+const getCompressionMessage = () => page.textContent(`${compressionCard} .step-message`);
+const [nextStep, nextRunId] = onePhoton ? ["filters", "#filter"] : ["initialization", "#initialize"];
+const outOfCoreSwitch = await page.evaluate(
+    ([card, field]) => ({
+        key: document.querySelector(`${card} .field`).dataset.key,
+        on: document.getElementById("out-of-core").checked,
+        help: document.querySelector(`${card} .field .field-label`).title,
+        fieldHidden: document.querySelector(field).hidden,
+    }),
+    [compressionCard, chunkField]
+);
+await page.check("#out-of-core");
+const fieldShown = await page.evaluate((field) => !document.querySelector(field).hidden, chunkField);
+check(
+    "the out-of-core switch is the first row of the card of the compression, off, and the chunk shows with it on",
+    outOfCoreSwitch.key === "outOfCore" &&
+        !outOfCoreSwitch.on &&
+        outOfCoreSwitch.help ===
+            "Compresses the movie in chunks of frames and saves V to a file. Use it for movies too large for the " +
+                "GPU memory." &&
+        outOfCoreSwitch.fieldHidden &&
+        fieldShown,
+    outOfCoreSwitch.help
+);
+// a movie with more frames than the local correlation image holds on the device locks the switch on, with a note: here
+// a limit below the frames of the movie (LocalCorrelationImage.getMaxFrames of the module of the page), which the next
+// change of a value applies. "defaults" keeps the switch on, the stored values keep the value of the user, and without
+// the limit the switch shows the value of the user again
+const setFrameLimit = (limit) =>
+    page.evaluate(async (value) => {
+        const url = new URL("src/demix/local_correlation.js", document.baseURI).href;
+        const { LocalCorrelationImage } = await import(url);
+        window.deviceGetMaxFrames ??= LocalCorrelationImage.getMaxFrames;
+        LocalCorrelationImage.getMaxFrames = value === null ? window.deviceGetMaxFrames : () => value;
+    }, limit);
+const getOutOfCoreLock = () =>
+    page.evaluate(
+        ([card, key]) => {
+            const toggle = document.getElementById("out-of-core");
+            const note = document.querySelector(`${card} .field[data-key="outOfCore"] .field-note`);
+            const stored = JSON.parse(localStorage.getItem(key) ?? "{}").compression?.outOfCore;
+            return { on: toggle.checked, disabled: toggle.disabled, note: note.hidden ? "" : note.textContent, stored };
+        },
+        [compressionCard, onePhoton ? "one-photon-step-values" : "step-values"]
+    );
+await page.uncheck("#out-of-core");
+await setFrameLimit(nFrames - 1);
+await page.fill(maxComponents, "20");
+const locked = await getOutOfCoreLock();
+await page.click(`${compressionCard} .step-actions button.quiet`);
+const lockedAfterDefaults = await getOutOfCoreLock();
+await setFrameLimit(null);
+await page.fill(maxComponents, "20");
+const unlocked = await getOutOfCoreLock();
+const lockFrames = (nFrames - 1).toLocaleString("en-US");
+const lockNote = `Movies with more than ${lockFrames} frames always use out-of-core compression.`;
+check(
+    "a movie with more frames than the device limit locks the out-of-core switch on with its note, also after " +
+        "\"defaults\", without a change of the stored value, and the switch is free again without the limit",
+    locked.on &&
+        locked.disabled &&
+        locked.note === lockNote &&
+        lockedAfterDefaults.on &&
+        lockedAfterDefaults.disabled &&
+        lockedAfterDefaults.note === lockNote &&
+        lockedAfterDefaults.stored === false &&
+        !unlocked.on &&
+        !unlocked.disabled &&
+        unlocked.note === "",
+    JSON.stringify({ locked, lockedAfterDefaults, unlocked })
+);
+await page.check("#out-of-core");
+// the out-of-core compression of the movie, the file of V saved as path; returns the status at its end and the name of
+// the download. An error of the run before the download, which opens the error dialog, stops the test
+const compressOutOfCore = async (path) => {
+    const download = page.waitForEvent("download", { timeout: COMPRESSION_TIMEOUT });
+    await page.click("#compress");
+    const failed = page.waitForSelector("#error-dialog[open]", { timeout: COMPRESSION_TIMEOUT }).then(
+        () => null,
+        () => null
+    );
+    const saved = await Promise.race([download, failed]);
+    if (saved === null) {
+        throw new Error(`the out-of-core compression did not download V: ${await getStatus(page)}`);
+    }
+    await saved.saveAs(path);
+    await waitForStatus(page, "^compressed out of core|error", COMPRESSION_TIMEOUT);
+    return { status: await getStatus(page), name: saved.suggestedFilename() };
+};
+// the file at path chosen with the button "Open V file"
+const openVFile = async (path) => {
+    const chooser = page.waitForEvent("filechooser");
+    await page.click("#open-v-file");
+    await (await chooser).setFiles(path);
+};
+// the end of the opening: the message of the rank, and the progress bar of the card hidden
+const waitForVFile = () =>
+    page.waitForFunction(
+        (card) =>
+            /^rank \d+$/.test(document.querySelector(`${card} .step-message`).textContent) &&
+            document.querySelector(`${card} progress`).hidden,
+        compressionCard,
+        { timeout: COMPRESSION_TIMEOUT }
+    );
+const vPath = join(downloads, "v.bin");
+const outOfCore = await compressOutOfCore(vPath);
+const vBytes = statSync(vPath).size;
+check(
+    "the out-of-core compression downloads the file of V, asks to open it, and the step after it waits",
+    /^compressed out of core, rank \d+$/.test(outOfCore.status) &&
+        outOfCore.name.endsWith("_v.bin") &&
+        vBytes > 0 &&
+        vBytes % (4 * nFrames) === 0 &&
+        (await getCompressionMessage()) ===
+            "Open the V file you just downloaded to view the compressed movie and run the next steps." &&
+        (await page.isVisible("#open-v-file")) &&
+        (await page.isDisabled(nextRunId)),
+    `${outOfCore.status}, ${outOfCore.name} of ${vBytes} bytes`
+);
+const wrongPath = join(downloads, "wrong_v.bin");
+writeFileSync(wrongPath, Buffer.alloc(1024));
+await openVFile(wrongPath);
+await page.waitForFunction(
+    (card) => document.querySelector(`${card} .step-message`).textContent.startsWith("wrong_v.bin"),
+    compressionCard
+);
+const wrongMessage = await getCompressionMessage();
+check(
+    "a file of V of another size shows an error",
+    wrongMessage ===
+        `wrong_v.bin has 1,024 bytes, but the V file of this compression has ${vBytes.toLocaleString("en-US")} bytes.`,
+    wrongMessage
+);
+await openVFile(vPath);
+await waitForVFile();
+// V [rank, frames] in the GPU memory, and the frames of the local correlation image, as main.js checks them
+const outOfCoreRank = Number(/rank (\d+)/.exec(outOfCore.status)?.[1]);
+const limits = await page.evaluate(async () => {
+    const { getDevice } = await import(new URL("src/core/gpu.js", document.baseURI).href);
+    const { maxStorageBufferBindingSize, maxBufferSize, maxComputeInvocationsPerWorkgroup } = getDevice().limits;
+    return {
+        binding: Math.min(maxStorageBufferBindingSize, maxBufferSize),
+        maxFrames: 32 * maxComputeInvocationsPerWorkgroup,
+    };
+});
+const paddedFrames = 4 * Math.ceil(nFrames / 4);
+const vFits = 4 * outOfCoreRank * paddedFrames <= limits.binding;
+const blockMessage = `This step needs V in GPU memory and at most ${limits.maxFrames.toLocaleString("en-US")} frames.`;
+const getNextMessage = () => page.textContent(`.step[data-step="${nextStep}"] .step-message`);
+const nextMessage = await getNextMessage();
+check(
+    "the opened file of V shows the compressed frames, and the step after the compression runs if V fits a binding",
+    (await getColorbars()).length === 2 &&
+        (await page.isHidden("#open-v-file")) &&
+        (vFits && paddedFrames <= limits.maxFrames
+            ? (await page.isEnabled(nextRunId)) && nextMessage === ""
+            : (await page.isDisabled(nextRunId)) && nextMessage === blockMessage),
+    `V of ${((4 * outOfCoreRank * paddedFrames) / 2 ** 20).toFixed(0)} MiB ${vFits ? "in" : "beyond"} a binding`
+);
+await page.uncheck("#out-of-core");
+
+// the compression; its statuses from the click on, after the status of the out-of-core compression
 first = (await getLog()).length;
 await page.click("#compress");
-await waitForStatus(page, "^compressed|error", COMPRESSION_TIMEOUT);
+await waitForLog("^compressed, rank|error", first, COMPRESSION_TIMEOUT);
 const compressed = await getStatus(page);
 check("the compression ends", /^compressed, rank \d+$/.test(compressed), compressed);
+check("Open V file is hidden after the compression in the GPU memory", await page.isHidden("#open-v-file"));
 const steps = (await getLog()).slice(first).map(({ status }) => status);
 const rowSteps = steps.filter((status) => /^compressing, step \d+ of \d+: rows \d+ to \d+ of \d+$/.test(status));
 check("the status shows each row group of the compression", rowSteps.length > 0, `${rowSteps.length} row groups`);
@@ -1624,6 +1853,51 @@ if (raw) {
         `${rawPixel.title}: ${rawPixel.values.join(", ")}`
     );
 }
+// the out-of-core compression with V in its file, in a new Firefox: fitsGpuBinding of the module of the page gives
+// false, as for a movie whose V does not fit in one storage binding. The compressed frames come from the file: another
+// frame changes the compressed image, a pixel has its traces before and after the compression, and the step after the
+// compression cannot run and says why
+await openNewFirefox();
+await openMovie(raw ? "compression" : undefined);
+await page.evaluate(async () => {
+    const { OutOfCoreCompression } = await import(new URL("src/out_of_core/compressor.js", document.baseURI).href);
+    OutOfCoreCompression.prototype.fitsGpuBinding = () => false;
+});
+await page.check("#out-of-core");
+const inFile = await compressOutOfCore(join(downloads, "file_v.bin"));
+await openVFile(join(downloads, "file_v.bin"));
+await waitForVFile();
+const fileImage = await getImageRect(1);
+const firstFrame = await page.screenshot({ clip: fileImage });
+const middleFrame = Math.floor(nFrames / 2);
+await page.evaluate((index) => {
+    const slider = document.getElementById("slider");
+    slider.value = String(index);
+    slider.dispatchEvent(new Event("input"));
+}, middleFrame);
+await waitForFrame(middleFrame);
+const otherFrame = await page.screenshot({ clip: await getImageRect(1) });
+const fileMessage = await getNextMessage();
+check(
+    "with V in its file, another frame changes the compressed image, and the step after the compression says why it " +
+        "cannot run",
+    /^compressed out of core, rank \d+$/.test(inFile.status) &&
+        (await getColorbars()).length === 2 &&
+        !otherFrame.equals(firstFrame) &&
+        (await page.isDisabled(nextRunId)) &&
+        fileMessage === blockMessage,
+    `${inFile.status}; ${fileMessage}`
+);
+const fileInput = await getImageRect(0);
+await page.mouse.click(fileInput.x + fileInput.width / 2, fileInput.y + fileInput.height / 2);
+await waitForStatus(page, "^the traces of a region|error", COMPRESSION_TIMEOUT);
+const filePixel = await getRegionPlot();
+check(
+    "with V in its file, a pixel has its traces before and after the compression",
+    filePixel.title === "1 pixel" && hasTraces(filePixel),
+    `${filePixel.title}: ${filePixel.values.join(", ")}`
+);
+
 // the size check of the start dialog on SMALL_MOVIE: the error dialog and a disabled start for the one-photon pipeline
 // from the motion correction, then an enabled start for the two-photon pipeline
 if (SMALL_MOVIE !== undefined) {

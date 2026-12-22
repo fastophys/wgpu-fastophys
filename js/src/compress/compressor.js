@@ -45,9 +45,9 @@ export const COMPRESSOR_SHADERS = [
 ];
 
 // masknmf's num_oversamples and num_power_iters of truncated_random_svd and iters of threshold_heuristic
-const N_OVERSAMPLES = 5;
-const N_POWER_ITERATIONS = 4;
-const N_SIMULATIONS = 250;
+export const N_OVERSAMPLES = 5;
+export const N_POWER_ITERATIONS = 4;
+export const N_SIMULATIONS = 250;
 // the rows of a matrix of block_qr.wgsl, 4 per invocation of its workgroups of 256: the most pixels of a block
 export const QR_MAX_ROWS = 1024;
 // the most components of a block: block_products.wgsl takes at most 7 vec4s of columns, the components and the
@@ -73,7 +73,7 @@ const RESERVE_BYTES = GIGABYTE / 2;
 const MIN_MEASURED_BYTES = 64 * 2 ** 20;
 // the GPU memory of MotionCorrection.correct: the buffers of the raw frames, of the rows of the window, of the spectra
 // with one line and of the corrected rows of a chunk, and its uploads, MAX_CORRECTION_BYTES each at most
-const CORRECTION_BYTES = 5 * MAX_CORRECTION_BYTES;
+export const CORRECTION_BYTES = 5 * MAX_CORRECTION_BYTES;
 // the most bytes of a chunk of frames that _writeTiledMovie reads and uploads at once, the bytes of the buffers that it
 // uploads through without a measurement of the adapter (see _decomposeMovie), and the time between the empty submits
 // while it waits for such a buffer
@@ -442,14 +442,14 @@ function getSketchDispatches(chunks, nFramesPadded) {
 }
 
 /** masknmf's check_fov_size */
-function checkFovSize(fovShape, minAllowedValue = 10) {
+export function checkFovSize(fovShape, minAllowedValue = 10) {
     if (fovShape.some((size) => size < minAllowedValue)) {
         throw new Error(`At least one FOV dimension is lower than ${minAllowedValue}, too small to process`);
     }
 }
 
 /** masknmf's update_block_sizes: the block sizes truncated to the field of view */
-function updateBlockSizes(blocks, fovShape, minBlockValue = 4) {
+export function updateBlockSizes(blocks, fovShape, minBlockValue = 4) {
     if (blocks[0] < minBlockValue || blocks[1] < minBlockValue) {
         throw new Error(
             `One of the block dimensions was less than min allowed value of ${minBlockValue}, set to a larger value`
@@ -462,7 +462,7 @@ function updateBlockSizes(blocks, fovShape, minBlockValue = 4) {
  * masknmf's construct_weighting_scheme, [height * width] float32: 1 plus the distance to the nearest edge along the
  * nearer axis. Even sizes only, masknmf's flips fail for odd ones.
  */
-function constructWeightingScheme(height, width) {
+export function constructWeightingScheme(height, width) {
     if (height % 2 !== 0 || width % 2 !== 0) {
         throw new Error(`masknmf's construct_weighting_scheme takes even block sizes, not ${height} x ${width}`);
     }
@@ -477,7 +477,7 @@ function constructWeightingScheme(height, width) {
  * masknmf's filter_by_failures: true up to and including the component that completes the first run of
  * maxConsecutiveFailures rejected ones, whether these components were rejected or not, false after it
  */
-function filterByFailures(decisions, maxConsecutiveFailures) {
+export function filterByFailures(decisions, maxConsecutiveFailures) {
     let run = 0;
     let done = false;
     return decisions.map((decision) => {
@@ -491,7 +491,7 @@ function filterByFailures(decisions, maxConsecutiveFailures) {
 }
 
 /** numpy's percentile with linear interpolation, NaN if a value is NaN */
-function percentile(values, q) {
+export function percentile(values, q) {
     if (values.some(Number.isNaN)) {
         return NaN;
     }

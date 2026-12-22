@@ -1,0 +1,259 @@
+\documentclass{article}
+
+
+\usepackage{PRIMEarxiv}
+
+\usepackage[utf8]{inputenc} % allow utf-8 input
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage{hyperref}       % hyperlinks
+\usepackage{url}            % simple URL typesetting
+\usepackage{booktabs}       % professional-quality tables
+\usepackage{amsfonts}       % blackboard math symbols
+\usepackage{microtype}      % microtypography
+\usepackage{fancyhdr}       % header
+\usepackage{graphicx}       % graphics
+\usepackage{amsmath}
+\usepackage{caption}
+\usepackage{array}
+\usepackage{tikz}           % diagrams
+\usetikzlibrary{arrows.meta, decorations.pathreplacing, calc, patterns, positioning}
+\input{../report/figures/common.tex}
+
+\newcommand{\Y}{\mathbf{Y}}
+\newcommand{\U}{\mathbf{U}}
+\newcommand{\V}{\mathbf{V}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\vone}{\mathbf{1}}
+\DeclareMathOperator{\qr}{qr}
+
+%Header
+\pagestyle{fancy}
+\thispagestyle{empty}
+\rhead{ \textit{ }}
+\fancyhead[LO]{}
+
+%% Title
+\title{\large An out-of-core randomized SVD for the compression of long movies}
+
+\author{
+  Kushal Kolar\\
+  \texttt{kck9126@nyu.edu} \\
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+
+The compression of masknmf computes a randomized SVD of each block of pixels over all the frames of the movie. My
+WGSL version keeps all the frames of a row of blocks in VRAM for it, so its memory grows with the number of frames $T$.
+At one million frames, one row of blocks of a $512 \times 512$ movie needs 32.8 GB. Here I describe an out-of-core
+version for movies of $10^5$ to $10^6$ frames. It reads the movie twice, a chunk of frames at a time, and the matrices
+that it keeps in VRAM do not depend on $T$. The first read adds every frame to the Gram matrix of each block. The power
+iterations of masknmf then run on these Gram matrices, without frames. The second read computes $\V$ and writes it to
+disk in chunks of frames. In exact arithmetic, the result is that of masknmf.
+
+\end{abstract}
+
+\section{The problem}
+
+masknmf~\cite{masknmf} approximates the motion corrected movie $\Y \in \R^{p \times T}$, with $p$ pixels and $T$
+frames, by $\U\V$, computed in blocks of $32 \times 32$ pixels that overlap by half~\cite{pmd}. For block $b$ with
+$p_b = 1{,}024$ pixels, let $\Y_b \in \R^{p_b \times T}$ be its rows of $\Y$. masknmf removes the mean
+$\boldsymbol{\mu}_b$ and the trend $\boldsymbol{\Gamma}_b \boldsymbol{\Psi}^\top$ of each pixel, divides by its noise
+standard deviation, and multiplies by the pixel weights:
+\begin{equation}
+  \mathbf{Z}_b = \mathbf{D}_b \left( \Y_b - \boldsymbol{\mu}_b \vone^\top - \boldsymbol{\Gamma}_b \boldsymbol{\Psi}^\top \right),
+  \qquad \mathbf{X}_b = \mathbf{W}_b \mathbf{Z}_b .
+  \label{eq:z}
+\end{equation}
+Here $\boldsymbol{\Psi} \in \R^{T \times m}$ holds the $m$ functions of the spline basis of the trend, centered over the
+frames, $\boldsymbol{\Gamma}_b \in \R^{p_b \times m}$ their coefficients, $\mathbf{D}_b$ the diagonal matrix of the
+inverse noise standard deviations and $\mathbf{W}_b$ the diagonal matrix of the pixel weights. Then masknmf computes a
+randomized SVD of $\mathbf{X}_b$ by subspace iteration (Algorithm 4.4 of~\cite{halko}), with $\ell = r + 5$ columns for
+$r = 20$ components and $q = 4$ power iterations:
+\begin{equation}
+  \mathbf{Q}_b \leftarrow \qr(\mathbf{X}_b \boldsymbol{\Omega}_b), \qquad
+  \text{$q$ times:} \quad \mathbf{Q}_b \leftarrow \qr\!\big(\mathbf{X}_b \qr(\mathbf{X}_b^\top \mathbf{Q}_b)\big),
+  \label{eq:masknmf}
+\end{equation}
+where $\boldsymbol{\Omega}_b \in \R^{T \times \ell}$ holds standard normal values and $\qr$ gives the orthonormal factor.
+After it, masknmf projects the block onto these components, computes a PCA of the projections and projects again, and
+a rank selection keeps the components whose spatial and temporal roughness is below that of simulated noise.
+
+Each power iteration multiplies the block by $\mathbf{X}_b^\top$ and by $\mathbf{X}_b$, so all the frames of the block
+must be available for every product. My WGSL version keeps all the frames of a row of blocks in VRAM, as int16 values,
+and each block keeps matrices of $T \times \ell$ values for $\boldsymbol{\Omega}_b$ and the products. Both grow with
+$T$. At $T = 10^6$, one row of blocks of a $512 \times 512$ movie alone needs
+$32 \times 512 \times 10^6 \times 2$ bytes $= 32.8$ GB.
+
+\section{Why one pass is not enough}
+
+A randomized SVD in one pass~\cite{tropp} reads each frame once and keeps random sketches of fixed size. I tested it on
+normalized blocks of the 2p test crop (11,796 frames). Its error is of the order of the energy outside the kept
+components. In a block of normalized noise, that energy is the whole noise floor, much larger than the energy of a weak
+component. On a block of the 2p test crop, the one pass overestimates all components, and the one-pass version of
+masknmf, without power iterations, underestimates them \textbf{(Table~\ref{tab:onepass})}. Only the power iterations
+give the singular values of the exact SVD. Halko et al.\ run randomized power iterations out of
+core~\cite{halkooutofcore}, but they keep all the matrices with one side of length $T$ in RAM, and they read the data
+twice per power iteration.
+
+\begin{table}[h]
+  \centering
+  \caption{Singular values of a block of the 2p test crop, divided by $\sqrt{T} + \sqrt{p_b}$, the largest singular
+  value of unit noise. Block of $32 \times 32$ pixels at row 64 and column 96, 11,796 frames, normalized as in
+  masknmf without the trend, in float64.}
+  \label{tab:onepass}
+  \begin{tabular}{lrrrrr}
+    \toprule
+    Component & 1 & 2 & 4 & 10 & 20 \\
+    \midrule
+    Exact SVD & 3.61 & 2.86 & 1.99 & 1.28 & 1.12 \\
+    masknmf, 4 power iterations & 3.61 & 2.86 & 1.99 & 1.23 & 1.05 \\
+    masknmf, no power iterations & 2.32 & 1.54 & 1.10 & 0.88 & 0.82 \\
+    One pass of~\cite{tropp}, sketch sizes 81 and 163 & 8.18 & 7.35 & 6.51 & 4.60 & 3.10 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{The out-of-core version}
+
+The out-of-core version reads the raw movie twice, $c$ frames at a time, and corrects the motion of each chunk on the
+fly \textbf{(Figure~\ref{fig:flow})}. The matrices that it keeps in VRAM do not depend on $T$.
+
+\begin{figure}[h]
+  \centering
+  \input{figures/fig_flow.tikz}
+  \caption{The compression in VRAM (a) and out of core (b).}
+  \label{fig:flow}
+\end{figure}
+
+\paragraph{Read 1.} For each chunk $j$ of $c$ frames, each block adds the products of its frames to two sums
+\textbf{(Figure~\ref{fig:read1})}:
+\begin{equation}
+  \mathbf{G}^{\mathrm{raw}}_b = \sum_j \Y_{b,j} \Y_{b,j}^\top \in \R^{p_b \times p_b}, \qquad
+  \mathbf{K}_b = \sum_j \Y_{b,j} \boldsymbol{\Omega}_{b,j} \in \R^{p_b \times \ell}.
+\end{equation}
+A counter-based generator makes the values of $\boldsymbol{\Omega}_{b,j}$ from the seed, the block and the frames, so
+$\boldsymbol{\Omega}_b$ is never stored. Each pixel also adds up the sums for its mean, its noise and its trend: its
+values, its products with the previous frame and its products with the spline functions, $\mathbf{M}_b = \Y_b
+\boldsymbol{\Psi}$.
+
+\begin{figure}[h]
+  \centering
+  \input{figures/fig_read1.tikz}
+  \caption{Read 1 for block $b$ and chunk $j$.}
+  \label{fig:read1}
+\end{figure}
+
+\paragraph{The power iterations.} After read 1, the mean, the trend and the noise of each pixel are known. The
+preprocessing of Eq.~\ref{eq:z} is linear in the frames, so I apply it to the sums. With $\mathbf{s}_b = \Y_b \vone$
+and $\boldsymbol{\Psi}^\top \vone = 0$,
+\begin{equation}
+  \mathbf{G}_b = \mathbf{Z}_b \mathbf{Z}_b^\top = \mathbf{D}_b \left( \mathbf{G}^{\mathrm{raw}}_b
+  - \mathbf{s}_b \boldsymbol{\mu}_b^\top - \boldsymbol{\mu}_b \mathbf{s}_b^\top + T \boldsymbol{\mu}_b \boldsymbol{\mu}_b^\top
+  - \mathbf{M}_b \boldsymbol{\Gamma}_b^\top - \boldsymbol{\Gamma}_b \mathbf{M}_b^\top
+  + \boldsymbol{\Gamma}_b \boldsymbol{\Psi}^\top \boldsymbol{\Psi} \boldsymbol{\Gamma}_b^\top \right) \mathbf{D}_b ,
+\end{equation}
+and the start sketch is $\mathbf{X}_b \boldsymbol{\Omega}_b = \mathbf{W}_b \mathbf{D}_b (\mathbf{K}_b -
+\boldsymbol{\mu}_b \vone^\top \boldsymbol{\Omega}_b - \boldsymbol{\Gamma}_b \boldsymbol{\Psi}^\top
+\boldsymbol{\Omega}_b)$, whose last two products are also sums of read 1. Then the power iterations use
+$\mathbf{X}_b \mathbf{X}_b^\top = \mathbf{W}_b \mathbf{G}_b \mathbf{W}_b$:
+\begin{equation}
+  \mathbf{Q}_b \leftarrow \qr(\mathbf{X}_b \boldsymbol{\Omega}_b), \qquad
+  \text{$q$ times:} \quad \mathbf{Q}_b \leftarrow \qr(\mathbf{W}_b \mathbf{G}_b \mathbf{W}_b \mathbf{Q}_b).
+  \label{eq:gram}
+\end{equation}
+This is the iteration of Eq.~\ref{eq:masknmf}. If $\qr(\mathbf{X}_b^\top \mathbf{Q}_b) = \mathbf{X}_b^\top
+\mathbf{Q}_b \mathbf{N}^{-1}$ with an upper triangular $\mathbf{N}$, then $\mathbf{X}_b \qr(\mathbf{X}_b^\top
+\mathbf{Q}_b) = \mathbf{W}_b \mathbf{G}_b \mathbf{W}_b \mathbf{Q}_b \mathbf{N}^{-1}$, which has the same column space.
+The steps of masknmf after the power iterations use the frames only in products with small matrices. Their Gram
+matrices, and the products of the block with a basis of its projections, are products of $\mathbf{G}_b$ with matrices
+of $p_b \times \ell$ values. So they give the spatial components $\U_b$ and a matrix $\mathbf{E}_b \in \R^{r_b \times
+p_b}$ with
+\begin{equation}
+  \V_b = \mathbf{E}_b \mathbf{Z}_b ,
+\end{equation}
+without frames. No offset is needed, because the mean and the centered trend are removed, so $\mathbf{Z}_b \vone = 0$.
+
+\paragraph{Read 2.} For each chunk of $c$ frames, each block computes $\mathbf{Z}_{b,j}$ with Eq.~\ref{eq:z} and
+$\V_{b,j} = \mathbf{E}_b \mathbf{Z}_{b,j}$. The chunk of $\V$ goes to disk. The temporal roughness of masknmf is a mean
+of absolute values over all frames, so each component adds up its sums chunk by chunk. After read 2, the rank selection
+of masknmf keeps the components below the thresholds, and the rows of the other components are removed from the file.
+The thresholds come from 250 blocks of simulated noise of $T$ frames, as in masknmf. The generator makes their frames
+on the fly, so they need no reads.
+
+\paragraph{Chunks of $\V$.} One parameter sets $c$, the frames per chunk. By default, it is the largest number of
+frames whose raw and corrected frames, chunk of $\V$ and buffers of the step fit in the free VRAM. The demixing and the
+other steps after the compression read $\V$ in the same chunks.
+
+\paragraph{Where $\V$ is stored.} The Python version writes $\V$ to a file that the user names. In the web version, the
+user chooses the location, and the browser storage is not used. Chromium lets a page write to a folder that the user
+chooses (\texttt{showDirectoryPicker}). Firefox and Safari do not. There, the web version sends $\V$ as a download, and
+the user opens the saved file again with a file input, which gives read access.
+
+\section{Differences from the masknmf implementation}
+
+Table~\ref{tab:diff} lists the differences. The blocks, their overlap, $\ell$, $q$, the distribution of
+$\boldsymbol{\Omega}_b$, the projections, the PCA, the rank selection and the assembly of $\U$ stay as in masknmf.
+
+\begin{table}[h]
+  \centering
+  \caption{Differences between the compression of masknmf, also my WGSL version in VRAM, and the out-of-core version.}
+  \label{tab:diff}
+  \begin{tabular}{>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{5.4cm}>{\raggedright\arraybackslash}p{5.4cm}}
+    \toprule
+    & masknmf, in VRAM & Out of core \\
+    \midrule
+    Reads of the movie & One. All frames of a row of blocks stay in VRAM. & Two, $c$ frames at a time. \\
+    Products with the frames & 11 per block: start sketch, 4 power iterations, projections. & One per frame and block in each read: $\Y_{b,j}\Y_{b,j}^\top$ and $\Y_{b,j}\boldsymbol{\Omega}_{b,j}$ in read 1, $\mathbf{E}_b \mathbf{Z}_{b,j}$ in read 2. \\
+    Power iterations & On the frames, two products each. & On $\mathbf{W}_b\mathbf{G}_b\mathbf{W}_b$, without frames. \\
+    $\boldsymbol{\Omega}_b$ & Stored, $T \times \ell$ values per block. & Made again for each chunk, never stored. \\
+    QR factorizations & Also of the $T \times \ell$ matrix $\mathbf{X}_b^\top \mathbf{Q}_b$. & Only of $p_b \times \ell$ matrices. \\
+    Mean, trend and noise & Removed from the frames before the products. & Added up in read 1, removed from the sums after it. \\
+    Detrended values & Rounded to int16 in my WGSL version. & Not rounded, as in masknmf. \\
+    $\V$ & In VRAM, then in RAM. & On disk, in chunks of $c$ frames. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Memory and work}
+
+Each block keeps one half of $\mathbf{G}_b$, $p_b(p_b + 1)/2$ float32 values or 2.1 MB, and $\mathbf{K}_b$ and
+$\mathbf{Q}_b$ with $p_b \times \ell$ values each. Read 1 adds $p_b(p_b + 1)/2$ products per frame and block to
+$\mathbf{G}_b$ \textbf{(Table~\ref{tab:memory})}. These numbers are computed, not measured.
+
+\begin{table}[h]
+  \centering
+  \caption{The Gram matrices of the out-of-core version for four fields of view. Floating-point operations count a
+  multiplication and an addition.}
+  \label{tab:memory}
+  \begin{tabular}{lrrr}
+    \toprule
+    Field of view & Blocks & $\mathbf{G}_b$ of all blocks & Read 1, per frame \\
+    \midrule
+    2p test crop, $300 \times 400$ & 432 & 0.91 GB & 0.45 GFLOP \\
+    ek350, $512 \times 512$ & 961 & 2.02 GB & 1.01 GFLOP \\
+    1p test crop, $352 \times 400$ & 504 & 1.06 GB & 0.53 GFLOP \\
+    concat\_1p, $600 \times 600$ & 1,369 & 2.87 GB & 1.44 GFLOP \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The trend also grows with $T$. masknmf puts a knot every 25 s for 2p and every 10 s for 1p, so at $10^6$ frames and 20
+Hz, $m$ is about 2,000 and 5,000. The coefficients $\boldsymbol{\Gamma}$ of all pixels then need 2.1 GB for ek350 and
+7.2 GB for concat\_1p. A frame uses only the four spline functions that are nonzero there, so the coefficients stay out
+of VRAM in chunks of knots.
+
+\section{Precision and first steps}
+
+The GPU has no float64, and the sums of read 1 cover up to $10^6$ frames. To keep their rounding small, I subtract the
+template of the motion correction from the frames before the sums and add them up with compensated sums. First I will
+measure the error of $\mathbf{G}_b$ and of the components against float64 on the 2p test crop. The out-of-core
+compression gets new kernels in \texttt{kernels/out\_of\_core/} and new Python and JavaScript modules. The existing
+kernels and modules do not change.
+
+\bibliographystyle{unsrt}
+\bibliography{references}
+
+\end{document}

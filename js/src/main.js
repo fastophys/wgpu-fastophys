@@ -88,7 +88,12 @@ import { CompressionBuffers, createTemporalBuffer } from "./compress/compression
 import { CompressionFilters, FILTERS_SHADERS } from "./compress/filters.js";
 import { REGION_TRACES_SHADERS, RegionTraces } from "./compress/region_traces.js";
 import { DEMIXING_FRAMES_SHADERS, DemixingFrames } from "./demix/frames.js";
+import { OUT_OF_CORE_SHADERS, OutOfCoreCompression, OutOfCoreCompressor } from "./out_of_core/compressor.js";
+import { OutOfCoreFrames } from "./out_of_core/frames.js";
+import { OutOfCoreDetrender } from "./out_of_core/trend.js";
+import { DownloadVWriter, FolderVWriter, canWriteFolders, chooseFolder } from "./out_of_core/v_file.js";
 import { DEMIXER_SHADERS, Demixer, NoSignalsDetectedError } from "./demix/demixer.js";
+import { LocalCorrelationImage } from "./demix/local_correlation.js";
 import { DECONVOLUTION_SHADERS, Deconvolver } from "./demix/deconvolution.js";
 import { SignalBuffers } from "./demix/hals.js";
 import { pairwiseSum, quantile } from "./core/arrays.js";
@@ -104,6 +109,7 @@ import { StartDialog } from "./ui/start_dialog.js";
 import { FirstVisitDialog } from "./ui/first_visit_dialog.js";
 import { AbortDialog } from "./ui/abort_dialog.js";
 import { ErrorDialog } from "./ui/error_dialog.js";
+import { Tutorial } from "./ui/tutorial.js";
 
 const power = document.getElementById("power");
 const tuningButton = document.getElementById("tuning");
@@ -116,6 +122,11 @@ const movieInfo = document.getElementById("movie-info");
 const statusText = document.getElementById("status");
 // the panel of the cards of the steps, and the main area with the drop zone or the viewer of the movie
 const stepsPanel = document.getElementById("steps");
+// the About and Tutorial buttons above the cards, the About dialog of index.html and the tutorial (tutorial.js)
+const aboutButton = document.getElementById("about-button");
+const aboutDialog = document.getElementById("about");
+const tutorialButton = document.getElementById("tutorial-button");
+const tutorial = new Tutorial();
 const mainArea = document.getElementById("main");
 const drop = document.getElementById("drop");
 const viewer = document.getElementById("viewer");
@@ -407,6 +418,20 @@ let templateTexture = null;
 // the result of compress on the CPU, for a new run of a later step, and its buffers on the GPU
 let compression = null;
 let compressionBuffers = null;
+// the out-of-core compression (OutOfCoreCompression), which compression holds itself once its file of V is open if V
+// does not fit in the GPU memory, the frames of its compressed image then (OutOfCoreFrames), the trace of the
+// compressed movie over a region from its file then, { pixels, buffer, getValue }, and the folder of its files of V
+// that the click of the run chose in a browser that writes folders
+let outOfCoreCompression = null;
+let outOfCoreFrames = null;
+let fileTrace = null;
+let vFolder = null;
+// the button of the card of the compression that opens the downloaded file of V (chooseVFile), whether the page shows
+// the compression of that file (openVFile), and the step whose card shows why it cannot run on the out-of-core
+// compression (getOutOfCoreBlock)
+let vFileButton = null;
+let openingVFile = false;
+let blockedStep = null;
 // the region of the compression tab, the indices of its pixels in the field of view, sorted, or null: it stays for a
 // new run of a later step. Its overlay over the images of the compression, the traces of the regions (RegionTraces),
 // the last trace of the movie before the compression, { pixels, values } of a region, the region whose trace before the
@@ -1292,6 +1317,8 @@ async function showRequestedFrames() {
             t = requestedFrame;
             requestedFrame = null;
             await showMovieFrames(t);
+            // the compressed frame of an out-of-core compression whose V stays in its file, from its row of V
+            await outOfCoreFrames?.show(t);
             updateFrames();
             frameText.textContent = `frame ${t}`;
             render();
@@ -1385,6 +1412,9 @@ function createSteps() {
             // the click and the outcome of its run for the usage counts (analytics.js), unlike the runs of runStep
             // that open a file of a motion correction
             onRun: async () => {
+                if (step === "compression" && !(await chooseVFolder())) {
+                    return;
+                }
                 trackRun(STEP_CARDS[step].title, pipeline);
                 trackRunEnd(STEP_CARDS[step].title, pipeline, await runStep(step, runners[step]));
             },
@@ -1405,6 +1435,12 @@ function createSteps() {
     });
     exportResultsButton.title =
         "download masknmf's HDF5 file of the demixing results, with the deconvolution after its run";
+    vFileButton = cards.compression.addButton({
+        id: "open-v-file",
+        label: "Open V file",
+        onClick: chooseVFile,
+    });
+    vFileButton.hidden = outOfCoreCompression === null || outOfCoreCompression.vFile !== null;
     patchOption = cards.motionCorrection.addOption({
         id: "show-patches",
         label: "show patches",
@@ -1412,6 +1448,27 @@ function createSteps() {
         onChange: drawPatchOverlay,
     });
     updateSteps();
+}
+
+/**
+ * the folder of the files of V of an out-of-core compression in a browser that writes folders, which the user chooses
+ * at the click of the run of the compression, while the click still allows a file dialog (vFolder), else null. Returns
+ * false if the user closed the dialog without a folder, and the compression does not run.
+ */
+async function chooseVFolder() {
+    vFolder = null;
+    if (!cards.compression.values.outOfCore || !canWriteFolders() || !canRun("compression")) {
+        return true;
+    }
+    try {
+        vFolder = await chooseFolder();
+        return true;
+    } catch (error) {
+        if (error.name === "AbortError") {
+            return false;
+        }
+        throw error;
+    }
 }
 
 /** the values of the cards of a pipeline of the last visit by step, from localStorage */
@@ -1435,11 +1492,11 @@ function getStepValues(stepsPipeline) {
 }
 
 /**
- * stores the values of the cards of the pipeline for the next visit, without the frame rate, which belongs to the
- * movie
+ * stores the values of the cards of the pipeline for the next visit as the user set them, without the locks of the
+ * movie (updateOutOfCoreLock) and without the frame rate, which belongs to the movie
  */
 function storeValues() {
-    const values = Object.fromEntries(stepOrder.map((step) => [step, cards[step].values]));
+    const values = Object.fromEntries(stepOrder.map((step) => [step, cards[step].userValues]));
     delete values.compression.frameRate;
     try {
         localStorage.setItem(VALUES_KEYS[pipeline], JSON.stringify(values));
@@ -1497,10 +1554,28 @@ function changeValues(step, values, key) {
 }
 
 /**
- * the status, the run button and the controls of each card, the export buttons, the patch switch of the motion
- * correction, the tab bar, and the movie in the top bar, for the state of the pipeline
+ * the out-of-core switch of the compression locked on for a movie with more frames than the local correlation image of
+ * the demixing holds on the device (LocalCorrelationImage.getMaxFrames), else unlocked
+ */
+function updateOutOfCoreLock() {
+    const maxFrames = movie === null ? null : LocalCorrelationImage.getMaxFrames();
+    if (maxFrames !== null && movie.nFrames > maxFrames) {
+        cards.compression.setLock(
+            "outOfCore",
+            true,
+            `Movies with more than ${maxFrames.toLocaleString("en-US")} frames always use out-of-core compression.`
+        );
+    } else {
+        cards.compression.setLock("outOfCore", undefined);
+    }
+}
+
+/**
+ * the lock of the out-of-core switch, the status, the run button and the controls of each card, the export buttons,
+ * the patch switch of the motion correction, the tab bar, and the movie in the top bar, for the state of the pipeline
  */
 function updateSteps() {
+    updateOutOfCoreLock();
     for (const step of stepOrder) {
         const card = cards[step];
         const run = runs[step];
@@ -1518,9 +1593,20 @@ function updateSteps() {
         }
         card.setRunnable(canRun(step));
         card.setDisabled(step === running || card.status === "skipped");
+        // why the step after an out-of-core compression cannot run, in its card until it can
+        const block = getOutOfCoreBlock(step);
+        if (block !== null) {
+            card.setMessage(block);
+            blockedStep = step;
+        } else if (blockedStep === step) {
+            card.setMessage();
+            blockedStep = null;
+        }
     }
     exportButton.disabled = running !== null || motionCorrection === null || motionCorrection.template === null;
     exportResultsButton.disabled = running !== null || runs.demixing === null;
+    vFileButton.hidden = outOfCoreCompression === null || outOfCoreCompression.vFile !== null;
+    vFileButton.disabled = isBusy();
     patchOption.row.hidden = cards.motionCorrection.values.kind !== "piecewise rigid";
     updateTabs();
     showMovieInfo();
@@ -1541,7 +1627,27 @@ function canRun(step) {
     if (step === "compression") {
         return firstStep === "compression" || runs.motionCorrection !== null || cards.motionCorrection.valid;
     }
-    return runs[stepOrder[stepOrder.indexOf(step) - 1]] !== null;
+    return runs[stepOrder[stepOrder.indexOf(step) - 1]] !== null && getOutOfCoreBlock(step) === null;
+}
+
+/**
+ * Why step, the step after the compression, cannot run on the out-of-core compression: "" while its downloaded file of
+ * V is not open, else a message if its V is not in the GPU memory or has more frames than the local correlation image
+ * of the demixing holds (LocalCorrelationImage); null if it can run, and for the other steps and the compression in
+ * the GPU memory
+ */
+function getOutOfCoreBlock(step) {
+    if (outOfCoreCompression === null || stepOrder[stepOrder.indexOf(step) - 1] !== "compression") {
+        return null;
+    }
+    if (outOfCoreCompression.vFile === null) {
+        return "";
+    }
+    const maxFrames = LocalCorrelationImage.getMaxFrames();
+    if (compression instanceof OutOfCoreCompression || 4 * Math.ceil(movie.nFrames / 4) > maxFrames) {
+        return `This step needs V in GPU memory and at most ${maxFrames.toLocaleString("en-US")} frames.`;
+    }
+    return null;
 }
 
 /**
@@ -1674,7 +1780,7 @@ async function prepareRun(step, card) {
     }
     if (index <= 1) {
         // the region and its trace belong to the compression
-        compression = region = movieTrace = null;
+        compression = region = movieTrace = outOfCoreCompression = null;
     }
     if (index <= stepOrder.indexOf("initialization")) {
         superpixels = null;
@@ -1777,6 +1883,7 @@ async function loadMovie(name, openMovie) {
             await preloadShaders([
                 ...new Set([
                     ...COMPRESSOR_SHADERS,
+                    ...OUT_OF_CORE_SHADERS,
                     ...FILTERS_SHADERS,
                     ...DETRENDER_SHADERS,
                     ...DEMIXING_FRAMES_SHADERS,
@@ -1905,7 +2012,7 @@ async function chooseStart(name) {
  * before the compression
  */
 function isBusy() {
-    return opening || running !== null || tracing !== null;
+    return opening || running !== null || tracing !== null || openingVFile;
 }
 
 /**
@@ -1940,6 +2047,7 @@ async function clearImages() {
     movieTexture = corrected = rolling = shiftTraces = vectors = compressionBuffers = globalFrames = demixer = null;
     highpassed = null;
     regionTraces = signals = rois = hoveredSignal = signalLines = deconvolution = null;
+    outOfCoreFrames = fileTrace = null;
     demixingTabs.filteredDemixing = demixingTabs.demixing = null;
     superpixelOverlay = localCorrelationTexture = null;
     patchOverlay = regionOverlay = templateTexture = hoveredPatch = null;
@@ -1976,7 +2084,7 @@ async function clearMovie() {
     await clearImages();
     movie.destroy?.();
     movie = movieName = movieRange = firstStep = motionCorrection = compression = region = movieTrace = null;
-    filtered = filteredSignals = superpixels = null;
+    filtered = filteredSignals = superpixels = outOfCoreCompression = null;
     projectionImages = {};
     projectionSwitches.clear();
     for (const step of stepOrder) {
@@ -2662,13 +2770,19 @@ async function downloadDemixingResults() {
     }
 }
 
+/** masknmf's spline_detrender of its pipelines, of the parameters of getSplineParameters */
+function getSplineDetrender(nFrames, frameRate, settings) {
+    return new SplineDetrender(nFrames, getSplineParameters(nFrames, frameRate, settings));
+}
+
 /**
- * masknmf's spline_detrender of its pipelines, the window, the knot spacing and the smoothing in seconds: knots every
- * knotSeconds, or with geometricFirstSeconds dense at the start (getGeometricKnotPositions), the first one
- * geometricFirstSeconds in and each gap geometricGrowth times the last, at most knotSeconds; edgeMode "mirror" or
- * "line", see SplineDetrender. As get_spline_detrender of the Python pipelines
+ * The parameters of masknmf's spline_detrender of its pipelines after the frames, for SplineDetrender and
+ * OutOfCoreDetrender, from the window, the knot spacing and the smoothing in seconds: knots every knotSeconds, or with
+ * geometricFirstSeconds dense at the start (getGeometricKnotPositions), the first one geometricFirstSeconds in and each
+ * gap geometricGrowth times the last, at most knotSeconds; edgeMode "mirror" or "line", see SplineDetrender. As
+ * get_spline_parameters of the Python pipelines
  */
-function getSplineDetrender(
+function getSplineParameters(
     nFrames,
     frameRate,
     {
@@ -2702,13 +2816,7 @@ function getSplineDetrender(
             [knotPositions, numKnots] = [positions, positions.length];
         }
     }
-    return new SplineDetrender(nFrames, {
-        numKnots,
-        knotPositions,
-        window,
-        sigma: Math.max(2.0, sigmaSeconds * frameRate),
-        edgeMode,
-    });
+    return { numKnots, knotPositions, window, sigma: Math.max(2.0, sigmaSeconds * frameRate), edgeMode };
 }
 
 /**
@@ -2717,8 +2825,12 @@ function getSplineDetrender(
  * shifts of its motion correction; without them, if the pipeline starts with the motion correction, with the shifts
  * that the compression estimates with the values of the card of the motion correction, a run of the motion correction;
  * else as it is. With shifts, the pixels are weighted with masknmf's shift mask of them, as masknmf's pipelines do.
+ * With the out-of-core switch of the card, compressOutOfCore.
  */
 async function compress(values, card) {
+    if (values.outOfCore) {
+        return compressOutOfCore(values, card);
+    }
     const start = performance.now();
     const detrender = getSplineDetrender(movie.nFrames, values.frameRate, DETRENDERS[pipeline].compression);
     const { blockSizes, maxComponents, simConf, maxConsecutiveFailures, computeNormalizer } = values;
@@ -2774,6 +2886,165 @@ async function compress(values, card) {
 }
 
 /**
+ * The out-of-core compression of the card's values, as compress with OutOfCoreCompressor and OutOfCoreDetrender: the
+ * movie read twice in chunks of frames, V written to the folder that the click of the run chose (vFolder), where the
+ * browser writes folders, else to a download, which the user opens again (openVFile). Then shown once its file of V is
+ * open (showOutOfCoreCompression).
+ */
+async function compressOutOfCore(values, card) {
+    const start = performance.now();
+    const detrender = new OutOfCoreDetrender(
+        movie.nFrames,
+        getSplineParameters(movie.nFrames, values.frameRate, DETRENDERS[pipeline].compression)
+    );
+    const { blockSizes, maxComponents, simConf, maxConsecutiveFailures, streamingChunkFrames } = values;
+    // the shift mask of the shifts of the motion correction; the compression makes it from the shifts it estimates
+    const pixelWeighting =
+        motionCorrection === null
+            ? null
+            : constructMocoTemplate({ shifts: motionCorrection.shifts, height: movie.height, width: movie.width });
+    const compressor = new OutOfCoreCompressor({
+        blockSizes,
+        maxComponents,
+        simConf,
+        maxConsecutiveFailures,
+        pixelWeighting,
+        streamingChunkFrames,
+    });
+    // the file of V, named after the movie: its last name without the extension; the service worker of a download
+    // before the template and the reads, so that a window without service workers stops at once
+    const name = `${movieName.split("/").at(-1).replace(/\.[^.]*$/, "")}_v.bin`;
+    const writer = vFolder === null ? new DownloadVWriter(name) : new FolderVWriter(vFolder, name);
+    const options = {};
+    // the values of the card of the motion correction for the shifts that the compression estimates
+    let correctionValues = null;
+    let result;
+    try {
+        await writer.prepare?.();
+        if (motionCorrection !== null) {
+            options.motionCorrection = motionCorrection;
+        } else if (firstStep === "motionCorrection") {
+            correctionValues = cards.motionCorrection.values;
+            options.motionCorrector = createMotionCorrector(correctionValues);
+            await computeTemplate(options.motionCorrector, correctionValues.templatePasses, card);
+        }
+        result = await compressor.compress(movie, writer, {
+            seed: 0,
+            detrender,
+            onProgress: (step, nSteps, what) =>
+                showStepProgress(card, `compressing out of core, ${what}`, step, nSteps),
+            ...options,
+        });
+    } catch (error) {
+        await writer.abort();
+        throw error;
+    }
+    result.vFile = writer.file ?? null;
+    const seconds = (performance.now() - start) / 1000;
+    console.log(
+        `out-of-core compression: rank ${result.rank}, ${result.vFileColumns} columns of V, chunk ` +
+            `${result.streamingChunkFrames}, ${seconds.toFixed(1)} s`
+    );
+    if (correctionValues !== null) {
+        await showMotionCorrection(result.motionCorrection);
+        runs.motionCorrection = { values: correctionValues, detail: "in the compression" };
+    }
+    outOfCoreCompression = result;
+    if (result.vFile === null) {
+        // the downloaded file of V waits for its opening (updateSteps shows its button); until then the tab shows the
+        // movie alone, without a region
+        return {
+            status: `compressed out of core, rank ${result.rank}`,
+            detail: `${seconds.toFixed(1)} s`,
+            message: "Open the V file you just downloaded to view the compressed movie and run the next steps.",
+        };
+    }
+    const projectionSeconds = await showOutOfCoreCompression(result, card);
+    return {
+        status: `compressed out of core, rank ${result.rank}`,
+        detail: `${(seconds + projectionSeconds).toFixed(1)} s`,
+        message: `rank ${result.rank}`,
+    };
+}
+
+/**
+ * the out-of-core compression result with its file of V shown: with V in the GPU memory if it fits a binding, as
+ * compress shows a compression, else from its file (showFileCompression); then the max projection of the compressed
+ * movie, with the progress in card. Returns the seconds of the projection.
+ */
+async function showOutOfCoreCompression(result, card) {
+    let frames = null;
+    if (result.fitsGpuBinding()) {
+        showStepProgress(card, "reading V from its file");
+        await showCompression(await result.toCompression());
+        frames = demixingTabs.demixing.frames;
+    } else {
+        await showCompression(result);
+        frames = outOfCoreFrames;
+    }
+    const [maxImages, seconds] = await computeMaxImages(frames, card);
+    projectionImages.compression = { compressed: { max: maxImages.pmd } };
+    return seconds;
+}
+
+/**
+ * the file dialog of the button "Open V file" for the downloaded file of V (openVFile), with a new file input for each
+ * dialog: Firefox opens one file dialog of an input at a time
+ */
+function chooseVFile() {
+    const input = Object.assign(document.createElement("input"), { type: "file", hidden: true });
+    input.addEventListener("change", () => {
+        input.remove();
+        openVFile(input.files[0]);
+    });
+    input.addEventListener("cancel", () => input.remove());
+    document.body.append(input);
+    input.click();
+}
+
+/**
+ * the downloaded file of V of the out-of-core compression, which the user opened with the button of the card of the
+ * compression: checked by its size, then the compression shown (showOutOfCoreCompression) with the progress in the card
+ */
+async function openVFile(file) {
+    const result = outOfCoreCompression;
+    const card = cards.compression;
+    if (file === undefined || result === null || result.vFile !== null || isBusy()) {
+        return;
+    }
+    if (file.size !== result.vFileBytes) {
+        const [size, expected] = [file.size, result.vFileBytes].map((bytes) => bytes.toLocaleString("en-US"));
+        const message = `${file.name} has ${size} bytes, but the V file of this compression has ${expected} bytes.`;
+        card.setMessage(message, true);
+        return;
+    }
+    result.vFile = file;
+    vFileButton.hidden = true;
+    openingVFile = true;
+    updateSteps();
+    try {
+        await showOutOfCoreCompression(result, card);
+        card.setMessage(`rank ${result.rank}`);
+        showStatus(`compressed out of core, rank ${result.rank}`);
+        layoutTab();
+        await showFrame(t);
+    } catch (error) {
+        console.error(error);
+        // a failed read before the compression shows: the button opens a file again
+        if (compression === null) {
+            result.vFile = null;
+        }
+        card.setMessage(error.message, true);
+        showStatus(`error: ${error.message}`);
+        errorDialog.show("Could not open the V file", error);
+    } finally {
+        card.hideProgress();
+        openingVFile = false;
+        updateSteps();
+    }
+}
+
+/**
  * the max projections of frames, a DemixingFrames (computeMaxImages), with the progress in card after prefix:
  * [images, seconds], images as computeMaxImages gives them and the seconds that they took, which the console shows
  */
@@ -2808,6 +3079,10 @@ async function computeDemixingMaxImages(step, card) {
  * the region, and the region of a run before (showRegion)
  */
 async function showCompression(result) {
+    if (result instanceof OutOfCoreCompression) {
+        await showFileCompression(result);
+        return;
+    }
     compressionBuffers = new CompressionBuffers(result);
     await addDemixingTab("demixing", compressionBuffers, result);
     regionOverlay = createOverlay(movie.height, movie.width);
@@ -2816,6 +3091,32 @@ async function showCompression(result) {
     regionTraces = demixingTabs.demixing.traces;
     compression = result;
     showRegion();
+    render();
+}
+
+/**
+ * an out-of-core compression whose V stays in its open file, shown in the compression tab: its compressed frames from
+ * the rows of V of the file (OutOfCoreFrames), the overlay of the region, and the region of a run before, whose trace
+ * after the compression comes from the file (computeMovieTraces)
+ */
+async function showFileCompression(result) {
+    // the frames once they read the file, so that a failed read leaves no frames that read it at each frame
+    const frames = new OutOfCoreFrames(result);
+    const range = await frames.computeVminVmax();
+    outOfCoreFrames = frames;
+    addImage("compressed", createImage(outOfCoreFrames.pmd, movie.height, movie.width, "plasma"), range);
+    await outOfCoreFrames.show(t);
+    regionOverlay = createOverlay(movie.height, movie.width);
+    addOverlayMesh(regionOverlay, images.corrected !== undefined ? "corrected" : "movie");
+    addOverlayMesh(regionOverlay, "compressed");
+    regionTraces = new RegionTraces(result, outOfCoreFrames.buffers);
+    fileTrace = null;
+    compression = result;
+    showRegion();
+    if (region !== null) {
+        requestedTrace = region;
+        tracing ??= computeMovieTraces();
+    }
     render();
 }
 
@@ -3044,7 +3345,7 @@ function isSamePixels(a, b) {
  * while a step runs, whose GPU memory the trace before the compression would share.
  */
 function setRegion(pixels, add) {
-    if (opening || running !== null) {
+    if (opening || running !== null || openingVFile) {
         showStatus("wait for the end of the running step, then choose the region");
         return;
     }
@@ -3081,7 +3382,12 @@ function updateRegionPlots() {
         regionPlots.setSubplots([]);
         return;
     }
-    const { buffer, getValue } = regionTraces.getCompressedTrace(region);
+    // with V in its file, the trace after the compression once computeMovieTraces read it
+    if (outOfCoreFrames !== null && (fileTrace === null || !isSamePixels(fileTrace.pixels, region))) {
+        regionPlots.setSubplots([]);
+        return;
+    }
+    const { buffer, getValue } = outOfCoreFrames === null ? regionTraces.getCompressedTrace(region) : fileTrace;
     const before = movieTrace !== null && isSamePixels(movieTrace.pixels, region) ? movieTrace.values : null;
     const series = [
         ...(before === null ? [] : [{ name: "before compression", color: REGION_COLORS[0], values: before }]),
@@ -3111,6 +3417,13 @@ async function computeMovieTraces() {
                     showStatus(`the region before the compression: ${nDone} of ${nFrames} frames`)
                 );
                 movieTrace = { pixels, values };
+            }
+            // with V in the file of an out-of-core compression, the trace after the compression from the file too
+            if (outOfCoreFrames !== null && (fileTrace === null || !isSamePixels(fileTrace.pixels, pixels))) {
+                const trace = await regionTraces.getFileCompressedTrace(pixels, (nDone, nFrames) =>
+                    showStatus(`the region after the compression: ${nDone} of ${nFrames} frames`)
+                );
+                fileTrace = { pixels, ...trace };
             }
             if (region !== null && isSamePixels(region, pixels)) {
                 updateRegionPlots();
@@ -4040,6 +4353,8 @@ canvas.addEventListener("pointerleave", () => {
         render();
     }
 });
+aboutButton.addEventListener("click", () => aboutDialog.showModal());
+tutorialButton.addEventListener("click", () => tutorial.start());
 window.addEventListener("resize", layoutTab);
 // the images take the height that the plots leave: a subplot that comes or goes, as a chosen signal, resizes them, with
 // the outlines of the patches for their new size

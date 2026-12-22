@@ -19,5 +19,9 @@ dependencies = [
     "wgpu",
 ]
 
+[project.optional-dependencies]
+# AviMovie, the AVI files of a Miniscope folder
+avi = ["asyncvideo"]
+
 [tool.setuptools.packages.find]
 include = ["w_fastophys*"]

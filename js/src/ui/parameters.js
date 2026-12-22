@@ -286,6 +286,16 @@ export const STEP_FIELDS = {
     ],
     compression: [
         {
+            key: "outOfCore",
+            label: "out-of-core",
+            type: "toggle",
+            defaultValue: false,
+            id: "out-of-core",
+            help:
+                "Compresses the movie in chunks of frames and saves V to a file. Use it for movies too large for the " +
+                "GPU memory.",
+        },
+        {
             key: "frameRate",
             label: "frame rate",
             type: "number",
@@ -344,6 +354,20 @@ export const STEP_FIELDS = {
             defaultValue: true,
             advanced: true,
             help: "masknmf compute_normalizer: divide each pixel by its noise standard deviation",
+        },
+        {
+            key: "streamingChunkFrames",
+            label: "streaming chunk frames",
+            type: "integer",
+            defaultValue: 1000,
+            min: 16,
+            optional: "streaming chunk frames",
+            advanced: true,
+            when: (values) => values.outOfCore === true,
+            id: "streaming-chunk-frames",
+            help:
+                "the frames of the movie and of V that the GPU holds at once in the out-of-core compression. Off: as " +
+                "many as fit in the free GPU memory",
         },
     ],
     filters: [
@@ -551,7 +575,11 @@ export const PIPELINES = {
     twoPhoton: {
         title: "two-photon",
         steps: ["motionCorrection", "compression", "initialization", "demixing", "deconvolution"],
-        defaults: { motionCorrection: { referenceHighpassSigma: null }, deconvolution: { decayTime: null } },
+        defaults: {
+            motionCorrection: { referenceHighpassSigma: null },
+            compression: { streamingChunkFrames: null },
+            deconvolution: { decayTime: null },
+        },
     },
     onePhoton: {
         title: "one-photon",
@@ -573,6 +601,7 @@ export const PIPELINES = {
                 maxRigidShifts: [30, 30],
                 maxDeviationRigid: [3, 3],
             },
+            compression: { streamingChunkFrames: null },
             initialization: { madCorrelationThreshold: 0.8, minPeakDistance: 10, patchSize: [50, 50] },
             filteredDemixing: { supportThreshold: [0.95, 0.7], ringModelStartPt: null },
             demixing: { supportThreshold: [0.95, 0.7], ringRadius: 50, backgroundDownsamplingFactor: 50 },
@@ -647,7 +676,14 @@ export function checkStep(step, values, movie) {
             errors.blockSizes = `at most ${MAX_BLOCK_WIDTH} columns`;
         } else if (rows * columns > QR_MAX_ROWS) {
             errors.blockSizes = `at most ${QR_MAX_ROWS} pixels, for example 32 x 32`;
+        } else if (values.outOfCore && columns % 4 !== 0) {
+            // block_gram.wgsl of the out-of-core compression reads 4 pixels of a row at once
+            errors.blockSizes = "a multiple of 4 columns out of core";
         }
+    }
+    // the out-of-core compression always divides each pixel by its noise std
+    if (step === "compression" && values.outOfCore && values.computeNormalizer === false) {
+        errors.outOfCore = "needs compute normalizer";
     }
     if (step === "filters") {
         // the radius of the Gaussian, see filterSpatialHighpass of filters.js

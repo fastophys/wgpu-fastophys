@@ -26,11 +26,11 @@ export const DETRENDER_SHADERS = [
 
 // the floats of each of the two arrays of workgroup memory of maximin.wgsl at most, and at most what the workgroup
 // memory of the device holds
-const SEGMENT_CAPACITY = 8000;
+export const SEGMENT_CAPACITY = 8000;
 // the floats of each of these arrays are a multiple of this, 32 bytes: WebKit 27.2 zeroes each workgroup variable at
 // the start of each workgroup with a loop over its bytes, which took up to 12 times as long on an Apple M4 for sizes
 // that are not multiples of 32 bytes, and maximin.wgsl up to 7 times as long (164 ms instead of 29 ms)
-const CAPACITY_MULTIPLE = 8;
+export const CAPACITY_MULTIPLE = 8;
 // the max size of the envelope of a batch of traces
 export const MAX_ENVELOPE_BYTES = 2 ** 28;
 // the most work of encode in one submission, traces x padded frames (getSubmissionTraces): 707 traces of 23,711 frames
