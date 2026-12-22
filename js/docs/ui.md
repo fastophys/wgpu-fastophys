@@ -24,6 +24,8 @@ images and the plots, and 2D canvases for the colorbars.
 | WebGPU notice | `no-webgpu` | A modal `dialog` for a browser without a WebGPU adapter. It recommends Firefox on Linux and Windows, where the web app runs faster than in Chrome, and Safari on Mac, the only browser that runs it there. It gives the settings of `about:config` that turn on WebGPU in Firefox on Linux, and links to guides for Firefox, Chrome, Safari and Edge. An inline script opens it when the browser has no `navigator.gpu`. `listAdapters` opens it when the browser gives no adapter. Neither opens it while the Safari notice is open. |
 | Safari notice | `use-safari` | A modal `dialog` on a Mac in a browser other than Safari: "On Mac, this web app only works in Safari. Open this page in the latest version of Safari." An inline script opens it at each load of the page: the user agent has `Macintosh`, and `navigator.vendor` is not Safari's `Apple Computer, Inc.`, the test of `IS_SAFARI` in `gpu.js`. The tuning and its first-visit dialog wait for its close. |
 | Panel of the steps | `steps` | The cards of the steps at the left, see "The cards of the steps". |
+| About and Tutorial buttons | `about-button`, `tutorial-button`, in a row of class `help-buttons` | At the top of the panel of the steps, above the cards, side by side. "About" opens the About dialog. "Tutorial" starts the tutorial, see "The tutorial". |
+| About dialog | `about` | A modal `dialog`: the web app as a WGPU implementation of the masknmf demixing pipeline, the link to its source code, its current limitations (voltage and glutamate imaging, movies of more than about 32,000 frames, multi-session registration) with the PyTorch implementation, and where to ask: the issues on GitHub and an email address. Its links open in a new tab, so that a run goes on. |
 | Main area | `main` | The drop zone, or the viewer of the movie. |
 | Drop zone | `drop` | Visible while no movie is open. A drop anywhere on the page opens a file or a folder, see `openDrop`. The class `over` highlights it while a drag is over the page. |
 | Viewer | `viewer` | The tab bar, the image box, the slider and the plots. Visible while a movie is open. |
@@ -43,7 +45,7 @@ images and the plots, and 2D canvases for the colorbars.
 | Playback | `step-back`, `play`, `step-forward`, `fps` | Above the slider, for all tabs: a frame back, play or pause, a frame forward, and the frame rate of the playback, an integer from 1 to 1000 with a minus and a plus button. The start dialog sets the frame rate to that of the movie, rounded. The playback shows each frame before the next one, at most at that rate, and the first frame after the last one (`setPlaying`). A step pauses it, and so does a run, which makes the textures of the frames again. |
 | Frame label | `frame` | "frame t", above the slider, after the playback. |
 | Colormap menu | class `colormap-menu`, with class `colormap-item` | The menu of a right click on a colorbar, see `colormap_menu.js`. |
-| Footer | class `footer`, with `copyright-year` | At the bottom of the page: "© year Kushal Kolar, Amol Pasarkar · Free for noncommercial use, including academic research · License · Source code". An inline script writes the current year of the computer of the user into `copyright-year`. "License" links to `../LICENSE.txt`, the `NOTICE` and the `LICENSE` of the repository, which `build_site.py` writes at the top of the site and `serve.mjs` serves in development. "Source code" links to `https://github.com/fastophys/stupid-fast-ophys`, also the source of the deconvolution under the GPL-3.0. Both open in a new tab, so that a run goes on. |
+| Footer | class `footer`, with `copyright-year` | At the bottom of the page: "© year Kushal Kolar, Amol Pasarkar · Free for noncommercial use, including academic research · License · Source code". An inline script writes the current year of the computer of the user into `copyright-year`. "License" links to `../LICENSE.txt`, the `NOTICE` and the `LICENSE` of the repository, which `build_site.py` writes at the top of the site and `serve.mjs` serves in development. "Source code" links to `https://github.com/fastophys/wgpu-fastophys`, also the source of the deconvolution under the GPL-3.0. Both open in a new tab, so that a run goes on. |
 
 `index.html` loads geotiff.js and ml-matrix as UMD scripts, with the globals `GeoTIFF` and `mlMatrix`. An import map
 gives three.js to the modules as `three/webgpu` and `three/tsl`.
@@ -102,7 +104,9 @@ An optional value has a switch before its control. Off, its value is `null`: the
 demixing are optional. The frame rate has no default: its empty input shows "required". `checkStep` checks the limits
 across the values of a step and against the movie, for example shifts of less than half the frame, patches of more
 than twice the overlaps, blocks of at most 64 columns and 1,024 pixels, and a support threshold that does not grow. A
-value with an error shows the error under it, and the run button of its card stays disabled.
+value with an error shows the error under it, and the run button of its card stays disabled. A locked field
+(`setLock` of a card) shows its locked value with its control disabled and a note under it, as the out-of-core switch
+of a movie with more frames than the local correlation image holds.
 
 The status of a card is in its header:
 
@@ -119,12 +123,14 @@ runs, and the values of the card have no errors. The motion correction also need
 The compression of a raw movie without a run of the motion correction needs valid values in the card of the motion
 correction, because it estimates the shifts with them. The initialization needs the result of the compression, the
 demixing the result of the initialization, and the deconvolution the result of the demixing. After an out-of-core
-compression, the step after the compression also needs the open file of V, V in the GPU memory, and at most 32,768
-frames (`getOutOfCoreBlock`). Without V in the GPU memory, or with more frames, its card says: "This step needs V in
-GPU memory and at most 32,768 frames."
+compression, the step after the compression also needs the open file of V, V in the GPU memory, and at most the frames
+that the local correlation image holds on the device (`getOutOfCoreBlock`): 32 frames per invocation of a workgroup,
+`LocalCorrelationImage.getMaxFrames`, 32,768 with 1,024 invocations. Without V in the GPU memory, or with more
+frames, its card says: "This step needs V in GPU memory and at most 32,768 frames."
 
-After each change of a value, `storeValues` writes the values of the cards into `localStorage` (`VALUES_KEY`), without
-the frame rate. `createSteps` reads them at the next load (`loadStoredValues`). A new kind of motion correction sets
+After each change of a value, `storeValues` writes the values of the cards into `localStorage` (`VALUES_KEY`), as the
+user set them (`userValues`): without the frame rate, and with the value of the user of a locked field. `createSteps`
+reads them at the next load (`loadStoredValues`). A new kind of motion correction sets
 the template passes of masknmf for that kind (`TEMPLATE_PASSES`): 3 for rigid, 1 for piecewise rigid.
 
 ## The tabs
@@ -534,6 +540,13 @@ core: `compress` calls `compressOutOfCore`. Its help text: "Compresses the movie
 file. Use it for movies too large for the GPU memory." The advanced field "streaming chunk frames" shows with the
 switch on. Off, its default, the compression takes a chunk from the free GPU memory. Out of core, the blocks need a
 multiple of 4 columns, and "compute normalizer" must be on (`checkStep`).
+
+A movie with more frames than the local correlation image holds on the device (`LocalCorrelationImage.getMaxFrames`)
+locks the switch on (`updateOutOfCoreLock`, in `updateSteps`): the switch is on and disabled, also after "defaults",
+and the note below it says, for 1,024 invocations: "Movies with more than 32,768 frames always use out-of-core
+compression." The lock is `setLock` of the card (`Form.setLock`): the field keeps the value of the user, which
+`setValues` changes during the lock and which the stored values keep. A movie with fewer frames, or no movie, unlocks
+the switch, and it shows the value of the user again.
 
 1. In Chromium, the click of the run asks for a folder (`chooseVFolder`, `showDirectoryPicker`) while the click still
    allows a file dialog. A close of the dialog without a folder cancels the run.
@@ -1117,6 +1130,49 @@ gives the steps to turn the counts on.
 a file of a motion correction runs `runStep` too, but sends no event. The events hold no file names, no error messages
 and no values of the movie. The collapsed section "Usage analytics" of the start dialog (`start_dialog.js`) tells the
 visitors what the site counts.
+
+## The tutorial: `tutorial.js`
+
+The Tutorial button starts a walk through the two-photon pipeline on the example movie, `yu_xin_2p.tif`
+(`EXAMPLE_MOVIE_URL`): the first 10,000 frames of a raw two-photon movie of 512 x 512 pixels at 30.02 Hz, 5.2 GB. The
+steps of `TUTORIAL_STEPS` go in this order: the download of the movie, its drop, the two-photon pipeline and Start in
+the start dialog, then for each step of the pipeline its run and its results: the kind "piecewise rigid" and the
+switch "show patches" in the card of the motion correction, then the images, the playback, the rolling mean, the
+projections, the template, the shift plots, the choice of a patch and its shift plot, the crosshair, pan and zoom; the
+compressed movie and the traces of a region; the local correlation image and its superpixels; the demixed images, the
+choice of a signal, the signal plots, their options, the movie options, the projection of the residual and the export;
+the deconvolution. The switch "show patches" shows only for the kind "piecewise rigid", so the step of the kind goes
+on only once the user chooses it, and the motion correction of the tutorial is piecewise rigid.
+
+Each step puts a ring around an element of the page, which dims the rest of the page, and its text in a box next to
+the element, or at the center of the window without an element. The layer of the tutorial lets clicks through to the
+page, so the user does what the step says. A step goes on in one of two ways:
+
+| Step | Goes on |
+|---|---|
+| Without `waitFor`: an explanation | With its Next button |
+| With `waitFor`: an action, such as the drop or a run | By itself, once `waitFor()` is true: the start dialog is open, a card has the status "done" |
+| With `waitFor` and `optional`: an action that the user can skip | By itself, or with its Next button |
+
+A step whose state the page has reached already goes on at once. For example, step 4, the choice of the two-photon
+pipeline, goes on when the start dialog opens with two-photon chosen. A run that stops with an error or an abort shows
+a hint in the box (`failed`). The steps read the page only through its DOM: the ids of its controls, and the status of
+each card (`data-status` of `steps.js`). They do not read the state of `main.js`. `End tutorial` removes the
+tutorial, and the Tutorial button starts it again from its first step.
+
+The Previous button (`tutorial-previous`) shows the last step that showed before the step in the box: the tutorial
+keeps the indices of the steps that showed (`_history`), without the steps that went on at once. Previous does not
+show on the first step. A step that Previous shows while the page is in its state, for example a run whose card is
+done, does not go on by itself: it shows its Next button. If the page leaves its state, the step works as before:
+it goes on by itself once the page reaches its state again.
+
+The tutorial checks the page every 150 ms (`TICK_MS`): the state of its step, and the places of the ring and the box,
+which follow the element when the layout changes. The box goes below the element, else above, right or left of it,
+else at the bottom of the window. While a modal dialog is open, such as the start dialog, the tutorial moves into it: a
+modal dialog makes the rest of the page inert, so the buttons of the box would not respond outside it.
+
+To add a step, add an entry to `TUTORIAL_STEPS` at its place: `target`, a function that gives the element, `html`,
+its text, and for an action `waitFor`, a test of the DOM.
 
 ## How to extend the UI
 

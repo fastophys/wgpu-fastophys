@@ -38,12 +38,20 @@ const SIGNS = { unconstrained: 0, positive: 1, negative: 2 };
  * given, the statistics of each trace (trace_statistics_workgroup.wgsl, which needs no subgroups) and the correlations
  * with the pixels to the left and above (neighbor_correlations_bounds.wgsl, the row above from the previous band), then
  * the means (neighbor_average.wgsl). A band is nCells[1] cells wide, its pixels outside the field of view have traces
- * of 0 and no correlations. At most 32768 frames. Each band is a submission of its own, and the detrender of a band
- * several, of the traces of the measured time (SplineDetrender.nextSubmissionTraces), and in Safari each
+ * of 0 and no correlations. At most getMaxFrames frames. Each band is a submission of its own, and the detrender of a
+ * band several, of the traces of the measured time (SplineDetrender.nextSubmissionTraces), and in Safari each
  * submission waits until at most two are in flight (_submitAndWait): Windows resets the GPU when a submission runs for
  * 2 s, and Safari 27.2 lost the device when a submission waited 3 s behind the bands before it.
  */
 export class LocalCorrelationImage extends GPUComputation {
+    /**
+     * the most frames of a trace that trace_statistics_workgroup.wgsl holds on the device: 8 vec4s of frames per
+     * invocation of a workgroup
+     */
+    static getMaxFrames() {
+        return 4 * 8 * getDevice().limits.maxComputeInvocationsPerWorkgroup;
+    }
+
     /**
      * compression: CompressionBuffers. nFrameGroups: the frames of the correlations are split into this many groups,
      * summed by separate workgroups
@@ -54,8 +62,7 @@ export class LocalCorrelationImage extends GPUComputation {
         this._nGroups = nFrameGroups;
         const [height, width] = compression.fovShape;
         const nPixels = height * width;
-        // 8 vec4s of frames per invocation of a workgroup
-        const maxFrames = 4 * 8 * getDevice().limits.maxComputeInvocationsPerWorkgroup;
+        const maxFrames = LocalCorrelationImage.getMaxFrames();
         if (compression.nFramesPadded > maxFrames) {
             throw new Error(
                 `trace_statistics_workgroup.wgsl holds at most ${maxFrames} frames per trace on this device, got ` +

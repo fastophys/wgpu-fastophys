@@ -112,6 +112,16 @@ canvas {
     border-right: 1px solid var(--border);
 }
 
+/* the About and Tutorial buttons side by side above the cards of the steps */
+.help-buttons {
+    display: flex;
+    gap: 8px;
+}
+
+.help-buttons button {
+    flex: 1;
+}
+
 #main {
     flex: 1;
     min-width: 0;
@@ -741,6 +751,13 @@ progress::-webkit-progress-value {
     color: var(--danger);
 }
 
+/* the note of a locked field, why its value cannot change */
+.field-note {
+    grid-column: 1 / -1;
+    font-size: 11.5px;
+    color: var(--text-muted);
+}
+
 .field.invalid input[type="number"] {
     border-color: var(--danger);
 }
@@ -984,6 +1001,7 @@ dialog::backdrop {
 
 #start-dialog,
 #first-visit,
+#about,
 #use-safari,
 #no-webgpu {
     width: min(560px, 92vw);
@@ -996,10 +1014,22 @@ dialog::backdrop {
 }
 
 #first-visit p,
+#about p,
 #use-safari p,
 #no-webgpu p {
     margin: 0;
     line-height: 1.45;
+}
+
+/* the limitations in the About dialog */
+#about ol {
+    margin: 0;
+    padding-left: 22px;
+    line-height: 1.45;
+}
+
+#about li + li {
+    margin-top: 6px;
 }
 
 .dialog-title {
@@ -1138,9 +1168,60 @@ dialog::backdrop {
     line-height: 1.45;
 }
 
-/* the WebGPU notice, a dialog of index.html */
-#no-webgpu a {
+/* the WebGPU notice and the About dialog, dialogs of index.html, and the text of a step of the tutorial */
+#no-webgpu a,
+#about a,
+.tutorial-text a {
     color: var(--accent);
+}
+
+/* the tutorial (tutorial.js): a layer over the page, which clicks go through, with the ring around the element of the
+   step, which dims the rest of the page, and the box with the text of the step */
+.tutorial {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    pointer-events: none;
+}
+
+.tutorial-ring {
+    position: absolute;
+    border: 2px solid var(--accent);
+    border-radius: var(--radius-small);
+    box-shadow: 0 0 0 100vmax rgba(5, 7, 10, 0.45);
+}
+
+.tutorial-box {
+    position: absolute;
+    box-sizing: border-box;
+    width: 340px;
+    padding: 12px 14px;
+    background: var(--panel);
+    border: 1px solid var(--accent);
+    border-radius: var(--radius);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.45;
+    pointer-events: auto;
+}
+
+.tutorial-hint {
+    margin-top: 8px;
+    color: var(--warning);
+}
+
+.tutorial-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+}
+
+.tutorial-counter {
+    margin-right: auto;
+    color: var(--text-muted);
+    font-size: 12px;
 }
 
 /* the progress of the tuning of the kernels at the first visit, at the bottom right */

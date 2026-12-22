@@ -93,6 +93,7 @@ import { OutOfCoreFrames } from "./out_of_core/frames.js";
 import { OutOfCoreDetrender } from "./out_of_core/trend.js";
 import { DownloadVWriter, FolderVWriter, canWriteFolders, chooseFolder } from "./out_of_core/v_file.js";
 import { DEMIXER_SHADERS, Demixer, NoSignalsDetectedError } from "./demix/demixer.js";
+import { LocalCorrelationImage } from "./demix/local_correlation.js";
 import { DECONVOLUTION_SHADERS, Deconvolver } from "./demix/deconvolution.js";
 import { SignalBuffers } from "./demix/hals.js";
 import { pairwiseSum, quantile } from "./core/arrays.js";
@@ -108,6 +109,7 @@ import { StartDialog } from "./ui/start_dialog.js";
 import { FirstVisitDialog } from "./ui/first_visit_dialog.js";
 import { AbortDialog } from "./ui/abort_dialog.js";
 import { ErrorDialog } from "./ui/error_dialog.js";
+import { Tutorial } from "./ui/tutorial.js";
 
 const power = document.getElementById("power");
 const tuningButton = document.getElementById("tuning");
@@ -120,6 +122,11 @@ const movieInfo = document.getElementById("movie-info");
 const statusText = document.getElementById("status");
 // the panel of the cards of the steps, and the main area with the drop zone or the viewer of the movie
 const stepsPanel = document.getElementById("steps");
+// the About and Tutorial buttons above the cards, the About dialog of index.html and the tutorial (tutorial.js)
+const aboutButton = document.getElementById("about-button");
+const aboutDialog = document.getElementById("about");
+const tutorialButton = document.getElementById("tutorial-button");
+const tutorial = new Tutorial();
 const mainArea = document.getElementById("main");
 const drop = document.getElementById("drop");
 const viewer = document.getElementById("viewer");
@@ -1485,11 +1492,11 @@ function getStepValues(stepsPipeline) {
 }
 
 /**
- * stores the values of the cards of the pipeline for the next visit, without the frame rate, which belongs to the
- * movie
+ * stores the values of the cards of the pipeline for the next visit as the user set them, without the locks of the
+ * movie (updateOutOfCoreLock) and without the frame rate, which belongs to the movie
  */
 function storeValues() {
-    const values = Object.fromEntries(stepOrder.map((step) => [step, cards[step].values]));
+    const values = Object.fromEntries(stepOrder.map((step) => [step, cards[step].userValues]));
     delete values.compression.frameRate;
     try {
         localStorage.setItem(VALUES_KEYS[pipeline], JSON.stringify(values));
@@ -1547,10 +1554,28 @@ function changeValues(step, values, key) {
 }
 
 /**
- * the status, the run button and the controls of each card, the export buttons, the patch switch of the motion
- * correction, the tab bar, and the movie in the top bar, for the state of the pipeline
+ * the out-of-core switch of the compression locked on for a movie with more frames than the local correlation image of
+ * the demixing holds on the device (LocalCorrelationImage.getMaxFrames), else unlocked
+ */
+function updateOutOfCoreLock() {
+    const maxFrames = movie === null ? null : LocalCorrelationImage.getMaxFrames();
+    if (maxFrames !== null && movie.nFrames > maxFrames) {
+        cards.compression.setLock(
+            "outOfCore",
+            true,
+            `Movies with more than ${maxFrames.toLocaleString("en-US")} frames always use out-of-core compression.`
+        );
+    } else {
+        cards.compression.setLock("outOfCore", undefined);
+    }
+}
+
+/**
+ * the lock of the out-of-core switch, the status, the run button and the controls of each card, the export buttons,
+ * the patch switch of the motion correction, the tab bar, and the movie in the top bar, for the state of the pipeline
  */
 function updateSteps() {
+    updateOutOfCoreLock();
     for (const step of stepOrder) {
         const card = cards[step];
         const run = runs[step];
@@ -1618,7 +1643,7 @@ function getOutOfCoreBlock(step) {
     if (outOfCoreCompression.vFile === null) {
         return "";
     }
-    const maxFrames = 4 * 8 * device.limits.maxComputeInvocationsPerWorkgroup;
+    const maxFrames = LocalCorrelationImage.getMaxFrames();
     if (compression instanceof OutOfCoreCompression || 4 * Math.ceil(movie.nFrames / 4) > maxFrames) {
         return `This step needs V in GPU memory and at most ${maxFrames.toLocaleString("en-US")} frames.`;
     }
@@ -4328,6 +4353,8 @@ canvas.addEventListener("pointerleave", () => {
         render();
     }
 });
+aboutButton.addEventListener("click", () => aboutDialog.showModal());
+tutorialButton.addEventListener("click", () => tutorial.start());
 window.addEventListener("resize", layoutTab);
 // the images take the height that the plots leave: a subplot that comes or goes, as a chosen signal, resizes them, with
 // the outlines of the patches for their new size
