@@ -627,10 +627,12 @@ The demixing of an out-of-core compression, as `OutOfCoreDemixer` of the Python 
 chunks of 64 MiB of V, the traces c `[2 n_signals, nFrames]`, a signal per row, and q1 of the ring term
 `[nFrames, ring rank padded]` in the memory of the page. The Python version holds c as `[nFrames, 2 n_signals]`. A
 read writes c of each chunk to the GPU with one copy per signal, through an array of the chunk that the reads reuse
-(`_writeC`). The first chunks of V stay on the GPU after their first read, as many as fit. The others go
-to the GPU as the rows of the file, which `v_columns.wgsl` selects, offsets and transposes; the read of the next chunk
-runs while the GPU works on a chunk (`_prefetchV`). Its HALS, correlation images, merges and ring model are those of
-the demixing in the GPU memory on a movie of a chunk of frames, with the sums over all frames from the reads
+(`_writeC`). The first chunks of V stay on the GPU after their first read, as many as fit. The others go to the GPU
+as the rows of the file, through the mapped buffers of an `UploadPool` of at most two chunks of rows, and
+`v_columns.wgsl` selects, offsets and transposes them. The read of the rows of the next chunk starts as soon as the rows
+of a chunk are read (`_uploadRows`, `_prefetchV`), so that the read of a chunk, the upload of the chunk before it and
+the GPU work of the chunk before that run at the same time. Its HALS, correlation images, merges and ring model are
+those of the demixing in the GPU memory on a movie of a chunk of frames, with the sums over all frames from the reads
 (`OutOfCoreCorrelationImages`, `OutOfCoreMerger`, `OutOfCoreFluctuatingBaseline` of `background.js`). The products of
 the ring model with these sums run on the GPU in float32: phi = V v_bkgdᵀ and psi = c v_bkgdᵀ of each SVD, and
 q1 = A Qᵀ M, V q1ᵀ and c q1ᵀ of `writeRingRight`, q1 in chunks of the rows of Qᵀ M of at most 16 MiB. The Python

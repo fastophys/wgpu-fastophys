@@ -6,6 +6,7 @@ import { bincount, getEntryGroups, getPointers, linspace, pairwiseSum } from "..
 import { MAX_ENVELOPE_BYTES } from "../core/detrender.js";
 import {
     GPUComputation,
+    UploadPool,
     createBuffer,
     createEmptyBuffer,
     createReadbackBuffer,
@@ -309,13 +310,15 @@ export class OutOfCoreDemixer extends GPUComputation {
         this._chunkFrames = Math.min(chunkFrames, nFrames);
         this._frameBatchSize = frameBatchSize;
         // the columns of the file of V and their offsets for v_columns.wgsl, the chunks of V that stay on the GPU by
-        // index, their most number, set at the first read, and the read of the rows of the file of V of the next
-        // chunk, { first, rows } with the promise of the rows
+        // index, their most number, set at the first read, the read of the rows of the file of V of the next chunk,
+        // { first, rows } with the promise of the rows, and the mapped buffers of the uploads of the rows, at most two
+        // chunks of rows
         this._vColumns = createBuffer(Uint32Array.from(compression.vColumns));
         this._vOffsets = createBuffer(Float32Array.from(compression.vOffsets ?? new Float32Array(compression.rank)));
         this._resident = new Map();
         this._nResident = null;
         this._prefetched = null;
+        this._uploads = new UploadPool(2 * 4 * this._chunkFrames * compression.vFileColumns);
         // the buffers of the readbacks of _readInChunks that are not in use, for the next chunks, and the sums over the
         // chunks of the main read of c (_readTraces) on the GPU
         this._staging = [];
@@ -2218,8 +2221,9 @@ export class OutOfCoreDemixer extends GPUComputation {
     /**
      * V of the chunk of frames first:last into the buffer of the movie [rank, chunk frames rounded up to 4], 0 beyond
      * them: a copy of its buffer if the chunk stays on the GPU, else v_columns.wgsl from the rows of the file of V,
-     * which _prefetchV reads for this chunk or _uploadRows reads now. The first chunks of V stay on the GPU after their
-     * first read, as many as _getResidentChunks gives. Into encoder if given, else submitted.
+     * which _prefetchV reads for this chunk or _uploadRows reads now; the read of the rows of the next chunk starts
+     * once these are here. The first chunks of V stay on the GPU after their first read, as many as _getResidentChunks
+     * gives. Into encoder if given, else submitted.
      */
     async _writeV(first, last, encoder = null) {
         const comp = this._compression;
@@ -2232,7 +2236,7 @@ export class OutOfCoreDemixer extends GPUComputation {
         if (this._resident.has(chunk)) {
             commandEncoder.copyBufferToBuffer(this._resident.get(chunk), 0, v, 0, nbytes);
         } else {
-            await this._uploadRows(first, last);
+            await this._uploadRows(first, last, last);
             this._encodeVColumns(commandEncoder, "chunk", v, nPadded, last - first, 0, nPadded);
             this._nResident ??= await this._getResidentChunks();
             if (this._resident.size < this._nResident) {
@@ -2252,7 +2256,8 @@ export class OutOfCoreDemixer extends GPUComputation {
      * float32 results, which the same submission copies into a buffer that maps for reading. addChunk(values, first,
      * last) adds the values of the reads, in their order, chunk after chunk. The work of the next chunk is encoded and
      * submitted while the GPU works on the chunk before it, and the rows of V of the next chunk are read from the file
-     * after each submission (_prefetchV).
+     * while the rows of a chunk go to the GPU (_uploadRows), or after the submission of a chunk that stays on the GPU
+     * (_prefetchV).
      */
     async _readInChunks(encodeChunk, addChunk) {
         const nFrames = this._compression.shape[0];
@@ -2320,7 +2325,7 @@ export class OutOfCoreDemixer extends GPUComputation {
         this._prefetched = null;
         for (let start = 0; start < window; start += this._chunkFrames) {
             const n = Math.min(this._chunkFrames, window - start);
-            await this._uploadRows(first + start, first + start + n);
+            await this._uploadRows(first + start, first + start + n, start + n < window ? first + start + n : null);
             const encoder = this._newEncoder();
             // the last chunk also writes the zeros of the columns beyond the window
             const columns = start + n < window ? n : nPadded - start;
@@ -2348,10 +2353,13 @@ export class OutOfCoreDemixer extends GPUComputation {
     }
 
     /**
-     * the rows of the file of V of the frames first:last into their buffer on the GPU [chunk frames,
-     * vFileColumns]: those that _prefetchV reads, if it reads these, else read now
+     * the rows of the file of V of the frames first:last into their buffer on the GPU [chunk frames, vFileColumns],
+     * through the mapped buffers of an UploadPool: those that _prefetchV reads, if it reads these, else read now. The
+     * read of the rows from next, the rows that the caller writes next if not null, starts once these are here
+     * (_prefetchV), so that it runs while these go to the GPU. The copies come after the GPU work submitted before,
+     * which may still read the rows before them
      */
-    async _uploadRows(first, last) {
+    async _uploadRows(first, last, next = null) {
         let rows;
         if (this._prefetched !== null && this._prefetched.first === first) {
             rows = await this._prefetched.rows;
@@ -2359,14 +2367,21 @@ export class OutOfCoreDemixer extends GPUComputation {
             rows = await this._compression.vFile.read(first, last);
         }
         this._prefetched = null;
-        writeBuffer(this._getRowsBuffer(), rows);
+        if (next !== null) {
+            this._prefetchV(next);
+        }
+        await this._uploads.write(this._getRowsBuffer(), rows);
     }
 
     /**
-     * the read of the rows of the file of V of the chunk from frame first while the GPU works on the chunk before it,
-     * unless the chunk stays on the GPU or first is the end of the frames
+     * the read of the rows of the file of V of the chunk from frame first, while the rows before them go to the GPU and
+     * the GPU works on the chunk before, unless these rows are read already, the chunk stays on the GPU or first is the
+     * end of the frames
      */
     _prefetchV(first) {
+        if (this._prefetched !== null && this._prefetched.first === first) {
+            return;
+        }
         const nFrames = this._compression.shape[0];
         this._prefetched = null;
         if (first >= nFrames || this._resident.has(Math.floor(first / this._chunkFrames))) {
@@ -2437,17 +2452,20 @@ export class OutOfCoreDemixer extends GPUComputation {
         // W and the sums [rank, n4] of the signals, their rows of frames of a chunk, and their traces in a window
         const n4 = roundUp(Math.max(1000, Math.floor(nPixels / 200)), 4);
         reserved += 4 * 4 * comp.rank * n4 + 24 * 4 * n4 * chunk4 + 4 * n4 * window4;
+        // the mapped buffers of the uploads of the rows of the file of V
+        reserved += this._uploads.maxBytes;
         return reserved;
     }
 
     /**
      * frees the GPU memory of the demixer now: the chunks of V, the buffers by name (GPUComputation.destroy), U and the
      * images of its movies, V of the movie of a window, the buffers of its local correlation image, correlation images
-     * and merger, of the readbacks and of the sums of its reads. The signals and the ring term stay, for the frames of
-     * the page that show them
+     * and merger, of the readbacks, of the uploads of the rows of V and of the sums of its reads. The signals and the
+     * ring term stay, for the frames of the page that show them
      */
     destroy() {
         this._prefetched = null;
+        this._uploads.destroy();
         this._resident.forEach((buffer) => buffer.destroy());
         this._resident.clear();
         this._windowLocal?.destroy();

@@ -1048,6 +1048,10 @@ function drawCrosshair() {
 }
 
 function render() {
+    // the renderer comes with the first movie, but a resize of the window calls this before it
+    if (renderer === null) {
+        return;
+    }
     drawCrosshair();
     if (vectors !== null) {
         vectors.lines.visible = imageNames.includes("movie");
