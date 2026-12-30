@@ -26,6 +26,7 @@ import { GRAM_DECOMPOSITION_SHADERS, GramDecomposition } from "./gram_decomposit
 import { OutOfCoreMotionCorrection, getTileBytes } from "./motion_correction.js";
 import { SECOND_READ_SHADERS, SecondRead, TemporalSums } from "./second_read.js";
 import { SIMULATION_COLUMNS, THRESHOLD_SHADERS, getRoughnessStatistics } from "./thresholds.js";
+import { VFile } from "./v_file.js";
 
 // the WGSL files of the OutOfCoreCompressor, for preloadShaders
 export const OUT_OF_CORE_SHADERS = [
@@ -59,9 +60,9 @@ function getMedianFrame(frames) {
 /**
  * The result of OutOfCoreCompressor.compress: U [nPixels, rank] and masknmf's u_local_projector as entries in coalesced
  * order ({ rows, cols, values } and the values of the projector), V in a file of float32 [nFrames, vFileColumns] with a
- * frame per row, whose columns vColumns, less vOffsets [rank] if given, are V [nFrames, rank] (readV): the compressor
- * writes the temporal components of all candidates of the blocks, and its rank selection keeps some. vFile is the File
- * of V once the page can read it. The mean and noise std images, and with a detrender masknmf's trend:
+ * frame per row (vFile, a VFile), whose columns vColumns, less vOffsets [rank] if given, are V [nFrames, rank] (readV):
+ * the compressor writes the temporal components of all candidates of the blocks, its rank selection keeps some, and
+ * the file then keeps only their columns. The mean and noise std images, and with a detrender masknmf's trend:
  * trendCoefficients [rank of the basis, nPixels], float32, and the detrender, whose basis less its mean over the frames
  * is the temporal trend basis; the mean of the trend is in the mean image. streamingChunkFrames is that of the
  * compression, for the steps that read V after it. motionCorrection holds the shifts of the compression, or null. As
@@ -69,27 +70,29 @@ function getMedianFrame(frames) {
  */
 export class OutOfCoreCompression {
     constructor(fields) {
-        Object.assign(this, { vFile: null, vOffsets: null, trendCoefficients: null, detrender: null }, fields);
+        Object.assign(this, { vOffsets: null, trendCoefficients: null, detrender: null }, fields);
     }
 
     get nFrames() {
         return this.shape[0];
     }
 
-    /** the bytes of the file of V */
-    get vFileBytes() {
-        return 4 * this.shape[0] * this.vFileColumns;
+    /** whether the columns of the file are those of V in their order */
+    get compact() {
+        return this.vFileColumns === this.rank && this.vColumns.every((column, j) => column === j);
     }
 
     /** the frames first:last of V, [last - first, rank] float32, from vFile */
     async readV(first, last) {
         const columns = this.vFileColumns;
-        const blob = this.vFile.slice(4 * first * columns, 4 * last * columns);
-        const values = new Float32Array(await blob.arrayBuffer());
-        const v = new Float32Array((last - first) * this.rank);
-        for (let t = 0; t < last - first; t++) {
-            for (let j = 0; j < this.rank; j++) {
-                v[t * this.rank + j] = values[t * columns + this.vColumns[j]];
+        const values = await this.vFile.read(first, last);
+        let v = values;
+        if (!this.compact) {
+            v = new Float32Array((last - first) * this.rank);
+            for (let t = 0; t < last - first; t++) {
+                for (let j = 0; j < this.rank; j++) {
+                    v[t * this.rank + j] = values[t * columns + this.vColumns[j]];
+                }
             }
         }
         if (this.vOffsets !== null) {
@@ -110,7 +113,7 @@ export class OutOfCoreCompression {
      * in the GPU memory after it (CompressionBuffers): U, its local projector, V, the images and the trend bases
      */
     async toCompression() {
-        const [nFrames, height, width] = this.shape;
+        const nFrames = this.shape[0];
         const rank = this.rank;
         const v = new Float32Array(rank * nFrames);
         for (let start = 0; start < nFrames; start += this.streamingChunkFrames) {
@@ -122,6 +125,52 @@ export class OutOfCoreCompression {
                 }
             }
         }
+        const [spatialTrendBasis, temporalTrendBasis] = this.getTrendBases();
+        return {
+            shape: this.shape,
+            rank,
+            u: this.u,
+            uLocalProjector: this.uLocalProjector,
+            v,
+            meanImage: this.meanImage,
+            noiseStdImage: this.noiseStdImage,
+            spatialTrendBasis,
+            temporalTrendBasis,
+            motionCorrection: this.motionCorrection,
+        };
+    }
+
+    /**
+     * V [rank, nFrames] for a chunked dataset of HDF5 of its columns (writeHdf5): { chunkColumns, getChunk },
+     * getChunk(i) V of the frames from i chunkColumns on, [rank, chunkColumns], read from vFile, 0 beyond the frames.
+     * The chunks have at most 16 MiB.
+     */
+    getTemporalChunks() {
+        const [nFrames] = this.shape;
+        const rank = this.rank;
+        const chunkColumns = Math.max(1, Math.floor(2 ** 24 / (4 * rank)));
+        const getChunk = async (i) => {
+            const first = i * chunkColumns;
+            const last = Math.min(first + chunkColumns, nFrames);
+            const rows = await this.readV(first, last);
+            const chunk = new Float32Array(rank * chunkColumns);
+            for (let t = 0; t < last - first; t++) {
+                for (let j = 0; j < rank; j++) {
+                    chunk[j * chunkColumns + t] = rows[t * rank + j];
+                }
+            }
+            return chunk;
+        };
+        return { chunkColumns, getChunk };
+    }
+
+    /**
+     * [masknmf's spatial trend basis [nPixels, rank of the basis], its temporal trend basis [rank of the basis,
+     * nFrames]], float32, from the coefficients and the basis of the detrender less its mean over the frames; [null,
+     * null] without a detrender
+     */
+    getTrendBases() {
+        const [nFrames, height, width] = this.shape;
         let spatialTrendBasis = null;
         let temporalTrendBasis = null;
         if (this.trendCoefficients !== null) {
@@ -146,18 +195,7 @@ export class OutOfCoreCompression {
                 }
             }
         }
-        return {
-            shape: this.shape,
-            rank,
-            u: this.u,
-            uLocalProjector: this.uLocalProjector,
-            v,
-            meanImage: this.meanImage,
-            noiseStdImage: this.noiseStdImage,
-            spatialTrendBasis,
-            temporalTrendBasis,
-            motionCorrection: this.motionCorrection,
-        };
+        return [spatialTrendBasis, temporalTrendBasis];
     }
 }
 
@@ -259,8 +297,9 @@ export class OutOfCoreCompressor {
     }
 
     /**
-     * The compression of movie, a TiffMovie, ScanImageTiff or ArrayMovie [nFrames, height, width], V written to
-     * vWriter ({ write(rows), close() }, rows [n, vFileColumns] float32 of the next frames). thresholds are the spatial
+     * The compression of movie, a TiffMovie, ScanImageTiff or ArrayMovie [nFrames, height, width], V written to the
+     * file vName of the folder of the page (VFile), which keeps only the columns of the kept components after the rank
+     * selection, as compact_v_file of the Python version. thresholds are the spatial
      * and temporal roughness thresholds of the rank selection, by default the simConf percentiles of the statistics of
      * masknmf's simulated noise blocks (getRoughnessStatistics). seed is that of the random matrices and of the noise,
      * as for the Compressor. offset [height * width] is subtracted from the frames before the sums, by default the
@@ -277,7 +316,7 @@ export class OutOfCoreCompressor {
      */
     async compress(
         movie,
-        vWriter,
+        vName,
         {
             thresholds = null,
             seed = 0,
@@ -457,6 +496,7 @@ export class OutOfCoreCompressor {
         }
         const temporalSums = new TemporalSums(second.nRows);
         const nRows = second.nRows;
+        const vFile = await VFile.create(vName, nFrames, nRows);
         for (let start = 0; start < nFrames; start += chunk) {
             const n = Math.min(chunk, nFrames - start);
             if (correction === null) {
@@ -479,9 +519,9 @@ export class OutOfCoreCompressor {
             }
             // the sums before the write, which can transfer the buffer of v
             temporalSums.addChunk(v);
-            await vWriter.write(v);
+            await vFile.write(start, v);
         }
-        await vWriter.close();
+        await vFile.flush();
         second.destroy();
         correction?.destroy();
         tiles?.destroy();
@@ -563,6 +603,12 @@ export class OutOfCoreCompressor {
             firstColumn += columns.length;
         });
 
+        // the file of V keeps only the columns of the kept components
+        if (nColumns < nRows) {
+            report(nSteps, "keeping the columns of the kept components in the V file");
+            await vFile.compact(vColumns, chunk);
+        }
+
         // masknmf's coefficients of the trend of the values, those of the values less offset plus offset, since the
         // functions of the basis sum to 1 at each frame
         let trendCoefficients = null;
@@ -575,8 +621,9 @@ export class OutOfCoreCompressor {
             rank: nColumns,
             u: { rows, cols, values: weighted },
             uLocalProjector: unweighted,
-            vFileColumns: nRows,
-            vColumns,
+            vFile,
+            vFileColumns: vFile.nColumns,
+            vColumns: nColumns < nRows ? Uint32Array.from({ length: nColumns }, (_, j) => j) : vColumns,
             meanImage: Float32Array.from(rawSums.subarray(0, height * width), (sum, i) => sum / nFrames + offset[i]),
             noiseStdImage: Float32Array.from(noiseStd),
             streamingChunkFrames: chunk,

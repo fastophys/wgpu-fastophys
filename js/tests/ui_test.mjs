@@ -4,7 +4,7 @@
 // dialog, the playback, the cards of the steps and the checks of their
 // values, the abort of a pass and of a compression of a raw movie (two-photon pipeline), the lock of the out-of-core
 // switch for a movie with more frames than a lower limit, the out-of-core compression
-// with the download of its file of V, a file of another size and the opened file, the
+// with its file of V in the browser storage, the
 // compression and its steps, the region of the compression with its traces, an initialization without signals, the
 // initialization and the pass with their progress bars, the switch of the max projection of the residual, the export
 // of the HDF5 file of the results of the pass, a new initialization, the movie options and the crosshair of
@@ -18,7 +18,7 @@
 // the compression without a run of the motion
 // correction in another new Firefox, and the compression of the raw movie as it is, a start with the compression, in a
 // third one. Then, in a new Firefox, the out-of-core compression with V in its file: its compressed frames, the traces
-// of a pixel and the blocked step after it. The one-photon pipeline also
+// of a pixel, and the steps after it out of core with the export of their results. The one-photon pipeline also
 // runs its filters, with their tab, and its filtered demixing before the demixing. Usage, from the root of the
 // repository:
 //
@@ -42,7 +42,7 @@
 // URL, the test serves the repository with Python's http.server. With URL, it opens the page there, for example on a
 // site of build_site.py. On Linux without a display, run it with xvfb-run.
 
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -824,9 +824,8 @@ if (raw) {
 }
 
 // the out-of-core compression: the switch in the first row of the card, off, with its help text, and the field of the
-// chunk only with it on; a run whose file of V the page downloads through its service worker, the message and the
-// button "Open V file", a file of another size, then the downloaded file: the compressed frames, and the step after the
-// compression enabled if V fits in one storage binding and the frames in the local correlation image, else its message
+// chunk only with it on; a run that writes the file of V of the kept components into the browser storage, the
+// compressed frames, and the step after the compression enabled
 const compressionCard = '.step[data-step="compression"]';
 const chunkField = getField("compression", "streamingChunkFrames");
 const getCompressionMessage = () => page.textContent(`${compressionCard} .step-message`);
@@ -901,92 +900,42 @@ check(
     JSON.stringify({ locked, lockedAfterDefaults, unlocked })
 );
 await page.check("#out-of-core");
-// the out-of-core compression of the movie, the file of V saved as path; returns the status at its end and the name of
-// the download. An error of the run before the download, which opens the error dialog, stops the test
-const compressOutOfCore = async (path) => {
-    const download = page.waitForEvent("download", { timeout: COMPRESSION_TIMEOUT });
+// the out-of-core compression of the movie, V into its file of the browser storage; returns the status at its end
+const compressOutOfCore = async () => {
     await page.click("#compress");
-    const failed = page.waitForSelector("#error-dialog[open]", { timeout: COMPRESSION_TIMEOUT }).then(
-        () => null,
-        () => null
-    );
-    const saved = await Promise.race([download, failed]);
-    if (saved === null) {
-        throw new Error(`the out-of-core compression did not download V: ${await getStatus(page)}`);
-    }
-    await saved.saveAs(path);
     await waitForStatus(page, "^compressed out of core|error", COMPRESSION_TIMEOUT);
-    return { status: await getStatus(page), name: saved.suggestedFilename() };
+    return getStatus(page);
 };
-// the file at path chosen with the button "Open V file"
-const openVFile = async (path) => {
-    const chooser = page.waitForEvent("filechooser");
-    await page.click("#open-v-file");
-    await (await chooser).setFiles(path);
-};
-// the end of the opening: the message of the rank, and the progress bar of the card hidden
-const waitForVFile = () =>
-    page.waitForFunction(
-        (card) =>
-            /^rank \d+$/.test(document.querySelector(`${card} .step-message`).textContent) &&
-            document.querySelector(`${card} progress`).hidden,
-        compressionCard,
-        { timeout: COMPRESSION_TIMEOUT }
-    );
-const vPath = join(downloads, "v.bin");
-const outOfCore = await compressOutOfCore(vPath);
-const vBytes = statSync(vPath).size;
+// the files of V of the page in its origin private file system (out_of_core/v_file.js): [name, bytes] of each
+const getVFiles = () =>
+    page.evaluate(async () => {
+        const files = [];
+        const root = await navigator.storage.getDirectory();
+        for await (const [folder, handle] of root.entries()) {
+            if (handle.kind === "directory" && folder.startsWith("fastophys-v-")) {
+                for await (const [name, file] of handle.entries()) {
+                    files.push([name, (await file.getFile()).size]);
+                }
+            }
+        }
+        return files;
+    });
+const outOfCore = await compressOutOfCore();
+const outOfCoreRank = Number(/rank (\d+)/.exec(outOfCore)?.[1]);
+const vFiles = await getVFiles();
 check(
-    "the out-of-core compression downloads the file of V, asks to open it, and the step after it waits",
-    /^compressed out of core, rank \d+$/.test(outOfCore.status) &&
-        outOfCore.name.endsWith("_v.bin") &&
-        vBytes > 0 &&
-        vBytes % (4 * nFrames) === 0 &&
-        (await getCompressionMessage()) ===
-            "Open the V file you just downloaded to view the compressed movie and run the next steps." &&
-        (await page.isVisible("#open-v-file")) &&
-        (await page.isDisabled(nextRunId)),
-    `${outOfCore.status}, ${outOfCore.name} of ${vBytes} bytes`
+    "the out-of-core compression writes the file of V of its kept components into the browser storage",
+    /^compressed out of core, rank \d+$/.test(outOfCore) &&
+        vFiles.length === 1 &&
+        vFiles[0][0] === "v.bin" &&
+        vFiles[0][1] === 4 * nFrames * outOfCoreRank,
+    `${outOfCore}; ${JSON.stringify(vFiles)}`
 );
-const wrongPath = join(downloads, "wrong_v.bin");
-writeFileSync(wrongPath, Buffer.alloc(1024));
-await openVFile(wrongPath);
-await page.waitForFunction(
-    (card) => document.querySelector(`${card} .step-message`).textContent.startsWith("wrong_v.bin"),
-    compressionCard
-);
-const wrongMessage = await getCompressionMessage();
 check(
-    "a file of V of another size shows an error",
-    wrongMessage ===
-        `wrong_v.bin has 1,024 bytes, but the V file of this compression has ${vBytes.toLocaleString("en-US")} bytes.`,
-    wrongMessage
-);
-await openVFile(vPath);
-await waitForVFile();
-// V [rank, frames] in the GPU memory, and the frames of the local correlation image, as main.js checks them
-const outOfCoreRank = Number(/rank (\d+)/.exec(outOfCore.status)?.[1]);
-const limits = await page.evaluate(async () => {
-    const { getDevice } = await import(new URL("src/core/gpu.js", document.baseURI).href);
-    const { maxStorageBufferBindingSize, maxBufferSize, maxComputeInvocationsPerWorkgroup } = getDevice().limits;
-    return {
-        binding: Math.min(maxStorageBufferBindingSize, maxBufferSize),
-        maxFrames: 32 * maxComputeInvocationsPerWorkgroup,
-    };
-});
-const paddedFrames = 4 * Math.ceil(nFrames / 4);
-const vFits = 4 * outOfCoreRank * paddedFrames <= limits.binding;
-const blockMessage = `This step needs V in GPU memory and at most ${limits.maxFrames.toLocaleString("en-US")} frames.`;
-const getNextMessage = () => page.textContent(`.step[data-step="${nextStep}"] .step-message`);
-const nextMessage = await getNextMessage();
-check(
-    "the opened file of V shows the compressed frames, and the step after the compression runs if V fits a binding",
-    (await getColorbars()).length === 2 &&
-        (await page.isHidden("#open-v-file")) &&
-        (vFits && paddedFrames <= limits.maxFrames
-            ? (await page.isEnabled(nextRunId)) && nextMessage === ""
-            : (await page.isDisabled(nextRunId)) && nextMessage === blockMessage),
-    `V of ${((4 * outOfCoreRank * paddedFrames) / 2 ** 20).toFixed(0)} MiB ${vFits ? "in" : "beyond"} a binding`
+    "the out-of-core compression shows the compressed frames, and the step after it can run",
+    (await getColorbars()).length === 2 && (await getCompressionMessage()) === `rank ${outOfCoreRank}` &&
+        (await page.isEnabled(nextRunId)),
+    await getCompressionMessage()
 );
 await page.uncheck("#out-of-core");
 
@@ -996,7 +945,7 @@ await page.click("#compress");
 await waitForLog("^compressed, rank|error", first, COMPRESSION_TIMEOUT);
 const compressed = await getStatus(page);
 check("the compression ends", /^compressed, rank \d+$/.test(compressed), compressed);
-check("Open V file is hidden after the compression in the GPU memory", await page.isHidden("#open-v-file"));
+check("the compression in the GPU memory removes the file of V of the one before", (await getVFiles()).length === 0);
 const steps = (await getLog()).slice(first).map(({ status }) => status);
 const rowSteps = steps.filter((status) => /^compressing, step \d+ of \d+: rows \d+ to \d+ of \d+$/.test(status));
 check("the status shows each row group of the compression", rowSteps.length > 0, `${rowSteps.length} row groups`);
@@ -1855,8 +1804,8 @@ if (raw) {
 }
 // the out-of-core compression with V in its file, in a new Firefox: fitsGpuBinding of the module of the page gives
 // false, as for a movie whose V does not fit in one storage binding. The compressed frames come from the file: another
-// frame changes the compressed image, a pixel has its traces before and after the compression, and the step after the
-// compression cannot run and says why
+// frame changes the compressed image, and a pixel has its traces before and after the compression. Then the steps
+// after the compression run out of core, and the export of the results downloads their HDF5 file
 await openNewFirefox();
 await openMovie(raw ? "compression" : undefined);
 await page.evaluate(async () => {
@@ -1864,9 +1813,7 @@ await page.evaluate(async () => {
     OutOfCoreCompression.prototype.fitsGpuBinding = () => false;
 });
 await page.check("#out-of-core");
-const inFile = await compressOutOfCore(join(downloads, "file_v.bin"));
-await openVFile(join(downloads, "file_v.bin"));
-await waitForVFile();
+const inFile = await compressOutOfCore();
 const fileImage = await getImageRect(1);
 const firstFrame = await page.screenshot({ clip: fileImage });
 const middleFrame = Math.floor(nFrames / 2);
@@ -1877,16 +1824,13 @@ await page.evaluate((index) => {
 }, middleFrame);
 await waitForFrame(middleFrame);
 const otherFrame = await page.screenshot({ clip: await getImageRect(1) });
-const fileMessage = await getNextMessage();
 check(
-    "with V in its file, another frame changes the compressed image, and the step after the compression says why it " +
-        "cannot run",
-    /^compressed out of core, rank \d+$/.test(inFile.status) &&
+    "with V in its file, another frame changes the compressed image, and the step after the compression can run",
+    /^compressed out of core, rank \d+$/.test(inFile) &&
         (await getColorbars()).length === 2 &&
         !otherFrame.equals(firstFrame) &&
-        (await page.isDisabled(nextRunId)) &&
-        fileMessage === blockMessage,
-    `${inFile.status}; ${fileMessage}`
+        (await page.isEnabled(nextRunId)),
+    inFile
 );
 const fileInput = await getImageRect(0);
 await page.mouse.click(fileInput.x + fileInput.width / 2, fileInput.y + fileInput.height / 2);
@@ -1896,6 +1840,35 @@ check(
     "with V in its file, a pixel has its traces before and after the compression",
     filePixel.title === "1 pixel" && hasTraces(filePixel),
     `${filePixel.title}: ${filePixel.values.join(", ")}`
+);
+// the steps after the compression out of core, the filters writing their file of V, and the export
+const runOutOfCore = async (id, pattern) => {
+    await page.click(id);
+    await waitForStatus(page, `${pattern}|error|no signals`, DEMIXING_TIMEOUT);
+    return getStatus(page);
+};
+const outOfCoreStatuses = [];
+if (onePhoton) {
+    outOfCoreStatuses.push(await runOutOfCore("#filter", "^filtered the compression"));
+}
+const filesAfterFilters = (await getVFiles()).map(([name]) => name).sort();
+outOfCoreStatuses.push(await runOutOfCore("#initialize", "^initialized"));
+if (onePhoton) {
+    outOfCoreStatuses.push(await runOutOfCore("#demix-filtered", "^filtered demixing"));
+}
+outOfCoreStatuses.push(await runOutOfCore("#demix", "^demixed"));
+const outOfCoreDownload = page.waitForEvent("download", { timeout: DEMIXING_TIMEOUT });
+await page.click("#export-demixing");
+const outOfCoreResults = await outOfCoreDownload;
+const outOfCoreResultsPath = join(downloads, `out_of_core_${outOfCoreResults.suggestedFilename()}`);
+await outOfCoreResults.saveAs(outOfCoreResultsPath);
+check(
+    "with V in its file, the steps after the compression run out of core, and the export downloads their HDF5 file",
+    outOfCoreStatuses.every((status) => !/^error|^no signals/.test(status)) &&
+        /^demixed, \d+ signals$/.test(outOfCoreStatuses.at(-1)) &&
+        JSON.stringify(filesAfterFilters) === JSON.stringify(onePhoton ? ["v.bin", "v_highpassed.bin"] : ["v.bin"]) &&
+        readFileSync(outOfCoreResultsPath).subarray(0, 8).equals(HDF5_SIGNATURE),
+    `${outOfCoreStatuses.join("; ")}; files ${filesAfterFilters}; ${statSync(outOfCoreResultsPath).size} bytes`
 );
 
 // the size check of the start dialog on SMALL_MOVIE: the error dialog and a disabled start for the one-photon pipeline

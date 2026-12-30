@@ -35,9 +35,12 @@ const READ_BYTES = 2 ** 26;
 export class RegionTraces extends GPUComputation {
     constructor(compression, compressionBuffers) {
         super();
-        const [, height, width] = compression.shape;
+        const [nFrames, height, width] = compression.shape;
         this._compression = compression;
         this._compressionBuffers = compressionBuffers;
+        // the length of the rows of the traces, as V holds the frames, also for the buffers of one frame of an
+        // out-of-core compression
+        this._nFramesPadded = roundUp(nFrames, 4);
         // the entries of U of each pixel: U is in coalesced order, by pixel, then by column
         this._pixelPtr = getPointers(bincount(compression.u.rows, height * width));
     }
@@ -153,7 +156,7 @@ export class RegionTraces extends GPUComputation {
      * Submits the work.
      */
     writeScaledTraces(traces, signals, scales, out, row = 0, constants = null) {
-        const { nFramesPadded } = this._compressionBuffers;
+        const nFramesPadded = this._nFramesPadded;
         const terms = signals.map((signal, i) => ({
             components: Uint32Array.of(signal),
             weights: Float32Array.of(scales[i]),
@@ -174,6 +177,35 @@ export class RegionTraces extends GPUComputation {
             offset: (row + i) * nFramesPadded,
         }));
         this._encodeWeightedRows("means", temporalCompressed, terms, this._getZeros(), out);
+    }
+
+    /**
+     * the rows of writeCompressedMeans, [regions.length, n_frames_padded] float32, for an out-of-core compression whose
+     * V stays in its file (an OutOfCoreCompression as the compression of the constructor): the sums of w_j V[j, t] from
+     * the chunks of V read from its file on the CPU
+     */
+    async getFileCompressedMeans(regions) {
+        const compression = this._compression;
+        const { streamingChunkFrames, rank } = compression;
+        const nFrames = compression.shape[0];
+        const nFramesPadded = this._nFramesPadded;
+        const terms = regions.map((pixels) => this._getColumnWeights(pixels, false));
+        const means = new Float32Array(regions.length * nFramesPadded);
+        for (let start = 0; start < nFrames; start += streamingChunkFrames) {
+            const stop = Math.min(start + streamingChunkFrames, nFrames);
+            const rows = await compression.readV(start, stop);
+            terms.forEach(({ components, weights }, i) => {
+                for (let t = start; t < stop; t++) {
+                    let value = 0;
+                    const offset = (t - start) * rank;
+                    for (let j = 0; j < components.length; j++) {
+                        value += weights[j] * rows[offset + components[j]];
+                    }
+                    means[i * nFramesPadded + t] = value;
+                }
+            });
+        }
+        return means;
     }
 
     /**
@@ -229,7 +261,7 @@ export class RegionTraces extends GPUComputation {
 
     /** a buffer of n_frames_padded zeros, the base of the traces without one */
     _getZeros() {
-        return this._buffer("zeros", 4 * this._compressionBuffers.nFramesPadded);
+        return this._buffer("zeros", 4 * this._nFramesPadded);
     }
 
     /**
@@ -240,7 +272,7 @@ export class RegionTraces extends GPUComputation {
      */
     _encodeWeightedRows(key, matrix, traces, base, out) {
         const nFrames = this._compression.shape[0];
-        const { nFramesPadded } = this._compressionBuffers;
+        const nFramesPadded = this._nFramesPadded;
         const nTerms = traces.reduce((total, trace) => total + trace.components.length, 0);
         const components = new Uint32Array(Math.max(1, nTerms));
         const weights = new Float32Array(Math.max(1, nTerms));

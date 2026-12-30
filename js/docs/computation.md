@@ -25,10 +25,14 @@ This file describes the objects that the UI uses, their data, the GPU helpers, t
 | `Compressor` | `compressor.js` | `new Compressor(options)` | The shaders and buffers of the compression. | `compress` frees its buffers at its end. |
 | Compression result | `compressor.js` | `await compressor.compress(movie)` | U, V and the images on the CPU. | The page |
 | `OutOfCoreCompressor` | `out_of_core/compressor.js` | `new OutOfCoreCompressor(options)` | The options of the out-of-core compression. | `compress` frees its buffers at its end. |
-| `OutOfCoreCompression` | `out_of_core/compressor.js` | `await compressor.compress(movie, vWriter, options)` | U, the images and the trend on the CPU, the columns of V in its file, and the `File` of V once the page can read it. | The page |
+| `OutOfCoreCompression` | `out_of_core/compressor.js` | `await compressor.compress(movie, vName, options)` | U, the images and the trend on the CPU, and the `VFile` of V. | The page |
 | `OutOfCoreDetrender` | `out_of_core/trend.js` | `new OutOfCoreDetrender(nFrames, options)` | The window, the Gaussian weights, the B-spline basis and the band factors of masknmf's detrender, for the out-of-core compression. | The page |
-| `FolderVWriter`, `DownloadVWriter` | `out_of_core/v_file.js` | `compressOutOfCore` of `main.js` | The file of V that the out-of-core compression writes: in a folder, or as a download. | One compression |
-| `OutOfCoreFrames` | `out_of_core/frames.js` | `new OutOfCoreFrames(compression)` | U on the GPU with V of one frame, and the texture of the PMD frame. | The page |
+| `VFile` | `out_of_core/v_file.js` | `await VFile.create(name, nFrames, nColumns)` | A file of V in the origin private file system, which `v_file_worker.js` writes and reads. | Until a new movie, a new compression, or for `v_highpassed.bin` a new run of the filters |
+| `OutOfCoreFrames` | `out_of_core/frames.js` | `new OutOfCoreFrames(compression)` | U on the GPU with V, the traces and q1 of one frame, and the PMD, AC, residual and fluctuating background textures. | The page |
+| `OutOfCoreFilters` | `out_of_core/filters.js` | `new OutOfCoreFilters()` | The shaders and buffers of the filters of an out-of-core compression. | One run of the filters |
+| `OutOfCoreDemixer` | `out_of_core/demixer.js` | `new OutOfCoreDemixer(compression, options)` | The movie of a chunk of frames on the GPU, the chunks of V that stay on the GPU, the traces and q1 in the memory of the page. | One demixing step; `destroy()` frees its chunks of V |
+| `OutOfCoreSignalBuffers` | `out_of_core/frames.js` | `OutOfCoreSignalBuffers.fromSignals(compression, signals)`, `demixer.getSignalBuffers()` | The signals of the out-of-core demixing for the page: the buffers of their footprints, and their traces from the memory of the page. | The page |
+| `DownloadWriter` | `io/download.js` | `createDownloadWriter(name)` | A download that the page writes part by part through the service worker `download_worker.js`. | One export |
 | `CompressionBuffers` | `compression.js` | `new CompressionBuffers(compression)` | U in cell tiles, V and the images on the GPU. | The page |
 | `DemixingFrames` | `demix/frames.js` | `new DemixingFrames(compressionBuffers)` | The PMD, AC and residual textures. | The page |
 | `MotionCorrectedFrames` | `motion_correct/frames.js` | `new MotionCorrectedFrames(movie, motionCorrection)` | A `MotionCorrection` of a raw movie and the texture of its motion corrected frame. | The page |
@@ -570,26 +574,98 @@ shifts before the first read, because masknmf's window of rigid shifts depends o
 | Field or method | Content |
 |---|---|
 | `shape`, `rank`, `u`, `uLocalProjector`, `meanImage`, `noiseStdImage`, `motionCorrection` | As in the result of `Compressor.compress`. |
-| `vFileColumns`, `vColumns` | The values of a row of the file of V, one for each candidate component, and the columns of the kept components. |
+| `vFile`, `vFileColumns`, `vColumns`, `vOffsets` | The `VFile` of V, the values of each of its rows, the columns of V in a row, and the offsets that `readV` subtracts, or `null`. After the compression the file holds only the columns of the kept components (`compact`). |
 | `trendCoefficients`, `detrender` | With a detrender: the coefficients of the trend of each pixel, and the `OutOfCoreDetrender`. |
 | `streamingChunkFrames` | The frames of a chunk of the compression. |
-| `vFile` | The `File` of V once the page can read it, else `null`. `main.js` sets it. |
 | `readV(first, last)` | The frames `first` to `last` of V, `[last - first, rank]` float32, from `vFile`. |
 | `fitsGpuBinding()` | Whether V `[rank, nFrames]` fits in one storage binding, as `CompressionBuffers` holds it. |
 | `toCompression()` | The result of `Compressor.compress`, with V read from `vFile`, for the steps after the compression. |
+| `getTemporalChunks()`, `getTrendBases()` | V `[rank, nFrames]` in chunks of frames of at most 16 MiB for the HDF5 file of the results, and the trend bases of masknmf's results. |
 
-The file of V holds float32 values `[nFrames, vFileColumns]`, one row for each frame, for all candidate components of
-all blocks. `vWriter` is one of the writers of `v_file.js`. Neither uses the browser storage:
+`compress(movie, vName, options)` writes V into the file `vName` of the folder of the page in the origin private file
+system (OPFS), as numpy's memmap of the Python version: `VFile.create` makes the file with all its bytes before the
+second read, so that a lack of space stops the compression before that read, with the space left. The second read
+writes the rows of all candidate components of all blocks, then `VFile.compact` keeps the columns of the kept
+components in place, chunk by chunk, as `compact_v_file` of the Python version.
 
-| Writer | Browser | Where V goes |
-|---|---|---|
-| `FolderVWriter(directory, name)` | Chromium (`showDirectoryPicker`) | The file `name` in a folder that the user chooses. After `close`, `file` is the `File` that the page reads. |
-| `DownloadVWriter(name)` | Firefox and Safari | A download, which the service worker `v_download_worker.js` streams: the page sends the next chunk each time the stream needs more data. The user then opens the downloaded file. `prepare` registers the worker before the reads and sends it a message every 10 s from then on, because the browser stops a worker without events after about 30 s, and a stopped worker loses its downloads. The first chunk starts the download once the worker answers that it holds the port of the download. |
+| `v_file.js` | Role |
+|---|---|
+| `VFile.create(name, nFrames, nColumns)`, `write(first, rows)`, `flush()`, `read(first, last)`, `compact(columns, chunkFrames)`, `remove()` | A file of float32 rows in the folder of the page. The worker `v_file_worker.js` holds a `FileSystemSyncAccessHandle` of each open file, which only a worker can open, and runs the messages of the page in their order. `write` returns once at most 2 writes wait in the worker. |
+| `checkVFolder()` | The folder of the page, `fastophys-v-` and a random UUID, held by a Web Lock of the same name while the page lives. An error in a window without OPFS, as a private window. |
+| `removeStaleFolders()` | Removes the folders whose Web Lock no page holds: those of pages that are gone. `main.js` calls it at the load of the page, and `checkVFolder` at the first use. |
+| `removeVFiles()` | Removes the files of the page: `prepareRun` before a compression and `clearMovie` call it. |
+| `requestPersistentStorage()` | `navigator.storage.persist()`, in the click of a run that writes a file of V: Firefox then asks the user, and keeps up to half of the disk once the user allows it, else 10 GiB for the site. Nothing waits for the answer. |
 
-`OutOfCoreFrames` (`out_of_core/frames.js`) shows the compressed frames of an `OutOfCoreCompression` whose V does not
-fit in a binding: `show(t)` reads the row of V of frame t from the file and computes the PMD frame with the kernels of
-`DemixingFrames`. Its `computeMaxImages` reads V in chunks of at most 256 MiB. `RegionTraces.getFileCompressedTrace`
-computes the trace of a region after the compression from V read in chunks.
+`OutOfCoreFrames` (`out_of_core/frames.js`) shows the frames of an `OutOfCoreCompression` whose later steps run out of
+core: `show(t)` reads the row of V of frame t from the file and computes the frames with the kernels of
+`DemixingFrames`, with the signals of `setSignals` from their traces and q1 of frame t in the memory of the page. Its
+`computeMaxImages` puts V on the GPU in chunks of at most 64 MiB (`OutOfCoreVChunks`).
+`RegionTraces.getFileCompressedTrace` computes the trace of a region after the compression from V read in chunks, and
+`getFileCompressedMeans` the means of the signal plots.
+
+## `OutOfCoreFilters`: `out_of_core/filters.js`
+
+The filters of an out-of-core compression, as `OutOfCoreFilters` of the Python version, with the kernels of
+`CompressionFilters` (its `_encodeHighpass`, `_encodeCellSpmm`, `_encodeProjection`, GEMMs) on U and its local
+projector without V (`getSpatialBuffers`), and V on the GPU one chunk of `streamingChunkFrames` frames at a time:
+
+| Method | Result |
+|---|---|
+| `filterGlobalSignal(compression, { rank, numOversamples, seed })` | The `OutOfCoreCompression` without masknmf's global signal: two reads of V, V Omega with the sums of V, then B = Qᵀ U V, a GEMM on the GPU in float32 for each chunk, as `CompressionFilters` computes them, added over the chunks in float64. Its V is `GlobalRemovedV`: V − P R − means where it is read, as the Python version writes it into a file of its own. |
+| `filterSpatialHighpass(compression, vName, filterSigma)` | The highpassed `OutOfCoreCompression`: one read of V, the frames of each batch gathered from V of the chunk on the GPU, their projections transposed into the rows of the file `vName` on the GPU, the means of its columns subtracted where V is read (`vOffsets`), the noise image ones. |
+
+`OutOfCoreVChunks.encodeV(encoder, compression, first, n, v, nCols)` puts V of the frames `first:first + n` of an
+`OutOfCoreCompression` into `v [rank, nCols]` on the GPU: the rows of its file, whose columns and offsets
+`v_columns.wgsl` selects and subtracts, and for a `GlobalRemovedV` V of the compression before the filter less P R and
+the means, in float32 with `rows_combination.wgsl`, as `CompressionFilters` subtracts them. The highpass and
+`OutOfCoreFrames.computeMaxImages` read V through it. A frame alone, for `OutOfCoreFrames.show`, comes from
+`GlobalRemovedV.read` on the CPU, in float64 rounded to float32.
+
+## `OutOfCoreDemixer`: `out_of_core/demixer.js`
+
+The demixing of an out-of-core compression, as `OutOfCoreDemixer` of the Python version: V read from its file in
+chunks of 64 MiB of V, the traces c `[2 n_signals, nFrames]`, a signal per row, and q1 of the ring term
+`[nFrames, ring rank padded]` in the memory of the page. The Python version holds c as `[nFrames, 2 n_signals]`. A
+read writes c of each chunk to the GPU with one copy per signal, through an array of the chunk that the reads reuse
+(`_writeC`). The first chunks of V stay on the GPU after their first read, as many as fit. The others go
+to the GPU as the rows of the file, which `v_columns.wgsl` selects, offsets and transposes; the read of the next chunk
+runs while the GPU works on a chunk (`_prefetchV`). Its HALS, correlation images, merges and ring model are those of
+the demixing in the GPU memory on a movie of a chunk of frames, with the sums over all frames from the reads
+(`OutOfCoreCorrelationImages`, `OutOfCoreMerger`, `OutOfCoreFluctuatingBaseline` of `background.js`). The products of
+the ring model with these sums run on the GPU in float32: phi = V v_bkgdᵀ and psi = c v_bkgdᵀ of each SVD, and
+q1 = A Qᵀ M, V q1ᵀ and c q1ᵀ of `writeRingRight`, q1 in chunks of the rows of Qᵀ M of at most 16 MiB. The Python
+version computes them on the CPU in float64.
+
+The main read of each iteration (`_readTraces`), the second read of each SVD of the ring model and the read of q1 after
+a deletion of signals (`_readRingRight`) add the sums of their chunks on the GPU in float32 (`GpuSums` of `sums.js`,
+`out_of_core/add_into.wgsl`): the spatial sums of HALS, V cᵀ, c cᵀ, c q1ᵀ, Y and c Ω, the Gram matrix, V (Qᵀ M)ᵀ and
+c (Qᵀ M)ᵀ of the right term, and V q1ᵀ, q1 q1ᵀ and q1 1. A read downloads them once, and for each chunk only c, Qᵀ M
+or q1; the ring model uses its sums on the GPU. The Python version adds the downloaded sums of each chunk in float64.
+The buffers of the readbacks of a read go back to a pool for its next chunks (`_takeStaging`). The other reads, less
+frequent, still add their downloads in float64.
+
+| Member | Role |
+|---|---|
+| `initializeSignals(options)` | masknmf's superpixel initialization, as `Demixer.initializeSignals`: before the first pass from the largest value of each pixel over the local correlation images of windows of `windowFrames` frames (10,000 by default) that overlap by half (`getCorrelationImage`), after a pass from those of the residual. Returns the signals `{ aPixels, aSignals, aValues, nSignals, c }`, c the trace of each signal, a `Float32Array` of `nFrames` values. |
+| `initializeSignalsCustom(signals, { cNonneg })` | masknmf's custom initialization of such signals, as `Demixer.initializeSignalsCustom`. |
+| `async *demix(signals, options)` | A pass, as `Demixer.demix`, without a ring term at its start: one read of V and c per iteration, the ring model in two reads per SVD. |
+| `signals`, `getSignalBuffers()`, `getSignals()` | The `SignalBuffers` of the current iteration on the movie of a chunk, its `OutOfCoreSignalBuffers` for the page, and the signals with their traces for a custom initialization. |
+| `getResults(detrender)` | masknmf's `DemixingResults` of the pass, its V in chunks of frames from its file, its global residual correlation image computed at the first call with `detrender`, a `SplineDetrender` of `windowFrames` frames. |
+| `destroy()` | Frees its GPU memory: the chunks of V, the buffers by name, U and the images of its movies, V of the movie of a window, its local correlation image, correlation images and merger. The signals and the ring term stay, for the frames of the page that show them. |
+
+## The HDF5 file of the results: `io/hdf5_writer.js`, `io/download.js`
+
+`writeHdf5(root, write)` writes an HDF5 file from its start to its end, each part through `await write(bytes)`, in the
+format of h5py's `libver="latest"`: a superblock of version 3, object headers of version 2 whose groups hold their
+links in the header, the strings of the attributes as variable-length UTF-8 strings in one global heap collection,
+then the data of the datasets. A dataset is contiguous, or chunked by columns with the implicit chunk index, its chunks
+one after the other, so that the page writes V of an out-of-core demixing block by block of frames. The checksums are
+Jenkins' lookup3 (`lookup3`). `writeDemixingResults(results, deconvolution, write)` of `demix/results.js` writes the
+groups and datasets of masknmf's `DemixingResults`, which h5wasm wrote before. `createDownloadWriter(name)` of
+`io/download.js` gives a `DownloadWriter`, which streams the parts as a download through the service worker
+`download_worker.js`: the page sends the next part each time the stream needs more data, and sends the worker a message
+every 10 s, because the browser stops a worker without events after about 30 s. Without service workers, as in a
+private window, a `MemoryDownloadWriter` keeps the parts in the memory of the page until the end.
 
 ## `SplineDetrender`: `detrender.js`
 
@@ -842,7 +918,7 @@ correlation image. The generator then ends without a value.
 | Function | Result |
 |---|---|
 | `async getDemixingResults(compressionResults, signals, correlation, localCorrelation)` | The arguments of masknmf's `DemixingResults` constructor by their names, as `get_demixing_results` gives them: a tensor as `{ values, shape }`, a sparse tensor as `{ rows, cols, values, shape }` with its entries sorted by row, then column. Without a ring term, the factorized ring term is zeros of rank 1. Without a detrender of the compression, there is no trend basis. |
-| `async exportDemixingResults(results, deconvolution = null)` | The bytes of masknmf's HDF5 file of the results, as the `export` of masknmf's `DemixingResults` writes it: each tensor with the attribute `layout` "strided", each sparse tensor as a group with the attribute `layout` "sparse_coo" and its `indices` (int64), `values` and `size`. With `deconvolution`, the results of `Deconvolver.getResults`, also the group `Deconvolution` with `c`, `s`, `b`, `g`, `sn` and `lam`, each with the attribute `layout` "strided". h5wasm writes the file in its memory file system, so the page holds the whole file. masknmf's `from_hdf5` reads it. |
+| `async writeDemixingResults(results, deconvolution, write)` | masknmf's HDF5 file of the results, as the `export` of masknmf's `DemixingResults` writes it, part by part through `await write(bytes)` (`writeHdf5`): each tensor with the attribute `layout` "strided", each sparse tensor as a group with the attribute `layout` "sparse_coo" and its `indices` (int64), `values` and `size`. With `deconvolution`, the results of `Deconvolver.getResults`, also the group `Deconvolution` with `c`, `s`, `b`, `g`, `sn` and `lam`, each with the attribute `layout` "strided". masknmf's `from_hdf5` reads it. |
 
 ## `SignalBuffers`: `hals.js`
 
@@ -1203,8 +1279,9 @@ differed from the Python version on the RTX A1000:
 | Local projector | 1.7e-4 | 1.8e-4 | 2.0e-4 |
 | V, all candidates | 5.0e-5 | 7.1e-5 | 8.8e-5 |
 
-The mean images were equal, the noise images differed by 3.8e-8 and the trend coefficients by 7.7e-7. On the RTX
-A1000, the file of V that Firefox downloaded through the UI differed from the V of the Python version by 5.0e-5 too.
+The mean images were equal, the noise images differed by 3.8e-8 and the trend coefficients by 7.7e-7. The file of V in
+OPFS, with the columns of the kept components, differed from those of the Python version by 3.1e-5 on the RTX A1000
+and by 3.2e-5 on the Radeon 780M.
 
 On a crop of the one-photon test movie, 23,711 frames of 352 x 400 pixels, with the detrender of the one-photon
 pipeline (a window of 15 s, knots every 10 s, "line" edges) at 20 Hz, both versions gave rank 8,557 and 10,080 columns
@@ -1230,6 +1307,46 @@ The compression took 24.7 to 25.3 s on the RTX A1000 and 34.2 s on the Radeon 78
 bit, on a crop of 1,000 frames of the two-photon test movie, on both GPUs. The trace of a region from the file differed
 from `getCompressedTrace` by 1.3e-7 of its largest value at most.
 
+The filters and the demixing out of core ran against the same steps in the GPU memory, on the same compression, in
+Firefox on the RTX A1000 and the Radeon 780M. The steps in the GPU memory gave the same results as before the changes
+for the out-of-core steps, bit for bit.
+
+| Step | Data | Differences, by the largest value |
+|---|---|---|
+| Filters | One-photon crop, rank 8,557 | V without the global signal: 8.4e-7 on both GPUs. V of the highpass: 5.9e-7 on the RTX A1000, 6.3e-7 on the Radeon 780M, its means 3.0e-7 and 2.5e-7. |
+| Initialization and a pass of 12 iterations with the ring model, the updates of the supports and the reassignment | Two-photon crop, one window of 11,796 frames, chunks of 3,000 frames | The local correlation image equal, bit for bit, with the same 467 superpixels and 447 pure superpixels. The same signals in each iteration. On the Radeon 780M the same supports, footprints 1.7e-5, traces 4.0e-5. On the RTX A1000 one entry of 8,158 in one support only, of 26% of the largest value of the footprints, and traces 7.5e-3; with the sums of the reads in float64 on the CPU, the same supports there, footprints 1.7e-5 and traces 9.8e-5. |
+
+The demixing in the GPU memory on the RTX A1000 differed from that on the Radeon 780M by 1.3e-3 in the footprints and
+6.3e-4 in the traces.
+
+The products with V and with the sums of the reads run on the GPU in float32, where the Python version runs them on
+the CPU in float64 (see "Differences from the Python version"). The full pipelines of the UI with them differed from
+the same pipelines with float64 products on the CPU about as much as the RTX A1000 differed from the Radeon 780M with
+the float64 products:
+
+| Measure | Two-photon crop: float32 against float64, RTX A1000 | Two-photon crop: RTX A1000 against Radeon 780M, float64 | One-photon crop: float32 against float64, RTX A1000 | One-photon crop: RTX A1000 against Radeon 780M, float64 |
+|---|---|---|---|---|
+| Signals | 163 and 163 | 163 and 163 | 323 and 323 | 323 and 323 |
+| Support entries of one result only | 1 of 36,757 | 1 | 9 of 33,374 | 8 |
+| Footprints, relative difference (Frobenius) | 3.2e-3 | 3.2e-3 | 1.0e-2 | 1.0e-2 |
+| Traces, relative difference | 1.8e-4 | 1.9e-4 | 9.2e-4 | 7.0e-4 |
+| Lowest correlation of the traces of a signal | 0.99999 | 0.99999 | 0.99992 | 0.99998 |
+| Ring term q0 q1, relative difference | 3.0e-4 | 3.0e-4 | 2.2e-4 | 2.6e-4 |
+
+With the float32 products, the two GPUs gave the same supports on both crops. The sums over the chunks of the reads
+on the GPU in float32 (`GpuSums`) changed the results of the UI on the RTX A1000 by: on the two-photon crop no support
+entry, 2.5e-6 in the footprints, 1.0e-5 in the traces and 4.5e-5 in the ring term; on the one-photon crop 7 support
+entries, 9.4e-3 in the footprints, 6.9e-4 in the traces and a lowest correlation of the traces of a signal of
+0.999978, as much as the two GPUs differ there. The changes that keep the arithmetic
+(one function for each type of typed array, the loop of `GlobalRemovedV.read` in a function of its own, `pairwiseSum`
+without arrays) gave the same results, bit for bit. The out-of-core compression takes its chunk from the free GPU
+memory, and its results then change by rounding: set "streaming chunk frames" to compare two runs.
+
+The HDF5 file of `writeDemixingResults` was equal to the file of h5wasm before it, bit for bit in each of its 34
+objects. masknmf's `from_hdf5` read the files of both pipelines from the UI, after the out-of-core compression and the
+steps after it out of core. V of the out-of-core file, in chunks of 586 frames, was equal to the V of the compression,
+bit for bit.
+
 The tests that compared the two versions are not in the repository. To test a change of a computation, run the same
 step in the Python version (`../../python/w_fastophys/`) on the same data and compare the arrays. After a change of the
 compression, compare the line that `logChecksums` writes to the console with the Python `Compressor`: the rank and the
@@ -1252,6 +1369,37 @@ Measured on a Radeon 780M in Firefox, with a movie of 11,796 frames of 512 x 512
 | Local correlation image with the detrender | 2.8 s of GPU time, 4.8 s on an RTX A1000. A pass computes it twice: in the initialization and in the outputs. |
 | Projections | On the raw movie below, 2 runs of each step with and without the projections, in Firefox. The mean and the max of the raw and the motion corrected movie added 2.0 s to the motion correction on the Radeon 780M, and 0.2 s on the RTX A1000, whose reads of the file hide them. The max projections took 0.27 s after the compression and 0.77 s after the demixing on the Radeon 780M, and 0.17 to 0.21 s and 0.46 to 0.54 s on the RTX A1000. The version before, 4 frames per dispatch, took 2.7 s and 4.2 s on the Radeon 780M, and 3.9 s and 4.1 s on the RTX A1000. On the first 6,000 frames, its loop over the 4 pixels of an invocation, which read the accumulator variables with the index of the loop, took the PMD max from 0.66 s to 1.87 s on the RTX A1000. The ring term, which each cell computed again for its columns, took 0.34 s of the 1.84 s of the demixing max on the Radeon 780M. With one dispatch per frame, which read all of U for each frame, the max projections took 14.8 s and 18.0 s on the Radeon 780M, and 4.7 s and 6.6 s on the RTX A1000. |
 | Motion correction | The raw movie: 11,796 frames of 512 x 512 int16 pixels, a file of 6.2 GB. The template took 7.2 s and the shifts 8.0 s on the Radeon 780M. The RTX A1000 took 4.9 s and 6.4 s, the RTX 3080 5.0 s and 8.4 s. The read of the file takes most of this time: Firefox read it at 1.2 GB/s in the test container. The Python version takes 3.9 s and 4.3 s on the Radeon 780M. A movie of 1,000 frames of 2,048 x 2,048 pixels took 75 s and 12 s on the Radeon 780M. The RTX A1000 took 44 s and 8.4 s, the RTX 3080 31 s and 5.8 s. The piecewise rigid motion correction of the raw movie took 8.6 s and 12.2 s on the Radeon 780M. The RTX A1000 took 6.5 s and 10.3 s. The Python version takes 5.5 s and 11.3 s on the Radeon 780M. For 1,000 frames of 2,048 x 2,048 pixels, the piecewise rigid motion correction took 96 s and 29 s on the Radeon 780M. The RTX A1000 took 67 s and 26 s. |
+
+The out-of-core steps on the crops of the tests of the port, in Firefox, with the values of the cards by default and
+`fitsGpuBinding` false, so that V stays in its file and the steps after the compression run out of core. The
+two-photon crop has 11,796 frames of 300 x 400 pixels, the one-photon crop 23,711 frames of 352 x 400 pixels:
+
+| Step | Two-photon crop, RTX A1000 | Two-photon crop, Radeon 780M | One-photon crop, RTX A1000 | One-photon crop, Radeon 780M |
+|---|---|---|---|---|
+| Compression | 32.3 s | 37.4 to 48.0 s | 67.4 s | 96.0 s |
+| Filters | none | none | 13.4 s | 17.3 s |
+| Initialization | 6.1 s | 5.7 s | 15.8 s | 16.4 s |
+| Filtered demixing | none | none | 22.8 s | 29.8 s |
+| Demixing | 11.6 s | 15.3 s | 52.4 s | 73.9 s |
+| Deconvolution | 0.3 s | 0.2 s | 0.4 s | 0.3 s |
+| Export of the HDF5 file | About 8 s | About 7 s | About 16 s | About 17 s |
+
+In these runs, all chunks of V stayed on the GPU during the demixing (`_getResidentChunks`). Each chunk that does not
+stay is read from the file again at each read of V: on the one-photon crop on the RTX A1000, about 29 ms per chunk and
+read, 6 s per pass of 40 iterations for each such chunk. Before `destroy` freed the copy of U, the movie of a window and
+the correlation images of the out-of-core demixer, the demixer of the filtered demixing held them on the GPU during the
+one-photon demixing, which then kept 9 to 12 of its 13 chunks, and took 93 to 104 s on the RTX A1000.
+
+Of the 11.6 s of the two-photon demixing on the RTX A1000, the reads of V took 5.1 s (the main reads 3.1 s, those of
+the SVDs of the ring model 2.2 s), the updates of the supports 1.7 s, `writeRingRight` 1.3 s, and the copies of c of
+each chunk from c of all frames in the memory of the page (`_writeC`) 1.1 s. Before the products of the ring model ran
+on the GPU, a float64 loop of `writeRingRight` in JavaScript took 32 s of the 56 s of the two-photon demixing, and the
+subtraction of the global signal on the CPU 31 s of the 63 s of the one-photon filters. Before the sums of the reads
+were added on the GPU, their downloads, the new staging buffer of each readback and their float64 additions took 3.7 s
+more of the two-photon demixing, and 15 s more of the one-photon demixing.
+
+On the two-photon crop, a pass of 12 iterations took 13.6 s out of core and 9.8 s in the GPU memory on the RTX A1000,
+18.5 s and 12.2 s on the Radeon 780M.
 
 Before the splits of `block_sketch` and the sums of `noise_projection` in registers, on an Apple M4 (10 GPU cores) in WebKit 27.2, the engine of Safari 27.2, with the raw test movie and its rigid motion
 correction, measured with timestamp queries on each compute pass (scratch `ui_profile.mjs`): the motion correction took
@@ -1281,7 +1429,7 @@ These points keep the UI fast:
 | Statistics of the traces of the local correlation image | `trace_statistics.wgsl`, with subgroups | `trace_statistics_workgroup.wgsl` |
 | Least squares of the reassignment | numpy | ml-matrix, one SVD per group of signals |
 | Gaussian weights of the detrender | torch, float32 | Computed in float64, then rounded to float32. Some weights differ by 1 float32 step. |
-| Export of the results | `get_results`, then the `export` of masknmf's `DemixingResults`, with h5py | `getResults`, then `exportDemixingResults`, with h5wasm. The file has the same groups, datasets, types and attributes, without the three ROI averages, which masknmf's constructor computes when `from_hdf5` reads the file. |
+| Export of the results | `get_results`, then the `export` of masknmf's `DemixingResults`, with h5py | `getResults`, then `writeDemixingResults`, streamed as a download (`writeHdf5`, `DownloadWriter`). The file has the same groups, datasets, types and attributes, without the three ROI averages, which masknmf's constructor computes when `from_hdf5` reads the file. V of an out-of-core demixing is a chunked dataset of blocks of frames, as the page writes it from its file. |
 | Custom initialization | Yes | None |
 | Storage of the kernel config | A YAML file per adapter in `python/configs/tuned/` | `localStorage`, one entry per adapter |
 | Kernel of the ring term of HALS | Tuned with subgroups of 64: `gemm_nn.wgsl` or `gemm_nt.wgsl` | `gemm_nt.wgsl` |
@@ -1289,5 +1437,8 @@ These points keep the UI fast:
 | Phase ramps of the motion correction | torch, complex128 | Computed in float64 in JavaScript, then rounded to float32. They gave the same float32 values. |
 | Random selection of the chunks of the template | Python's `random.Random(seed).sample` | `PythonRandom`, which repeats CPython's Mersenne Twister and its `sample`. It gives the same chunks. |
 | Export of the motion correction | The `export` of masknmf's `RigidRegistrationArray` or `PiecewiseRigidRegistrationArray`, with h5py | `exportMotionCorrection`, with h5wasm. The files have the same groups, datasets, types and attributes. |
-| File of V of the out-of-core compression | A path, which the scripts give (`v_folder`), read with numpy's `memmap` | A file in a folder that the user chooses in Chromium, else a download in Firefox and Safari, which the user opens again. Read with `File.slice`. |
-| Steps after the out-of-core compression | The filters out of core (`OutOfCoreFilters`). The demixing needs V in one storage binding (`get_gpu_compression`). | All later steps need V in one storage binding: the page then reads V into the GPU memory. Else the compressed frames, their max projection and the traces of a region come from the file, and the later steps cannot run. |
+| File of V of the out-of-core compression | A path, which the scripts give (`v_folder`), read with numpy's `memmap` | A file of the origin private file system of the site (`VFile`), which a worker writes and reads. |
+| Steps after the out-of-core compression | The filters out of core (`OutOfCoreFilters`), and the demixing in the GPU memory (`get_gpu_compression`) or out of core (`OutOfCoreDemixer`), as the scripts choose. | In the GPU memory if V fits in one storage binding and the movie has at most the frames of the demixing, else out of core (`OutOfCoreFilters`, `OutOfCoreDemixer`). |
+| Global signal filter out of core | V' = V − P R − means into a file, which the highpass reads. The products with V on the CPU in float64. | V' computed where V is read, no file: on the GPU in float32 for the highpass and the max projections (`OutOfCoreVChunks`), on the CPU in float64 for a frame alone (`GlobalRemovedV`). The products with V on the GPU in float32 for each chunk of frames, added over the chunks in float64. |
+| Ring model out of core | The QR of Y, the eigendecomposition of the Gram matrix of Qᵀ M, and the products of the sums of the reads (phi, psi, q1, V q1ᵀ, c q1ᵀ) on the CPU in float64 | On the GPU, as the ring model in the GPU memory computes them, from the sums of the reads in float32. |
+| Sums over the chunks of the reads of the out-of-core demixing | The downloaded sums of each chunk added on the CPU in float64 (`add_to_sums`) | For the main read and the reads of the ring model, added on the GPU in float32 (`GpuSums`) and downloaded once; for the other reads as the Python version. |

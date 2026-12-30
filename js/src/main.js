@@ -50,7 +50,9 @@ import {
     hashShaders,
     preloadShaders,
     readBuffers,
+    roundUp,
     setDevice,
+    writeBuffer,
 } from "./core/gpu.js";
 import {
     KernelConfig,
@@ -89,15 +91,18 @@ import { CompressionFilters, FILTERS_SHADERS } from "./compress/filters.js";
 import { REGION_TRACES_SHADERS, RegionTraces } from "./compress/region_traces.js";
 import { DEMIXING_FRAMES_SHADERS, DemixingFrames } from "./demix/frames.js";
 import { OUT_OF_CORE_SHADERS, OutOfCoreCompression, OutOfCoreCompressor } from "./out_of_core/compressor.js";
-import { OutOfCoreFrames } from "./out_of_core/frames.js";
+import { OUT_OF_CORE_DEMIXER_SHADERS, OutOfCoreDemixer } from "./out_of_core/demixer.js";
+import { OUT_OF_CORE_FILTERS_SHADERS, OutOfCoreFilters } from "./out_of_core/filters.js";
+import { OutOfCoreFrames, OutOfCoreSignalBuffers } from "./out_of_core/frames.js";
 import { OutOfCoreDetrender } from "./out_of_core/trend.js";
-import { DownloadVWriter, FolderVWriter, canWriteFolders, chooseFolder } from "./out_of_core/v_file.js";
+import { checkVFolder, removeStaleFolders, removeVFiles, requestPersistentStorage } from "./out_of_core/v_file.js";
 import { DEMIXER_SHADERS, Demixer, NoSignalsDetectedError } from "./demix/demixer.js";
 import { LocalCorrelationImage } from "./demix/local_correlation.js";
 import { DECONVOLUTION_SHADERS, Deconvolver } from "./demix/deconvolution.js";
 import { SignalBuffers } from "./demix/hals.js";
 import { pairwiseSum, quantile } from "./core/arrays.js";
-import { exportDemixingResults } from "./demix/results.js";
+import { writeDemixingResults } from "./demix/results.js";
+import { createDownloadWriter } from "./io/download.js";
 import { componentAtPixel } from "./ui/rois.js";
 import { Colorbar } from "./ui/colorbar.js";
 import { LinePlots, SUBPLOT_HEIGHT } from "./ui/line_plots.js";
@@ -418,20 +423,12 @@ let templateTexture = null;
 // the result of compress on the CPU, for a new run of a later step, and its buffers on the GPU
 let compression = null;
 let compressionBuffers = null;
-// the out-of-core compression (OutOfCoreCompression), which compression holds itself once its file of V is open if V
-// does not fit in the GPU memory, the frames of its compressed image then (OutOfCoreFrames), the trace of the
-// compressed movie over a region from its file then, { pixels, buffer, getValue }, and the folder of its files of V
-// that the click of the run chose in a browser that writes folders
+// the out-of-core compression (OutOfCoreCompression), which compression holds itself if its later steps run out of
+// core, the frames of its compressed image then (OutOfCoreFrames, those of the demixing tab), and the trace of the
+// compressed movie over a region from its file then, { pixels, buffer, getValue }
 let outOfCoreCompression = null;
 let outOfCoreFrames = null;
 let fileTrace = null;
-let vFolder = null;
-// the button of the card of the compression that opens the downloaded file of V (chooseVFile), whether the page shows
-// the compression of that file (openVFile), and the step whose card shows why it cannot run on the out-of-core
-// compression (getOutOfCoreBlock)
-let vFileButton = null;
-let openingVFile = false;
-let blockedStep = null;
 // the region of the compression tab, the indices of its pixels in the field of view, sorted, or null: it stays for a
 // new run of a later step. Its overlay over the images of the compression, the traces of the regions (RegionTraces),
 // the last trace of the movie before the compression, { pixels, values } of a region, the region whose trace before the
@@ -514,8 +511,9 @@ let playing = false;
 let playbackCount = 0;
 // the number of calls of clearImages: an async step that started before a clear stops when it sees another number
 let clearCount = 0;
-// true while loadMovie opens a movie
+// true while loadMovie opens a movie, and while downloadDemixingResults writes the HDF5 file of the results
 let opening = false;
+let exporting = false;
 
 function showStatus(text) {
     statusText.textContent = text;
@@ -1198,7 +1196,8 @@ function setActiveTab(step) {
 function layoutTab() {
     updateTabs();
     imageNames = getTabImages(activeTab);
-    updateFrames();
+    // the frames of a file of V are read first
+    updateFrames().then(render, (error) => console.error(error));
     shiftPlotsBox.hidden = activeTab !== "motionCorrection" || motionCorrection === null;
     regionPlotsBox.hidden = activeTab !== "compression" || compression === null;
     signalPlotsBox.hidden = activeTab !== signalTab;
@@ -1295,18 +1294,27 @@ function changeRollingWindow() {
 }
 
 /**
- * frame t into the textures of the DemixingFrames whose images the active tab shows; the others compute it when their
- * tab shows them
+ * frame t into the textures of the DemixingFrames and OutOfCoreFrames whose images the active tab shows; the others
+ * compute it when their tab shows them
  */
-function updateFrames() {
+async function updateFrames() {
     const allFrames = [
         [globalFrames, ["globalRemoved"]],
         ...Object.entries(demixingTabs).map(([step, tab]) => [tab?.frames ?? null, DEMIXING_IMAGES[step]]),
     ];
     for (const [frames, names] of allFrames) {
         if (frames !== null && frames.t !== t && names.some((name) => imageNames.includes(name))) {
-            frames.t = t;
+            await setFrame(frames, t);
         }
+    }
+}
+
+/** frame index into the textures of frames, a DemixingFrames, or an OutOfCoreFrames, which reads its file */
+async function setFrame(frames, index) {
+    if (frames instanceof OutOfCoreFrames) {
+        await frames.show(index);
+    } else {
+        frames.t = index;
     }
 }
 
@@ -1317,9 +1325,7 @@ async function showRequestedFrames() {
             t = requestedFrame;
             requestedFrame = null;
             await showMovieFrames(t);
-            // the compressed frame of an out-of-core compression whose V stays in its file, from its row of V
-            await outOfCoreFrames?.show(t);
-            updateFrames();
+            await updateFrames();
             frameText.textContent = `frame ${t}`;
             render();
             shiftPlots?.setFrame(t);
@@ -1412,8 +1418,10 @@ function createSteps() {
             // the click and the outcome of its run for the usage counts (analytics.js), unlike the runs of runStep
             // that open a file of a motion correction
             onRun: async () => {
-                if (step === "compression" && !(await chooseVFolder())) {
-                    return;
+                // in the click, which the prompt of the browser needs: the space of the files of V
+                const writesV = step === "filters" && compression instanceof OutOfCoreCompression;
+                if ((step === "compression" && cards.compression.values.outOfCore) || writesV) {
+                    requestPersistentStorage();
                 }
                 trackRun(STEP_CARDS[step].title, pipeline);
                 trackRunEnd(STEP_CARDS[step].title, pipeline, await runStep(step, runners[step]));
@@ -1435,12 +1443,6 @@ function createSteps() {
     });
     exportResultsButton.title =
         "download masknmf's HDF5 file of the demixing results, with the deconvolution after its run";
-    vFileButton = cards.compression.addButton({
-        id: "open-v-file",
-        label: "Open V file",
-        onClick: chooseVFile,
-    });
-    vFileButton.hidden = outOfCoreCompression === null || outOfCoreCompression.vFile !== null;
     patchOption = cards.motionCorrection.addOption({
         id: "show-patches",
         label: "show patches",
@@ -1448,27 +1450,6 @@ function createSteps() {
         onChange: drawPatchOverlay,
     });
     updateSteps();
-}
-
-/**
- * the folder of the files of V of an out-of-core compression in a browser that writes folders, which the user chooses
- * at the click of the run of the compression, while the click still allows a file dialog (vFolder), else null. Returns
- * false if the user closed the dialog without a folder, and the compression does not run.
- */
-async function chooseVFolder() {
-    vFolder = null;
-    if (!cards.compression.values.outOfCore || !canWriteFolders() || !canRun("compression")) {
-        return true;
-    }
-    try {
-        vFolder = await chooseFolder();
-        return true;
-    } catch (error) {
-        if (error.name === "AbortError") {
-            return false;
-        }
-        throw error;
-    }
 }
 
 /** the values of the cards of a pipeline of the last visit by step, from localStorage */
@@ -1593,20 +1574,9 @@ function updateSteps() {
         }
         card.setRunnable(canRun(step));
         card.setDisabled(step === running || card.status === "skipped");
-        // why the step after an out-of-core compression cannot run, in its card until it can
-        const block = getOutOfCoreBlock(step);
-        if (block !== null) {
-            card.setMessage(block);
-            blockedStep = step;
-        } else if (blockedStep === step) {
-            card.setMessage();
-            blockedStep = null;
-        }
     }
     exportButton.disabled = running !== null || motionCorrection === null || motionCorrection.template === null;
-    exportResultsButton.disabled = running !== null || runs.demixing === null;
-    vFileButton.hidden = outOfCoreCompression === null || outOfCoreCompression.vFile !== null;
-    vFileButton.disabled = isBusy();
+    exportResultsButton.disabled = running !== null || exporting || runs.demixing === null;
     patchOption.row.hidden = cards.motionCorrection.values.kind !== "piecewise rigid";
     updateTabs();
     showMovieInfo();
@@ -1627,27 +1597,7 @@ function canRun(step) {
     if (step === "compression") {
         return firstStep === "compression" || runs.motionCorrection !== null || cards.motionCorrection.valid;
     }
-    return runs[stepOrder[stepOrder.indexOf(step) - 1]] !== null && getOutOfCoreBlock(step) === null;
-}
-
-/**
- * Why step, the step after the compression, cannot run on the out-of-core compression: "" while its downloaded file of
- * V is not open, else a message if its V is not in the GPU memory or has more frames than the local correlation image
- * of the demixing holds (LocalCorrelationImage); null if it can run, and for the other steps and the compression in
- * the GPU memory
- */
-function getOutOfCoreBlock(step) {
-    if (outOfCoreCompression === null || stepOrder[stepOrder.indexOf(step) - 1] !== "compression") {
-        return null;
-    }
-    if (outOfCoreCompression.vFile === null) {
-        return "";
-    }
-    const maxFrames = LocalCorrelationImage.getMaxFrames();
-    if (compression instanceof OutOfCoreCompression || 4 * Math.ceil(movie.nFrames / 4) > maxFrames) {
-        return `This step needs V in GPU memory and at most ${maxFrames.toLocaleString("en-US")} frames.`;
-    }
-    return null;
+    return runs[stepOrder[stepOrder.indexOf(step) - 1]] !== null;
 }
 
 /**
@@ -1779,8 +1729,9 @@ async function prepareRun(step, card) {
         motionCorrection = null;
     }
     if (index <= 1) {
-        // the region and its trace belong to the compression
+        // the region and its trace belong to the compression, and so do the files of V
         compression = region = movieTrace = outOfCoreCompression = null;
+        await removeVFiles();
     }
     if (index <= stepOrder.indexOf("initialization")) {
         superpixels = null;
@@ -1885,10 +1836,12 @@ async function loadMovie(name, openMovie) {
                     ...COMPRESSOR_SHADERS,
                     ...OUT_OF_CORE_SHADERS,
                     ...FILTERS_SHADERS,
+                    ...OUT_OF_CORE_FILTERS_SHADERS,
                     ...DETRENDER_SHADERS,
                     ...DEMIXING_FRAMES_SHADERS,
                     ...MOTION_CORRECTED_FRAMES_SHADERS,
                     ...DEMIXER_SHADERS,
+                    ...OUT_OF_CORE_DEMIXER_SHADERS,
                     ...REGION_TRACES_SHADERS,
                     ...DECONVOLUTION_SHADERS,
                 ]),
@@ -2008,11 +1961,11 @@ async function chooseStart(name) {
 }
 
 /**
- * whether work runs that a new movie or a run must not interrupt: an opening, a run of a step, or the trace of a region
- * before the compression
+ * whether work runs that a new movie or a run must not interrupt: an opening, an export of the results, a run of a
+ * step, or the trace of a region before the compression
  */
 function isBusy() {
-    return opening || running !== null || tracing !== null || openingVFile;
+    return opening || exporting || running !== null || tracing !== null;
 }
 
 /**
@@ -2082,6 +2035,7 @@ function removeImage(name) {
  */
 async function clearMovie() {
     await clearImages();
+    await removeVFiles();
     movie.destroy?.();
     movie = movieName = movieRange = firstStep = motionCorrection = compression = region = movieTrace = null;
     filtered = filteredSignals = superpixels = outOfCoreCompression = null;
@@ -2754,19 +2708,41 @@ async function downloadMotionCorrection() {
 }
 
 /**
- * masknmf's HDF5 file of the DemixingResults of the last pass (Demixer.getResults, exportDemixingResults), after a
- * deconvolution of its signals with the group of the deconvolution, downloaded with the name of the export of the
- * Python version
+ * masknmf's HDF5 file of the DemixingResults of the last pass (Demixer.getResults or OutOfCoreDemixer.getResults,
+ * writeDemixingResults), after a deconvolution of its signals with the group of the deconvolution, streamed as a
+ * download with the name of the export of the Python version (createDownloadWriter); no step runs until its end
  */
 async function downloadDemixingResults() {
+    const name = `${movie.file.name.replace(/\.[^.]*$/, "")}_${pipeline === "onePhoton" ? "1p" : "2p"}_results.hdf5`;
+    const writer = createDownloadWriter(name);
+    exporting = true;
+    updateSteps();
     try {
         const deconvolved = deconvolution?.signals === signals ? await deconvolution.deconvolver.getResults() : null;
-        const bytes = await exportDemixingResults(await demixer.getResults(), deconvolved);
-        downloadHdf5(bytes, `_${pipeline === "onePhoton" ? "1p" : "2p"}_results.hdf5`);
+        let results;
+        if (demixer instanceof OutOfCoreDemixer) {
+            // the global residual correlation image of the pass, which the first export computes
+            showStatus("exporting the results...");
+            const detrender = getDemixingDetrender();
+            try {
+                results = await demixer.getResults(detrender);
+            } finally {
+                detrender.destroy();
+            }
+        } else {
+            results = await demixer.getResults();
+        }
+        await writeDemixingResults(results, deconvolved, (bytes) => writer.write(bytes));
+        await writer.close();
+        showStatus(`exported ${name}`);
     } catch (error) {
+        await writer.abort();
         console.error(error);
         showStatus(`error: ${error.message}`);
         errorDialog.show("Could not export the results", error);
+    } finally {
+        exporting = false;
+        updateSteps();
     }
 }
 
@@ -2887,9 +2863,8 @@ async function compress(values, card) {
 
 /**
  * The out-of-core compression of the card's values, as compress with OutOfCoreCompressor and OutOfCoreDetrender: the
- * movie read twice in chunks of frames, V written to the folder that the click of the run chose (vFolder), where the
- * browser writes folders, else to a download, which the user opens again (openVFile). Then shown once its file of V is
- * open (showOutOfCoreCompression).
+ * movie read twice in chunks of frames, V written to the file v.bin of the folder of the page in the browser storage
+ * (VFile), in place of the files of V before. Then shown (showOutOfCoreCompression).
  */
 async function compressOutOfCore(values, card) {
     const start = performance.now();
@@ -2911,16 +2886,15 @@ async function compressOutOfCore(values, card) {
         pixelWeighting,
         streamingChunkFrames,
     });
-    // the file of V, named after the movie: its last name without the extension; the service worker of a download
-    // before the template and the reads, so that a window without service workers stops at once
-    const name = `${movieName.split("/").at(-1).replace(/\.[^.]*$/, "")}_v.bin`;
-    const writer = vFolder === null ? new DownloadVWriter(name) : new FolderVWriter(vFolder, name);
     const options = {};
     // the values of the card of the motion correction for the shifts that the compression estimates
     let correctionValues = null;
     let result;
     try {
-        await writer.prepare?.();
+        // the folder of the files of V before the template and the reads, so that a window without the browser storage
+        // stops at once
+        await removeVFiles();
+        await checkVFolder();
         if (motionCorrection !== null) {
             options.motionCorrection = motionCorrection;
         } else if (firstStep === "motionCorrection") {
@@ -2928,7 +2902,7 @@ async function compressOutOfCore(values, card) {
             options.motionCorrector = createMotionCorrector(correctionValues);
             await computeTemplate(options.motionCorrector, correctionValues.templatePasses, card);
         }
-        result = await compressor.compress(movie, writer, {
+        result = await compressor.compress(movie, "v.bin", {
             seed: 0,
             detrender,
             onProgress: (step, nSteps, what) =>
@@ -2936,10 +2910,10 @@ async function compressOutOfCore(values, card) {
             ...options,
         });
     } catch (error) {
-        await writer.abort();
+        // the file of a failed or aborted compression, whose space the next one needs
+        await removeVFiles().catch((removeError) => console.warn(removeError));
         throw error;
     }
-    result.vFile = writer.file ?? null;
     const seconds = (performance.now() - start) / 1000;
     console.log(
         `out-of-core compression: rank ${result.rank}, ${result.vFileColumns} columns of V, chunk ` +
@@ -2950,15 +2924,6 @@ async function compressOutOfCore(values, card) {
         runs.motionCorrection = { values: correctionValues, detail: "in the compression" };
     }
     outOfCoreCompression = result;
-    if (result.vFile === null) {
-        // the downloaded file of V waits for its opening (updateSteps shows its button); until then the tab shows the
-        // movie alone, without a region
-        return {
-            status: `compressed out of core, rank ${result.rank}`,
-            detail: `${seconds.toFixed(1)} s`,
-            message: "Open the V file you just downloaded to view the compressed movie and run the next steps.",
-        };
-    }
     const projectionSeconds = await showOutOfCoreCompression(result, card);
     return {
         status: `compressed out of core, rank ${result.rank}`,
@@ -2968,80 +2933,21 @@ async function compressOutOfCore(values, card) {
 }
 
 /**
- * the out-of-core compression result with its file of V shown: with V in the GPU memory if it fits a binding, as
- * compress shows a compression, else from its file (showFileCompression); then the max projection of the compressed
- * movie, with the progress in card. Returns the seconds of the projection.
+ * the out-of-core compression result with its file of V shown: with V in the GPU memory if it fits a binding and the
+ * frames of the demixing hold the movie (LocalCorrelationImage), as compress shows a compression, else from its file
+ * (showFileCompression), and the later steps then run out of core; then the max projection of the compressed movie,
+ * with the progress in card. Returns the seconds of the projection.
  */
 async function showOutOfCoreCompression(result, card) {
-    let frames = null;
-    if (result.fitsGpuBinding()) {
+    if (result.fitsGpuBinding() && roundUp(movie.nFrames, 4) <= LocalCorrelationImage.getMaxFrames()) {
         showStepProgress(card, "reading V from its file");
         await showCompression(await result.toCompression());
-        frames = demixingTabs.demixing.frames;
     } else {
         await showCompression(result);
-        frames = outOfCoreFrames;
     }
-    const [maxImages, seconds] = await computeMaxImages(frames, card);
+    const [maxImages, seconds] = await computeMaxImages(demixingTabs.demixing.frames, card);
     projectionImages.compression = { compressed: { max: maxImages.pmd } };
     return seconds;
-}
-
-/**
- * the file dialog of the button "Open V file" for the downloaded file of V (openVFile), with a new file input for each
- * dialog: Firefox opens one file dialog of an input at a time
- */
-function chooseVFile() {
-    const input = Object.assign(document.createElement("input"), { type: "file", hidden: true });
-    input.addEventListener("change", () => {
-        input.remove();
-        openVFile(input.files[0]);
-    });
-    input.addEventListener("cancel", () => input.remove());
-    document.body.append(input);
-    input.click();
-}
-
-/**
- * the downloaded file of V of the out-of-core compression, which the user opened with the button of the card of the
- * compression: checked by its size, then the compression shown (showOutOfCoreCompression) with the progress in the card
- */
-async function openVFile(file) {
-    const result = outOfCoreCompression;
-    const card = cards.compression;
-    if (file === undefined || result === null || result.vFile !== null || isBusy()) {
-        return;
-    }
-    if (file.size !== result.vFileBytes) {
-        const [size, expected] = [file.size, result.vFileBytes].map((bytes) => bytes.toLocaleString("en-US"));
-        const message = `${file.name} has ${size} bytes, but the V file of this compression has ${expected} bytes.`;
-        card.setMessage(message, true);
-        return;
-    }
-    result.vFile = file;
-    vFileButton.hidden = true;
-    openingVFile = true;
-    updateSteps();
-    try {
-        await showOutOfCoreCompression(result, card);
-        card.setMessage(`rank ${result.rank}`);
-        showStatus(`compressed out of core, rank ${result.rank}`);
-        layoutTab();
-        await showFrame(t);
-    } catch (error) {
-        console.error(error);
-        // a failed read before the compression shows: the button opens a file again
-        if (compression === null) {
-            result.vFile = null;
-        }
-        card.setMessage(error.message, true);
-        showStatus(`error: ${error.message}`);
-        errorDialog.show("Could not open the V file", error);
-    } finally {
-        card.hideProgress();
-        openingVFile = false;
-        updateSteps();
-    }
 }
 
 /**
@@ -3095,21 +3001,17 @@ async function showCompression(result) {
 }
 
 /**
- * an out-of-core compression whose V stays in its open file, shown in the compression tab: its compressed frames from
- * the rows of V of the file (OutOfCoreFrames), the overlay of the region, and the region of a run before, whose trace
- * after the compression comes from the file (computeMovieTraces)
+ * an out-of-core compression whose V stays in its file, shown in the compression tab and in the tab of its demixing
+ * (addDemixingTab): its frames from the rows of V of the file (OutOfCoreFrames), the overlay of the region, and the
+ * region of a run before, whose trace after the compression comes from the file (computeMovieTraces)
  */
 async function showFileCompression(result) {
-    // the frames once they read the file, so that a failed read leaves no frames that read it at each frame
-    const frames = new OutOfCoreFrames(result);
-    const range = await frames.computeVminVmax();
-    outOfCoreFrames = frames;
-    addImage("compressed", createImage(outOfCoreFrames.pmd, movie.height, movie.width, "plasma"), range);
-    await outOfCoreFrames.show(t);
+    await addDemixingTab("demixing", null, result);
+    outOfCoreFrames = demixingTabs.demixing.frames;
     regionOverlay = createOverlay(movie.height, movie.width);
     addOverlayMesh(regionOverlay, images.corrected !== undefined ? "corrected" : "movie");
     addOverlayMesh(regionOverlay, "compressed");
-    regionTraces = new RegionTraces(result, outOfCoreFrames.buffers);
+    regionTraces = demixingTabs.demixing.traces;
     fileTrace = null;
     compression = result;
     showRegion();
@@ -3123,16 +3025,20 @@ async function showFileCompression(result) {
 /**
  * the tab of the demixing step of a compression on the GPU, its CompressionBuffers buffers and its result: its PMD, AC,
  * residual and fluctuating background frames as its images (DEMIXING_IMAGES), with the contrast limits of 10 PMD frames,
- * and the overlay of the contours of its signals over them, in demixingTabs
+ * and the overlay of the contours of its signals over them, in demixingTabs. For an out-of-core compression whose
+ * later steps run out of core, result, buffers is null: its frames from its file of V (OutOfCoreFrames), whose buffers
+ * of one frame are those of the tab.
  */
 async function addDemixingTab(step, buffers, result) {
-    const frames = new DemixingFrames(buffers);
+    // the frames once they read the file, so that a failed read leaves no frames that read it at each frame
+    const frames = result instanceof OutOfCoreCompression ? new OutOfCoreFrames(result) : new DemixingFrames(buffers);
+    buffers ??= frames.buffers;
     const range = await frames.computeVminVmax();
     const textures = [frames.pmd, frames.ac, frames.residual, frames.background];
     DEMIXING_IMAGES[step].forEach((name, i) =>
         addImage(name, createImage(textures[i], movie.height, movie.width, "plasma"), range)
     );
-    frames.t = t;
+    await setFrame(frames, t);
     const contours = createOverlay(movie.height, movie.width);
     // the colors of the chosen signals as given, not as linear values
     contours.texture.colorSpace = THREE.SRGBColorSpace;
@@ -3149,21 +3055,33 @@ async function addDemixingTab(step, buffers, result) {
  */
 async function filterCompression(values, card) {
     const start = performance.now();
-    const filters = new CompressionFilters();
+    const outOfCore = compression instanceof OutOfCoreCompression;
+    const filters = outOfCore ? new OutOfCoreFilters() : new CompressionFilters();
+    const options = { rank: values.rank, numOversamples: values.numOversamples };
     showStepProgress(card, `filters: the global signal of rank ${values.rank}...`);
-    const [globalBuffers, globalRemoved] = await filters.filterGlobalSignal(compressionBuffers, compression, {
-        rank: values.rank,
-        numOversamples: values.numOversamples,
-    });
-    showStepProgress(card, `filters: the spatial highpass of sigma ${values.filterSigma} px...`);
-    const [highpassBuffers, highpassed] = await filters.filterSpatialHighpass(
-        globalBuffers,
-        globalRemoved,
-        values.filterSigma
-    );
-    filters.destroy();
+    if (outOfCore) {
+        // V of the highpass into the file v_highpassed.bin, in place of the one of a run before
+        const globalRemoved = await filters.filterGlobalSignal(compression, options);
+        showStepProgress(card, `filters: the spatial highpass of sigma ${values.filterSigma} px...`);
+        const highpassed = await filters.filterSpatialHighpass(globalRemoved, "v_highpassed.bin", values.filterSigma);
+        filters.destroy();
+        await showFilters({ globalRemoved, highpassed });
+    } else {
+        const [globalBuffers, globalRemoved] = await filters.filterGlobalSignal(
+            compressionBuffers,
+            compression,
+            options
+        );
+        showStepProgress(card, `filters: the spatial highpass of sigma ${values.filterSigma} px...`);
+        const [highpassBuffers, highpassed] = await filters.filterSpatialHighpass(
+            globalBuffers,
+            globalRemoved,
+            values.filterSigma
+        );
+        filters.destroy();
+        await showFilters({ globalRemoved, highpassed }, { globalRemoved: globalBuffers, highpassed: highpassBuffers });
+    }
     let seconds = (performance.now() - start) / 1000;
-    await showFilters({ globalRemoved, highpassed }, { globalRemoved: globalBuffers, highpassed: highpassBuffers });
     const [globalImages, globalSeconds] = await computeMaxImages(globalFrames, card, "global signal removed: ");
     const [highpassedImages, highpassedSeconds] = await computeMaxImages(
         demixingTabs.filteredDemixing.frames,
@@ -3185,13 +3103,19 @@ async function filterCompression(values, card) {
  * an image, and the tab of the filtered demixing of the highpassed compression (addDemixingTab)
  */
 async function showFilters(results, buffers = null) {
-    const getBuffers = ({ v, rank, shape, meanImage, noiseStdImage }) =>
-        compressionBuffers.withTemporal(createTemporalBuffer(v, rank, shape[0]), meanImage, noiseStdImage);
-    buffers ??= { globalRemoved: getBuffers(results.globalRemoved), highpassed: getBuffers(results.highpassed) };
-    globalFrames = new DemixingFrames(buffers.globalRemoved);
+    if (results.highpassed instanceof OutOfCoreCompression) {
+        // the filtered compressions of an out-of-core compression, their frames from their files of V
+        globalFrames = new OutOfCoreFrames(results.globalRemoved);
+        buffers = { highpassed: null };
+    } else {
+        const getBuffers = ({ v, rank, shape, meanImage, noiseStdImage }) =>
+            compressionBuffers.withTemporal(createTemporalBuffer(v, rank, shape[0]), meanImage, noiseStdImage);
+        buffers ??= { globalRemoved: getBuffers(results.globalRemoved), highpassed: getBuffers(results.highpassed) };
+        globalFrames = new DemixingFrames(buffers.globalRemoved);
+    }
     const range = await globalFrames.computeVminVmax();
     addImage("globalRemoved", createImage(globalFrames.pmd, movie.height, movie.width, "plasma"), range);
-    globalFrames.t = t;
+    await setFrame(globalFrames, t);
     await addDemixingTab("filteredDemixing", buffers.highpassed, results.highpassed);
     filtered = results;
     render();
@@ -3200,9 +3124,14 @@ async function showFilters(results, buffers = null) {
 /**
  * signals (SignalBuffers) on the CPU, for a new run of a later step: { a, c, b, ringTerm, nSignals }, a as
  * SignalBuffers.getA gives it, c [n_frames, n_signals] (getC), b (getB), and the factorized ring term [q0, q1] of
- * SignalBuffers.setFactorizedRingTerm or null, of the compression of buffers
+ * SignalBuffers.setFactorizedRingTerm or null, of the compression of buffers. For the signals of the out-of-core
+ * demixer: { outOfCore, nSignals }, outOfCore the signals of OutOfCoreDemixer.getSignals.
  */
 async function copySignals(signals, buffers) {
+    if (signals instanceof OutOfCoreSignalBuffers) {
+        // the signals of the out-of-core demixer, which hold their traces in the memory of the page
+        return { outOfCore: await demixer.getSignals(), nSignals: signals.nSignals };
+    }
     const { rank, nFrames, nFramesPadded } = buffers;
     let ringTerm = null;
     if (signals.ringRank > 0) {
@@ -3226,8 +3155,14 @@ async function copySignals(signals, buffers) {
     return { a, c, b, ringTerm, nSignals: signals.nSignals };
 }
 
-/** the signals of a copy of copySignals on the GPU, of the compression of buffers, as SignalBuffers */
+/**
+ * the signals of a copy of copySignals on the GPU, of the compression of buffers, as SignalBuffers, or for those of the
+ * out-of-core demixer as OutOfCoreSignalBuffers
+ */
 function createSignals(copy, buffers) {
+    if (copy.outOfCore !== undefined) {
+        return OutOfCoreSignalBuffers.fromSignals(buffers, copy.outOfCore, FRAME_BATCH_SIZE);
+    }
     const { nFrames, nFramesPadded } = buffers;
     const n = copy.nSignals;
     const traces = new Float32Array(n * nFramesPadded);
@@ -3345,7 +3280,7 @@ function isSamePixels(a, b) {
  * while a step runs, whose GPU memory the trace before the compression would share.
  */
 function setRegion(pixels, add) {
-    if (opening || running !== null || openingVFile) {
+    if (opening || running !== null) {
         showStatus("wait for the end of the running step, then choose the region");
         return;
     }
@@ -3543,18 +3478,27 @@ function updateSignalPlots() {
         return;
     }
     const n = chosenSignals.length;
-    const { nFramesPadded } = compressionBuffers;
+    const nFramesPadded = roundUp(movie.nFrames, 4);
     const compressed = compressedSwitch.checked;
     const fitRow = getFitRow();
     const nRows = (compressed ? 2 : 1) * n + (fitRow === null ? 0 : 2 * n);
     signalLines = createEmptyBuffer(4 * nRows * nFramesPadded);
     writeSignalLines();
     if (compressed) {
-        demixingTabs[signalTab].traces.writeCompressedMeans(
-            chosenSignals.map(({ signal }) => getSupport(signal)),
-            signalLines,
-            n
-        );
+        const supports = chosenSignals.map(({ signal }) => getSupport(signal));
+        const { traces, result } = demixingTabs[signalTab];
+        if (result instanceof OutOfCoreCompression) {
+            // from the file of V, into these lines if they are still those of the plots
+            const lines = signalLines;
+            traces.getFileCompressedMeans(supports).then((means) => {
+                if (lines === signalLines) {
+                    writeBuffer(lines, means, 4 * n * nFramesPadded);
+                    signalPlots.refresh();
+                }
+            }, showSignalsError);
+        } else {
+            traces.writeCompressedMeans(supports, signalLines, n);
+        }
     }
     // the series of each chosen signal: its mean of the compressed movie under its trace, its fit and its spikes, all
     // with its key
@@ -3598,7 +3542,13 @@ function writeSignalLines() {
     const indices = chosenSignals.map(({ signal }) => signal);
     const scales = indices.map(getFootprintMean);
     const { traces } = demixingTabs[signalTab];
-    traces.writeScaledTraces(signals.buffers.temporalDemixed, indices, scales, signalLines);
+    if (signals instanceof OutOfCoreSignalBuffers) {
+        // the traces of the chosen signals of the out-of-core demixing, from the memory of the page
+        const [buffer, rows] = signals.getTraceBuffer(indices);
+        traces.writeScaledTraces(buffer, rows, scales, signalLines);
+    } else {
+        traces.writeScaledTraces(signals.buffers.temporalDemixed, indices, scales, signalLines);
+    }
     const fitRow = getFitRow();
     if (fitRow !== null) {
         const { deconvolver } = deconvolution;
@@ -3742,7 +3692,9 @@ function drawSuperpixels() {
 
 /** the demixing detrender of the pipeline (DETRENDERS) at the frame rate of the compression */
 function getDemixingDetrender() {
-    return getSplineDetrender(movie.nFrames, runs.compression.values.frameRate, DETRENDERS[pipeline].demixing);
+    // the out-of-core demixing detrends the traces of the windows of its local correlation images
+    const nFrames = demixer instanceof OutOfCoreDemixer ? demixer.windowFrames : movie.nFrames;
+    return getSplineDetrender(nFrames, runs.compression.values.frameRate, DETRENDERS[pipeline].demixing);
 }
 
 /**
@@ -3769,8 +3721,7 @@ async function computeInitialization(values, card) {
     showStepProgress(card, "initializing...");
     const start = performance.now();
     signalTab = INITIALIZED_TAB[pipeline];
-    const { buffers, result } = demixingTabs[signalTab];
-    demixer ??= await Demixer.create(buffers, result, { frameBatchSize: FRAME_BATCH_SIZE });
+    demixer ??= await createDemixer(signalTab);
     const detrender = getDemixingDetrender();
     let initialSignals;
     try {
@@ -3785,10 +3736,43 @@ async function computeInitialization(values, card) {
     superpixels = demixer.getSuperpixels();
     const seconds = (performance.now() - start) / 1000;
     // an error of the contours does not stop the step after them
-    showSignals(initialSignals).catch(showSignalsError);
+    showSignals(getInitializedSignals(initialSignals)).catch(showSignalsError);
     showSuperpixels();
     render();
     return seconds;
+}
+
+/**
+ * the demixer of the compression of the demixing tab step: a Demixer of the compression in the GPU memory, or an
+ * OutOfCoreDemixer of an out-of-core compression whose V stays in its file
+ */
+async function createDemixer(step) {
+    const { buffers, result } = demixingTabs[step];
+    if (result instanceof OutOfCoreCompression) {
+        return new OutOfCoreDemixer(result, { frameBatchSize: FRAME_BATCH_SIZE });
+    }
+    return Demixer.create(buffers, result, { frameBatchSize: FRAME_BATCH_SIZE });
+}
+
+/**
+ * the signals of an initialization of the demixer for the page: the SignalBuffers of a Demixer, or for the signals of
+ * an OutOfCoreDemixer, which hold their traces in the memory of the page, their OutOfCoreSignalBuffers
+ */
+function getInitializedSignals(initialized) {
+    if (initialized instanceof SignalBuffers) {
+        return initialized;
+    }
+    return OutOfCoreSignalBuffers.fromSignals(demixingTabs[signalTab].buffers, initialized, FRAME_BATCH_SIZE);
+}
+
+/** the current signals of the demixer for the page, see getInitializedSignals */
+function getDemixerSignals() {
+    return demixer instanceof OutOfCoreDemixer ? demixer.getSignalBuffers() : demixer.signals;
+}
+
+/** whether the signals of the page x and y are the same signals, their traces maybe changed */
+function isSameSignals(x, y) {
+    return (x?.signalBuffers ?? x) === (y?.signalBuffers ?? y);
 }
 
 /**
@@ -3804,7 +3788,8 @@ async function runPass(values, card, prefix = "") {
     let iterations = null;
     try {
         card.showProgress(0, values.maxiter);
-        iterations = demixer.demix(signals, { ...values, detrender });
+        // the signals of an initialization of an OutOfCoreDemixer, which its demix starts from
+        iterations = demixer.demix(signals.source ?? signals, { ...values, detrender });
         for (;;) {
             const start = performance.now();
             const { value: iteration, done } = await iterations.next();
@@ -3812,13 +3797,15 @@ async function runPass(values, card, prefix = "") {
             if (done) {
                 break;
             }
-            if (demixer.signals === signals) {
-                // the traces changed in their buffer
-                frames.setSignals(signals);
+            const current = getDemixerSignals();
+            if (isSameSignals(current, signals)) {
+                // the traces changed in their buffer, or out of core in the memory of the page
+                signals = current;
+                await frames.setSignals(signals);
                 writeSignalLines();
                 signalPlots.refresh();
             } else {
-                showSignals(demixer.signals).catch(showSignalsError);
+                showSignals(current).catch(showSignalsError);
             }
             render();
             const { nSignals } = signals;
@@ -3834,14 +3821,16 @@ async function runPass(values, card, prefix = "") {
         detrender.destroy();
     }
     // the despeckled signals and the outputs of the pass, after its last iteration, with their contours
-    if (demixer.signals === signals) {
-        frames.setSignals(signals);
+    const current = getDemixerSignals();
+    if (isSameSignals(current, signals)) {
+        signals = current;
+        await frames.setSignals(signals);
         await updateRois();
         // the scales of the traces from the new values of the footprints
         writeSignalLines();
         signalPlots.refresh();
     } else {
-        await showSignals(demixer.signals);
+        await showSignals(current);
     }
     render();
     return seconds;
@@ -3873,7 +3862,7 @@ async function initializePass(values, card, prefix) {
     }
     if (initialized !== null) {
         // an error of the contours does not stop the step after them
-        showSignals(initialized).catch(showSignalsError);
+        showSignals(getInitializedSignals(initialized)).catch(showSignalsError);
     }
     return [initialized, (performance.now() - start) / 1000];
 }
@@ -3948,23 +3937,45 @@ async function demixUnfiltered(values, card) {
 
     const start = performance.now();
     showStepProgress(card, `pass 1 of ${nPasses}: the signals of the filtered demixing...`);
-    const { buffers, result } = demixingTabs.demixing;
-    demixer = await Demixer.create(buffers, result, { frameBatchSize: FRAME_BATCH_SIZE });
-    const { a, c } = filteredSignals;
-    const kept = [];
-    a.values.forEach((value, e) => {
-        if (value !== 0) {
-            kept.push(e);
-        }
-    });
-    const footprints = {
-        pixels: Uint32Array.from(kept, (e) => a.pixels[e]),
-        signals: Uint32Array.from(kept, (e) => a.signals[e]),
-        values: Float32Array.from(kept, (e) => a.values[e]),
-    };
-    const initialized = await demixer.initializeSignalsCustom(footprints, c, { cNonneg: true });
+    // the out-of-core demixer of the filtered demixing frees its chunks of V on the GPU first
+    if (demixer instanceof OutOfCoreDemixer) {
+        demixer.destroy();
+    }
+    demixer = await createDemixer("demixing");
+    let initialized;
+    if (filteredSignals.outOfCore !== undefined) {
+        // the signals of the out-of-core demixer without the zeros of their footprints
+        const source = filteredSignals.outOfCore;
+        const kept = [];
+        source.aValues.forEach((value, e) => {
+            if (value !== 0) {
+                kept.push(e);
+            }
+        });
+        const footprints = {
+            ...source,
+            aPixels: Uint32Array.from(kept, (e) => source.aPixels[e]),
+            aSignals: Uint32Array.from(kept, (e) => source.aSignals[e]),
+            aValues: Float32Array.from(kept, (e) => source.aValues[e]),
+        };
+        initialized = await demixer.initializeSignalsCustom(footprints, { cNonneg: true });
+    } else {
+        const { a, c } = filteredSignals;
+        const kept = [];
+        a.values.forEach((value, e) => {
+            if (value !== 0) {
+                kept.push(e);
+            }
+        });
+        const footprints = {
+            pixels: Uint32Array.from(kept, (e) => a.pixels[e]),
+            signals: Uint32Array.from(kept, (e) => a.signals[e]),
+            values: Float32Array.from(kept, (e) => a.values[e]),
+        };
+        initialized = await demixer.initializeSignalsCustom(footprints, c, { cNonneg: true });
+    }
     // an error of the contours does not stop the step after them
-    showSignals(initialized).catch(showSignalsError);
+    showSignals(getInitializedSignals(initialized)).catch(showSignalsError);
     let seconds = (performance.now() - start) / 1000;
     const passValues = { ...nmfValues, sign: initialization.sign };
     seconds += await runPass(passValues, card, `pass 1 of ${nPasses}: `);
@@ -4003,9 +4014,12 @@ async function deconvolve(values, card) {
     const start = performance.now();
     const { frameRate } = runs.compression.values;
     const order = values.model === "AR(2)" ? 2 : 1;
-    const deconvolver = new Deconvolver(signals.nSignals, movie.nFrames, compressionBuffers.nFramesPadded);
+    const deconvolver = new Deconvolver(signals.nSignals, movie.nFrames, roundUp(movie.nFrames, 4));
+    // the traces of the out-of-core demixing go to the GPU from the memory of the page
+    const traces =
+        signals instanceof OutOfCoreSignalBuffers ? signals.getTracesBuffer() : signals.buffers.temporalDemixed;
     try {
-        await deconvolver.deconvolve(signals.buffers.temporalDemixed, {
+        await deconvolver.deconvolve(traces, {
             order,
             decayTime: values.decayTime,
             riseTime: order === 2 && values.decayTime !== null ? values.riseTime : null,
@@ -4215,6 +4229,8 @@ function hoverImages(event) {
 }
 
 createSteps();
+// the files of V of pages that are gone, after a reload, a close or a crash
+removeStaleFolders().catch((error) => console.warn("files of V of pages that are gone:", error));
 // the hash of the kernels of the tuner, which a stored config must have; the entries of the device menu and the tuning
 // of their adapters, after the close of the Safari notice and after the first-visit dialog if one has no stored config,
 // which the first drop waits for; a change of the menu sets the default adapter

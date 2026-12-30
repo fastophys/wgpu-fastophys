@@ -12,7 +12,6 @@ from threadpoolctl import ThreadpoolController
 
 from ..core._shader import ComputeShader
 from ..core._gpu import (
-    load_shader,
     set_constants_and_resources,
     create_buffer,
     create_empty_buffer,
@@ -212,22 +211,17 @@ class FluctuatingBaseline(GPUComputation):
         u_ds = indicator @ u_scaled
         u_ds.sort_indices()
 
-        # the downsampled movie of U V, [n_bins4, n_frames_padded]
+        # the downsampled movie of U V, [n_bins4, n_frames_padded], U downsampled as rows_combination.wgsl reads it
         self._movie_ds = create_empty_buffer(device, 16 * self._n_bins4 * self._n4)
-        shader = load_shader("rows_combination.wgsl")
-        set_constants_and_resources(
-            shader,
-            {"n4": self._n4},
-            {
-                0: create_buffer(device, u_ds.indptr.astype(np.uint32)),
-                1: create_buffer(device, u_ds.indices.astype(np.uint32)),
-                2: create_buffer(device, u_ds.data.astype(np.float32)),
-                3: compression.temporal_compressed,
-                4: create_empty_buffer(device, 16 * self._n_bins4 * self._n4),
-                5: self._movie_ds,
-            },
-        )
-        shader.dispatch(-(-self._n4 // 256), self._n_bins4)
+        self._u_ds = {
+            0: create_buffer(device, u_ds.indptr.astype(np.uint32)),
+            1: create_buffer(device, u_ds.indices.astype(np.uint32)),
+            2: create_buffer(device, u_ds.data.astype(np.float32)),
+        }
+        self._zeros_ds = create_empty_buffer(device, 16 * self._n_bins4 * self._n4)
+        encoder = self._new_encoder()
+        self._encode_downsampled_movie(encoder)
+        self._submit(encoder)
 
         # the tile columns of each column of U, for col_reduce
         _, cell_cols = compression.get_cell_structure()
@@ -248,6 +242,16 @@ class FluctuatingBaseline(GPUComputation):
         self._ring_rank_padded = None
         self._ring_term = None
         self._signals = None
+
+    def _encode_downsampled_movie(self, encoder: wgpu.GPUCommandEncoder):
+        """the downsampled movie of U V into _movie_ds, U downsampled times V (rows_combination.wgsl)"""
+        shader = self._shader("rows_combination", "downsampled")
+        set_constants_and_resources(
+            shader,
+            {"n4": self._n4},
+            {**self._u_ds, 3: self._compression.temporal_compressed, 4: self._zeros_ds, 5: self._movie_ds},
+        )
+        shader.encode(encoder, -(-self._n4 // 256), self._n_bins4)
 
     def set_signals(self, signals: SignalBuffers):
         """the (bin, signal) pairs of the downsampled footprints, recomputed when the support of a changes"""
@@ -305,11 +309,10 @@ class FluctuatingBaseline(GPUComputation):
         movie_t = self._buffer("movie_t", 16 * self._n_bins4 * self._n4)
         self._encode_transpose(encoder, "movie", movie, self._n_bins4, 4 * self._n4, movie_t, self._n_bins4)
 
-    def _gram_eig(
-        self, name: str, x: wgpu.GPUBuffer, n_rows: int, n_cols: int, k: int, encoder: wgpu.GPUCommandEncoder
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """eigenvalues (descending) and eigenvectors of the Gram matrix of the first k rows of x [n_rows, n_cols],
-        submits the encoder"""
+    def _encode_gram(
+        self, name: str, x: wgpu.GPUBuffer, n_rows: int, n_cols: int, encoder: wgpu.GPUCommandEncoder
+    ) -> wgpu.GPUBuffer:
+        """the Gram matrix [n_rows, n_rows] of x [n_rows, n_cols] into the buffer that it returns"""
         gram = self._buffer(f"{name}_gram", 4 * n_rows * n_rows)
         if Gram.supports(n_rows):
             g = self._gram(f"{name}_gram", n_rows)
@@ -318,6 +321,14 @@ class FluctuatingBaseline(GPUComputation):
             g = self._gemm(f"{name}_gram")
             g.set_arguments(x, x, gram, n_rows, n_rows, n_cols)
         g.encode(encoder)
+        return gram
+
+    def _gram_eig(
+        self, name: str, x: wgpu.GPUBuffer, n_rows: int, n_cols: int, k: int, encoder: wgpu.GPUCommandEncoder
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """eigenvalues (descending) and eigenvectors of the Gram matrix of the first k rows of x [n_rows, n_cols],
+        submits the encoder"""
+        gram = self._encode_gram(name, x, n_rows, n_cols, encoder)
         self._submit(encoder)
         h = read_buffer(gram, np.float32, (n_rows, n_rows))[:k, :k].astype(np.float64)
         eigenvalues, eigenvectors = np.linalg.eigh((h + h.T) / 2)
@@ -477,13 +488,24 @@ class FluctuatingBaseline(GPUComputation):
 
         Returns the background rank.
         """
-        device = pygfx.renderers.wgpu.get_shared().device
-        comp = self._compression
-        omegas = None if omegas is None else list(omegas)
-
         encoder = self._new_encoder()
         self._encode_movie(encoder)
         self._submit(encoder)
+        r = self._update_ring_left(background_rank, seed, None if omegas is None else list(omegas))
+        encoder = self._new_encoder()
+        self._encode_ring_right(encoder)
+        self._submit(encoder)
+        self._signals.set_ring_term_buffers(*self._ring_term, r)
+        return r
+
+    def _update_ring_left(self, background_rank: int | None, seed: int, omegas: list[np.ndarray] | None) -> int:
+        """
+        masknmf's lowrank_background_svd and its ring model up to q0 for ``update``: the background rank, estimated
+        first if None, q0 in the buffers of the ring term, which are reallocated when the padded rank changes, and
+        B^T G' [ring_rank_padded, n_bins4] in the buffer "bg", for q1 = (B^T G') M. Returns the background rank.
+        """
+        device = pygfx.renderers.wgpu.get_shared().device
+        comp = self._compression
 
         if background_rank is None:
             eigenvalues, _, _ = self._svd(self._background_sketch + 5, None if omegas is None else omegas.pop(0), seed)
@@ -514,7 +536,7 @@ class FluctuatingBaseline(GPUComputation):
                 create_empty_buffer(device, 4 * rrp * comp.n_frames_padded),
             )
             self._ring_rank_padded = rrp
-        q0, q1, q1_t = self._ring_term
+        q0 = self._ring_term[0]
 
         encoder = self._new_encoder()
         n_pixels = comp.fov_shape[0] * comp.fov_shape[1]
@@ -539,16 +561,22 @@ class FluctuatingBaseline(GPUComputation):
         set_constants_and_resources(shader, {"n_pixels": n_pixels, "n_j": r8}, {0: x_t, 1: wx_t, 2: weights})
         shader.encode(encoder, *dispatch_grid(-(-n_pixels // 256)))
         self._encode_projection(encoder, projector, wx_t, weights, r8, r, rrp, q0, "q0")
+        self._submit(encoder)
+        return r
+
+    def _encode_ring_right(self, encoder: wgpu.GPUCommandEncoder):
+        """q1 = (B^T G') M and its transpose into the buffers of the ring term, B^T G' in the buffer "bg" of
+        _update_ring_left"""
+        comp = self._compression
+        _, q1, q1_t = self._ring_term
+        rrp = self._ring_rank_padded
+        bg = self._buffers["bg"]
         g = self._gemm("q1")
-        g.set_arguments(bg_buffer, self._buffers["movie_t"], q1, rrp, comp.n_frames_padded, self._n_bins4)
+        g.set_arguments(bg, self._buffers["movie_t"], q1, rrp, comp.n_frames_padded, self._n_bins4)
         g.encode(encoder)
         g = self._gemm("q1_t")
-        g.set_arguments(self._buffers["movie_t"], bg_buffer, q1_t, comp.n_frames_padded, rrp, self._n_bins4)
+        g.set_arguments(self._buffers["movie_t"], bg, q1_t, comp.n_frames_padded, rrp, self._n_bins4)
         g.encode(encoder)
-        self._submit(encoder)
-
-        self._signals.set_ring_term_buffers(q0, q1, q1_t, r)
-        return r
 
     @one_blas_thread
     def reassign_background_to_signal(self, laplacian_offset: int, c_nonneg: bool = True) -> wgpu.GPUBuffer:
@@ -563,6 +591,31 @@ class FluctuatingBaseline(GPUComputation):
         """
         device = pygfx.renderers.wgpu.get_shared().device
         comp = self._compression
+        b = self._signals.buffers
+        n = self._signals.n_signals
+        rrp = self._signals.ring_rank_padded
+        n_frames_padded = comp.n_frames_padded
+        x = self.get_reassignment(laplacian_offset)
+        x_buffer = self._buffer("reassign_x", x.nbytes)
+        device.queue.write_buffer(x_buffer, 0, x)
+        encoder = self._new_encoder()
+        x_q1 = self._buffer("reassign_x_q1", 4 * n * n_frames_padded)
+        g = self._gemm("reassign_x_q1")
+        g.set_arguments(x_buffer, b["ring_right_t"], x_q1, n, n_frames_padded, rrp)
+        g.encode(encoder)
+        shader = self._shader("x_add_y", c_nonneg)
+        set_constants_and_resources(shader, {"nonneg": c_nonneg}, {0: b["temporal_demixed"], 1: x_q1})
+        shader.set_uniform(2, np.array([n * n_frames_padded, 0, 0, 0], dtype=np.uint32))
+        shader.encode(encoder, *dispatch_grid(-(-n * n_frames_padded // 256)))
+        self._submit(encoder)
+        return x_q1
+
+    @one_blas_thread
+    def get_reassignment(self, laplacian_offset: int) -> np.ndarray:
+        """X = (a^T L a)^-1 a^T L U q0 of ``reassign_background_to_signal`` [n_signals, ring_rank_padded], float32, 0
+        beyond the ring rank"""
+        device = pygfx.renderers.wgpu.get_shared().device
+        comp = self._compression
         signals = self._signals
         s = signals.structures
         b = signals.buffers
@@ -570,7 +623,6 @@ class FluctuatingBaseline(GPUComputation):
         r = signals.ring_rank
         rrp = signals.ring_rank_padded
         r8 = round_up(r, 8)
-        n_frames_padded = comp.n_frames_padded
         n_pixels = comp.fov_shape[0] * comp.fov_shape[1]
 
         # a^T L and a^T L a
@@ -608,23 +660,11 @@ class FluctuatingBaseline(GPUComputation):
         shader.encode(encoder, -(-r8 // 256), n)
         self._submit(encoder)
 
-        # X, in the columns of q0, and c += (X q1)^T
+        # X, in the columns of q0
         atl_u_q0 = read_buffer(atl_u_q0, np.float32, (n, r8))[:, :r].astype(np.float64)
         x = np.zeros((n, rrp), dtype=np.float32)
         x[:, :r] = np.linalg.lstsq(atla, atl_u_q0, rcond=None)[0]
-        x_buffer = self._buffer("reassign_x", x.nbytes)
-        device.queue.write_buffer(x_buffer, 0, x)
-        encoder = self._new_encoder()
-        x_q1 = self._buffer("reassign_x_q1", 4 * n * n_frames_padded)
-        g = self._gemm("reassign_x_q1")
-        g.set_arguments(x_buffer, b["ring_right_t"], x_q1, n, n_frames_padded, rrp)
-        g.encode(encoder)
-        shader = self._shader("x_add_y", c_nonneg)
-        set_constants_and_resources(shader, {"nonneg": c_nonneg}, {0: b["temporal_demixed"], 1: x_q1})
-        shader.set_uniform(2, np.array([n * n_frames_padded, 0, 0, 0], dtype=np.uint32))
-        shader.encode(encoder, *dispatch_grid(-(-n * n_frames_padded // 256)))
-        self._submit(encoder)
-        return x_q1
+        return x
 
     def apply_reassignment_background_term(self, x_q1: wgpu.GPUBuffer):
         """
@@ -633,6 +673,20 @@ class FluctuatingBaseline(GPUComputation):
         q0 -= P^T a (X q1) q1^T with P U's local projector. On the GPU, P^T (a C) with C = (X q1) q1^T, where masknmf
         computes (P^T a) C.
         """
+        comp = self._compression
+        signals = self._signals
+        n = signals.n_signals
+        rrp = signals.ring_rank_padded
+        encoder = self._new_encoder()
+        c = self._buffer("reassign_c", 4 * n * rrp)
+        g = self._gemm("reassign_c")
+        g.set_arguments(x_q1, signals.buffers["ring_right"], c, n, rrp, comp.n_frames_padded)
+        g.encode(encoder)
+        self._encode_reassigned_q0(encoder, c)
+        self._submit(encoder)
+
+    def _encode_reassigned_q0(self, encoder: wgpu.GPUCommandEncoder, c: wgpu.GPUBuffer):
+        """q0 -= P^T (a C) of ``apply_reassignment_background_term``, C [n_signals, ring_rank_padded] in c"""
         device = pygfx.renderers.wgpu.get_shared().device
         comp = self._compression
         signals = self._signals
@@ -643,12 +697,7 @@ class FluctuatingBaseline(GPUComputation):
         r8 = round_up(r, 8)
         n_pixels = comp.fov_shape[0] * comp.fov_shape[1]
 
-        # C [n_signals, rrp], then in r8 columns for cell_spmm
-        encoder = self._new_encoder()
-        c = self._buffer("reassign_c", 4 * n * rrp)
-        g = self._gemm("reassign_c")
-        g.set_arguments(x_q1, b["ring_right"], c, n, rrp, comp.n_frames_padded)
-        g.encode(encoder)
+        # C in r8 columns for cell_spmm
         c_padded = self._buffer("reassign_c_padded", 4 * n * r8)
         shader = self._shader("gather_columns", "reassign_c")
         set_constants_and_resources(
@@ -669,4 +718,3 @@ class FluctuatingBaseline(GPUComputation):
         set_constants_and_resources(shader, {"nonneg": False}, {0: b["ring_left"], 1: q0_change})
         shader.set_uniform(2, np.array([comp.rank * rrp, 0, 0, 0], dtype=np.uint32))
         shader.encode(encoder, *dispatch_grid(-(-comp.rank * rrp // 256)))
-        self._submit(encoder)

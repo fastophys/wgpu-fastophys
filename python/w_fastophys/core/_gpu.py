@@ -82,6 +82,50 @@ def read_buffer(buffer: wgpu.GPUBuffer, dtype, shape, offset: int = 0) -> np.nda
     return np.frombuffer(device.queue.read_buffer(buffer, offset, nbytes), dtype=dtype)[:n].reshape(shape)
 
 
+def read_buffers(reads: list[tuple[wgpu.GPUBuffer, type, tuple]]) -> list[np.ndarray]:
+    """download the values [shape] of each (buffer, dtype, shape) of reads from the start of the buffer in one
+    transfer, as read_buffer: all copied into one buffer that is then mapped for reading (encode_readback,
+    read_mapped_values)"""
+    device = pygfx.renderers.wgpu.get_shared().device
+    encoder = device.create_command_encoder()
+    staging, offsets = encode_readback(encoder, reads)
+    device.queue.submit([encoder.finish()])
+    staging.map_sync(wgpu.MapMode.READ)
+    return read_mapped_values(staging, offsets, reads)
+
+
+def encode_readback(
+    encoder: wgpu.GPUCommandEncoder, reads: list[tuple[wgpu.GPUBuffer, type, tuple]]
+) -> tuple[wgpu.GPUBuffer, np.ndarray]:
+    """copies of the values [shape] of each (buffer, dtype, shape) of reads from the start of the buffer into one new
+    buffer that maps for reading, encoded into encoder: returns the buffer and the byte offsets of the values in it"""
+    device = pygfx.renderers.wgpu.get_shared().device
+    sizes = [round_up(int(np.prod(shape)) * np.dtype(dtype).itemsize, 4) for _, dtype, shape in reads]
+    offsets = np.concatenate([[0], np.cumsum(sizes, dtype=np.int64)])
+    staging = device.create_buffer(
+        size=max(int(offsets[-1]), 4), usage=wgpu.BufferUsage.MAP_READ | wgpu.BufferUsage.COPY_DST
+    )
+    for (buffer, _, _), offset, nbytes in zip(reads, offsets, sizes):
+        if nbytes > 0:
+            encoder.copy_buffer_to_buffer(buffer, 0, staging, int(offset), nbytes)
+    return staging, offsets
+
+
+def read_mapped_values(
+    staging: wgpu.GPUBuffer, offsets: np.ndarray, reads: list[tuple[wgpu.GPUBuffer, type, tuple]]
+) -> list[np.ndarray]:
+    """the values of reads from the buffer of encode_readback at offsets, mapped for reading, which is then
+    destroyed"""
+    data = staging.read_mapped()
+    staging.destroy()
+    return [
+        np.frombuffer(data, dtype=dtype, count=int(np.prod(shape)), offset=int(offset)).reshape(shape)
+        if np.prod(shape) > 0
+        else np.empty(shape, dtype=dtype)
+        for (_, dtype, shape), offset in zip(reads, offsets)
+    ]
+
+
 def load_shader(
     filename: str,
     entry_point: str | None = None,

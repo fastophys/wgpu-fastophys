@@ -3,7 +3,7 @@ masknmf's maximin spline detrending (MaximinSplineDetrend) on the GPU, see Splin
 """
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import numpy as np
 import pygfx
@@ -411,47 +411,20 @@ class SplineDetrender(GPUComputation):
         batch_coefficients = self._buffer("coefficients", 4 * batch * rank4)
         maximin = self._set_maximin(traces, tiled_width, batches, int16_values, offset)
         # the coefficients: B^T y of each envelope by blocks of 64 frames and the solves in place, then one step of
-        # iterative refinement: each envelope replaced with y - B c, B^T (y - B c) in the same way, and the solutions
-        # added to the coefficients (spline_coefficients.wgsl, subtract_trend.wgsl, spline_solve.wgsl)
+        # iterative refinement: B^T (y - B c) in the same way, and the solutions added to the coefficients
+        # (_set_right_sides, spline_coefficients.wgsl, spline_solve.wgsl)
         corrections = self._buffer("corrections", 4 * batch * rank4)
         partials = self._buffer("partials", 4 * batch * self._n_blocks * self._n_slots)
-        product_constants = {
-            "rank": self._rank,
-            "rank4": rank4,
-            "n_frames": n_frames,
-            "n_frames_padded": n_frames_padded,
-            "n_slots": self._n_slots,
-        }
-        products = self._shader("spline_coefficients", entry_point="block_products")
-        set_constants_and_resources(
-            products, product_constants, {0: envelope, 1: self._basis, 2: self._frame_groups, 6: partials}
-        )
-        sum_resources = {2: self._frame_groups, 3: self._supports, 6: partials}
-        sums = self._shader("spline_coefficients", "coefficients", entry_point="block_sums")
-        set_constants_and_resources(sums, product_constants, {**sum_resources, 5: batch_coefficients})
-        correction_sums = self._shader("spline_coefficients", "corrections", entry_point="block_sums")
-        set_constants_and_resources(correction_sums, product_constants, {**sum_resources, 5: corrections})
+        encode_right_sides = self._set_right_sides(envelope, partials, batch_coefficients, corrections, batches)
         solve_constants = {"rank": self._rank, "rank4": rank4}
         solve = self._shader("spline_solve", entry_point="band_solve_traces")
         set_constants_and_resources(solve, solve_constants, {1: self._factor, 2: batch_coefficients})
         correct = self._shader("spline_solve", entry_point="band_solve_corrections")
         set_constants_and_resources(correct, solve_constants, {1: self._factor, 2: corrections, 4: batch_coefficients})
-        for shader in (products, sums, correction_sums):
-            shader.set_uniform(4, batches)
         for shader in (solve, correct):
             shader.set_uniform(3, batches)
         constants = {"n_frames": n_frames, "n_frames_padded": n_frames_padded, "n_vec4": rank4 // 4}
         trend_resources = {1: batch_coefficients, 2: self._basis, 4: self._frame_groups}
-        # y - B c of the envelopes, in rows from the first row of the buffer envelope: [n, 0, 0, 0] for each batch
-        if self._subtract_rows:
-            residuals = self._shader("subtract_trend_rows", "envelope")
-            set_constants_and_resources(residuals, constants, {0: envelope, **trend_resources})
-        else:
-            residuals = self._shader("subtract_trend", "envelope")
-            set_constants_and_resources(residuals, constants | {"tiled": False}, {0: envelope, **trend_resources})
-        envelope_batches = np.zeros_like(batches)
-        envelope_batches[:, 0] = batches[:, 0]
-        residuals.set_uniform(3, envelope_batches)
         rows = tiled_width is None and self._subtract_rows
         if rows:
             subtract = self._shader("subtract_trend_rows")
@@ -464,19 +437,9 @@ class SplineDetrender(GPUComputation):
         n_segments = -(-n_frames // self._segments[tiled_width is not None][0])
         for i, (n, first, _, _) in enumerate(batches.tolist()):
             maximin.encode(encoder, n_segments, *dispatch_grid(n), uniform_entry=i)
-            block_grid = dispatch_grid(-(-n * self._n_blocks * self._n_slots // 256))
-            sum_grid = dispatch_grid(-(-n * rank4 // 256))
-            # workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values
-            if self._subtract_rows:
-                residual_grid = dispatch_grid(-(-n // 16) * -(-n_frames // 64))
-            else:
-                residual_grid = dispatch_grid(-(-n * n_frames_padded // 256))
-            products.encode(encoder, *block_grid, uniform_entry=i)
-            sums.encode(encoder, *sum_grid, uniform_entry=i)
+            encode_right_sides(encoder, i, n, False)
             solve.encode(encoder, *dispatch_grid(-(-n // 256)), uniform_entry=i)
-            residuals.encode(encoder, *residual_grid, uniform_entry=i)
-            products.encode(encoder, *block_grid, uniform_entry=i)
-            correction_sums.encode(encoder, *sum_grid, uniform_entry=i)
+            encode_right_sides(encoder, i, n, True)
             correct.encode(encoder, *dispatch_grid(-(-n // 256)), uniform_entry=i)
             # workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values, or of 256 pairs of
             # int16 values
@@ -489,3 +452,65 @@ class SplineDetrender(GPUComputation):
                 encoder.copy_buffer_to_buffer(
                     batch_coefficients, 0, coefficients, 4 * (coefficients_offset + first) * rank4, 4 * n * rank4
                 )
+
+    def _set_right_sides(
+        self,
+        envelope: wgpu.GPUBuffer,
+        partials: wgpu.GPUBuffer,
+        coefficients: wgpu.GPUBuffer,
+        corrections: wgpu.GPUBuffer,
+        batches: np.ndarray,
+    ) -> Callable[[wgpu.GPUCommandEncoder, int, int, bool], None]:
+        """
+        The kernels of the right-hand sides of the solves of encode for the batches of envelopes. Returns a function of
+        (encoder, i, n, refinement) that encodes the right-hand sides of batch i of n envelopes y into coefficients,
+        B^T y, or with refinement into corrections, B^T (y - B c), c the coefficients of the first solve, after y - B c
+        replaces y in the buffer envelope (subtract_trend.wgsl): the partial sums of the blocks into partials
+        (block_products of spline_coefficients.wgsl), then their sums (block_sums)
+        """
+        n_frames, n_frames_padded, rank4 = self._n_frames, self._n_frames_padded, self._rank4
+        product_constants = {
+            "rank": self._rank,
+            "rank4": rank4,
+            "n_frames": n_frames,
+            "n_frames_padded": n_frames_padded,
+            "n_slots": self._n_slots,
+        }
+        products = self._shader("spline_coefficients", entry_point="block_products")
+        set_constants_and_resources(
+            products, product_constants, {0: envelope, 1: self._basis, 2: self._frame_groups, 6: partials}
+        )
+        products.set_uniform(4, batches)
+        sum_resources = {2: self._frame_groups, 3: self._supports, 6: partials}
+        sums = self._shader("spline_coefficients", "coefficients", entry_point="block_sums")
+        set_constants_and_resources(sums, product_constants, {**sum_resources, 5: coefficients})
+        correction_sums = self._shader("spline_coefficients", "corrections", entry_point="block_sums")
+        set_constants_and_resources(correction_sums, product_constants, {**sum_resources, 5: corrections})
+        for shader in (sums, correction_sums):
+            shader.set_uniform(4, batches)
+        constants = {"n_frames": n_frames, "n_frames_padded": n_frames_padded, "n_vec4": rank4 // 4}
+        trend_resources = {1: coefficients, 2: self._basis, 4: self._frame_groups}
+        # y - B c of the envelopes, in rows from the first row of the buffer envelope: [n, 0, 0, 0] for each batch
+        if self._subtract_rows:
+            residuals = self._shader("subtract_trend_rows", "envelope")
+            set_constants_and_resources(residuals, constants, {0: envelope, **trend_resources})
+        else:
+            residuals = self._shader("subtract_trend", "envelope")
+            set_constants_and_resources(residuals, constants | {"tiled": False}, {0: envelope, **trend_resources})
+        envelope_batches = np.zeros_like(batches)
+        envelope_batches[:, 0] = batches[:, 0]
+        residuals.set_uniform(3, envelope_batches)
+
+        def encode_right_sides(encoder: wgpu.GPUCommandEncoder, i: int, n: int, refinement: bool):
+            if refinement:
+                # workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values
+                if self._subtract_rows:
+                    grid = dispatch_grid(-(-n // 16) * -(-n_frames // 64))
+                else:
+                    grid = dispatch_grid(-(-n * n_frames_padded // 256))
+                residuals.encode(encoder, *grid, uniform_entry=i)
+            products.encode(encoder, *dispatch_grid(-(-n * self._n_blocks * self._n_slots // 256)), uniform_entry=i)
+            sum_grid = dispatch_grid(-(-n * rank4 // 256))
+            (correction_sums if refinement else sums).encode(encoder, *sum_grid, uniform_entry=i)
+
+        return encode_right_sides

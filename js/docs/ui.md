@@ -61,7 +61,7 @@ steps, in the order of `STEPS`:
 | Step | Title | Run button | Function of the run |
 |---|---|---|---|
 | `motionCorrection` | Motion correction | `motion-correct`, and the export button `export-motion-correction` | `motionCorrect` |
-| `compression` | Compression | `compress`, and `open-v-file`, "Open V file", after an out-of-core compression whose V the browser downloaded | `compress` |
+| `compression` | Compression | `compress` | `compress` |
 | `initialization` | Initialization | `initialize` | `initialize` |
 | `demixing` | Demixing | `demix`, and the export button `export-demixing` | `demix` |
 | `deconvolution` | Deconvolution | `deconvolve` | `deconvolve` |
@@ -122,11 +122,7 @@ The status of a card is in its header:
 runs, and the values of the card have no errors. The motion correction also needs a raw movie that starts with it.
 The compression of a raw movie without a run of the motion correction needs valid values in the card of the motion
 correction, because it estimates the shifts with them. The initialization needs the result of the compression, the
-demixing the result of the initialization, and the deconvolution the result of the demixing. After an out-of-core
-compression, the step after the compression also needs the open file of V, V in the GPU memory, and at most the frames
-that the local correlation image holds on the device (`getOutOfCoreBlock`): 32 frames per invocation of a workgroup,
-`LocalCorrelationImage.getMaxFrames`, 32,768 with 1,024 invocations. Without V in the GPU memory, or with more
-frames, its card says: "This step needs V in GPU memory and at most 32,768 frames."
+demixing the result of the initialization, and the deconvolution the result of the demixing.
 
 After each change of a value, `storeValues` writes the values of the cards into `localStorage` (`VALUES_KEY`), as the
 user set them (`userValues`): without the frame rate, and with the value of the user of a locked field. `createSteps`
@@ -189,7 +185,7 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `renderer` | The `THREE.WebGPURenderer` of the image canvas, on `device`. | `loadMovie`, at the first drop |
 | `scene`, `camera` | The three.js scene and its `OrthographicCamera`. | `loadMovie`. `resize` sets the left and right of the camera. |
 | `movie`, `movieName` | The `TiffMovie`, the `ScanImageTiff` of a ScanImage file, the `Hdf5Movie` or `ZarrMovie` of an array of an HDF5 file or a zarr folder, or the `AviMovie` of the AVI files of a folder. Its name, with the path of the array in an HDF5 file or a folder. | `loadMovie` |
-| `opening` | `true` while `loadMovie` opens a movie. | `loadMovie` |
+| `opening`, `exporting` | `true` while `loadMovie` opens a movie, and while `downloadDemixingResults` writes the HDF5 file of the results. | `loadMovie`, `downloadDemixingResults` |
 | `raw`, `imageNames` | Whether the movie is a raw movie, of 8-bit or 16-bit integers. The names of the images of the row: `RAW_IMAGE_NAMES` for a raw movie, else `IMAGE_NAMES`. | `loadMovie` |
 | `movieTexture`, `movieRange` | The `r32float` texture of the movie frame that the movie image shows, and the contrast range of the movie image. | `addMovieImage`, `loadMovie`. `showFrame` writes the texture. |
 | `cards`, `exportButton`, `exportResultsButton` | The `StepCard` of each step by step, the export button of the card of the motion correction, and the export button of the card of the demixing. | `createSteps` |
@@ -198,10 +194,8 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `runs` | The last run of each step by step: `{ values, detail }`, the values of the card at the run and the text after the status. `null` without a result. | `runStep`, `prepareRun`, and `compress` for the shifts that it estimates |
 | `gpuStep` | The index in `STEP_ORDER` of the last step that ran on the GPU since `clearImages`, -1 after it. | `prepareRun`, `clearImages` |
 | `motionCorrection` | The motion correction of the raw movie: the result of `motionCorrect`, of `compress` or of `loadMotionCorrection`, on the CPU, or `null`. | `showMotionCorrection`, `prepareRun` |
-| `compression`, `compressionBuffers` | The result of `compress` on the CPU, and its `CompressionBuffers` on the GPU. After an out-of-core compression, the result of `toCompression` if V fits in one storage binding, else the `OutOfCoreCompression`, once its file of V is open. | `showCompression`, `prepareRun` |
-| `outOfCoreCompression`, `outOfCoreFrames`, `fileTrace` | The `OutOfCoreCompression` of the last out-of-core compression, or `null`. While V stays in its file: the `OutOfCoreFrames` of the compressed image, and the trace of the region after the compression, `{ pixels, buffer, getValue }`. | `compressOutOfCore`, `showFileCompression`, `computeMovieTraces`; `prepareRun`, `clearImages` and `clearMovie` remove them |
-| `vFolder`, `vFileButton`, `openingVFile` | The folder of the files of V that the click of the run chose in Chromium, else `null`. The button "Open V file", and `true` while `openVFile` opens the file. | `chooseVFolder`, `createSteps`, `openVFile` |
-| `blockedStep` | The step whose card shows why it cannot run after an out-of-core compression, or `null`. | `updateSteps` |
+| `compression`, `compressionBuffers` | The result of `compress` on the CPU, and its `CompressionBuffers` on the GPU. After an out-of-core compression, the result of `toCompression` if the later steps run in the GPU memory, else the `OutOfCoreCompression`. | `showCompression`, `prepareRun` |
+| `outOfCoreCompression`, `outOfCoreFrames`, `fileTrace` | The `OutOfCoreCompression` of the last out-of-core compression, or `null`. While V stays in its file: the `OutOfCoreFrames` of the compressed image, those of the demixing tab, and the trace of the region after the compression, `{ pixels, buffer, getValue }`. | `compressOutOfCore`, `showFileCompression`, `computeMovieTraces`; `prepareRun`, `clearImages` and `clearMovie` remove them |
 | `region`, `movieTrace` | The region of the compression tab, the indices of its pixels in the field of view as a sorted `Uint32Array`, or `null`, and the last trace of the movie before the compression, `{ pixels, values }`. Both stay for a new run of a later step. | `setRegion`, `computeMovieTraces`, `prepareRun`, `clearMovie` |
 | `regionOverlay`, `regionTraces` | The overlay of the region over the images of the compression, and the `RegionTraces` of the compression. | `showCompression` |
 | `requestedTrace`, `tracing` | The region whose trace before the compression `setRegion` asked for during the computation of another one, and the promise of those computations. | `setRegion`, `computeMovieTraces` |
@@ -222,8 +216,8 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `colorbarSpan` | The width of a colorbar in the units of the scene, pixels of the movie. | `resize` |
 | `view` | A vec4 uniform: first column, first row, width and height of the view, in pixels. | `loadMovie`, `zoomImages`, `pan` |
 | `frames` | The `DemixingFrames`. | `showCompression` |
-| `demixer` | The `Demixer`, after the first initialization. | `computeInitialization` |
-| `signals` | The `SignalBuffers` that the AC and residual images show. | `showSignals` |
+| `demixer` | The `Demixer`, or the `OutOfCoreDemixer` of an out-of-core compression whose later steps run out of core, after the first initialization. | `computeInitialization`, `createDemixer` |
+| `signals` | The `SignalBuffers` that the AC and residual images show, or the `OutOfCoreSignalBuffers` of an `OutOfCoreDemixer`. | `showSignals` |
 | `deconvolution` | `{ deconvolver, signals }` of the last deconvolution: its `Deconvolver`, whose outputs stay on the GPU, and the `SignalBuffers` that it deconvolved, or `null`. | `deconvolve`, `removeDeconvolution`, `clearImages` |
 | `rois` | `{ signals, contours, centers, values }` of the signals of the last contours. | `updateRois` |
 | `chosenSignals`, `hoveredSignal` | The chosen signals in the order of their choice, `{ signal, color }` each, `color` the index of its color in `GLASBEY_LIGHT`, and the chosen signal under the pointer, or `null`. | `chooseSignal`, `hoverSignal`, `showSignals`, `clearImages` |
@@ -316,8 +310,8 @@ dataset", and the start dialog shows the dataset menu (`startDialog.chooseArray`
 and the dtype of an array. A choice opens that array with `loadMovie`. If there is no such array, the status shows an
 error.
 
-`isBusy()` is `true` while a movie opens and while a step runs. A drop during this time shows "wait for the end of the
-running step, then drop the file again".
+`isBusy()` is `true` while a movie opens, while a step runs and while the page writes the HDF5 file of the results. A
+drop during this time shows "wait for the end of the running step, then drop the file again".
 
 A test cannot give the entry of a folder. So `dropFile` of `tests/helpers.mjs` drops the Files of an input with
 `webkitdirectory`. `getDroppedFolder` reads the paths of these Files in the folder from `webkitRelativePath`.
@@ -548,27 +542,40 @@ compression." The lock is `setLock` of the card (`Form.setLock`): the field keep
 `setValues` changes during the lock and which the stored values keep. A movie with fewer frames, or no movie, unlocks
 the switch, and it shows the value of the user again.
 
-1. In Chromium, the click of the run asks for a folder (`chooseVFolder`, `showDirectoryPicker`) while the click still
-   allows a file dialog. A close of the dialog without a folder cancels the run.
-2. `compressOutOfCore` runs `OutOfCoreCompressor.compress` with the values of the card, an `OutOfCoreDetrender` of the
-   compression detrender of the pipeline (`getSplineParameters`), and the motion correction as `compress` gives it. V
-   goes to the file `<movie>_v.bin`: in the folder (`FolderVWriter`), else to a download (`DownloadVWriter`). Before
-   the reads, `prepare` registers the service worker of the download, so that a window without service workers, such
-   as a private window, stops the run at once. The download starts at the first chunk of V. An error or an abort ends
-   the download as failed.
-3. After a download, the card says "Open the V file you just downloaded to view the compressed movie and run the next
-   steps." and shows the button "Open V file". The tab of the compression shows the movie alone until then. A click
-   opens a file dialog with a new hidden file input (`chooseVFile`), because Firefox opens one file dialog of an input
-   at a time. `openVFile` checks the size of the file: for another size, the card shows the
-   error, for example "wrong_v.bin has 1,024 bytes, but the V file of this compression has 407,669,760 bytes."
-4. With the file of V, `showOutOfCoreCompression` shows the compression. If V fits in one storage binding
-   (`fitsGpuBinding`), `toCompression` reads V into a compression in memory, which `showCompression` shows as after
-   `compress`, and all later steps can run on it. Else `showFileCompression` shows it from the file: `OutOfCoreFrames`
-   computes the compressed frame of each frame from its row of V, the region traces after the compression come from
-   the file (`fileTrace`), and the later steps cannot run (`getOutOfCoreBlock`). Then `computeMaxImages` computes the
+1. The click of the run asks the browser for persistent storage (`requestPersistentStorage` in `out_of_core/v_file.js`),
+   because the browser shows its prompt only in a click. Without it, Firefox allows 10 GiB for the site. Nothing waits
+   for the answer.
+2. `compressOutOfCore` removes the files of V of the page (`removeVFiles`) and opens the folder of the page in the
+   origin private file system (OPFS) of the site (`checkVFolder`). A window without OPFS, such as a private window,
+   stops the run at once: "This window cannot store the V file: browser storage is off, as in a private window."
+3. `OutOfCoreCompressor.compress` runs with the values of the card, an `OutOfCoreDetrender` of the compression
+   detrender of the pipeline (`getSplineParameters`), and the motion correction as `compress` gives it. V goes to the
+   file `v.bin` of the folder (`VFile`). A file larger than the space left for the site stops the run, for example:
+   "The V file needs 12.3 GiB of browser storage, but this site can store only 9.8 GiB more. Allow this site to use
+   persistent storage, or free disk space, then run the step again." An error or an abort removes the file.
+4. `showOutOfCoreCompression` shows the compression. If V fits in one storage binding (`fitsGpuBinding`) and the movie
+   has at most the frames of the demixing (`LocalCorrelationImage.getMaxFrames`), `toCompression` reads V into a
+   compression in memory, which `showCompression` shows as after `compress`, and the later steps run as after
+   `compress`. Else `showFileCompression` shows it from the file: `OutOfCoreFrames` computes the compressed frame of
+   each frame from its row of V, the region traces after the compression come from the file (`fileTrace`), and the
+   later steps run out of core, see "The steps after an out-of-core compression". Then `computeMaxImages` computes the
    max projection of the compressed movie, from the file if V stays there.
 
-The page writes V only into the folder or the download, never into the browser storage.
+Each page has its own folder in OPFS, `fastophys-v-` and a random UUID, and holds a Web Lock of its name while it
+lives. The files of V of the page go when a new movie opens (`clearMovie`) or the compression runs again
+(`prepareRun`). At its load, a page removes the folders whose lock no page holds (`removeStaleFolders`): those of the
+pages before a reload, a close or a crash.
+
+### The steps after an out-of-core compression
+
+With V in its file, the steps after the compression run out of core, with the same cards, values, statuses and tabs:
+
+| Step | Computation |
+|---|---|
+| Filters | `OutOfCoreFilters` in place of `CompressionFilters` (`filterCompression`): the global signal filter subtracts the global signal where the highpass reads V, and the spatial highpass writes its V into the file `v_highpassed.bin` of the folder of the page. The click of the run asks for persistent storage, as that of the compression. `showFilters` shows both from their files (`OutOfCoreFrames`). |
+| Initialization, demixing | An `OutOfCoreDemixer` in place of the `Demixer` (`createDemixer`). Its local correlation images come from windows of 10,000 frames that overlap by half, so the demixing detrender is that of a window (`getDemixingDetrender`). Its signals hold their traces in the memory of the page: `OutOfCoreSignalBuffers` gives them to the frames, the contours and the plots (`getInitializedSignals`, `getDemixerSignals`). |
+| Deconvolution | As after `compress`: the traces of the signals of the last pass in one storage buffer (`OutOfCoreSignalBuffers.getTracesBuffer`). |
+| Export | `OutOfCoreDemixer.getResults` with the demixing detrender, then the HDF5 file as after `compress`, with V from its file. |
 
 ### The initialization: `initialize(values, card)`
 
@@ -618,9 +625,10 @@ merges, deletions, mask expansions and despeckle. The values of `a` and `c` chan
 ### The deconvolution: `deconvolve(values, card)`
 
 1. `new Deconvolver(nSignals, nFrames, nFramesPadded)` for the signals of the last pass (`deconvolution.js`).
-2. `deconvolver.deconvolve(signals.buffers.temporalDemixed, { order, decayTime, riseTime, frameRate, onProgress })`
-   runs oasis's `deconvolve` on the trace of each signal, with the model of the card: AR(1) on the GPU, AR(2) in Web
-   Workers. The decay time of the card, and for AR(2) its rise time, give g at the frame rate of the compression.
+2. `deconvolver.deconvolve(traces, { order, decayTime, riseTime, frameRate, onProgress })`, with `traces`
+   `signals.buffers.temporalDemixed`, or `signals.getTracesBuffer()` for the `OutOfCoreSignalBuffers` of an out-of-core
+   demixing, runs oasis's `deconvolve` on the trace of each signal, with the model of the card: AR(1) on the GPU, AR(2)
+   in Web Workers. The decay time of the card, and for AR(2) its rise time, give g at the frame rate of the compression.
    Without the decay time, the deconvolution estimates g of each trace. The progress bar counts the signals.
 3. `deconvolution` keeps the `Deconvolver` and the signals that it deconvolved. Its outputs stay on the GPU.
    `updateSignalPlots` adds the fit and the spikes of the chosen signals to the signal plots.
@@ -635,12 +643,20 @@ An error or an abort destroys the outputs of the run. The demixing keeps its res
 
 ### Export of the demixing results: `downloadDemixingResults()`
 
-`demixer.getResults()` reads back masknmf's `DemixingResults` of the last pass, and `exportDemixingResults` gives the
-bytes of its HDF5 file. After a deconvolution of these signals, the file also holds the group `Deconvolution`
-(`Deconvolver.getResults`): oasis's `c` and `s` `[n_frames, n_signals]`, and `b`, `g`, `sn` and `lam` `[n_signals]`.
-The page downloads the bytes as `<movie name>_2p_results.hdf5`, or `<movie name>_1p_results.hdf5` with the one-photon
-pipeline: the names of the export of the Python version. `updateSteps` disables the export button while a step runs and
-without a run of the demixing.
+`demixer.getResults()` reads back masknmf's `DemixingResults` of the last pass, and `writeDemixingResults` writes its
+HDF5 file from its start to its end (`writeHdf5` in `io/hdf5_writer.js`). After a deconvolution of these signals, the
+file also holds the group `Deconvolution` (`Deconvolver.getResults`): oasis's `c` and `s` `[n_frames, n_signals]`, and
+`b`, `g`, `sn` and `lam` `[n_signals]`. The download has the name `<movie name>_2p_results.hdf5`, or
+`<movie name>_1p_results.hdf5` with the one-photon pipeline: the names of the export of the Python version.
+
+`createDownloadWriter` gives the writer of the download (`io/download.js`). A `DownloadWriter` streams the parts through
+the service worker `io/download_worker.js`: the first part starts the download, and each next part goes when the
+browser asks for more data. So the page never holds the whole file, whose V can be larger than its memory. Without
+service workers, as in a private window, a `MemoryDownloadWriter` keeps the parts in the memory of the page and gives
+them to the browser at the end. An error ends the download as failed, and the error dialog shows it.
+
+While the file is written, `exporting` is `true`: `isBusy` is then true, so no step can run, and `updateSteps` disables
+the export button, as while a step runs and without a run of the demixing.
 
 ### A new frame: `showFrame(t)`
 
@@ -871,8 +887,8 @@ labels show the names of the signals but no values:
 
 | Rows | Content |
 |---|---|
-| One per chosen signal | Its trace, row `i` of `temporalDemixed`, times the mean of the values of its footprint on its support, as masknmf's demixing viewer scales a trace ("lam to scale"): the units of the compressed movie (`writeSignalLines`, `writeScaledTraces` of `RegionTraces`). |
-| One per chosen signal, with the compressed switch | The mean of the compressed movie U V without rescaling over the support of its footprint, masknmf's `compression_array_roi_averages` (`writeCompressedMeans`): a line in the color of the signal mixed halfway to white, under its trace (`underlay`), in the same subplot and range. |
+| One per chosen signal | Its trace, row `i` of `temporalDemixed`, times the mean of the values of its footprint on its support, as masknmf's demixing viewer scales a trace ("lam to scale"): the units of the compressed movie (`writeSignalLines`, `writeScaledTraces` of `RegionTraces`). For an out-of-core demixing, the traces of the chosen signals come from the memory of the page (`OutOfCoreSignalBuffers.getTraceBuffer`). |
+| One per chosen signal, with the compressed switch | The mean of the compressed movie U V without rescaling over the support of its footprint, masknmf's `compression_array_roi_averages` (`writeCompressedMeans`): a line in the color of the signal mixed halfway to white, under its trace (`underlay`), in the same subplot and range. With V in its file, `getFileCompressedMeans` reads V in chunks, and the lines show the means when the read ends. |
 | One per chosen signal, after the deconvolution of the signals shown | The fit b + c of its deconvolution, `calcium` of the `Deconvolver` times the scale of its trace plus that scale times b (the constant of `writeScaledTraces`): a white line over its trace, named `fit`, in the same subplot and range (`getFitRow`). |
 | One per chosen signal, after the deconvolution | Its spikes s, `spikes` of the `Deconvolver` times the scale of its trace: a line in the color of the signal mixed halfway to white, named `spikes`, in the same subplot and range. |
 
@@ -1231,8 +1247,9 @@ does not offer it: a new run of the initialization or of the demixing starts fro
 - The UI reads the first saved channel of a ScanImage file.
 - One pass. No export of the results, which is masknmf's `DemixingResults`.
 - A new run of a step discards the results of the steps after it.
-- After an out-of-core compression whose V does not fit in one storage binding, the later steps cannot run. The page
-  has no filters and no demixing out of core.
+- The files of V of an out-of-core compression need space in the browser storage of the site: 10 GiB in Firefox, more
+  once the user allows persistent storage. A private window has none, and the out-of-core compression stops there.
+- The out-of-core demixing holds the traces of its signals in the memory of the page: 8 bytes per frame and signal.
 - The colorbars change the contrast limits only.
 - The images of one tab in one row, one to three. In a small window the images are small.
 - The plots have no zoom of the time axis.

@@ -155,7 +155,7 @@ export function createTemporalBuffer(v, rank, nFrames) {
  * python/w_fastophys/compress/_buffers.py
  */
 export class CompressionBuffers {
-    /** compression: the result of Compressor.compress */
+    /** compression: the result of Compressor.compress, or with v null for U alone (temporalCompressed null) */
     constructor(compression) {
         const [nFrames, height, width] = compression.shape;
         // (height, width) of the field of view
@@ -222,9 +222,10 @@ export class CompressionBuffers {
             tiles: createBuffer(tiles[1]),
         };
 
-        // time padded to a multiple of 4 so rows of V can be read with vec4 loads
+        // time padded to a multiple of 4 so rows of V can be read with vec4 loads; no V for an out-of-core compression
         this.nFramesPadded = roundUp(nFrames, 4);
-        this.temporalCompressed = createTemporalBuffer(compression.v, this.rank, nFrames);
+        this.temporalCompressed =
+            compression.v === null ? null : createTemporalBuffer(compression.v, this.rank, nFrames);
         this.meanImage = createBuffer(compression.meanImage);
         this.noiseVarianceImage = createBuffer(compression.noiseStdImage);
     }
@@ -242,11 +243,15 @@ export class CompressionBuffers {
     /**
      * the compression with U, its local projector and their structures of this one, the temporal buffer
      * temporalCompressed [rank, n_frames_padded] and the images meanImage and noiseImage [height * width], as the
-     * filters of a compression make them (filters.js)
+     * filters of a compression make them (filters.js), of nFrames frames if given, else of the frames of this one
      */
-    withTemporal(temporalCompressed, meanImage, noiseImage) {
+    withTemporal(temporalCompressed, meanImage, noiseImage, nFrames = null) {
         const compression = Object.assign(Object.create(CompressionBuffers.prototype), this);
         compression.temporalCompressed = temporalCompressed;
+        if (nFrames !== null) {
+            compression.nFrames = nFrames;
+            compression.nFramesPadded = roundUp(nFrames, 4);
+        }
         compression.meanImage = createBuffer(meanImage);
         compression.noiseVarianceImage = createBuffer(noiseImage);
         return compression;

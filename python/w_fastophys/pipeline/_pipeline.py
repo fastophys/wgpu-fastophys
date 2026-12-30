@@ -4,6 +4,7 @@ OnePhotonPipeline, and the two-photon pipeline (TwoPhotonCalciumPipeline), see T
 """
 
 import dataclasses
+import gc
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from pathlib import Path
@@ -28,7 +29,14 @@ from ..compress._compressor import Compressor
 from ..compress._filters import CompressionFilters
 from ..demix._demixer import Demixer
 from ..motion_correct._correctors import PiecewiseRigidMotionCorrector, RigidMotionCorrector
-from ..out_of_core import OutOfCoreCompression, OutOfCoreCompressor, OutOfCoreDetrender, OutOfCoreFilters
+from ..out_of_core import (
+    OutOfCoreCompression,
+    OutOfCoreCompressor,
+    OutOfCoreDemixer,
+    OutOfCoreDetrender,
+    OutOfCoreFilters,
+    OutOfCoreSplineDetrender,
+)
 
 
 def get_spline_detrender(n_frames: int, frame_rate: float, *args, **kwargs) -> SplineDetrender:
@@ -117,7 +125,8 @@ class CalciumPipeline(ABC):
     compression, ``demix_unfiltered`` those on the compression, the first from the signals of the filtered passes, and
     ``export`` writes the results of the last pass. compress optionally runs out of core, for movies whose frames do
     not fit in the GPU memory: the compression and its filters then write V to files, and the demixing runs on their
-    copies in the GPU memory if V fits. Not ported: the denoised compression (the Compressor compresses as
+    copies in the GPU memory if V fits, or optionally out of core too (OutOfCoreDemixer), its traces in files. Not
+    ported: the denoised compression (the Compressor compresses as
     CompressStrategy does), the raw traces (estimate_temporal_demixed_raw), the infill of bad frames and negative
     indicators. A subclass gives the configs of its pipeline, its filters in the GPU memory and out of core, and the
     arguments of get_spline_parameters after the frames and the frame rate of the detrenders of its run,
@@ -150,18 +159,46 @@ class CalciumPipeline(ABC):
         self._demixing_detrender = None
 
         # masknmf's registration array and shift mask of motion_correct, the metrics of the motion correction
-        # (MotionCorrectionMetrics) of motion_correct with metrics or of compute_motion_correction_metrics,
-        # (CompressionBuffers, compression results) of compress, the OutOfCoreCompressions of an out-of-core compress,
-        # the demixer of the current demixing and the results of demix_unfiltered
+        # (MotionCorrectionMetrics) of motion_correct with metrics or of compute_motion_correction_metrics, the
+        # OutOfCoreCompressions of an out-of-core compress, (CompressionBuffers, compression results) of compress in the
+        # GPU memory (compression, filtered_compression), the demixer of the current demixing and the results of
+        # demix_unfiltered
         self.registration = None
         self.shift_mask = None
         self.motion_correction_metrics = None
-        self.compression = None
-        self.filtered_compression = None
         self.out_of_core_compression = None
         self.out_of_core_filtered_compression = None
+        self._gpu_compressions = {"compression": None, "filtered_compression": None}
         self.demixer = None
         self.results = None
+
+    @property
+    def compression(self) -> tuple[CompressionBuffers, dict] | None:
+        """(CompressionBuffers, compression results) of compress in the GPU memory: after an out-of-core compress the
+        copy of its compression, made at the first use (get_gpu_compression), None if V does not fit in a binding"""
+        return self._get_gpu_compression("compression", self.out_of_core_compression)
+
+    @compression.setter
+    def compression(self, value: tuple[CompressionBuffers, dict] | None):
+        self._gpu_compressions["compression"] = value
+
+    @property
+    def filtered_compression(self) -> tuple[CompressionBuffers, dict] | None:
+        """compression for the filtered compression"""
+        return self._get_gpu_compression("filtered_compression", self.out_of_core_filtered_compression)
+
+    @filtered_compression.setter
+    def filtered_compression(self, value: tuple[CompressionBuffers, dict] | None):
+        self._gpu_compressions["filtered_compression"] = value
+
+    def _get_gpu_compression(
+        self, name: str, out_of_core: OutOfCoreCompression | None
+    ) -> tuple[CompressionBuffers, dict] | None:
+        """the compression name in the GPU memory, after an out-of-core compress the copy of out_of_core at the first
+        use"""
+        if self._gpu_compressions[name] is None and out_of_core is not None:
+            self._gpu_compressions[name] = get_gpu_compression(out_of_core)
+        return self._gpu_compressions[name]
 
     @abstractmethod
     def _get_configs(self) -> dict:
@@ -218,8 +255,8 @@ class CalciumPipeline(ABC):
         (OutOfCoreCompressor, OutOfCoreFilters): the movie is read twice in chunks of streaming_chunk_frames frames, by
         default from the free GPU memory, and the files of V of the compression and of its filtered compression go to
         v_folder, v.bin and v_highpassed.bin. out_of_core_compression and out_of_core_filtered_compression hold them,
-        and compression and filtered_compression their copies in the GPU memory for the demixing, or None if V does not
-        fit in a binding (get_gpu_compression).
+        and compression and filtered_compression their copies in the GPU memory for the demixing in the GPU memory,
+        made at their first use, or None if V does not fit in a binding (get_gpu_compression).
         """
         config = self._configs["compress_config"]
         dataset = self._movie if self.registration is None else self.registration
@@ -267,32 +304,72 @@ class CalciumPipeline(ABC):
         )
         self.out_of_core_compression = compressor.compress(dataset, v_folder / "v.bin", seed=seed, detrender=detrender)
         self.out_of_core_filtered_compression = self._filter_out_of_core(self.out_of_core_compression, v_folder, seed)
-        self.compression = get_gpu_compression(self.out_of_core_compression)
-        self.filtered_compression = get_gpu_compression(self.out_of_core_filtered_compression)
+        # their copies in the GPU memory are made at the first use
+        self.compression = self.filtered_compression = None
 
-    def demix_filtered(self) -> Iterator[tuple[int, int]]:
+    def demix_filtered(self, out_of_core: bool = False) -> Iterator[tuple[int, int]]:
         """the passes of masknmf's filtered_demixing_config on the filtered compression, a generator of (pass,
-        iteration) after each iteration"""
-        self._check_gpu_compression(self.filtered_compression)
-        self.demixer = Demixer(*self.filtered_compression, self._frame_batch_size)
+        iteration) after each iteration. With out_of_core, on the filtered compression of an out-of-core compress
+        (OutOfCoreDemixer)."""
+        self._release_demixer()
+        if not out_of_core:
+            self._check_gpu_compression(self.filtered_compression)
+            self.demixer = Demixer(*self.filtered_compression, self._frame_batch_size)
+        else:
+            self.demixer = self._create_out_of_core_demixer(self.out_of_core_filtered_compression)
         yield from self._run_passes(self._configs["filtered_demixing_config"].DemixingConfigs)
 
-    def demix_unfiltered(self) -> Iterator[tuple[int, int]]:
+    def demix_unfiltered(self, out_of_core: bool = False) -> Iterator[tuple[int, int]]:
         """
         The passes of masknmf's unfiltered_demixing_config on the compression, the first from the signals of
         demix_filtered (a custom initialization, their footprints without the explicit zeros that masknmf's dense
-        export drops), a generator of (pass, iteration) after each iteration. Then the results of the last pass.
+        export drops), a generator of (pass, iteration) after each iteration. Then the results of the last pass. With
+        out_of_core, on the compression of an out-of-core compress after an out-of-core demix_filtered.
         """
-        signals = self.demixer.signals
-        a = signals.get_a()
-        nonzero = a.values() != 0
-        a = torch.sparse_coo_tensor(a.indices()[:, nonzero], a.values()[nonzero], a.shape).coalesce()
         passes = self._configs["unfiltered_demixing_config"].DemixingConfigs
-        first = dataclasses.replace(passes[0], InitConfig=CustomInitConfig(a, signals.get_c(), c_nonneg=True))
-        self._check_gpu_compression(self.compression)
-        self.demixer = Demixer(*self.compression, self._frame_batch_size)
-        yield from self._run_passes([first, *passes[1:]])
+        if not out_of_core:
+            signals = self.demixer.signals
+            a = signals.get_a()
+            nonzero = a.values() != 0
+            a = torch.sparse_coo_tensor(a.indices()[:, nonzero], a.values()[nonzero], a.shape).coalesce()
+            c = signals.get_c()
+            self._check_gpu_compression(self.compression)
+            self._release_demixer()
+            self.demixer = Demixer(*self.compression, self._frame_batch_size)
+            initial = self.demixer.initialize_signals_custom(a, c, c_nonneg=True)
+        else:
+            if not isinstance(self.demixer, OutOfCoreDemixer):
+                raise ValueError(
+                    "the out-of-core demix_unfiltered starts from the signals of an out-of-core demix_filtered"
+                )
+            signals = self.demixer.get_signals()
+            nonzero = signals.a_values != 0
+            signals = dataclasses.replace(
+                signals,
+                a_pixels=signals.a_pixels[nonzero],
+                a_signals=signals.a_signals[nonzero],
+                a_values=signals.a_values[nonzero],
+            )
+            self._release_demixer()
+            self.demixer = self._create_out_of_core_demixer(self.out_of_core_compression)
+            initial = self.demixer.initialize_signals_custom(signals, c_nonneg=True)
+        yield from self._run_passes(passes, initial)
         self.results = self.demixer.get_results()
+
+    def _release_demixer(self):
+        """frees the GPU memory of the demixer before the next one: its buffers by name and the chunks of V of the
+        OutOfCoreDemixer now, the rest by the cycle collector, as the OutOfCoreDemixer is in reference cycles of the
+        callbacks of its steps"""
+        if self.demixer is not None:
+            self.demixer.destroy()
+        self.demixer = None
+        gc.collect()
+
+    def _create_out_of_core_demixer(self, compression: OutOfCoreCompression | None) -> OutOfCoreDemixer:
+        """the OutOfCoreDemixer of compression, the compression of an out-of-core compress"""
+        if compression is None:
+            raise ValueError("the out-of-core demixing needs the compression of an out-of-core compress (v_folder)")
+        return OutOfCoreDemixer(compression, frame_batch_size=self._frame_batch_size)
 
     def export(self, path: str | Path):
         """masknmf's DemixingResults of demix_unfiltered to the hdf5 file path"""
@@ -333,30 +410,39 @@ class CalciumPipeline(ABC):
             return RigidMotionCorrector(**parameters)
         raise ValueError(f"only the rigid and the piecewise rigid motion corrections are ported, not {config}")
 
-    def _run_passes(self, passes: list) -> Iterator[tuple[int, int]]:
-        """masknmf's run_multipass: the initialization and demix of each pass, with the demixing detrender, until an
-        initialization without signals, which raises for the first pass"""
+    def _run_passes(self, passes: list, signals=None) -> Iterator[tuple[int, int]]:
+        """masknmf's run_multipass: the initialization and demix of each pass, the first from signals if given, with
+        the demixing detrender, until an initialization without signals, which raises for the first pass"""
         # a detrender of this demixing only: its shaders keep the last traces they detrended bound, those of the
-        # local correlation image of the demixer
-        self._demixing_detrender = get_spline_detrender(
-            self._movie.shape[0], self._frame_rate, **self.demixing_detrender
+        # local correlation image of the demixer, of the frames of its windows out of core, with the kernels of
+        # OutOfCoreSplineDetrender
+        n_frames = self._movie.shape[0]
+        detrender_class = SplineDetrender
+        if isinstance(self.demixer, OutOfCoreDemixer):
+            n_frames = self.demixer.window_frames
+            detrender_class = OutOfCoreSplineDetrender
+        self._demixing_detrender = detrender_class(
+            n_frames, **get_spline_parameters(n_frames, self._frame_rate, **self.demixing_detrender)
         )
         for i, singlepass in enumerate(passes):
             init_config, nmf_config = singlepass.InitConfig, singlepass.NMFConfig
-            try:
-                if isinstance(init_config, CustomInitConfig):
-                    signals = self.demixer.initialize_signals_custom(
-                        init_config.spatial_footprints, init_config.temporal_footprints, init_config.c_nonneg
-                    )
-                else:
-                    signals = self.demixer.initialize_signals(**get_parameters(init_config, self._demixing_detrender))
-            except NoSignalsDetectedError:
-                if i == 0:
-                    raise ValueError(
-                        "The demixer did not identify any signals. Lower thresholds or inspect the data to resolve "
-                        "this issue."
-                    )
-                break
+            if i > 0 or signals is None:
+                try:
+                    if isinstance(init_config, CustomInitConfig):
+                        signals = self.demixer.initialize_signals_custom(
+                            init_config.spatial_footprints, init_config.temporal_footprints, init_config.c_nonneg
+                        )
+                    else:
+                        signals = self.demixer.initialize_signals(
+                            **get_parameters(init_config, self._demixing_detrender)
+                        )
+                except NoSignalsDetectedError:
+                    if i == 0:
+                        raise ValueError(
+                            "The demixer did not identify any signals. Lower thresholds or inspect the data to resolve "
+                            "this issue."
+                        )
+                    break
             for iteration in self.demixer.demix(signals, **get_parameters(nmf_config, self._demixing_detrender)):
                 yield i, iteration
 

@@ -35,6 +35,116 @@ from ._results import get_demixing_results
 from ._superpixels import get_patches, get_patch_pairs, select_pure_superpixels
 
 
+def despeckle_signals(
+    compression: CompressionBuffers,
+    signals: SignalBuffers,
+    max_speckle_size: int,
+    connectivity: int,
+    rel_threshold: float,
+    frame_batch_size: int | None,
+) -> SignalBuffers:
+    """
+    masknmf's despeckle_spatial: the signals without the entries of a that masknmf's despeckle drops, its zeros and
+    its small detached islands, with the same c, b and ring term, their groups computed with frame_batch_size
+    """
+    device = pygfx.renderers.wgpu.get_shared().device
+    s = signals.structures
+    b = signals.buffers
+    n_pixels = compression.fov_shape[0] * compression.fov_shape[1]
+    # the entries of a, by (signal, pixel)
+    pixels = s["a_pixels"].astype(np.int64)
+    entry_signals = np.repeat(np.arange(signals.n_signals), np.diff(s["a_ptr"]))
+    values = read_buffer(b["a_values"], np.float32, (pixels.size,)).copy()
+    a = torch.sparse_coo_tensor(np.stack([pixels, entry_signals]), values, (n_pixels, signals.n_signals))
+    a_clean, _ = despeckle(
+        a,
+        compression.fov_shape,
+        max_speckle_size=max_speckle_size,
+        connectivity=connectivity,
+        rel_threshold=rel_threshold,
+    )
+    kept_pixels, kept_signals = a_clean.indices().numpy()
+    keep = np.isin(entry_signals * n_pixels + pixels, kept_signals * n_pixels + kept_pixels)
+    despeckled = SignalBuffers.from_buffers(
+        compression,
+        pixels[keep],
+        entry_signals[keep],
+        signals.n_signals,
+        create_buffer(device, values[keep]),
+        b["temporal_demixed"],
+        b["b"],
+        frame_batch_size,
+    )
+    despeckled.set_ring_term_buffers(b["ring_left"], b["ring_right"], b["ring_right_t"], signals.ring_rank)
+    return despeckled
+
+
+def fit_affine_scales(
+    a: torch.Tensor,
+    u: torch.Tensor,
+    w: np.ndarray,
+    ctc: np.ndarray,
+    c_sums: np.ndarray,
+    uv_mean: np.ndarray,
+    n_frames: int,
+    c_nonneg: bool,
+) -> np.ndarray:
+    """
+    masknmf's alternating_least_squares_affine_fit of traces c [n_frames, n] to the footprints a, a coalesced sparse
+    COO tensor [n_pixels, n]: the scales m [n] of the traces, nonnegative if c_nonneg, and the baseline b that minimize
+    ||U V - a diag(m) c^T - b 1^T||, by 25 rounds of a coordinate descent on m in masknmf's groups of signals
+    (color_and_get_tensors, groups of at most 1500) and the b of m. In float64 from sums over the supports or the
+    frames: c_i . (a^T U V)_i = (a_i^T U) W_i with W = V c^T [rank, at least n], a^T a and c^T c [n, n] on the
+    overlapping signals, the sums of c [n], and a^T b from a^T 1 (b starts at 1) and a^T (U v_mean), uv_mean
+    [n_pixels]. u is U, a sparse COO tensor [n_pixels, rank]. Returns m.
+    """
+    n_pixels, rank = u.shape
+    n = a.shape[1]
+    pixels, signals = a.indices().numpy()
+    a_t = sp.csr_matrix((a.values().numpy().astype(np.float64), (signals, pixels)), shape=(n, n_pixels))
+
+    # c_i . (a^T U V)_i = (a_i^T U) W_i, a^T U from the rows of U at the pixels of a, the entries of U sorted by row
+    u = u.coalesce()
+    u_rows, u_cols = u.indices().numpy()
+    u_ptr = np.searchsorted(u_rows, np.arange(n_pixels + 1))
+    support = np.unique(pixels)
+    lengths = np.diff(u_ptr)[support]
+    entries = concatenated_ranges(u_ptr[support], lengths)
+    support_ptr = np.concatenate([[0], np.cumsum(lengths)])
+    u_support = sp.csr_matrix(
+        (u.values().numpy()[entries].astype(np.float64), u_cols[entries], support_ptr),
+        shape=(support.size, rank),
+    )
+    atu = (a_t[:, support] @ u_support).tocoo()
+    ctauv = np.bincount(atu.row, weights=atu.data * w[atu.col, atu.row], minlength=n)
+
+    # a^T a, c^T c where a^T a is used, and a^T (U v_mean)
+    ata = (a_t @ a_t.T).tocsr()
+    ata_ctc = ata.multiply(ctc).tocsr()
+    a_sq = ata.diagonal()
+    c_sq = np.diagonal(ctc)
+    a_uv_mean = a_t @ uv_mean.astype(np.float64)
+
+    # masknmf's groups: the colors of the overlap graph of a, in groups of at most 1500 signals
+    has_support = np.bincount(signals, minlength=n) > 0
+    neighbor_ptr, neighbors = compute_overlap_graph(pixels, signals, n, n_pixels)
+    group_ptr, group_signals = compute_hals_schedule(has_support, neighbor_ptr, neighbors, 1500)
+    groups = np.split(group_signals.astype(np.int64), group_ptr[1:-1].astype(np.int64))
+
+    m = np.ones(n)
+    atb = np.asarray(a_t.sum(axis=1)).ravel()
+    for _ in range(25):
+        catb_one = atb * c_sums
+        for group in groups:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                step = (ctauv[group] - catb_one[group] - ata_ctc[group] @ m) / (c_sq[group] * a_sq[group])
+            m[group] += np.nan_to_num(step, nan=0.0)
+            if c_nonneg:
+                m[group] = np.maximum(m[group], 0.0)
+        atb = a_uv_mean - ata @ (m * c_sums / n_frames)
+    return m
+
+
 class Demixer(GPUComputation):
     """
     masknmf's demixing of a dataset (InitializingState, DemixingState) on the GPU: ``initialize_signals`` finds new
@@ -170,22 +280,13 @@ class Demixer(GPUComputation):
         return SignalBuffers(comp, a, c, b, frame_batch_size=self._frame_batch_size)
 
     def _fit_affine_scales(self, a: torch.Tensor, c: np.ndarray, c_nonneg: bool) -> np.ndarray:
-        """
-        masknmf's alternating_least_squares_affine_fit of the traces c [n_frames, n] to the footprints a: the scales m
-        [n] of the traces, nonnegative if c_nonneg, and the baseline b that minimize ||U V - a diag(m) c^T - b 1^T||, by
-        25 rounds of a coordinate descent on m in masknmf's groups of signals (color_and_get_tensors, groups of at most
-        1500) and the b of m. In float64 from sums over the supports or the frames: c_i . (a^T U V)_i = (a_i^T U) W_i
-        with W = V c^T from a GEMM over the frames, a^T a and c^T c on the overlapping signals, the sums of c, and a^T b
-        from a^T 1 (b starts at 1) and a^T (U v_mean). Returns m.
-        """
+        """masknmf's alternating_least_squares_affine_fit of the traces c [n_frames, n] to the footprints a
+        (fit_affine_scales), W = V c^T from a GEMM over the frames. Returns the scales m of the traces."""
         device = pygfx.renderers.wgpu.get_shared().device
         comp = self._compression
         n_frames, n_frames_padded = comp.n_frames, comp.n_frames_padded
-        n_pixels = comp.fov_shape[0] * comp.fov_shape[1]
         n = a.shape[1]
         n4 = round_up(n, 4)
-        pixels, signals = a.indices().numpy()
-        a_t = sp.csr_matrix((a.values().numpy().astype(np.float64), (signals, pixels)), shape=(n, n_pixels))
 
         # W = V c^T [rank, n4]
         c_t = np.zeros((n4, n_frames_padded), dtype=np.float32)
@@ -199,50 +300,17 @@ class Demixer(GPUComputation):
         g.encode(encoder)
         self._submit(encoder)
         w = read_buffer(w, np.float32, (comp.rank, n4))
-
-        # c_i . (a^T U V)_i = (a_i^T U) W_i, a^T U from the rows of U at the pixels of a, the entries of U sorted by row
-        u = self._compression_results["u"].coalesce()
-        u_rows, u_cols = u.indices().numpy()
-        u_ptr = np.searchsorted(u_rows, np.arange(n_pixels + 1))
-        support = np.unique(pixels)
-        lengths = np.diff(u_ptr)[support]
-        entries = concatenated_ranges(u_ptr[support], lengths)
-        support_ptr = np.concatenate([[0], np.cumsum(lengths)])
-        u_support = sp.csr_matrix(
-            (u.values().numpy()[entries].astype(np.float64), u_cols[entries], support_ptr),
-            shape=(support.size, comp.rank),
-        )
-        atu = (a_t[:, support] @ u_support).tocoo()
-        ctauv = np.bincount(atu.row, weights=atu.data * w[atu.col, atu.row], minlength=n)
-
-        # a^T a, c^T c where a^T a is used, the sums of c and a^T (U v_mean)
-        ata = (a_t @ a_t.T).tocsr()
         c64 = c.astype(np.float64)
-        ctc = c64.T @ c64
-        ata_ctc = ata.multiply(ctc).tocsr()
-        a_sq = ata.diagonal()
-        c_sq = np.diagonal(ctc)
-        c_sums = c64.sum(axis=0)
-        a_uv_mean = a_t @ self._correlation.get_std_corr_img_mean().astype(np.float64)
-
-        # masknmf's groups: the colors of the overlap graph of a, in groups of at most 1500 signals
-        has_support = np.bincount(signals, minlength=n) > 0
-        neighbor_ptr, neighbors = compute_overlap_graph(pixels, signals, n, n_pixels)
-        group_ptr, group_signals = compute_hals_schedule(has_support, neighbor_ptr, neighbors, 1500)
-        groups = np.split(group_signals.astype(np.int64), group_ptr[1:-1].astype(np.int64))
-
-        m = np.ones(n)
-        atb = np.asarray(a_t.sum(axis=1)).ravel()
-        for _ in range(25):
-            catb_one = atb * c_sums
-            for group in groups:
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    step = (ctauv[group] - catb_one[group] - ata_ctc[group] @ m) / (c_sq[group] * a_sq[group])
-                m[group] += np.nan_to_num(step, nan=0.0)
-                if c_nonneg:
-                    m[group] = np.maximum(m[group], 0.0)
-            atb = a_uv_mean - ata @ (m * c_sums / n_frames)
-        return m
+        return fit_affine_scales(
+            a,
+            self._compression_results["u"],
+            w,
+            c64.T @ c64,
+            c64.sum(axis=0),
+            self._correlation.get_std_corr_img_mean(),
+            n_frames,
+            c_nonneg,
+        )
 
     def _without_ring_term(self, signals: SignalBuffers) -> SignalBuffers:
         """signals with the buffers of a, c and b of signals, without a ring term"""
@@ -678,42 +746,12 @@ class Demixer(GPUComputation):
         self._set_signals(correlation.expand_masks(support_threshold, self._frame_batch_size))
 
     def _despeckle(self, max_speckle_size: int, connectivity: int, rel_threshold: float):
-        """
-        masknmf's despeckle_spatial: the signals without the entries of a that masknmf's despeckle drops, its zeros and
-        its small detached islands, with the same c, b and ring term
-        """
-        device = pygfx.renderers.wgpu.get_shared().device
-        comp = self._compression
-        signals = self._signals
-        s = signals.structures
-        b = signals.buffers
-        n_pixels = comp.fov_shape[0] * comp.fov_shape[1]
-        # the entries of a, by (signal, pixel)
-        pixels = s["a_pixels"].astype(np.int64)
-        entry_signals = np.repeat(np.arange(signals.n_signals), np.diff(s["a_ptr"]))
-        values = read_buffer(b["a_values"], np.float32, (pixels.size,)).copy()
-        a = torch.sparse_coo_tensor(np.stack([pixels, entry_signals]), values, (n_pixels, signals.n_signals))
-        a_clean, _ = despeckle(
-            a,
-            comp.fov_shape,
-            max_speckle_size=max_speckle_size,
-            connectivity=connectivity,
-            rel_threshold=rel_threshold,
+        """masknmf's despeckle_spatial of the signals, see despeckle_signals"""
+        self._set_signals(
+            despeckle_signals(
+                self._compression, self._signals, max_speckle_size, connectivity, rel_threshold, self._frame_batch_size
+            )
         )
-        kept_pixels, kept_signals = a_clean.indices().numpy()
-        keep = np.isin(entry_signals * n_pixels + pixels, kept_signals * n_pixels + kept_pixels)
-        despeckled = SignalBuffers.from_buffers(
-            comp,
-            pixels[keep],
-            entry_signals[keep],
-            signals.n_signals,
-            create_buffer(device, values[keep]),
-            b["temporal_demixed"],
-            b["b"],
-            self._frame_batch_size,
-        )
-        despeckled.set_ring_term_buffers(b["ring_left"], b["ring_right"], b["ring_right_t"], signals.ring_rank)
-        self._set_signals(despeckled)
 
     @property
     def signals(self) -> SignalBuffers | None:
@@ -736,4 +774,6 @@ class Demixer(GPUComputation):
         """masknmf's DemixingResults of the last pass of ``demix``, see ``get_demixing_results``"""
         if not self._pass_done:
             raise RuntimeError("get_results needs a finished pass of demix")
-        return get_demixing_results(self._compression_results, self._signals, self._correlation, self._local_correlation)
+        return get_demixing_results(
+            self._compression_results, self._signals, self._correlation, self._local_correlation.get_image()
+        )

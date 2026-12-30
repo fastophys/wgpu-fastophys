@@ -101,6 +101,8 @@ class ComputeShader:
         self._constants = {}
         # (number of rows, stride between rows in bytes, row size in bytes) of each uniform
         self._uniform_rows = {}
+        # the bytes of the last write of each uniform, which set_uniform does not write again
+        self._uniform_bytes = {}
 
         # Flag to keep track whether this object changed.
         # Note that this says nothing about the contents of buffers/textures used as input.
@@ -203,6 +205,7 @@ class ComputeShader:
             raise ValueError
 
         # create GPU buffer and write value, similar to set_resource()
+        data = np.ascontiguousarray(rows).tobytes()
         if old_value is None or self._uniform_rows[index] != (n_rows, stride, row_size):
             buffer = self._device.create_buffer(
                 size=size,
@@ -212,11 +215,15 @@ class ComputeShader:
             self._uniform_rows[index] = (n_rows, stride, row_size)
             self._bind_groups = None
             self._changed = True
+        elif self._uniform_bytes.get(index) == data:
+            # the buffer holds these values: each write_buffer costs a staging buffer and waits for the queue
+            return
         else:
             buffer = old_value[0]
+        self._uniform_bytes[index] = data
 
         padded = np.zeros((n_rows, stride), dtype=np.uint8)
-        padded[:, : rows[0].nbytes] = np.ascontiguousarray(rows).view(np.uint8).reshape(n_rows, -1)
+        padded[:, : rows[0].nbytes] = np.frombuffer(data, dtype=np.uint8).reshape(n_rows, -1)
         self._device.queue.write_buffer(buffer, 0, padded.reshape(-1)[:size])
 
     def set_constant(self, name: str, value: Union[bool, int, float, None]):

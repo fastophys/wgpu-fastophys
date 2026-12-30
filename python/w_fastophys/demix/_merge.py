@@ -5,6 +5,7 @@ masknmf's merge of signals (merge_components) on the GPU, see SignalMerger
 import networkx as nx
 import numpy as np
 import pygfx
+import wgpu
 
 from ..core._gpu import (
     set_constants_and_resources,
@@ -38,6 +39,47 @@ class SignalMerger(GPUComputation):
         self._compression = compression
         self._frame_batch_size = frame_batch_size
 
+    def _fit(
+        self, signals: SignalBuffers, components: list, unions: list, entries: list
+    ) -> tuple[np.ndarray, wgpu.GPUBuffer]:
+        """
+        masknmf's rank_1_NMF_fit of each component, members sorted, over the union of its members' pixels with the
+        index in a_values of each member's entry at each of them, [n_union, n_members] raveled (rank_1_nmf_fit.wgsl).
+        Returns the spatial fits, float32 over the unions one after the other, and the temporal fits
+        [n_components, n_frames_padded] on the GPU.
+        """
+        device = pygfx.renderers.wgpu.get_shared().device
+        comp = self._compression
+        n4 = comp.n_frames_padded // 4
+        member_ptr = np.cumsum([0] + [members.size for members in components])
+        union_ptr = np.cumsum([0] + [union.size for union in unions])
+        entry_ptr = np.cumsum([0] + [e.size for e in entries])
+        spatial_fits = create_empty_buffer(device, 4 * union_ptr[-1])
+        temporal_fits = create_empty_buffer(device, 16 * len(components) * n4)
+        shader = self._shader("rank_1_nmf_fit", reductions=True)
+        # a power of two, so that the pipeline is recreated only when the largest component doubles
+        max_members = max(next_power_of_two(int(np.diff(member_ptr).max())), 16)
+        set_constants_and_resources(
+            shader,
+            {"n_frames": comp.n_frames, "n4": n4, "max_members": max_members},
+            {
+                0: create_buffer(device, member_ptr.astype(np.uint32)),
+                1: create_buffer(device, np.concatenate(components).astype(np.uint32)),
+                2: create_buffer(device, union_ptr.astype(np.uint32)),
+                3: create_buffer(device, entry_ptr.astype(np.uint32)),
+                4: create_buffer(device, np.concatenate(entries)),
+                5: signals.buffers["a_values"],
+                6: signals.buffers["temporal_demixed"],
+                7: spatial_fits,
+                8: create_empty_buffer(device, 4 * union_ptr[-1]),
+                9: temporal_fits,
+            },
+        )
+        encoder = self._new_encoder()
+        shader.encode(encoder, len(components))
+        self._submit(encoder)
+        return read_buffer(spatial_fits, np.float32, (union_ptr[-1],)), temporal_fits
+
     def merge(self, signals: SignalBuffers, pairs: np.ndarray) -> tuple[SignalBuffers, np.ndarray]:
         """
         Merge the signals of the pairs [n_pairs, 2]. The new signals keep the ring term and b of signals, their groups
@@ -64,7 +106,6 @@ class SignalMerger(GPUComputation):
         preserved = np.setdiff1d(np.arange(n), np.unique(pairs))
 
         # the union of the members' pixels and the index in a_values of each member's entry at each of them
-        member_ptr = np.cumsum([0] + [members.size for members in components])
         unions = []
         entries = []
         for members in components:
@@ -77,36 +118,11 @@ class SignalMerger(GPUComputation):
             unions.append(union)
             entries.append(member_entries.ravel())
         union_ptr = np.cumsum([0] + [union.size for union in unions])
-        entry_ptr = np.cumsum([0] + [e.size for e in entries])
 
         n_components = len(components)
-        spatial_fits = create_empty_buffer(device, 4 * union_ptr[-1])
-        temporal_fits = create_empty_buffer(device, 16 * n_components * n4)
-        shader = self._shader("rank_1_nmf_fit", reductions=True)
-        # a power of two, so that the pipeline is recreated only when the largest component doubles
-        max_members = max(next_power_of_two(int(np.diff(member_ptr).max())), 16)
-        set_constants_and_resources(
-            shader,
-            {"n_frames": comp.n_frames, "n4": n4, "max_members": max_members},
-            {
-                0: create_buffer(device, member_ptr.astype(np.uint32)),
-                1: create_buffer(device, np.concatenate(components).astype(np.uint32)),
-                2: create_buffer(device, union_ptr.astype(np.uint32)),
-                3: create_buffer(device, entry_ptr.astype(np.uint32)),
-                4: create_buffer(device, np.concatenate(entries)),
-                5: signals.buffers["a_values"],
-                6: signals.buffers["temporal_demixed"],
-                7: spatial_fits,
-                8: create_empty_buffer(device, 4 * union_ptr[-1]),
-                9: temporal_fits,
-            },
-        )
-        encoder = self._new_encoder()
-        shader.encode(encoder, n_components)
-        self._submit(encoder)
+        spatial, temporal_fits = self._fit(signals, components, unions, entries)
 
         # the nonzero entries of each fit are the support of its merged signal
-        spatial = read_buffer(spatial_fits, np.float32, (union_ptr[-1],))
         merged_pixels = []
         merged_values = []
         for g, union in enumerate(unions):

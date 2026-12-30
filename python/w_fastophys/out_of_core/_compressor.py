@@ -2,6 +2,7 @@
 masknmf's compression of a long movie out of core (docs/out_of_core/out_of_core_svd.pdf), see OutOfCoreCompressor
 """
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,17 +50,33 @@ CHUNK_PART = 0.5
 BATCH_FRAMES = 300
 
 
+def compact_v_file(v_path: Path, n_frames: int, n_file_columns: int, columns: np.ndarray, chunk_frames: int):
+    """
+    The columns of the file of V [n_frames, n_file_columns] at the start of the file, [n_frames, columns.size], in
+    place, then the file truncated to them: chunk by chunk of frames, the compact rows of a chunk end before the rows
+    of the next chunk in the file
+    """
+    candidates = np.memmap(v_path, dtype=np.float32, mode="r+", shape=(n_frames, n_file_columns))
+    compact = np.memmap(v_path, dtype=np.float32, mode="r+", shape=(n_frames, columns.size))
+    for start in range(0, n_frames, chunk_frames):
+        rows = candidates[start : start + chunk_frames][:, columns]
+        compact[start : start + len(rows)] = rows
+    compact.flush()
+    del candidates, compact
+    os.truncate(v_path, 4 * n_frames * columns.size)
+
+
 @dataclass
 class OutOfCoreCompression:
     """
     The result of OutOfCoreCompressor.compress, or of a filter of OutOfCoreFilters: U [n_pixels, rank] and masknmf's
     u_local_projector as CSR matrices, V in the file v_path, and the mean and noise std images. The file holds float32
     [n_frames, v_file_columns] with a frame per row, and V [n_frames, rank] is its columns v_columns, less v_offsets
-    [rank] if given (read_v): the compressor writes the temporal components of all candidates of the blocks, and its
-    rank selection keeps some. With a detrender, masknmf's trend: trend_coefficients [rank of the basis, n_pixels], its
-    spatial_trend_basis transposed, float32, and the detrender, whose basis less its mean over the frames is the
-    temporal_trend_basis; the mean of the trend is in the mean image. streaming_chunk_frames is that of the
-    compression, for the steps that read V after it.
+    [rank] if given (read_v): the compressor writes the temporal components of all candidates of the blocks, its rank
+    selection keeps some, and the file then keeps only their columns (compact_v_file). With a detrender, masknmf's
+    trend: trend_coefficients [rank of the basis, n_pixels], its spatial_trend_basis transposed, float32, and the
+    detrender, whose basis less its mean over the frames is the temporal_trend_basis; the mean of the trend is in the
+    mean image. streaming_chunk_frames is that of the compression, for the steps that read V after it.
     """
 
     shape: tuple[int, int, int]
@@ -79,10 +96,15 @@ class OutOfCoreCompression:
     def rank(self) -> int:
         return self.u.shape[1]
 
+    @property
+    def compact(self) -> bool:
+        """whether the file of V holds only the columns of V, in their order"""
+        return self.v_file_columns == self.rank and np.array_equal(self.v_columns, np.arange(self.rank))
+
     def read_v(self, first: int = 0, last: int | None = None) -> np.ndarray:
         """the frames first:last of V, [n, rank]"""
         values = np.memmap(self.v_path, dtype=np.float32, mode="r", shape=(self.shape[0], self.v_file_columns))
-        v = values[first:last][:, self.v_columns]
+        v = np.array(values[first:last]) if self.compact else values[first:last][:, self.v_columns]
         if self.v_offsets is not None:
             v -= self.v_offsets
         return v
@@ -469,6 +491,12 @@ class OutOfCoreCompressor:
         u = scipy.sparse.csr_matrix((weighted, (rows, columns)), shape=shape)
         u_local_projector = scipy.sparse.csr_matrix((unweighted, (rows, columns)), shape=shape)
 
+        # the file of V keeps only the columns of the kept components
+        v_columns = np.concatenate(v_columns)
+        if n_columns < v_file_columns:
+            compact_v_file(v_path, n_frames, v_file_columns, v_columns, chunk)
+            v_file_columns, v_columns = n_columns, np.arange(n_columns)
+
         # masknmf's coefficients of the trend of the values, those of the values less offset plus offset, since the
         # functions of the basis sum to 1 at each frame
         trend_coefficients = None
@@ -480,7 +508,7 @@ class OutOfCoreCompressor:
             u_local_projector=u_local_projector,
             v_path=v_path,
             v_file_columns=v_file_columns,
-            v_columns=np.concatenate(v_columns),
+            v_columns=v_columns,
             mean_image=(raw_sums[0] / n_frames + offset).astype(np.float32),
             noise_std_image=noise_std.astype(np.float32),
             streaming_chunk_frames=chunk,

@@ -59,6 +59,49 @@ export class SignalMerger extends GPUComputation {
     }
 
     /**
+     * masknmf's rank_1_NMF_fit of each component, members sorted, over the union of its members' pixels with the index
+     * in aValues of each member's entry at each of them, [n_union, n_members] flat (rank_1_nmf_fit.wgsl). Returns
+     * [the spatial fits, float32 over the unions one after the other, the temporal fits [n_components,
+     * n_frames_padded] on the GPU].
+     */
+    async _fit(signals, components, unions, entries) {
+        const comp = this._compression;
+        const n4 = comp.nFramesPadded / 4;
+        const memberPtr = getPointers(components.map((members) => members.length));
+        const unionPtr = getPointers(unions.map((union) => union.length));
+        const entryPtr = getPointers(entries.map((memberEntries) => memberEntries.length));
+        const nComponents = components.length;
+        const nUnion = unionPtr[nComponents];
+        const spatialFits = createEmptyBuffer(4 * nUnion);
+        const temporalFits = createEmptyBuffer(16 * nComponents * n4);
+        const shader = this._shader("rank_1_nmf_fit", null, { reductions: true });
+        // a power of two, so that the pipeline is recreated only when the largest component doubles
+        const maxMembers = Math.max(nextPowerOfTwo(Math.max(...components.map((members) => members.length))), 16);
+        const allEntries = new Uint32Array(entryPtr[nComponents]);
+        entries.forEach((memberEntries, g) => allEntries.set(memberEntries, entryPtr[g]));
+        setConstantsAndResources(
+            shader,
+            { n_frames: comp.nFrames, n4, max_members: maxMembers },
+            {
+                0: createBuffer(memberPtr),
+                1: createBuffer(Uint32Array.from(components.flat())),
+                2: createBuffer(unionPtr),
+                3: createBuffer(entryPtr),
+                4: createBuffer(allEntries),
+                5: signals.buffers.aValues,
+                6: signals.buffers.temporalDemixed,
+                7: spatialFits,
+                8: createEmptyBuffer(4 * nUnion),
+                9: temporalFits,
+            }
+        );
+        const encoder = this._newEncoder();
+        shader.encode(encoder, nComponents);
+        this._submit(encoder);
+        return [await readBuffer(spatialFits, Float32Array, nUnion), temporalFits];
+    }
+
+    /**
      * Merge the signals of the pairs [n_pairs, 2] (flat, row-major). The new signals keep the ring term and b of
      * signals, their groups are computed from the new a, as masknmf does after a merge. Without pairs, signals and all
      * their indices are returned.
@@ -98,41 +141,12 @@ export class SignalMerger extends GPUComputation {
             unions.push(union);
             entries.push(memberEntries);
         }
-        const memberPtr = getPointers(components.map((members) => members.length));
         const unionPtr = getPointers(unions.map((union) => union.length));
-        const entryPtr = getPointers(entries.map((memberEntries) => memberEntries.length));
 
         const nComponents = components.length;
-        const nUnion = unionPtr[nComponents];
-        const spatialFits = createEmptyBuffer(4 * nUnion);
-        const temporalFits = createEmptyBuffer(16 * nComponents * n4);
-        const shader = this._shader("rank_1_nmf_fit", null, { reductions: true });
-        // a power of two, so that the pipeline is recreated only when the largest component doubles
-        const maxMembers = Math.max(nextPowerOfTwo(Math.max(...components.map((members) => members.length))), 16);
-        const allEntries = new Uint32Array(entryPtr[nComponents]);
-        entries.forEach((memberEntries, g) => allEntries.set(memberEntries, entryPtr[g]));
-        setConstantsAndResources(
-            shader,
-            { n_frames: comp.nFrames, n4, max_members: maxMembers },
-            {
-                0: createBuffer(memberPtr),
-                1: createBuffer(Uint32Array.from(components.flat())),
-                2: createBuffer(unionPtr),
-                3: createBuffer(entryPtr),
-                4: createBuffer(allEntries),
-                5: signals.buffers.aValues,
-                6: signals.buffers.temporalDemixed,
-                7: spatialFits,
-                8: createEmptyBuffer(4 * nUnion),
-                9: temporalFits,
-            }
-        );
-        let encoder = this._newEncoder();
-        shader.encode(encoder, nComponents);
-        this._submit(encoder);
+        const [spatial, temporalFits] = await this._fit(signals, components, unions, entries);
 
         // the nonzero entries of each fit are the support of its merged signal
-        const spatial = await readBuffer(spatialFits, Float32Array, nUnion);
         const mergedPixels = [];
         const mergedValues = [];
         const mergedCounts = unions.map((union, g) => {
@@ -157,7 +171,7 @@ export class SignalMerger extends GPUComputation {
 
         const aValues = createEmptyBuffer(4 * newPtr[nNew]);
         const temporalDemixed = createEmptyBuffer(16 * nNew * n4);
-        encoder = this._newEncoder();
+        const encoder = this._newEncoder();
         signals.encodeCopy(encoder, preserved, aValues, temporalDemixed);
         encoder.copyBufferToBuffer(temporalFits, 0, temporalDemixed, 16 * n4 * preserved.length, 16 * n4 * nComponents);
         this._submit(encoder);

@@ -187,14 +187,28 @@ export function pairwiseSum(values, start = 0, n = values.length) {
         return sum;
     }
     if (n <= 128) {
-        const r = Array.from(values.slice(start, start + 8));
+        // numpy's 8 partial sums, in variables: arrays of them made garbage at each call
+        let r0 = values[start];
+        let r1 = values[start + 1];
+        let r2 = values[start + 2];
+        let r3 = values[start + 3];
+        let r4 = values[start + 4];
+        let r5 = values[start + 5];
+        let r6 = values[start + 6];
+        let r7 = values[start + 7];
         let i = 8;
         for (; i < n - (n % 8); i += 8) {
-            for (let j = 0; j < 8; j++) {
-                r[j] += values[start + i + j];
-            }
+            const k = start + i;
+            r0 += values[k];
+            r1 += values[k + 1];
+            r2 += values[k + 2];
+            r3 += values[k + 3];
+            r4 += values[k + 4];
+            r5 += values[k + 5];
+            r6 += values[k + 6];
+            r7 += values[k + 7];
         }
-        let sum = r[0] + r[1] + (r[2] + r[3]) + (r[4] + r[5] + (r[6] + r[7]));
+        let sum = r0 + r1 + (r2 + r3) + (r4 + r5 + (r6 + r7));
         for (; i < n; i++) {
             sum += values[start + i];
         }

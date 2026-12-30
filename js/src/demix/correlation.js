@@ -229,28 +229,24 @@ export class CorrelationImages extends GPUComputation {
         // bound to the outputs that an epilogue of cell_quadratic_form does not write
         this._unused = createEmptyBuffer(16);
 
-        // the Gram matrices of the rows of V and the row sums
+        // the Gram matrices of the rows of V and the row sums, which create computes
         this._gram = createEmptyBuffer(4 * gramSize);
         this._vSums = createEmptyBuffer(4 * compression.rank);
-        const encoder = this._newEncoder();
-        const v = compression.temporalCompressed;
-        const nFramesPadded = compression.nFramesPadded;
-        this._encodeCellGram(encoder, "v", v, v, nFramesPadded, nFramesPadded, this._gram, true);
-        this._encodeRowSums(encoder, "v", v, nFramesPadded, 0, compression.nFrames, this._vSums, compression.rank);
-        this._submit(encoder);
     }
 
     /**
      * The CorrelationImages of compression (CompressionBuffers), with masknmf's robust noise term
      * (DemixingState._sketch_robust_variance_term), one value for all pixels: the 0.1 quantile over the pixels of the
      * std of U V, read back from the GPU. Then the mean and normalizer of the standard correlation images, which
-     * include it (_compute_standard_correlation_image).
+     * include it (_compute_standard_correlation_image). The arguments after compression go to the constructor of a
+     * subclass.
      */
-    static async create(compression) {
-        const images = new CorrelationImages(compression);
-        const nFrames = compression.nFrames;
+    static async create(compression, ...rest) {
+        const images = new this(compression, ...rest);
+        const nFrames = images.nFrames;
         const noiseStd = createEmptyBuffer(4 * images._nPixels);
         let encoder = images._newEncoder();
+        await images._encodeVGram(encoder);
         images._encodeQuadraticForm(
             encoder,
             "noise_std",
@@ -282,6 +278,41 @@ export class CorrelationImages extends GPUComputation {
         );
         images._submit(encoder);
         return images;
+    }
+
+    /** the frames over which the correlation images are computed, those of the compression */
+    get nFrames() {
+        return this._compression.nFrames;
+    }
+
+    /**
+     * frees the buffers of the images and of the Gram matrices now, and those by name (GPUComputation.destroy): the
+     * Python version frees them when the object goes, Firefox only when it collects the objects of the page
+     */
+    destroy() {
+        const images = [
+            this._stdCorrImgMean,
+            this._stdCorrImgNormalizer,
+            this._uvNorms,
+            this._residCorrImgMean,
+            this._residCorrImgNormalizer,
+            this._bkgdCorrImgMean,
+            this._bkgdCorrImgNormalizer,
+        ];
+        [...images, this._gramPtr, this._gram, this._vSums, this._unused].forEach((buffer) => buffer.destroy());
+        super.destroy();
+    }
+
+    /**
+     * the Gram matrices of the rows of V of the columns of U of each cell into _gram, and the row sums of V into
+     * _vSums
+     */
+    async _encodeVGram(encoder) {
+        const comp = this._compression;
+        const v = comp.temporalCompressed;
+        const nFramesPadded = comp.nFramesPadded;
+        this._encodeCellGram(encoder, "v", v, v, nFramesPadded, nFramesPadded, this._gram, true);
+        this._encodeRowSums(encoder, "v", v, nFramesPadded, 0, comp.nFrames, this._vSums, comp.rank);
     }
 
     /** per cell out_c (+)= alpha * P_c Q_c^T over the first nK columns of the rows, see cell_gram_bounds.wgsl */
@@ -356,21 +387,12 @@ export class CorrelationImages extends GPUComputation {
         const encoder = this._newEncoder();
         let gram = this._gram;
         if (rrp > 0) {
-            const { ringLeft: q0, ringRight: q1 } = signals.buffers;
-            // X sums all frames and the correction cancels much of V V^T, so more splits and shorter sums in each: for
-            // a ring rank of 40 the default target gives 5 splits of 3904 frames, with twice masknmf's error of
-            // uvNorms (sanity_check_correlation.py)
-            const x = this._buffer("x", 4 * comp.rank * rrp);
-            let g = this._gemm("x", { targetWorkgroups: 2048 });
-            g.setArguments(comp.temporalCompressed, q1, x, comp.rank, rrp, comp.nFramesPadded);
-            g.encode(encoder);
-            const h = this._buffer("h", 4 * rrp * rrp);
-            g = this._gemm("h");
-            g.setArguments(q1, q1, h, rrp, rrp, comp.nFramesPadded);
-            g.encode(encoder);
+            const q0 = signals.buffers.ringLeft;
+            const x = this._encodeVQ1(encoder, signals);
+            const h = this._encodeQ1Gram(encoder, signals);
             // q0 H, as q0 H^T: H is exactly symmetric, both entries are the same products in the same order
             const y = this._buffer("y", 4 * comp.rank * rrp);
-            g = this._gemm("y");
+            const g = this._gemm("y");
             g.setArguments(q0, h, y, comp.rank, rrp, rrp);
             g.encode(encoder);
 
@@ -385,6 +407,55 @@ export class CorrelationImages extends GPUComputation {
         }
         this._encodeQuadraticForm(encoder, "uv_norms", gram, this._vSums, 2, 1, this._uvNorms, this._unused);
         this._submit(encoder);
+    }
+
+    /** X = V q1^T [rank, ring_rank_padded] with the ring term of signals */
+    _encodeVQ1(encoder, signals) {
+        const comp = this._compression;
+        const rrp = signals.ringRankPadded;
+        // X sums all frames and the correction cancels much of V V^T, so more splits and shorter sums in each: for a
+        // ring rank of 40 the default target gives 5 splits of 3904 frames, with twice masknmf's error of uvNorms
+        // (sanity_check_correlation.py)
+        const x = this._buffer("x", 4 * comp.rank * rrp);
+        const g = this._gemm("x", { targetWorkgroups: 2048 });
+        g.setArguments(comp.temporalCompressed, signals.buffers.ringRight, x, comp.rank, rrp, comp.nFramesPadded);
+        g.encode(encoder);
+        return x;
+    }
+
+    /** H = q1 q1^T [ring_rank_padded, ring_rank_padded] with the ring term of signals */
+    _encodeQ1Gram(encoder, signals) {
+        const rrp = signals.ringRankPadded;
+        const q1 = signals.buffers.ringRight;
+        const h = this._buffer("h", 4 * rrp * rrp);
+        const g = this._gemm("h");
+        g.setArguments(q1, q1, h, rrp, rrp, this._compression.nFramesPadded);
+        g.encode(encoder);
+        return h;
+    }
+
+    /** q1 1 in the first row of a [4, ring_rank_padded] matrix with the ring term of signals */
+    _encodeQ1Sums(encoder, signals) {
+        const comp = this._compression;
+        const rrp = signals.ringRankPadded;
+        const q1Sums = this._buffer("q1_sums", 16 * rrp);
+        encoder.clearBuffer(q1Sums);
+        this._encodeRowSums(encoder, "q1", signals.buffers.ringRight, comp.nFramesPadded, 0, comp.nFrames, q1Sums, rrp);
+        return q1Sums;
+    }
+
+    /**
+     * c~ q1^T [roundUp(n_signals, 4), ring_rank_padded] from the standardized traces c~ of _encodeStandardize and the
+     * ring term of signals
+     */
+    _encodeCQ1(encoder, cTilde, signals) {
+        const n4 = roundUp(signals.nSignals, 4);
+        const rrp = signals.ringRankPadded;
+        const cQ1 = this._buffer("c_q1", 4 * n4 * rrp);
+        const g = this._gemm("c_q1");
+        g.setArguments(cTilde, signals.buffers.ringRight, cQ1, n4, rrp, this._compression.nFramesPadded);
+        g.encode(encoder);
+        return cQ1;
     }
 
     /**
@@ -403,23 +474,18 @@ export class CorrelationImages extends GPUComputation {
             this._submit(encoder);
             return;
         }
-        const { ringLeft: q0, ringRight: q1 } = signals.buffers;
-        const h = this._buffer("h", 4 * rrp * rrp);
-        let g = this._gemm("h");
-        g.setArguments(q1, q1, h, rrp, rrp, comp.nFramesPadded);
-        g.encode(encoder);
+        const q0 = signals.buffers.ringLeft;
+        const h = this._encodeQ1Gram(encoder, signals);
         // q0 H, as q0 H^T: H is exactly symmetric, both entries are the same products in the same order
         const y = this._buffer("y", 4 * comp.rank * rrp);
-        g = this._gemm("y");
+        let g = this._gemm("y");
         g.setArguments(q0, h, y, comp.rank, rrp, rrp);
         g.encode(encoder);
         const gram = this._buffer("background_gram", 4 * this._gramSize);
         this._encodeCellGram(encoder, "background", q0, y, rrp, rrp, gram, false);
 
         // q0 q1 1: q1 1 in the first row of a [4, rrp] matrix, q0 q1 1 in the first column of [rank, 4]
-        const q1Sums = this._buffer("q1_sums", 16 * rrp);
-        encoder.clearBuffer(q1Sums);
-        this._encodeRowSums(encoder, "q1", q1, comp.nFramesPadded, 0, comp.nFrames, q1Sums, rrp);
+        const q1Sums = this._encodeQ1Sums(encoder, signals);
         const ringV = this._buffer("ring_v", 16 * comp.rank);
         g = this._gemm("ring_v");
         g.setArguments(q0, q1Sums, ringV, comp.rank, 4, rrp);
@@ -439,7 +505,7 @@ export class CorrelationImages extends GPUComputation {
             gram,
             backgroundSums,
             0,
-            comp.nFrames,
+            this.nFrames,
             this._bkgdCorrImgNormalizer,
             this._bkgdCorrImgMean
         );
@@ -465,6 +531,54 @@ export class CorrelationImages extends GPUComputation {
         );
         shader.encode(encoder, n);
         return [cTilde, stats, maxAbs];
+    }
+
+    /**
+     * W = V c~ [rank, roundUp(signalIndices.length, 4)] of the signals signalIndices, all signals or the last ones,
+     * from their rows of the standardized traces c~ of _encodeStandardize, into out
+     */
+    _encodeW(encoder, key, cTilde, signalIndices, out) {
+        const comp = this._compression;
+        const nFramesPadded = comp.nFramesPadded;
+        const n = signalIndices.length;
+        const n4 = roundUp(n, 4);
+        let source = cTilde;
+        if (n > 0 && signalIndices[0] > 0) {
+            // the rows of c~ of the last signals, in a buffer of their own
+            source = this._buffer(`${key}_c_tilde`, 4 * n4 * nFramesPadded);
+            encoder.clearBuffer(source);
+            encoder.copyBufferToBuffer(cTilde, 4 * signalIndices[0] * nFramesPadded, source, 0, 4 * n * nFramesPadded);
+        }
+        // 8 splits of the frames: the residual normalizer cancels much of each pixel's energy, with 1 split its error
+        // was 5 times masknmf's (sanity_check_residual.py). The splits add into W, their partial products would be 8
+        // times its size
+        const g = this._gemm(key, { nSplits: 8, accumulateSplits: true });
+        g.setArguments(comp.temporalCompressed, source, out, comp.rank, n4, nFramesPadded);
+        g.encode(encoder);
+    }
+
+    /**
+     * products[e] = c_s . c~_i for each edge e = (i, s) of the graph [neighborPtr, neighbors] of the signals, on the
+     * host and in graphBuffers, and selfProducts[i] = c_i . c~_i if selfProducts is given (trace_products.wgsl), from
+     * the standardized traces c~ of _encodeStandardize
+     */
+    _encodeTraceProducts(encoder, key, signals, cTilde, graph, graphBuffers, products, selfProducts) {
+        const comp = this._compression;
+        const constants = { n4: comp.nFramesPadded / 4 };
+        if (selfProducts === null) {
+            constants.compute_self_products = false;
+        }
+        const shader = this._shader("trace_products", key, { reductions: true });
+        setConstantsAndResources(shader, constants, {
+            0: signals.buffers.temporalDemixed,
+            1: cTilde,
+            2: graphBuffers[0],
+            3: graphBuffers[1],
+            4: products,
+            5: selfProducts ?? this._unused,
+        });
+        shader.setUniform(6, new Uint32Array([signals.nSignals, 0, 0, 0]));
+        shader.encode(encoder, ...dispatchGrid(signals.nSignals));
     }
 
     /** the other of the two buffers of W, so that the previous W can be read while the next one is written */
@@ -495,12 +609,7 @@ export class CorrelationImages extends GPUComputation {
         // which overwrites those of the last updateResidual
         this._residualBuffers = null;
         const w = this._nextW(4 * comp.rank * n4);
-        // 8 splits of the frames: the residual normalizer cancels much of each pixel's energy, with 1 split its error
-        // was 5 times masknmf's (sanity_check_residual.py). The splits add into W, their partial products would be 8
-        // times its size
-        const g = this._gemm("w", { nSplits: 8, accumulateSplits: true });
-        g.setArguments(comp.temporalCompressed, cTilde, w, comp.rank, n4, comp.nFramesPadded);
-        g.encode(encoder);
+        this._encodeW(encoder, "w", cTilde, Uint32Array.from({ length: n }, (_, i) => i), w);
         this._w = [w, n4];
         const bits = this._buffer("bits", 4 * n * rowWords);
         encoder.clearBuffer(bits);
@@ -609,7 +718,6 @@ export class CorrelationImages extends GPUComputation {
         const n = signals.nSignals;
         const n4 = roundUp(n, 4);
         const rank = comp.rank;
-        const nFramesPadded = comp.nFramesPadded;
         const kept = preserved ?? Uint32Array.from({ length: n }, (_, i) => i);
         const nAdded = n - kept.length;
 
@@ -621,15 +729,10 @@ export class CorrelationImages extends GPUComputation {
         const addedN4 = roundUp(nAdded, 4);
         let wAdded = this._unused;
         if (nAdded > 0) {
-            const addedCTilde = this._buffer("added_c_tilde", 4 * addedN4 * nFramesPadded);
-            encoder.clearBuffer(addedCTilde);
-            const rowBytes = 4 * nFramesPadded;
-            encoder.copyBufferToBuffer(cTilde, rowBytes * kept.length, addedCTilde, 0, rowBytes * nAdded);
             wAdded = this._buffer("w_added", 4 * rank * addedN4);
             // 8 splits as for W in getMergePairs, the default target gives 1 split for 257 or more signals
-            const g = this._gemm("w_added", { nSplits: 8, accumulateSplits: true });
-            g.setArguments(comp.temporalCompressed, addedCTilde, wAdded, rank, addedN4, nFramesPadded);
-            g.encode(encoder);
+            const added = Uint32Array.from({ length: nAdded }, (_, i) => kept.length + i);
+            this._encodeW(encoder, "w_added", cTilde, added, wAdded);
         }
         const w = this._nextW(4 * rank * n4);
         let shader = this._shader("assemble_columns");
@@ -647,22 +750,17 @@ export class CorrelationImages extends GPUComputation {
         let wPrime = w;
         let vPrime = this._vSums;
         if (rrp > 0) {
-            const { ringLeft: q0, ringRight: q1 } = b;
-            const cQ1 = this._buffer("c_q1", 4 * n4 * rrp);
-            let g = this._gemm("c_q1");
-            g.setArguments(cTilde, q1, cQ1, n4, rrp, nFramesPadded);
-            g.encode(encoder);
+            const q0 = b.ringLeft;
+            const cQ1 = this._encodeCQ1(encoder, cTilde, signals);
             const ringW = this._buffer("ring_w", 4 * rank * n4);
-            g = this._gemm("ring_w");
+            let g = this._gemm("ring_w");
             g.setArguments(q0, cQ1, ringW, rank, n4, rrp);
             g.encode(encoder);
             wPrime = this._buffer("w_prime", 4 * rank * n4);
             this._encodeXSubY(encoder, "w_prime", w, ringW, wPrime, rank * n4, 1);
 
             // q1 1 in the first row of a [4, rrp] matrix, q0 q1 1 in the first column of [rank, 4]
-            const q1Sums = this._buffer("q1_sums", 16 * rrp);
-            encoder.clearBuffer(q1Sums);
-            this._encodeRowSums(encoder, "q1", q1, nFramesPadded, 0, comp.nFrames, q1Sums, rrp);
+            const q1Sums = this._encodeQ1Sums(encoder, signals);
             const ringV = this._buffer("ring_v", 16 * rank);
             g = this._gemm("ring_v");
             g.setArguments(q0, q1Sums, ringV, rank, 4, rrp);
@@ -674,31 +772,26 @@ export class CorrelationImages extends GPUComputation {
         // c_s . c~_i for the signals that overlap
         const products = this._buffer("products", 4 * s.neighbors.length);
         const selfProducts = this._buffer("self_products", 4 * n);
-        shader = this._shader("trace_products", null, { reductions: true });
-        setConstantsAndResources(
-            shader,
-            { n4: nFramesPadded / 4 },
-            {
-                0: b.temporalDemixed,
-                1: cTilde,
-                2: b.neighborPtr,
-                3: b.neighbors,
-                4: products,
-                5: selfProducts,
-            }
+        this._encodeTraceProducts(
+            encoder,
+            null,
+            signals,
+            cTilde,
+            [s.neighborPtr, s.neighbors],
+            [b.neighborPtr, b.neighbors],
+            products,
+            selfProducts
         );
-        shader.setUniform(6, new Uint32Array([n, 0, 0, 0]));
-        shader.encode(encoder, ...dispatchGrid(n));
 
         // T s^2 in float32, as masknmf computes it, passed as its bits
         const noise = Math.fround(this._robustNoise);
-        const noiseTerm = new Float32Array([Math.fround(comp.nFrames) * Math.fround(noise ** 2)]);
+        const noiseTerm = new Float32Array([Math.fround(this.nFrames) * Math.fround(noise ** 2)]);
         const noiseBits = new Uint32Array(noiseTerm.buffer)[0];
         const norm2 = this._buffer("norm2", 4 * this._nPixels);
         const xEntries = this._buffer("x_entries", 4 * s.aPixels.length);
         const uvSums = this._buffer("uv_sums", 4 * this._nPixels);
         const [height, width] = comp.fovShape;
-        const nFrames = comp.nFrames;
+        const nFrames = this.nFrames;
         const constants = { cell_size: comp.cellSize, n_cells_x: comp.nCells[1], height, width, n_frames: nFrames };
         shader = this._shader("residual_pixels_bounds", null, { entryPoint: "residual_pixels_bounds_x" });
         setConstantsAndResources(shader, constants, {
@@ -842,21 +935,16 @@ export class CorrelationImages extends GPUComputation {
         const neighborPtrBuffer = createBuffer(neighborPtr);
         const neighborsBuffer = createBuffer(neighbors);
         const products = this._buffer("dilated_products", 4 * neighbors.length);
-        let shader = this._shader("trace_products", "dilated", { reductions: true });
-        setConstantsAndResources(
-            shader,
-            { n4: comp.nFramesPadded / 4, compute_self_products: false },
-            {
-                0: b.temporalDemixed,
-                1: this._residualBuffers.cTilde,
-                2: neighborPtrBuffer,
-                3: neighborsBuffer,
-                4: products,
-                5: this._unused,
-            }
+        this._encodeTraceProducts(
+            encoder,
+            "dilated",
+            signals,
+            this._residualBuffers.cTilde,
+            [neighborPtr, neighbors],
+            [neighborPtrBuffer, neighborsBuffer],
+            products,
+            null
         );
-        shader.setUniform(6, new Uint32Array([n, 0, 0, 0]));
-        shader.encode(encoder, ...dispatchGrid(n));
         const values = this._buffer("dilated_values", 4 * pixels.length);
         const dilatedX = this._buffer("dilated_x", 4 * pixels.length);
         const dilatedPtrBuffer = createBuffer(dilatedPtr);
@@ -864,7 +952,8 @@ export class CorrelationImages extends GPUComputation {
         const aEntriesBuffer = createBuffer(aEntries);
         const constants = { cell_size: comp.cellSize, n_cells_x: comp.nCells[1], width: comp.fovShape[1] };
         const sizes = new Uint32Array([n, roundUp(n, 4), 0, 0]);
-        shader = this._shader("residual_image_values_bounds", null, { entryPoint: "residual_image_values_bounds_x" });
+        const entryPoint = "residual_image_values_bounds_x";
+        let shader = this._shader("residual_image_values_bounds", null, { entryPoint });
         setConstantsAndResources(shader, constants, {
             0: dilatedPtrBuffer,
             1: pixelsBuffer,

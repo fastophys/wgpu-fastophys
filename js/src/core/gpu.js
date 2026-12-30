@@ -453,25 +453,55 @@ export async function readBuffer(buffer, arrayType, length, { poll = true, offse
  * movie: the submits of that work then resolve the readback
  */
 export async function readBuffers(reads, { poll = true } = {}) {
+    const encoder = device.createCommandEncoder();
+    const [staging, offsets] = encodeReadback(encoder, reads);
+    device.queue.submit([encoder.finish()]);
+    const mapping = staging.mapAsync(GPUMapMode.READ);
+    await (poll ? pollUntil(mapping) : mapping);
+    return readMappedValues(staging, offsets, reads);
+}
+
+/** the bytes of the buffer of encodeReadback for reads, [buffer, arrayType, length] each */
+export function getReadbackBytes(reads) {
+    return reads.reduce((total, [, type, length]) => total + roundUp(length * type.BYTES_PER_ELEMENT, 4), 0);
+}
+
+/**
+ * copies of the values of each [buffer, arrayType, length] of reads from the start of the buffer into one buffer that
+ * maps for reading, encoded into encoder: staging if given, unmapped and of at least getReadbackBytes(reads), else a
+ * new one. Returns [the buffer, the byte offsets of the values in it]
+ */
+export function encodeReadback(encoder, reads, staging = null) {
     const sizes = reads.map(([, arrayType, length]) => roundUp(length * arrayType.BYTES_PER_ELEMENT, 4));
     const offsets = sizes.map((_, i) => sizes.slice(0, i).reduce((total, size) => total + size, 0));
-    const total = offsets.at(-1) + sizes.at(-1);
-    const staging = device.createBuffer({ size: Math.max(total, 4), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const encoder = device.createCommandEncoder();
+    const total = offsets.length === 0 ? 0 : offsets.at(-1) + sizes.at(-1);
+    staging ??= device.createBuffer({
+        size: Math.max(total, 4),
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
     reads.forEach(([buffer], i) => {
         if (sizes[i] > 0) {
             encoder.copyBufferToBuffer(buffer, 0, staging, offsets[i], sizes[i]);
         }
     });
-    device.queue.submit([encoder.finish()]);
-    const mapping = staging.mapAsync(GPUMapMode.READ);
-    await (poll ? pollUntil(mapping) : mapping);
+    return [staging, offsets];
+}
+
+/**
+ * the values of reads from the buffer of encodeReadback at offsets, mapped for reading, which is then destroyed, or
+ * with keep unmapped, for a later readback
+ */
+export function readMappedValues(staging, offsets, reads, { keep = false } = {}) {
     const mapped = staging.getMappedRange();
     const data = reads.map(
         ([, arrayType, length], i) =>
             new arrayType(mapped.slice(offsets[i], offsets[i] + length * arrayType.BYTES_PER_ELEMENT))
     );
-    staging.destroy();
+    if (keep) {
+        staging.unmap();
+    } else {
+        staging.destroy();
+    }
     return data;
 }
 

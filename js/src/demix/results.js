@@ -1,7 +1,8 @@
 // masknmf's DemixingResults from the GPU buffers at the end of a pass (getDemixingResults), as
-// python/w_fastophys/demix/_results.py, and its HDF5 file (exportDemixingResults).
+// python/w_fastophys/demix/_results.py, and its HDF5 file (writeDemixingResults).
 
 import { countingArgsort } from "../core/arrays.js";
+import { writeHdf5 } from "../io/hdf5_writer.js";
 
 /**
  * masknmf's DemixingResults at the end of a pass (the end of signal_demixer.py's demix), read back from the GPU after
@@ -12,14 +13,24 @@ import { countingArgsort } from "../core/arrays.js";
  * makes zeros.
  *
  * compressionResults: the result of Compressor.compress. signals: SignalBuffers at the end of the pass. correlation:
- * CorrelationImages. localCorrelation: LocalCorrelationImage.
+ * CorrelationImages. globalResidualCorrelationImage: [height * width] the local correlation image of the residual with
+ * a madThreshold of 1 and the signals. c: [n_frames, n_signals] the traces, by default those of signals.
+ * factorizedRingTerm: [q0 [rank, ring_rank], q1 [ring_rank, n_frames]], by default that of signals.
  */
-export async function getDemixingResults(compressionResults, signals, correlation, localCorrelation) {
+export async function getDemixingResults(
+    compressionResults,
+    signals,
+    correlation,
+    globalResidualCorrelationImage,
+    c = null,
+    factorizedRingTerm = null
+) {
     const { shape, rank, u, uLocalProjector, v, meanImage, noiseStdImage } = compressionResults;
     const [nFrames, height, width] = shape;
     const nPixels = height * width;
     const nSignals = signals.nSignals;
-    const [q0, q1] = (await signals.getFactorizedRingTerm()) ?? [new Float32Array(rank), new Float32Array(nFrames)];
+    const ringTerm = factorizedRingTerm ?? (await signals.getFactorizedRingTerm());
+    const [q0, q1] = ringTerm ?? [new Float32Array(rank), new Float32Array(nFrames)];
     const ringRank = q0.length / rank;
 
     // a and the residual correlation image on its support, its entries from (signal, pixel) into coalesced order
@@ -40,7 +51,7 @@ export async function getDemixingResults(compressionResults, signals, correlatio
         spatial_compressed: { ...u, shape: [nPixels, rank] },
         temporal_compressed: tensor(v, rank, nFrames),
         spatial_demixed: onSupport(a.values),
-        temporal_demixed: tensor(await signals.getC(), nFrames, nSignals),
+        temporal_demixed: tensor(c ?? (await signals.getC()), nFrames, nSignals),
         mean_image: tensor(meanImage, height, width),
         noise_variance_image: tensor(noiseStdImage, height, width),
         spatial_compressed_local_projector: { ...u, values: uLocalProjector, shape: [nPixels, rank] },
@@ -54,7 +65,7 @@ export async function getDemixingResults(compressionResults, signals, correlatio
         residual_correlation_image_normalizer: tensor(await correlation.getResidCorrImgNormalizer(), nPixels),
         background_correlation_image_mean: tensor(await correlation.getBkgdCorrImgMean(), nPixels),
         background_correlation_image_normalizer: tensor(await correlation.getBkgdCorrImgNormalizer(), nPixels),
-        global_residual_correlation_image: tensor(await localCorrelation.getImage(), height, width),
+        global_residual_correlation_image: tensor(globalResidualCorrelationImage, height, width),
     };
     if (compressionResults.spatialTrendBasis !== null) {
         const splineRank = compressionResults.spatialTrendBasis.length / nPixels;
@@ -65,57 +76,54 @@ export async function getDemixingResults(compressionResults, signals, correlatio
 }
 
 /**
- * the bytes of masknmf's HDF5 file of results (getDemixingResults), as DemixingResults.export writes it with
- * masknmf's Serializer: the group DemixingResults with shape (int64), a dataset of float32 values for each tensor with
- * the attribute layout "strided" of a torch tensor, and for each sparse tensor a group with the attribute layout
- * "sparse_coo" that holds its indices [2, n_entries] (int64) and values, both "strided", and its size (int64).
- * With deconvolution, the results of Deconvolver.getResults, also the group Deconvolution: oasis's c and s
- * [n_frames, n_signals], g [n_signals] or [n_signals, 2] for AR(2), b, sn and lam [n_signals], float32 datasets with
- * the attribute layout "strided". Written with h5wasm in its memory file system.
+ * masknmf's HDF5 file of results (getDemixingResults), as DemixingResults.export writes it with masknmf's Serializer,
+ * written part by part through await write(bytes) (writeHdf5): the group DemixingResults with shape (int64), a dataset
+ * of float32 values for each tensor with the attribute layout "strided" of a torch tensor, and for each sparse tensor
+ * a group with the attribute layout "sparse_coo" that holds its indices [2, n_entries] (int64) and values, both
+ * "strided", and its size (int64). A tensor whose values are { chunkColumns, getChunk } is a chunked dataset of its
+ * columns, as V of an out-of-core compression (OutOfCoreCompression.getTemporalChunks). With deconvolution, the
+ * results of Deconvolver.getResults, also the group Deconvolution: oasis's c and s [n_frames, n_signals], g
+ * [n_signals] or [n_signals, 2] for AR(2), b, sn and lam [n_signals], float32 datasets with the attribute layout
+ * "strided".
  */
-export async function exportDemixingResults(results, deconvolution = null) {
-    const { default: h5wasm } = await import("h5wasm");
-    const { FS } = await h5wasm.ready;
-    const name = `demixing_results_${performance.now()}.hdf5`;
-    const file = new h5wasm.File(name, "w");
+export async function writeDemixingResults(results, deconvolution, write) {
     const int64 = (values) => BigInt64Array.from(values, (value) => BigInt(value));
-    try {
-        const group = file.create_group("DemixingResults");
-        group.create_dataset({ name: "shape", data: int64(results.shape), shape: [3], dtype: "<q" });
-        for (const [key, { rows, cols, values, shape }] of Object.entries(results)) {
-            if (key === "shape") {
-                continue;
-            }
-            if (rows === undefined) {
-                group
-                    .create_dataset({ name: key, data: values, shape, dtype: "<f" })
-                    .create_attribute("layout", "strided");
-                continue;
-            }
-            const sparse = group.create_group(key);
-            sparse.create_attribute("layout", "sparse_coo");
-            sparse
-                .create_dataset({ name: "indices", data: getIndices(rows, cols), shape: [2, rows.length], dtype: "<q" })
-                .create_attribute("layout", "strided");
-            sparse
-                .create_dataset({ name: "values", data: values, shape: [values.length], dtype: "<f" })
-                .create_attribute("layout", "strided");
-            sparse.create_dataset({ name: "size", data: int64(shape), shape: [2], dtype: "<q" });
+    const strided = (shape, data, dtype = "<f4") => ({
+        type: "dataset",
+        dtype,
+        shape,
+        attributes: { layout: "strided" },
+        data,
+    });
+    const children = { shape: { type: "dataset", dtype: "<i8", shape: [3], data: int64(results.shape) } };
+    for (const [key, { rows, cols, values, shape }] of Object.entries(results)) {
+        if (key === "shape") {
+            continue;
         }
-        if (deconvolution !== null) {
-            const deconvolved = file.create_group("Deconvolution");
-            for (const [key, { values, shape }] of Object.entries(deconvolution)) {
-                deconvolved
-                    .create_dataset({ name: key, data: values, shape, dtype: "<f" })
-                    .create_attribute("layout", "strided");
-            }
+        if (rows === undefined) {
+            children[key] = strided(shape, values);
+            continue;
         }
-    } finally {
-        file.close();
+        children[key] = {
+            type: "group",
+            attributes: { layout: "sparse_coo" },
+            children: {
+                indices: strided([2, rows.length], getIndices(rows, cols), "<i8"),
+                values: strided([values.length], values),
+                size: { type: "dataset", dtype: "<i8", shape: [2], data: int64(shape) },
+            },
+        };
     }
-    const bytes = FS.readFile(name);
-    FS.unlink(name);
-    return bytes;
+    const root = { type: "group", children: { DemixingResults: { type: "group", children } } };
+    if (deconvolution !== null) {
+        root.children.Deconvolution = {
+            type: "group",
+            children: Object.fromEntries(
+                Object.entries(deconvolution).map(([key, { values, shape }]) => [key, strided(shape, values)])
+            ),
+        };
+    }
+    await writeHdf5(root, write);
 }
 
 /** torch's indices [2, n_entries] of a sparse tensor as int64 values: the rows, then the columns */

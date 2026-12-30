@@ -1,202 +1,238 @@
-// The file of V of the out-of-core compression in the page, which has no Python version (numpy's memmap there): written
-// into a folder that the user chooses where the browser allows it (Chromium's showDirectoryPicker, FolderVWriter),
-// else streamed as a download through a service worker (Firefox and Safari, DownloadVWriter, v_download_worker.js),
-// which the user opens again so that the page can read it. The browser storage is never used.
+// The files of V of the out-of-core compression and of its filters in the page, which have no Python version (numpy's
+// memmap there): files of the browser's origin private file system (OPFS), which a worker writes and reads
+// (v_file_worker.js). They are in a folder of the page, FOLDER_PREFIX and a random UUID, which a Web Lock of the same
+// name holds while the page lives. The first use of the files removes the folders whose lock no page holds: those of
+// pages that are gone, after a reload, a close or a crash. The browser keeps up to 10 GiB for a site in Firefox, and
+// up to half of the disk once the user allows persistent storage (requestPersistentStorage).
 
-// the service worker of the downloads, the time between its keepalive messages from prepare to the end of the download
-// (the browser stops a service worker that gets no event for about 30 s, and a stopped worker loses its downloads),
-// and the longest wait for its answer to a new download
-const WORKER_URL = new URL("./v_download_worker.js", import.meta.url);
-const KEEPALIVE_MS = 10000;
-const READY_TIMEOUT_MS = 30000;
+// the worker of the files, the start of the names of the folders of the pages, and the most writes of a file that wait
+// in the worker
+const WORKER_URL = new URL("./v_file_worker.js", import.meta.url);
+const FOLDER_PREFIX = "fastophys-v-";
+const MAX_PENDING_WRITES = 2;
 
-/** whether the browser lets the page write into a folder that the user chooses */
-export function canWriteFolders() {
-    return typeof globalThis.showDirectoryPicker === "function";
-}
+// the worker, the id of the next message, the resolve and reject of the answer of each message by id, and the promise
+// of the name of the folder of the page
+let worker = null;
+let nextId = 0;
+const answers = new Map();
+let folder = null;
 
-/** the folder of the files of V, which the user chooses; call it while a click of the user is handled */
-export function chooseFolder() {
-    return globalThis.showDirectoryPicker({ id: "out-of-core-v", mode: "readwrite" });
-}
-
-/**
- * Writes V into the file name of the folder directory (a FileSystemDirectoryHandle): write(rows) for the rows of the
- * next frames in order, the first one creates the file, then close; file is then the File of V, which the page reads
- */
-export class FolderVWriter {
-    constructor(directory, name) {
-        this._directory = directory;
-        this._name = name;
-        this._writable = null;
-        this.file = null;
-    }
-
-    async write(rows) {
-        if (this._writable === null) {
-            this._handle = await this._directory.getFileHandle(this._name, { create: true });
-            this._writable = await this._handle.createWritable();
-        }
-        await this._writable.write(rows);
-    }
-
-    async close() {
-        if (this._writable !== null) {
-            await this._writable.close();
-            this.file = await this._handle.getFile();
-        }
-    }
-
-    /** stops the write, the file keeps what was written */
-    async abort() {
-        await this._writable?.abort();
-    }
-}
-
-/** the active service worker of registration, once it is activated */
-function getActiveWorker(registration) {
-    if (registration.active !== null) {
-        return Promise.resolve(registration.active);
-    }
-    const worker = registration.installing ?? registration.waiting;
-    return new Promise((resolve) => {
-        worker.addEventListener("statechange", () => {
-            if (worker.state === "activated") {
-                resolve(worker);
+/** the answer of the worker to message, with the transfer of the buffers of transfer */
+function request(message, transfer = []) {
+    if (worker === null) {
+        worker = new Worker(WORKER_URL);
+        worker.addEventListener("message", ({ data }) => {
+            const [resolve, reject] = answers.get(data.id);
+            answers.delete(data.id);
+            if (data.error === undefined) {
+                resolve(data.result);
+            } else {
+                reject(Object.assign(new Error(data.error.message || data.error.name), { name: data.error.name }));
             }
         });
+    }
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+        answers.set(id, [resolve, reject]);
+        worker.postMessage({ id, ...message }, transfer);
     });
 }
 
 /**
- * Streams V as a download of the file name, through the service worker v_download_worker.js: write(rows) gives the
- * rows of the next frames, each once the browser asks for more data, the first one starts the download (open), and
- * close ends the file. The user then opens the downloaded file, whose bytes are those written. A cancellation of the
- * download in the browser makes the next write throw.
+ * the name of the folder of the files of the page, once its Web Lock is held and the folders of pages that are gone
+ * are removed (removeStaleFolders); an error in a window without the browser storage, as a private window
  */
-export class DownloadVWriter {
-    constructor(name) {
-        this._name = name;
-        // the chunks not yet sent, [rows, resolve, reject] each, and whether the service worker waits for a chunk
-        this._queue = [];
-        this._pulling = false;
-        this._closing = null;
-        this._error = null;
-        this._port = null;
-        this._keepalive = null;
-        this._frame = null;
-        this._worker = null;
+export function checkVFolder() {
+    folder ??= (async () => {
+        try {
+            await navigator.storage.getDirectory();
+        } catch {
+            throw new Error("This window cannot store the V file: browser storage is off, as in a private window.");
+        }
+        const name = `${FOLDER_PREFIX}${crypto.randomUUID()}`;
+        // the lock is granted at once, as its name is new, and held until the page goes away
+        await new Promise((resolve, reject) =>
+            navigator.locks
+                .request(name, () => {
+                    resolve();
+                    return new Promise(() => {});
+                })
+                .catch(reject)
+        );
+        await removeStaleFolders();
+        return name;
+    })();
+    folder.catch(() => (folder = null));
+    return folder;
+}
+
+/**
+ * removes the folders of the files of V of the pages that are gone: those whose Web Lock no page holds. Nothing in a
+ * window without the browser storage
+ */
+export async function removeStaleFolders() {
+    let root;
+    try {
+        root = await navigator.storage.getDirectory();
+    } catch {
+        return;
+    }
+    const held = new Set((await navigator.locks.query()).held.map(({ name }) => name));
+    const stale = [];
+    for await (const [name, handle] of root.entries()) {
+        if (handle.kind === "directory" && name.startsWith(FOLDER_PREFIX) && !held.has(name)) {
+            stale.push(name);
+        }
+    }
+    for (const name of stale) {
+        await request({ type: "removeFolder", folder: name });
+    }
+}
+
+/**
+ * Asks the browser to keep the files of the page as persistent storage, which allows them more space: Firefox shows a
+ * prompt the first time, in the click of the user that calls this function, and keeps up to half of the disk once the
+ * user allows it, else 10 GiB. The answer comes when the user gives it, so nothing waits for it.
+ */
+export function requestPersistentStorage() {
+    navigator.storage
+        ?.persist?.()
+        .then((persisted) => console.log(`persistent storage: ${persisted}`))
+        .catch((error) => console.warn("persistent storage:", error));
+}
+
+/** removes all files of V of the page, the open ones closed first */
+export async function removeVFiles() {
+    if (folder === null) {
+        return;
+    }
+    let name;
+    try {
+        name = await folder;
+    } catch {
+        return;
+    }
+    await request({ type: "removeFolder", folder: name });
+}
+
+/**
+ * The error of a failed creation or write of a file of bytes bytes: if the browser storage lacks the space, a message
+ * with the space that it has left for the page, else error. Firefox gives NS_ERROR_FILE_NO_DEVICE_SPACE, not
+ * QuotaExceededError, when a file goes past the quota.
+ */
+async function getStorageError(error, bytes) {
+    const { quota, usage } = await navigator.storage.estimate();
+    const free = quota - usage;
+    if (error.name !== "QuotaExceededError" && bytes <= free) {
+        return error;
+    }
+    const gib = (value) => (Math.max(value, 0) / 2 ** 30).toFixed(1);
+    return new Error(
+        `The V file needs ${gib(bytes)} GiB of browser storage, but this site can store only ${gib(free)} GiB more. ` +
+            "Allow this site to use persistent storage, or free disk space, then run the step again."
+    );
+}
+
+/**
+ * A file of V in the folder of the page: float32 values [nFrames, nColumns], a frame per row. create makes it with
+ * all its bytes, as numpy's memmap; write(first, rows) writes the rows of the frames from first on, read(first, last)
+ * reads those of the frames first:last, compact keeps some columns, as compact_v_file of the Python version, and
+ * remove deletes the file.
+ */
+export class VFile {
+    constructor(folderName, name, nFrames, nColumns) {
+        this._folder = folderName;
+        this.name = name;
+        this.nFrames = nFrames;
+        this.nColumns = nColumns;
+        // the writes that the worker has not answered
+        this._writes = [];
+    }
+
+    /** the file name in the folder of the page, nFrames rows of nColumns float32 values, in place of a file before */
+    static async create(name, nFrames, nColumns) {
+        const file = new VFile(await checkVFolder(), name, nFrames, nColumns);
+        try {
+            await request({ type: "create", folder: file._folder, name, bytes: file.bytes });
+        } catch (error) {
+            throw await getStorageError(error, file.bytes);
+        }
+        return file;
+    }
+
+    /** the bytes of the file */
+    get bytes() {
+        return 4 * this.nFrames * this.nColumns;
     }
 
     /**
-     * the service worker of the downloads, registered and active, before the compression: a window without service
-     * workers then stops at once, not at the first write after the first read. Its keepalive messages start here, so
-     * that it does not stop during the first read
+     * the rows [n, nColumns] of the frames from first on, a Float32Array, whose buffer goes to the worker without a
+     * copy if rows spans all of it; returns once at most MAX_PENDING_WRITES writes wait in the worker (flush waits for
+     * all)
      */
-    async prepare() {
-        if (navigator.serviceWorker === undefined) {
-            throw new Error("This window cannot save the V file: service workers are off, as in a private window.");
+    async write(first, rows) {
+        const whole = rows.byteOffset === 0 && rows.byteLength === rows.buffer.byteLength;
+        const buffer = whole ? rows.buffer : rows.buffer.slice(rows.byteOffset, rows.byteOffset + rows.byteLength);
+        const message = { type: "write", folder: this._folder, name: this.name, at: 4 * first * this.nColumns, buffer };
+        const written = request(message, [buffer]);
+        // an error of a write that waits shows at the await of it, not as an unhandled rejection before
+        written.catch(() => {});
+        this._writes.push(written);
+        while (this._writes.length > MAX_PENDING_WRITES) {
+            await this._waitForWrite(this._writes.shift());
         }
-        const registration = await navigator.serviceWorker.register(WORKER_URL, { type: "classic" });
-        const worker = await getActiveWorker(registration);
-        this._worker = worker;
-        this._keepalive = setInterval(() => worker.postMessage({ type: "keepalive" }), KEEPALIVE_MS);
     }
 
-    async open() {
-        if (this._worker === null) {
-            await this.prepare();
+    /** waits for the writes, then for the browser to store them */
+    async flush() {
+        while (this._writes.length > 0) {
+            await this._waitForWrite(this._writes.shift());
         }
-        const channel = new MessageChannel();
-        const id = crypto.randomUUID();
-        this._port = channel.port1;
-        // the answer of the service worker once it holds the port of the download, before the frame asks for it
-        let onReady = null;
-        const ready = new Promise((resolve, reject) => {
-            onReady = resolve;
-            const error = new Error("the service worker of the download of V did not answer");
-            setTimeout(() => reject(error), READY_TIMEOUT_MS);
-        });
-        this._port.onmessage = ({ data }) => {
-            if (data.type === "ready") {
-                onReady();
-            } else if (data.type === "pull") {
-                this._pulling = true;
-                this._send();
-            } else if (data.type === "cancel") {
-                this._fail(new Error("the download of the file of V was canceled"));
-            }
+        await request({ type: "flush", folder: this._folder, name: this.name });
+    }
+
+    /** the rows of the frames first:last, [last - first, nColumns] float32 */
+    async read(first, last) {
+        const message = {
+            type: "read",
+            folder: this._folder,
+            name: this.name,
+            at: 4 * first * this.nColumns,
+            bytes: 4 * (last - first) * this.nColumns,
         };
-        this._worker.postMessage({ type: "download", id, name: this._name }, [channel.port2]);
-        await ready;
-        // the download starts with the navigation of a hidden frame to the URL of the stream of the service worker
-        this._frame = document.createElement("iframe");
-        this._frame.hidden = true;
-        this._frame.src = new URL(`download/${id}/${encodeURIComponent(this._name)}`, WORKER_URL).href;
-        document.body.append(this._frame);
+        return new Float32Array(await request(message));
     }
 
-    /** the rows of the next frames, a typed array, a copy of whose bytes goes to the service worker */
-    async write(rows) {
-        if (this._port === null) {
-            await this.open();
-        }
-        if (this._error !== null) {
-            throw this._error;
-        }
-        await new Promise((resolve, reject) => {
-            this._queue.push([rows, resolve, reject]);
-            this._send();
+    /**
+     * the columns of the file at its start, [nFrames, columns.length], in place, and the file truncated to them, in
+     * chunks of chunkFrames frames, as compact_v_file of the Python version
+     */
+    async compact(columns, chunkFrames) {
+        await this.flush();
+        await request({
+            type: "compact",
+            folder: this._folder,
+            name: this.name,
+            nFrames: this.nFrames,
+            nColumns: this.nColumns,
+            columns: Uint32Array.from(columns),
+            chunkFrames,
         });
+        this.nColumns = columns.length;
     }
 
-    async close() {
-        if (this._port === null) {
-            return;
+    /** deletes the file */
+    async remove() {
+        await request({ type: "remove", folder: this._folder, name: this.name });
+    }
+
+    /** the end of a write, with the space left in the browser storage if it failed for lack of it */
+    async _waitForWrite(written) {
+        try {
+            await written;
+        } catch (error) {
+            throw await getStorageError(error, this.bytes);
         }
-        await new Promise((resolve, reject) => {
-            this._closing = [resolve, reject];
-            this._send();
-        });
-        this._stop();
-    }
-
-    /** ends the download with an error, so that the browser marks it as failed */
-    async abort() {
-        this._port?.postMessage({ type: "abort" });
-        this._fail(new Error("the write of the file of V was aborted"));
-    }
-
-    /** the next chunk, or the end after the last one, to the service worker if it waits for data */
-    _send() {
-        if (!this._pulling) {
-            return;
-        }
-        if (this._queue.length > 0) {
-            const [rows, resolve] = this._queue.shift();
-            const buffer = rows.buffer.slice(rows.byteOffset, rows.byteOffset + rows.byteLength);
-            this._pulling = false;
-            this._port.postMessage({ type: "chunk", buffer }, [buffer]);
-            resolve();
-        } else if (this._closing !== null) {
-            this._pulling = false;
-            this._port.postMessage({ type: "end" });
-            this._closing[0]();
-        }
-    }
-
-    _fail(error) {
-        this._error = error;
-        this._queue.forEach(([, , reject]) => reject(error));
-        this._queue = [];
-        this._closing?.[1](error);
-        this._stop();
-    }
-
-    _stop() {
-        clearInterval(this._keepalive);
-        this._port?.close();
-        // the frame of a finished download can go: the browser holds the download
-        setTimeout(() => this._frame?.remove(), KEEPALIVE_MS);
     }
 }

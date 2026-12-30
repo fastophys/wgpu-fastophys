@@ -407,14 +407,21 @@ class CompressionBuffers:
         return self._noise_variance_image
 
     def with_temporal(
-        self, temporal_compressed: wgpu.GPUBuffer, mean_image: np.ndarray, noise_variance_image: np.ndarray
+        self,
+        temporal_compressed: wgpu.GPUBuffer,
+        mean_image: np.ndarray,
+        noise_variance_image: np.ndarray,
+        n_frames: int | None = None,
     ) -> "CompressionBuffers":
         """the compression with U, its local projector and their structures of this one, the temporal buffer
         temporal_compressed [rank, n_frames_padded] and the images [height, width], as the compression filters make
-        them"""
+        them, of n_frames frames if given, else of the frames of this one"""
         device = pygfx.renderers.wgpu.get_shared().device
         compression = copy.copy(self)
         compression._temporal_compressed = temporal_compressed
+        if n_frames is not None:
+            compression._n_frames = n_frames
+            compression._n_frames_padded = -(-n_frames // 4) * 4
         compression._mean_image = create_storage_buffer(device, np.ascontiguousarray(mean_image, np.float32))
         compression._noise_variance_image = create_storage_buffer(
             device, np.ascontiguousarray(noise_variance_image, np.float32)

@@ -38,6 +38,11 @@ export const FILTERS_SHADERS = [
 // the max size of the frames of a batch of the spatial highpass
 const MAX_FRAMES_BYTES = 2 ** 28;
 
+/** the frames of a batch of the spatial highpass of nFrames frames of nPixels pixels: a multiple of 8 */
+export function getHighpassBatch(nFrames, nPixels) {
+    return Math.max(8, Math.min(roundUp(nFrames, 8), Math.floor(Math.floor(MAX_FRAMES_BYTES / (4 * nPixels)) / 8) * 8));
+}
+
 /**
  * Q of the reduced QR of a matrix [m, n] with m >= n, given by its columns, column j from j m in columns, in float64:
  * the Householder reflections of LAPACK's dgeqr2, then Q from them as dorg2r does. Returns the columns of Q [m, n] in
@@ -101,6 +106,48 @@ export function getHouseholderQ(columns, m, n) {
         }
     }
     return q;
+}
+
+/**
+ * the SVD of B [k, nFrames], row-major float64 values, with ml-matrix: { left, rightT, s }, left [k, k] and R^T
+ * [nFrames, k] row-major, and the singular values in descending order
+ */
+export function getSvd(b, k, nFrames) {
+    const { Matrix, SingularValueDecomposition } = globalThis.mlMatrix;
+    const svd = new SingularValueDecomposition(Matrix.from1DArray(k, nFrames, b), { autoTranspose: true });
+    return { left: svd.leftSingularVectors.to1DArray(), rightT: svd.rightSingularVectors.to1DArray(), s: svd.diagonal };
+}
+
+/**
+ * (G s)^T [roundUp(rank, 8), nPixels], float32, the zeros past rank, with G = Q L of the first rank columns of L: q the
+ * columns of Q [nPixels, k] (getHouseholderQ), left [k, k] row-major and s of getSvd
+ */
+export function getScaledComponents(q, left, s, k, rank, nPixels) {
+    const gsT = new Float32Array(roundUp(rank, 8) * nPixels);
+    for (let j = 0; j < rank; j++) {
+        for (let p = 0; p < nPixels; p++) {
+            let sum = 0;
+            for (let i = 0; i < k; i++) {
+                sum += q[i * nPixels + p] * left[i * k + j];
+            }
+            gsT[j * nPixels + p] = sum * s[j];
+        }
+    }
+    return gsT;
+}
+
+/**
+ * [right, means]: the first rank rows of R [rank, nFrames], float64, from rightT [nFrames, k] of getSvd, and their
+ * means over the frames, numpy's pairwise sums
+ */
+export function getRightRows(rightT, k, rank, nFrames) {
+    const right = new Float64Array(rank * nFrames);
+    for (let i = 0; i < rank; i++) {
+        for (let t = 0; t < nFrames; t++) {
+            right[i * nFrames + t] = rightT[t * k + i];
+        }
+    }
+    return [right, Array.from({ length: rank }, (_, i) => pairwiseSum(right, i * nFrames, nFrames) / nFrames)];
 }
 
 /**
@@ -175,24 +222,10 @@ export class CompressionFilters extends GPUComputation {
         for (let i = 0; i < k; i++) {
             bValues.set(bPadded.subarray(i * nFramesPadded, i * nFramesPadded + nFrames), i * nFrames);
         }
-        const { Matrix, SingularValueDecomposition } = globalThis.mlMatrix;
-        const svd = new SingularValueDecomposition(Matrix.from1DArray(k, nFrames, bValues), { autoTranspose: true });
-        // left [k, k] and R^T [n_frames, k], row-major, and the singular values in descending order
-        const left = svd.leftSingularVectors.to1DArray();
-        const rightT = svd.rightSingularVectors.to1DArray();
-        const s = svd.diagonal;
+        const { left, rightT, s } = getSvd(bValues, k, nFrames);
 
         // P = U_proj^T (G s) [n_columns, rank] with G = Q L, and the means of V - P R from the sums of V
-        const gsT = new Float32Array(r8 * nPixels);
-        for (let j = 0; j < rank; j++) {
-            for (let p = 0; p < nPixels; p++) {
-                let sum = 0;
-                for (let i = 0; i < k; i++) {
-                    sum += q[i * nPixels + p] * left[i * k + j];
-                }
-                gsT[j * nPixels + p] = sum * s[j];
-            }
-        }
+        const gsT = getScaledComponents(q, left, s, k, rank, nPixels);
         const gsTBuffer = this._buffer("global_gs_t", gsT.byteLength);
         writeBuffer(gsTBuffer, gsT);
         encoder = this._newEncoder();
@@ -206,14 +239,7 @@ export class CompressionFilters extends GPUComputation {
             [p, Float32Array, nColumns * r8],
             [vSums, Float32Array, nColumns],
         ]);
-        // the rows of R and their means over the frames, numpy's pairwise sums
-        const right = new Float64Array(rank * nFrames);
-        for (let i = 0; i < rank; i++) {
-            for (let t = 0; t < nFrames; t++) {
-                right[i * nFrames + t] = rightT[t * k + i];
-            }
-        }
-        const rightMeans = Array.from({ length: rank }, (_, i) => pairwiseSum(right, i * nFrames, nFrames) / nFrames);
+        const [right, rightMeans] = getRightRows(rightT, k, rank, nFrames);
         const means = new Float64Array(nColumns);
         for (let c = 0; c < nColumns; c++) {
             let projected = 0;
@@ -246,9 +272,7 @@ export class CompressionFilters extends GPUComputation {
      * with torch's reflect padding (image_filter), clipped at 0 and projected onto the spatial basis with U's local
      * projector gives the new V, which is centered over the frames, the mean image is U times its means and the noise
      * image ones. In batches of frames, with the separable Gaussian of highpass.wgsl; the projections of a batch are
-     * written to the rows of the new V^T, which is transposed at the end. The Gaussian is computed in float64 and its
-     * normalized weights rounded once to float32: masknmf computes it with torch in float32, whose exp differs between
-     * CPUs.
+     * written to the rows of the new V^T, which is transposed at the end.
      */
     async filterSpatialHighpass(compression, result, filterSigma = 3) {
         const [height, width] = compression.fovShape;
@@ -256,24 +280,13 @@ export class CompressionFilters extends GPUComputation {
         const { nFrames, nFramesPadded } = compression;
         const nColumns = compression.rank;
         const columns4 = roundUp(nColumns, 4);
-        const radius = Math.trunc(3 * filterSigma);
-        const gauss = Array.from({ length: 2 * radius + 1 }, (_, i) =>
-            Math.exp((-0.5 * (i - radius) ** 2) / filterSigma ** 2)
-        );
-        const total = gauss.reduce((sum, value) => sum + value, 0);
-        const weights = createBuffer(Float32Array.from(gauss, (value) => value / total));
+        const [radius, weights] = this._getHighpassWeights(filterSigma);
 
-        const batch = Math.max(
-            8,
-            Math.min(roundUp(nFrames, 8), Math.floor(Math.floor(MAX_FRAMES_BYTES / (4 * nPixels)) / 8) * 8)
-        );
+        const batch = getHighpassBatch(nFrames, nPixels);
         const phi = this._buffer("highpass_phi", 4 * nColumns * batch);
-        const frames = this._buffer("highpass_frames", 4 * batch * nPixels);
-        const blurred = this._buffer("highpass_blurred", 4 * batch * nPixels);
         const projection = this._buffer("highpass_projection", 4 * nColumns * batch);
         const projectionT = this._buffer("highpass_projection_t", 4 * batch * columns4);
         const vNewT = createEmptyBuffer(4 * nFramesPadded * columns4);
-        const projector = compression.spatialCompressedLocalProjector;
         for (let first = 0; first < nFrames; first += batch) {
             const n = Math.min(batch, nFrames - first);
             const encoder = this._newEncoder();
@@ -288,24 +301,7 @@ export class CompressionFilters extends GPUComputation {
                 }
             );
             gather.encode(encoder, Math.ceil(batch / 256), ...dispatchGrid(nColumns));
-            this._encodeCellSpmm(encoder, compression, phi, frames, batch);
-            for (const entryPoint of ["blur_rows", "highpass"]) {
-                const shader = this._shader("highpass", entryPoint, { entryPoint });
-                setConstantsAndResources(
-                    shader,
-                    { height, width, radius },
-                    {
-                        0: frames,
-                        1: compression.meanImage,
-                        2: compression.noiseVarianceImage,
-                        3: weights,
-                        4: blurred,
-                    }
-                );
-                shader.setUniform(5, new Uint32Array([n, 0, 0, 0]));
-                shader.encode(encoder, ...dispatchGrid(Math.ceil((n * nPixels) / 256)));
-            }
-            this._encodeProjection(encoder, compression, projector, frames, batch, batch, projection);
+            this._encodeHighpass(encoder, compression, phi, n, batch, radius, weights, projection);
             this._encodeTranspose(encoder, "highpass_projection", projection, nColumns, batch, projectionT, columns4);
             encoder.copyBufferToBuffer(projectionT, 0, vNewT, 4 * first * columns4, 4 * n * columns4);
             this._submit(encoder);
@@ -325,6 +321,51 @@ export class CompressionFilters extends GPUComputation {
         const coefficients = Float32Array.from(means, (mean) => -mean);
         const vFiltered = this._encodeRowsSubtraction(compression, vNew, coefficients, 1, rows);
         return this._getFiltered(compression, result, vFiltered, means, new Float32Array(nPixels).fill(1));
+    }
+
+    /**
+     * [radius, weights]: the radius of masknmf's Gaussian of width filterSigma, and its weights normalized along each
+     * axis in a buffer. The Gaussian is computed in float64 and its normalized weights rounded once to float32:
+     * masknmf computes it with torch in float32, whose exp differs between CPUs.
+     */
+    _getHighpassWeights(filterSigma) {
+        const radius = Math.trunc(3 * filterSigma);
+        const gauss = Array.from({ length: 2 * radius + 1 }, (_, i) =>
+            Math.exp((-0.5 * (i - radius) ** 2) / filterSigma ** 2)
+        );
+        const total = gauss.reduce((sum, value) => sum + value, 0);
+        return [radius, createBuffer(Float32Array.from(gauss, (value) => value / total))];
+    }
+
+    /**
+     * projection [n_columns, batch] = U_proj^T x^T of the frames x of U phi, phi [n_columns, batch], rescaled
+     * (frame * noise + mean), filtered with masknmf's highpass kernel of the Gaussian of radius and weights
+     * (_getHighpassWeights) and clipped at 0, see filterSpatialHighpass; its first n columns are those of n frames
+     */
+    _encodeHighpass(encoder, compression, phi, n, batch, radius, weights, projection) {
+        const [height, width] = compression.fovShape;
+        const nPixels = height * width;
+        const frames = this._buffer("highpass_frames", 4 * batch * nPixels);
+        const blurred = this._buffer("highpass_blurred", 4 * batch * nPixels);
+        this._encodeCellSpmm(encoder, compression, phi, frames, batch);
+        for (const entryPoint of ["blur_rows", "highpass"]) {
+            const shader = this._shader("highpass", entryPoint, { entryPoint });
+            setConstantsAndResources(
+                shader,
+                { height, width, radius },
+                {
+                    0: frames,
+                    1: compression.meanImage,
+                    2: compression.noiseVarianceImage,
+                    3: weights,
+                    4: blurred,
+                }
+            );
+            shader.setUniform(5, new Uint32Array([n, 0, 0, 0]));
+            shader.encode(encoder, ...dispatchGrid(Math.ceil((n * nPixels) / 256)));
+        }
+        const projector = compression.spatialCompressedLocalProjector;
+        this._encodeProjection(encoder, compression, projector, frames, batch, batch, projection);
     }
 
     /**

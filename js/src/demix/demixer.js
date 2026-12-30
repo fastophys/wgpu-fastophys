@@ -191,6 +191,180 @@ export class NoSignalsDetectedError extends Error {
 }
 
 /**
+ * masknmf's despeckle_spatial: the signals (SignalBuffers) without the entries of a that masknmf's despeckle drops, its
+ * zeros and its small detached islands, with the same c, b and ring term, their groups computed with frameBatchSize
+ */
+export async function despeckleSignals(
+    compression,
+    signals,
+    maxSpeckleSize,
+    connectivity,
+    relThreshold,
+    frameBatchSize
+) {
+    const s = signals.structures;
+    const b = signals.buffers;
+    // the entries of a, by (signal, pixel)
+    const entrySignals = getEntryGroups(s.aPtr);
+    const values = await readBuffer(b.aValues, Float32Array, s.aPixels.length);
+    const keep = despeckle(s.aPixels, entrySignals, values, signals.nSignals, compression.fovShape, {
+        maxSpeckleSize,
+        connectivity,
+        relThreshold,
+    });
+    const kept = [];
+    keep.forEach((isKept, e) => {
+        if (isKept) {
+            kept.push(e);
+        }
+    });
+    const despeckled = SignalBuffers.fromBuffers(
+        compression,
+        Uint32Array.from(kept, (e) => s.aPixels[e]),
+        Uint32Array.from(kept, (e) => entrySignals[e]),
+        signals.nSignals,
+        createBuffer(Float32Array.from(kept, (e) => values[e])),
+        b.temporalDemixed,
+        b.b,
+        { frameBatchSize }
+    );
+    despeckled.setRingTermBuffers(b.ringLeft, b.ringRight, b.ringRightT, signals.ringRank);
+    return despeckled;
+}
+
+/**
+ * masknmf's alternating_least_squares_affine_fit of traces c [n_frames, n] to the footprints a, its entries
+ * { pixels, signals, values } sorted by (signal, pixel): the scales m [n] of the traces, nonnegative if cNonneg, and
+ * the baseline b that minimize ||U V - a diag(m) c^T - b 1^T||, by 25 rounds of a coordinate descent on m in masknmf's
+ * groups of signals (color_and_get_tensors, groups of at most 1500) and the b of m. In float64 from sums over the
+ * supports or the frames: c_i . (a^T U V)_i = (a_i^T U) W_i with W = V c^T [rank, wStride] of at least n columns,
+ * c_i . c_j of getTraceProduct(i, j) on the overlapping signals, cSq and cSums, the squares and the sums of c [n], and
+ * a^T b from a^T 1 (b starts at 1) and a^T (U v_mean), uvMean [n_pixels]. u is U, the entries { rows, cols, values } in
+ * coalesced order. Returns m, a Float64Array.
+ */
+export function fitAffineScales(
+    { pixels, signals, values },
+    u,
+    w,
+    wStride,
+    getTraceProduct,
+    cSq,
+    cSums,
+    uvMean,
+    nFrames,
+    cNonneg
+) {
+    const n = cSq.length;
+    const nPixels = uvMean.length;
+    const rank = w.length / wStride;
+
+    // c_i . (a^T U V)_i = (a_i^T U) W_i, a^T U from the rows of U at the pixels of a, U in coalesced order
+    const uPtr = getPointers(bincount(u.rows, nPixels));
+    const aPtr = getPointers(bincount(signals, n));
+    const atu = new Float64Array(rank);
+    // the signal of the last sum of each column of U, and the columns of the signal at hand
+    const summedBy = new Int32Array(rank).fill(-1);
+    const ctauv = new Float64Array(n);
+    for (let s = 0; s < n; s++) {
+        const columns = [];
+        for (let e = aPtr[s]; e < aPtr[s + 1]; e++) {
+            for (let f = uPtr[pixels[e]]; f < uPtr[pixels[e] + 1]; f++) {
+                const k = u.cols[f];
+                if (summedBy[k] !== s) {
+                    summedBy[k] = s;
+                    atu[k] = 0;
+                    columns.push(k);
+                }
+                atu[k] += values[e] * u.values[f];
+            }
+        }
+        for (const k of columns) {
+            ctauv[s] += atu[k] * w[k * wStride + s];
+        }
+    }
+
+    // a^T a on the overlapping signals in CSR, by pair key i n + j, and c^T c on them; a^T 1 and a^T (U v_mean)
+    const byPixel = countingArgsort(pixels, nPixels);
+    const pixelPtr = getPointers(bincount(pixels, nPixels));
+    const pairs = new Map();
+    for (let p = 0; p < nPixels; p++) {
+        for (let x = pixelPtr[p]; x < pixelPtr[p + 1]; x++) {
+            for (let y = pixelPtr[p]; y < pixelPtr[p + 1]; y++) {
+                const [ei, ej] = [byPixel[x], byPixel[y]];
+                const key = signals[ei] * n + signals[ej];
+                pairs.set(key, (pairs.get(key) ?? 0) + values[ei] * values[ej]);
+            }
+        }
+    }
+    const keys = Float64Array.from(pairs.keys()).sort();
+    const ataPtr = getPointers(bincount(Uint32Array.from(keys, (key) => Math.floor(key / n)), n));
+    const ataCols = Uint32Array.from(keys, (key) => key % n);
+    const ata = Float64Array.from(keys, (key) => pairs.get(key));
+    const ataCtc = new Float64Array(ata.length);
+    const aSq = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+        for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
+            ataCtc[e] = ata[e] * getTraceProduct(i, ataCols[e]);
+            if (ataCols[e] === i) {
+                aSq[i] = ata[e];
+            }
+        }
+    }
+    const aSums = new Float64Array(n);
+    const aUvMean = new Float64Array(n);
+    for (let s = 0; s < n; s++) {
+        for (let e = aPtr[s]; e < aPtr[s + 1]; e++) {
+            aSums[s] += values[e];
+            aUvMean[s] += values[e] * uvMean[pixels[e]];
+        }
+    }
+
+    // masknmf's groups: the colors of the overlap graph of a, in groups of at most 1500 signals
+    const hasSupport = Uint8Array.from({ length: n }, (_, s) => aPtr[s + 1] > aPtr[s]);
+    const [neighborPtr, neighbors] = computeOverlapGraph(pixels, signals, n, nPixels);
+    const [groupPtr, groupSignals] = computeHalsSchedule(hasSupport, neighborPtr, neighbors, 1500);
+
+    // np.nan_to_num(x, nan=0.0)
+    const nanToNum = (x) => {
+        if (Number.isNaN(x)) {
+            return 0;
+        }
+        return Math.max(-Number.MAX_VALUE, Math.min(Number.MAX_VALUE, x));
+    };
+    const m = new Float64Array(n).fill(1);
+    let atb = aSums;
+    const steps = new Float64Array(n);
+    for (let round = 0; round < 25; round++) {
+        for (let group = 0; group + 1 < groupPtr.length; group++) {
+            const members = groupSignals.subarray(groupPtr[group], groupPtr[group + 1]);
+            for (const i of members) {
+                let product = 0;
+                for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
+                    product += ataCtc[e] * m[ataCols[e]];
+                }
+                steps[i] = nanToNum((ctauv[i] - atb[i] * cSums[i] - product) / (cSq[i] * aSq[i]));
+            }
+            for (const i of members) {
+                m[i] += steps[i];
+                if (cNonneg) {
+                    m[i] = Math.max(m[i], 0);
+                }
+            }
+        }
+        const next = new Float64Array(n);
+        for (let i = 0; i < n; i++) {
+            let product = 0;
+            for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
+                product += ata[e] * ((m[ataCols[e]] * cSums[ataCols[e]]) / nFrames);
+            }
+            next[i] = aUvMean[i] - product;
+        }
+        atb = next;
+    }
+    return m;
+}
+
+/**
  * masknmf's demixing of a dataset (InitializingState, DemixingState) on the GPU: initializeSignals finds new signals in
  * the residual of the signals by superpixels, initializeSignalsCustom takes given footprints and traces, demix runs a
  * pass from initial signals one iteration at a time, the signals of the current iteration in signals, and computes
@@ -391,14 +565,10 @@ export class Demixer extends GPUComputation {
     }
 
     /**
-     * masknmf's alternating_least_squares_affine_fit of the traces c [n_frames, n] to the footprints a: the scales m
-     * [n] of the traces, nonnegative if cNonneg, and the baseline b that minimize ||U V - a diag(m) c^T - b 1^T||, by
-     * 25 rounds of a coordinate descent on m in masknmf's groups of signals (color_and_get_tensors, groups of at most
-     * 1500) and the b of m. In float64 from sums over the supports or the frames: c_i . (a^T U V)_i = (a_i^T U) W_i
-     * with W = V c^T from a GEMM over the frames, a^T a and c^T c on the overlapping signals, the sums of c, and a^T b
-     * from a^T 1 (b starts at 1) and a^T (U v_mean). Returns m, a Float64Array.
+     * masknmf's alternating_least_squares_affine_fit of the traces c [n_frames, n] to the footprints a
+     * (fitAffineScales), W = V c^T from a GEMM over the frames. Returns the scales m of the traces, a Float64Array.
      */
-    async _fitAffineScales({ pixels, signals, values }, c, n, cNonneg) {
+    async _fitAffineScales(footprints, c, n, cNonneg) {
         const comp = this._compression;
         const { nFrames, nFramesPadded, rank } = comp;
         const [height, width] = comp.fovShape;
@@ -424,67 +594,15 @@ export class Demixer extends GPUComputation {
             [w, Float32Array, rank * n4],
             [this._correlation.stdCorrImgMean, Float32Array, nPixels],
         ]);
-
-        // c_i . (a^T U V)_i = (a_i^T U) W_i, a^T U from the rows of U at the pixels of a, U in coalesced order
-        const u = this._compressionResults.u;
-        const uPtr = getPointers(bincount(u.rows, nPixels));
-        const aPtr = getPointers(bincount(signals, n));
-        const atu = new Float64Array(rank);
-        // the signal of the last sum of each column of U, and the columns of the signal at hand
-        const summedBy = new Int32Array(rank).fill(-1);
-        const ctauv = new Float64Array(n);
-        for (let s = 0; s < n; s++) {
-            const columns = [];
-            for (let e = aPtr[s]; e < aPtr[s + 1]; e++) {
-                for (let f = uPtr[pixels[e]]; f < uPtr[pixels[e] + 1]; f++) {
-                    const k = u.cols[f];
-                    if (summedBy[k] !== s) {
-                        summedBy[k] = s;
-                        atu[k] = 0;
-                        columns.push(k);
-                    }
-                    atu[k] += values[e] * u.values[f];
-                }
+        // the products, squares and sums of the traces from their rows in c^T, in float64
+        const getTraceProduct = (i, j) => {
+            const [ci, cj] = [i * nFramesPadded, j * nFramesPadded];
+            let product = 0;
+            for (let t = 0; t < nFrames; t++) {
+                product += cT[ci + t] * cT[cj + t];
             }
-            for (const k of columns) {
-                ctauv[s] += atu[k] * wValues[k * n4 + s];
-            }
-        }
-
-        // a^T a on the overlapping signals in CSR, by pair key i n + j, and c^T c on them; the squares and sums of c,
-        // a^T 1 and a^T (U v_mean)
-        const byPixel = countingArgsort(pixels, nPixels);
-        const pixelPtr = getPointers(bincount(pixels, nPixels));
-        const pairs = new Map();
-        for (let p = 0; p < nPixels; p++) {
-            for (let x = pixelPtr[p]; x < pixelPtr[p + 1]; x++) {
-                for (let y = pixelPtr[p]; y < pixelPtr[p + 1]; y++) {
-                    const [ei, ej] = [byPixel[x], byPixel[y]];
-                    const key = signals[ei] * n + signals[ej];
-                    pairs.set(key, (pairs.get(key) ?? 0) + values[ei] * values[ej]);
-                }
-            }
-        }
-        const keys = Float64Array.from(pairs.keys()).sort();
-        const ataPtr = getPointers(bincount(Uint32Array.from(keys, (key) => Math.floor(key / n)), n));
-        const ataCols = Uint32Array.from(keys, (key) => key % n);
-        const ata = Float64Array.from(keys, (key) => pairs.get(key));
-        // the products and sums of the traces from their rows in c^T, in float64
-        const ataCtc = new Float64Array(ata.length);
-        const aSq = new Float64Array(n);
-        for (let i = 0; i < n; i++) {
-            for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
-                const [ci, cj] = [i * nFramesPadded, ataCols[e] * nFramesPadded];
-                let product = 0;
-                for (let t = 0; t < nFrames; t++) {
-                    product += cT[ci + t] * cT[cj + t];
-                }
-                ataCtc[e] = ata[e] * product;
-                if (ataCols[e] === i) {
-                    aSq[i] = ata[e];
-                }
-            }
-        }
+            return product;
+        };
         const cSq = new Float64Array(n);
         const cSums = new Float64Array(n);
         for (let s = 0; s < n; s++) {
@@ -493,58 +611,8 @@ export class Demixer extends GPUComputation {
                 cSums[s] += cT[t];
             }
         }
-        const aSums = new Float64Array(n);
-        const aUvMean = new Float64Array(n);
-        for (let s = 0; s < n; s++) {
-            for (let e = aPtr[s]; e < aPtr[s + 1]; e++) {
-                aSums[s] += values[e];
-                aUvMean[s] += values[e] * uvMean[pixels[e]];
-            }
-        }
-
-        // masknmf's groups: the colors of the overlap graph of a, in groups of at most 1500 signals
-        const hasSupport = Uint8Array.from({ length: n }, (_, s) => aPtr[s + 1] > aPtr[s]);
-        const [neighborPtr, neighbors] = computeOverlapGraph(pixels, signals, n, nPixels);
-        const [groupPtr, groupSignals] = computeHalsSchedule(hasSupport, neighborPtr, neighbors, 1500);
-
-        // np.nan_to_num(x, nan=0.0)
-        const nanToNum = (x) => {
-            if (Number.isNaN(x)) {
-                return 0;
-            }
-            return Math.max(-Number.MAX_VALUE, Math.min(Number.MAX_VALUE, x));
-        };
-        const m = new Float64Array(n).fill(1);
-        let atb = aSums;
-        const steps = new Float64Array(n);
-        for (let round = 0; round < 25; round++) {
-            for (let group = 0; group + 1 < groupPtr.length; group++) {
-                const members = groupSignals.subarray(groupPtr[group], groupPtr[group + 1]);
-                for (const i of members) {
-                    let product = 0;
-                    for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
-                        product += ataCtc[e] * m[ataCols[e]];
-                    }
-                    steps[i] = nanToNum((ctauv[i] - atb[i] * cSums[i] - product) / (cSq[i] * aSq[i]));
-                }
-                for (const i of members) {
-                    m[i] += steps[i];
-                    if (cNonneg) {
-                        m[i] = Math.max(m[i], 0);
-                    }
-                }
-            }
-            const next = new Float64Array(n);
-            for (let i = 0; i < n; i++) {
-                let product = 0;
-                for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
-                    product += ata[e] * ((m[ataCols[e]] * cSums[ataCols[e]]) / nFrames);
-                }
-                next[i] = aUvMean[i] - product;
-            }
-            atb = next;
-        }
-        return m;
+        const u = this._compressionResults.u;
+        return fitAffineScales(footprints, u, wValues, n4, getTraceProduct, cSq, cSums, uvMean, nFrames, cNonneg);
     }
 
     /**
@@ -879,36 +947,16 @@ export class Demixer extends GPUComputation {
      * its small detached islands, with the same c, b and ring term
      */
     async _despeckle(maxSpeckleSize, connectivity, relThreshold) {
-        const comp = this._compression;
-        const signals = this._signals;
-        const s = signals.structures;
-        const b = signals.buffers;
-        // the entries of a, by (signal, pixel)
-        const entrySignals = getEntryGroups(s.aPtr);
-        const values = await readBuffer(b.aValues, Float32Array, s.aPixels.length);
-        const keep = despeckle(s.aPixels, entrySignals, values, signals.nSignals, comp.fovShape, {
-            maxSpeckleSize,
-            connectivity,
-            relThreshold,
-        });
-        const kept = [];
-        keep.forEach((isKept, e) => {
-            if (isKept) {
-                kept.push(e);
-            }
-        });
-        const despeckled = SignalBuffers.fromBuffers(
-            comp,
-            Uint32Array.from(kept, (e) => s.aPixels[e]),
-            Uint32Array.from(kept, (e) => entrySignals[e]),
-            signals.nSignals,
-            createBuffer(Float32Array.from(kept, (e) => values[e])),
-            b.temporalDemixed,
-            b.b,
-            { frameBatchSize: this._frameBatchSize }
+        this._setSignals(
+            await despeckleSignals(
+                this._compression,
+                this._signals,
+                maxSpeckleSize,
+                connectivity,
+                relThreshold,
+                this._frameBatchSize
+            )
         );
-        despeckled.setRingTermBuffers(b.ringLeft, b.ringRight, b.ringRightT, signals.ringRank);
-        this._setSignals(despeckled);
     }
 
     /**
@@ -1095,6 +1143,11 @@ export class Demixer extends GPUComputation {
         if (!this._passDone) {
             throw new Error("getResults needs a finished pass of demix");
         }
-        return getDemixingResults(this._compressionResults, this._signals, this._correlation, this._localCorrelation);
+        return getDemixingResults(
+            this._compressionResults,
+            this._signals,
+            this._correlation,
+            await this._localCorrelation.getImage()
+        );
     }
 }

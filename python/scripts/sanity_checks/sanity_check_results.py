@@ -99,7 +99,7 @@ correlation.set_background_images(signals)
 local = LocalCorrelationImage(gpu_compression)
 local.compute(noise, 1, "unconstrained", signals)
 start = time.perf_counter()
-results = get_demixing_results(compression, signals, correlation, local)
+results = get_demixing_results(compression, signals, correlation, local.get_image())
 print(f"get_demixing_results: {time.perf_counter() - start:.2f} s")
 
 # the reference from masknmf's routines
