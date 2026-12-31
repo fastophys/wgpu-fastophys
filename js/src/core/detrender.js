@@ -500,43 +500,21 @@ export class SplineDetrender extends GPUComputation {
         const batchCoefficients = this._buffer("coefficients", 4 * batch * rank4);
         const maximin = this._setMaximin(traces, tiledWidth, batches, int16Values, offset);
         // the coefficients: B^T y of each envelope by blocks of 64 frames and the solves in place, then one step of
-        // iterative refinement: each envelope replaced with y - B c, B^T (y - B c) in the same way, and the solutions
-        // added to the coefficients (spline_coefficients.wgsl, subtract_trend.wgsl, spline_solve.wgsl)
+        // iterative refinement: B^T (y - B c) in the same way, and the solutions added to the coefficients
+        // (_setRightSides, spline_coefficients.wgsl, spline_solve.wgsl)
         const corrections = this._buffer("corrections", 4 * batch * rank4);
         const partials = this._buffer("partials", 4 * batch * this._nBlocks * this._nSlots);
-        const productConstants = {
-            rank: this._rank,
-            rank4,
-            n_frames: nFrames,
-            n_frames_padded: nFramesPadded,
-            n_slots: this._nSlots,
-        };
-        const productResources = { 0: envelope, 1: this._basis, 2: this._frameGroups, 6: partials };
-        const products = this._shader("spline_coefficients", null, { entryPoint: "block_products" });
-        setConstantsAndResources(products, productConstants, productResources);
-        const sumResources = { 2: this._frameGroups, 3: this._supports, 6: partials };
-        const sums = this._shader("spline_coefficients", "coefficients", { entryPoint: "block_sums" });
-        setConstantsAndResources(sums, productConstants, { ...sumResources, 5: batchCoefficients });
-        const correctionSums = this._shader("spline_coefficients", "corrections", { entryPoint: "block_sums" });
-        setConstantsAndResources(correctionSums, productConstants, { ...sumResources, 5: corrections });
+        const encodeRightSides = this._setRightSides(envelope, partials, batchCoefficients, corrections, batches);
         const solveConstants = { rank: this._rank, rank4 };
         const solve = this._shader("spline_solve", null, { entryPoint: "band_solve_traces" });
         setConstantsAndResources(solve, solveConstants, { 1: this._factor, 2: batchCoefficients });
         const correct = this._shader("spline_solve", null, { entryPoint: "band_solve_corrections" });
         setConstantsAndResources(correct, solveConstants, { 1: this._factor, 2: corrections, 4: batchCoefficients });
-        for (const shader of [products, sums, correctionSums]) {
-            shader.setUniform(4, batches);
-        }
         for (const shader of [solve, correct]) {
             shader.setUniform(3, batches);
         }
         const constants = { n_frames: nFrames, n_frames_padded: nFramesPadded, n_vec4: rank4 / 4 };
         const trendResources = { 1: batchCoefficients, 2: this._basis, 4: this._frameGroups };
-        // y - B c of the envelopes, in rows from the first row of the buffer envelope: [n, 0, 0, 0] for each batch
-        const residuals = this._shader(this._subtractRows ? "subtract_trend_rows" : "subtract_trend", "envelope");
-        const residualConstants = this._subtractRows ? constants : { ...constants, tiled: false };
-        setConstantsAndResources(residuals, residualConstants, { 0: envelope, ...trendResources });
-        residuals.setUniform(3, batches.map(([n]) => new Uint32Array([n, 0, 0, 0])));
         const rows = tiledWidth === null && this._subtractRows;
         const subtract = rows
             ? this._shader("subtract_trend_rows")
@@ -551,18 +529,9 @@ export class SplineDetrender extends GPUComputation {
         const nSegments = Math.ceil(nFrames / this.getSegmentFrames(tiledWidth !== null));
         batches.forEach(([n, first], i) => {
             maximin.encode(encoder, nSegments, ...dispatchGrid(n), i);
-            const blockGrid = dispatchGrid(Math.ceil((n * this._nBlocks * this._nSlots) / 256));
-            const sumGrid = dispatchGrid(Math.ceil((n * rank4) / 256));
-            // workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values
-            const nResidualGroups = this._subtractRows
-                ? Math.ceil(n / 16) * Math.ceil(nFrames / 64)
-                : Math.ceil((n * nFramesPadded) / 256);
-            products.encode(encoder, ...blockGrid, 1, i);
-            sums.encode(encoder, ...sumGrid, 1, i);
+            encodeRightSides(encoder, i, n, false);
             solve.encode(encoder, ...dispatchGrid(Math.ceil(n / 256)), 1, i);
-            residuals.encode(encoder, ...dispatchGrid(nResidualGroups), 1, i);
-            products.encode(encoder, ...blockGrid, 1, i);
-            correctionSums.encode(encoder, ...sumGrid, 1, i);
+            encodeRightSides(encoder, i, n, true);
             correct.encode(encoder, ...dispatchGrid(Math.ceil(n / 256)), 1, i);
             // workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values, or of 256 pairs of
             // int16 values
@@ -580,5 +549,57 @@ export class SplineDetrender extends GPUComputation {
                 );
             }
         });
+    }
+
+    /**
+     * The kernels of the right-hand sides of the solves of encode for the batches of envelopes, as _set_right_sides of
+     * the Python version. Returns a function of (encoder, i, n, refinement) that encodes the right-hand sides of batch
+     * i of n envelopes y into coefficients, B^T y, or with refinement into corrections, B^T (y - B c), c the
+     * coefficients of the first solve, after y - B c replaces y in the buffer envelope (subtract_trend.wgsl): the
+     * partial sums of the blocks into partials (block_products of spline_coefficients.wgsl), then their sums
+     * (block_sums)
+     */
+    _setRightSides(envelope, partials, coefficients, corrections, batches) {
+        const nFrames = this._nFrames;
+        const nFramesPadded = this._nFramesPadded;
+        const rank4 = this._rank4;
+        const productConstants = {
+            rank: this._rank,
+            rank4,
+            n_frames: nFrames,
+            n_frames_padded: nFramesPadded,
+            n_slots: this._nSlots,
+        };
+        const productResources = { 0: envelope, 1: this._basis, 2: this._frameGroups, 6: partials };
+        const products = this._shader("spline_coefficients", null, { entryPoint: "block_products" });
+        setConstantsAndResources(products, productConstants, productResources);
+        const sumResources = { 2: this._frameGroups, 3: this._supports, 6: partials };
+        const sums = this._shader("spline_coefficients", "coefficients", { entryPoint: "block_sums" });
+        setConstantsAndResources(sums, productConstants, { ...sumResources, 5: coefficients });
+        const correctionSums = this._shader("spline_coefficients", "corrections", { entryPoint: "block_sums" });
+        setConstantsAndResources(correctionSums, productConstants, { ...sumResources, 5: corrections });
+        for (const shader of [products, sums, correctionSums]) {
+            shader.setUniform(4, batches);
+        }
+        const constants = { n_frames: nFrames, n_frames_padded: nFramesPadded, n_vec4: rank4 / 4 };
+        const trendResources = { 1: coefficients, 2: this._basis, 4: this._frameGroups };
+        // y - B c of the envelopes, in rows from the first row of the buffer envelope: [n, 0, 0, 0] for each batch
+        const residuals = this._shader(this._subtractRows ? "subtract_trend_rows" : "subtract_trend", "envelope");
+        const residualConstants = this._subtractRows ? constants : { ...constants, tiled: false };
+        setConstantsAndResources(residuals, residualConstants, { 0: envelope, ...trendResources });
+        residuals.setUniform(3, batches.map(([n]) => new Uint32Array([n, 0, 0, 0])));
+
+        return (encoder, i, n, refinement) => {
+            if (refinement) {
+                // workgroups of 64 frames of 16 traces (subtract_trend_rows.wgsl), or of 256 values
+                const nResidualGroups = this._subtractRows
+                    ? Math.ceil(n / 16) * Math.ceil(nFrames / 64)
+                    : Math.ceil((n * nFramesPadded) / 256);
+                residuals.encode(encoder, ...dispatchGrid(nResidualGroups), 1, i);
+            }
+            products.encode(encoder, ...dispatchGrid(Math.ceil((n * this._nBlocks * this._nSlots) / 256)), 1, i);
+            const sumGrid = dispatchGrid(Math.ceil((n * rank4) / 256));
+            (refinement ? correctionSums : sums).encode(encoder, ...sumGrid, 1, i);
+        };
     }
 }

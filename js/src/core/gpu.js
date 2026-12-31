@@ -93,7 +93,8 @@ export async function preloadShaders(filenames) {
     );
 }
 
-function getShaderSource(filename) {
+/** the text of the preloaded WGSL file filename, a path in kernels/ (preloadShaders) */
+export function getShaderSource(filename) {
     const source = shaderSources.get(filename);
     if (source === undefined) {
         throw new Error(`${filename} was not preloaded, see preloadShaders`);

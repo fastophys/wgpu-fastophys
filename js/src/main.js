@@ -92,6 +92,7 @@ import { REGION_TRACES_SHADERS, RegionTraces } from "./compress/region_traces.js
 import { DEMIXING_FRAMES_SHADERS, DemixingFrames } from "./demix/frames.js";
 import { OUT_OF_CORE_SHADERS, OutOfCoreCompression, OutOfCoreCompressor } from "./out_of_core/compressor.js";
 import { OUT_OF_CORE_DEMIXER_SHADERS, OutOfCoreDemixer } from "./out_of_core/demixer.js";
+import { OutOfCoreSplineDetrender } from "./out_of_core/detrender.js";
 import { OUT_OF_CORE_FILTERS_SHADERS, OutOfCoreFilters } from "./out_of_core/filters.js";
 import { OutOfCoreFrames, OutOfCoreSignalBuffers } from "./out_of_core/frames.js";
 import { OutOfCoreDetrender } from "./out_of_core/trend.js";
@@ -3696,9 +3697,14 @@ function drawSuperpixels() {
 
 /** the demixing detrender of the pipeline (DETRENDERS) at the frame rate of the compression */
 function getDemixingDetrender() {
-    // the out-of-core demixing detrends the traces of the windows of its local correlation images
-    const nFrames = demixer instanceof OutOfCoreDemixer ? demixer.windowFrames : movie.nFrames;
-    return getSplineDetrender(nFrames, runs.compression.values.frameRate, DETRENDERS[pipeline].demixing);
+    const [frameRate, settings] = [runs.compression.values.frameRate, DETRENDERS[pipeline].demixing];
+    if (demixer instanceof OutOfCoreDemixer) {
+        // the out-of-core demixing detrends the traces of the windows of its local correlation images, with the
+        // kernels of OutOfCoreSplineDetrender
+        const nFrames = demixer.windowFrames;
+        return new OutOfCoreSplineDetrender(nFrames, getSplineParameters(nFrames, frameRate, settings));
+    }
+    return getSplineDetrender(movie.nFrames, frameRate, settings);
 }
 
 /**

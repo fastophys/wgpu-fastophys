@@ -192,16 +192,22 @@ export class VFile {
         await request({ type: "flush", folder: this._folder, name: this.name });
     }
 
-    /** the rows of the frames first:last, [last - first, nColumns] float32 */
-    async read(first, last) {
+    /**
+     * the rows of the frames first:last, [last - first, nColumns] float32, at the start of buffer, an ArrayBuffer of at
+     * least their bytes, if given, else of a new ArrayBuffer. The buffer goes to the worker and comes back with the
+     * rows, so that a caller can read into the same buffers again, without a new buffer for each read
+     */
+    async read(first, last, buffer = null) {
+        const bytes = 4 * (last - first) * this.nColumns;
         const message = {
             type: "read",
             folder: this._folder,
             name: this.name,
             at: 4 * first * this.nColumns,
-            bytes: 4 * (last - first) * this.nColumns,
+            bytes,
+            buffer,
         };
-        return new Float32Array(await request(message));
+        return new Float32Array(await request(message, buffer === null ? [] : [buffer]), 0, bytes / 4);
     }
 
     /**

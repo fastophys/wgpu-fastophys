@@ -44,6 +44,12 @@ const SIGNS = { unconstrained: 0, positive: 1, negative: 2 };
  * 2 s, and Safari 27.2 lost the device when a submission waited 3 s behind the bands before it.
  */
 export class LocalCorrelationImage extends GPUComputation {
+    // the kernels of the residual traces of a band, of the statistics of the traces and of the correlations of adjacent
+    // pixels, files of kernels/ without their extension, which a subclass can replace with kernels of the same values
+    _residualTracesKernel = "residual_traces_bounds";
+    _traceStatisticsKernel = "trace_statistics_workgroup";
+    _neighborCorrelationsKernel = "neighbor_correlations_bounds";
+
     /**
      * the most frames of a trace that trace_statistics_workgroup.wgsl holds on the device: 8 vec4s of frames per
      * invocation of a workgroup
@@ -136,7 +142,7 @@ export class LocalCorrelationImage extends GPUComputation {
 
         // the band of each dispatch, and whether a band is above it
         const bands = Array.from({ length: nCellsY }, (_, band) => new Uint32Array([band, band > 0 ? 1 : 0, 0, 0]));
-        const traces = this._shader("residual_traces_bounds");
+        const traces = this._shader(this._residualTracesKernel);
         setConstantsAndResources(
             traces,
             { cell_size: cellSize, n_cells_x: nCellsX, height, width, max_cell_cols: comp.maxCellCols, n4 },
@@ -154,7 +160,7 @@ export class LocalCorrelationImage extends GPUComputation {
             }
         );
         traces.setUniform(10, bands);
-        const statistics = this._shader("trace_statistics_workgroup", null, { reductions: true });
+        const statistics = this._shader(this._traceStatisticsKernel, null, { reductions: true });
         // invocations per trace, the smallest power of two of at least 64 with at most 8 vec4s of frames each
         const wgSize = Math.max(64, nextPowerOfTwo(Math.ceil(n4 / 8)));
         setConstantsAndResources(
@@ -172,7 +178,7 @@ export class LocalCorrelationImage extends GPUComputation {
         // T s^2 in float32, as masknmf computes it, passed as its bits
         const noiseTerm = new Float32Array([Math.fround(comp.nFrames) * Math.fround(Math.fround(noise) ** 2)]);
         statistics.setUniform(2, new Uint32Array([nBandPixels, new Uint32Array(noiseTerm.buffer)[0], 0, 0]));
-        const correlations = this._shader("neighbor_correlations_bounds");
+        const correlations = this._shader(this._neighborCorrelationsKernel);
         const constants = {
             cell_size: cellSize,
             n_cells_x: nCellsX,
@@ -185,7 +191,7 @@ export class LocalCorrelationImage extends GPUComputation {
         };
         // the vec4s of frames staged at once, as many as the workgroup memory of the device holds
         const chunks = Array.from({ length: 8 }, (_, i) => 8 - i);
-        constants.chunk4 = getFittingConstant("neighbor_correlations_bounds.wgsl", constants, "chunk4", chunks);
+        constants.chunk4 = getFittingConstant(`${this._neighborCorrelationsKernel}.wgsl`, constants, "chunk4", chunks);
         setConstantsAndResources(correlations, constants, {
             0: this._traces,
             1: this._carryTraces,

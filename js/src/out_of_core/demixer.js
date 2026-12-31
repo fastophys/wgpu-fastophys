@@ -6,6 +6,7 @@ import { bincount, getEntryGroups, getPointers, linspace, pairwiseSum } from "..
 import { MAX_ENVELOPE_BYTES } from "../core/detrender.js";
 import {
     GPUComputation,
+    UPLOAD_CHUNK_BYTES,
     UploadPool,
     createBuffer,
     createEmptyBuffer,
@@ -17,7 +18,6 @@ import {
     pollUntil,
     readBuffer,
     readBuffers,
-    readMappedValues,
     roundUp,
     setConstantsAndResources,
     writeBuffer,
@@ -25,19 +25,23 @@ import {
 import { CorrelationImages } from "../demix/correlation.js";
 import { DEMIXER_SHADERS, NoSignalsDetectedError, despeckleSignals, fitAffineScales } from "../demix/demixer.js";
 import { HALS, SignalBuffers } from "../demix/hals.js";
-import { LocalCorrelationImage } from "../demix/local_correlation.js";
 import { SignalMerger } from "../demix/merge.js";
 import { getDemixingResults } from "../demix/results.js";
 import { getPatchPairs, getPatches, selectPureSuperpixels } from "../demix/superpixels.js";
 import { OutOfCoreFluctuatingBaseline, RING_CHUNK_VALUES } from "./background.js";
+import { OUT_OF_CORE_DETRENDER_SHADERS } from "./detrender.js";
 import { destroySpatialBuffers, getSpatialBuffers } from "./filters.js";
 import { OutOfCoreSignalBuffers } from "./frames.js";
+import { OUT_OF_CORE_LOCAL_CORRELATION_SHADERS, OutOfCoreLocalCorrelationImage } from "./local_correlation.js";
 import { GpuSums, addFloat64ToSums, addToSums } from "./sums.js";
 
-// the WGSL files of OutOfCoreDemixer, for preloadShaders
+// the WGSL files of OutOfCoreDemixer, with those of its local correlation images and of their detrender, for
+// preloadShaders
 export const OUT_OF_CORE_DEMIXER_SHADERS = [
     ...new Set([
         ...DEMIXER_SHADERS,
+        ...OUT_OF_CORE_LOCAL_CORRELATION_SHADERS,
+        ...OUT_OF_CORE_DETRENDER_SHADERS,
         "out_of_core/add_into.wgsl",
         "out_of_core/normal_frames.wgsl",
         "out_of_core/subtract_ring.wgsl",
@@ -310,21 +314,24 @@ export class OutOfCoreDemixer extends GPUComputation {
         this._chunkFrames = Math.min(chunkFrames, nFrames);
         this._frameBatchSize = frameBatchSize;
         // the columns of the file of V and their offsets for v_columns.wgsl, the chunks of V that stay on the GPU by
-        // index, their most number, set at the first read, the read of the rows of the file of V of the next chunk,
-        // { first, rows } with the promise of the rows, and the mapped buffers of the uploads of the rows, at most two
-        // chunks of rows
+        // index, their most number, set at the first read, the reads of the rows of the file of V of the next chunk,
+        // { first, pieces } with the pieces of _readPieces, the buffers of the reads of pieces that are free, and the
+        // mapped buffers of the uploads of the rows, c, q1 and q1^T of the chunks, at most two chunks of rows: these
+        // buffers take GPU memory on the RTX A1000, where the demixing of a movie of 100,000 frames ran out of it with
+        // 48 MiB more of them
         this._vColumns = createBuffer(Uint32Array.from(compression.vColumns));
         this._vOffsets = createBuffer(Float32Array.from(compression.vOffsets ?? new Float32Array(compression.rank)));
         this._resident = new Map();
         this._nResident = null;
         this._prefetched = null;
+        this._readBuffers = [];
         this._uploads = new UploadPool(2 * 4 * this._chunkFrames * compression.vFileColumns);
         // the buffers of the readbacks of _readInChunks that are not in use, for the next chunks, and the sums over the
-        // chunks of the main read of c (_readTraces) on the GPU
+        // chunks of the read of V and c of the temporal update of HALS (_readTraces) on the GPU
         this._staging = [];
         this._traceSums = new GpuSums();
-        // c Omega of the random matrices of Y of the main read before a support update, for the correction of Y after
-        // it (_correctNextY): { rows: the rows of c of the signals, products: a Map of key to c Omega }
+        // c Omega of the random matrices of Y of the read of _readTraces before a support update, for the correction of
+        // Y after it (_correctNextY): { rows: the rows of c of the signals, products: a Map of key to c Omega }
         this._yTraces = null;
         // U, its local projector and the images on the GPU without V, for movies of the frames of windows and chunks
         this._spatial = getSpatialBuffers(compression);
@@ -359,8 +366,9 @@ export class OutOfCoreDemixer extends GPUComputation {
         this._c = null;
         this._cRows = 0;
         this._nRows = 0;
-        // the values of c of a chunk for its buffer (_writeC)
+        // the values of c of a chunk for its buffer (_writeC), and those of q1 and q1^T for theirs (_writeQ1)
         this._cChunk = null;
+        this._q1Chunks = null;
         this._hals = null;
         this._correlation = null;
         this._merger = null;
@@ -822,11 +830,12 @@ export class OutOfCoreDemixer extends GPUComputation {
      * The largest value of each pixel over masknmf's local correlation images of U V, or of the residual U V - a c^T -
      * U q0 q1 of signals, the signals of demix with their ring term, in windows of windowFrames frames every
      * windowFrames / 2 frames, the last one ending at the last frame (getWindowStarts): each as the Demixer computes it
-     * for a movie of the frames of the window, with the robust noise term of these frames (CorrelationImages,
-     * LocalCorrelationImage), its traces detrended by detrender, a SplineDetrender of windowFrames frames, if given. c
-     * and q1 of each window come from their arrays. V of a window goes to the GPU as the rows of the file of V
-     * (_writeWindowV). With a ring term, V - q0 q1 of the window replaces V in its buffer
-     * (out_of_core/subtract_ring.wgsl), and its local correlation image is that of the signals without the ring term.
+     * for a movie of the frames of the window, with the robust noise term of these frames (CorrelationImages), with the
+     * kernels of OutOfCoreLocalCorrelationImage, its traces detrended by detrender, a SplineDetrender of windowFrames
+     * frames, if given, an OutOfCoreSplineDetrender from the page. c and q1 of each window come from their arrays. V of
+     * a window goes to the GPU as the rows of the file of V (_writeWindowV). With a ring term, V - q0 q1 of the window
+     * replaces V in its buffer (out_of_core/subtract_ring.wgsl), and its local correlation image is that of the signals
+     * without the ring term.
      * Keeps the mean of the rows of V over all frames, computed at the first call from the frames of each window after
      * those of the window before. Returns the image [height * width].
      */
@@ -841,7 +850,7 @@ export class OutOfCoreDemixer extends GPUComputation {
         if (this._windowLocal === null) {
             const vBuffer = createEmptyBuffer(4 * rank * nFramesPadded);
             this._windowMovie = this._spatial.withTemporal(vBuffer, comp.meanImage, comp.noiseStdImage, window);
-            this._windowLocal = new LocalCorrelationImage(this._windowMovie);
+            this._windowLocal = new OutOfCoreLocalCorrelationImage(this._windowMovie);
         }
         const [movie, local] = [this._windowMovie, this._windowLocal];
         const vBuffer = movie.temporalCompressed;
@@ -1515,8 +1524,8 @@ export class OutOfCoreDemixer extends GPUComputation {
     /**
      * Y of the next ring update for the signals after a support update, without a read
      * (OutOfCoreFluctuatingBaseline.correctNextY): c Omega of the signals before it, oldSignals with the values
-     * oldValues and the rows oldRows of c, and of the signals after it whose trace did not change from the main read
-     * (_yTraces), that of the merged signals from _fitMerges
+     * oldValues and the rows oldRows of c, and of the signals after it whose trace did not change from the read of
+     * _readTraces (_yTraces), that of the merged signals from _fitMerges
      */
     async _correctNextY(oldSignals, oldValues, oldRows) {
         const traces = this._yTraces;
@@ -1965,18 +1974,10 @@ export class OutOfCoreDemixer extends GPUComputation {
             }
         };
 
-        const encodeChunk = (encoder, first, last) => {
-            if (source !== null) {
-                const c = new Float32Array(nSignals * nPadded);
-                for (let i = 0; i < nSignals; i++) {
-                    c.set(source.c[i].subarray(first, last), i * nPadded);
-                }
-                writeBuffer(cBuffer, c);
-            } else {
-                this._writeC(first, last);
-            }
+        const encodeChunk = async (encoder, first, last) => {
+            await this._writeC(first, last, source);
             if (rrp > 0) {
-                this._writeQ1(first, last);
+                await this._writeQ1(first, last);
             }
             if (update !== null) {
                 hals.temporalUpdate(update, encoder);
@@ -2147,17 +2148,19 @@ export class OutOfCoreDemixer extends GPUComputation {
 
     /** _readInChunks with c of the current signals of each chunk written into its buffer before encodeChunk */
     _readInChunksWithC(encodeChunk, addChunk) {
-        return this._readInChunks((encoder, first, last) => {
-            this._writeC(first, last);
+        return this._readInChunks(async (encoder, first, last) => {
+            await this._writeC(first, last);
             return encodeChunk(encoder, first, last);
         }, addChunk);
     }
 
     /**
-     * c of the current signals of the frames first:last into its buffer, 0 beyond them, through an array of the chunk
-     * that the calls reuse: a new array of a chunk took about half as long as its write to the GPU in Firefox
+     * c of the frames first:last into its buffer, 0 beyond them, through the mapped buffers of the UploadPool, as the
+     * rows of V: the traces of the current signals, or with source those of its signals (OutOfCoreSignals). The values
+     * go through an array of the chunk that the calls reuse: a new array of a chunk took about half as long as its
+     * writeBuffer in Firefox, and a writeBuffer about 6 times as long as the copy of its bytes into a mapped buffer
      */
-    _writeC(first, last) {
+    async _writeC(first, last, source = null) {
         const nFrames = this._compression.shape[0];
         const nPadded = roundUp(this._chunkFrames, 4);
         const n = this._signals.nSignals;
@@ -2166,32 +2169,44 @@ export class OutOfCoreDemixer extends GPUComputation {
         }
         const c = this._cChunk;
         for (let i = 0; i < n; i++) {
-            const start = this.rows[i] * nFrames;
-            c.set(this._c.subarray(start + first, start + last), i * nPadded);
+            // the values of the trace of signal i, and the index of its first frame in them
+            const [values, offset] = source === null ? [this._c, this.rows[i] * nFrames] : [source.c[i], 0];
+            c.set(values.subarray(offset + first, offset + last), i * nPadded);
             c.fill(0, i * nPadded + last - first, (i + 1) * nPadded);
         }
-        writeBuffer(this._signals.buffers.temporalDemixed, c.subarray(0, n * nPadded));
+        await this._uploads.write(this._signals.buffers.temporalDemixed, c.subarray(0, n * nPadded));
     }
 
-    /** q1 of the ring term of the frames first:last into its buffers, q1 and q1^T, 0 beyond them */
-    _writeQ1(first, last) {
+    /**
+     * q1 of the ring term of the frames first:last into its buffers, q1 and q1^T, 0 beyond them, through the mapped
+     * buffers of the UploadPool, from two arrays of the chunk that the calls reuse
+     */
+    async _writeQ1(first, last) {
         if (this._q1 === null) {
             return;
         }
         const nPadded = roundUp(this._chunkFrames, 4);
         const rrp = this._signals.ringRankPadded;
-        const q1 = new Float32Array(rrp * nPadded);
-        const q1T = new Float32Array(nPadded * rrp);
-        for (let t = 0; t < last - first; t++) {
+        if (this._q1Chunks === null || this._q1Chunks[0].length !== rrp * nPadded) {
+            this._q1Chunks = [new Float32Array(rrp * nPadded), new Float32Array(nPadded * rrp)];
+        }
+        const [q1, q1T] = this._q1Chunks;
+        const n = last - first;
+        for (let t = 0; t < n; t++) {
             for (let r = 0; r < rrp; r++) {
                 const value = this._q1[(first + t) * this._q1Stride + r];
                 q1[r * nPadded + t] = value;
                 q1T[t * rrp + r] = value;
             }
         }
+        // the frames beyond the chunk, which hold values of a longer chunk before
+        for (let r = 0; r < rrp; r++) {
+            q1.fill(0, r * nPadded + n, (r + 1) * nPadded);
+        }
+        q1T.fill(0, n * rrp);
         const b = this._signals.buffers;
-        writeBuffer(b.ringRight, q1);
-        writeBuffer(b.ringRightT, q1T);
+        await this._uploads.write(b.ringRight, q1);
+        await this._uploads.write(b.ringRightT, q1T);
     }
 
     /**
@@ -2254,19 +2269,24 @@ export class OutOfCoreDemixer extends GPUComputation {
      * One read of V in chunks of frames: for each chunk first:last, V into the buffer of the movie (_writeV), then
      * encodeChunk(encoder, first, last) encodes the work of the chunk and returns the reads [buffer, length] of its
      * float32 results, which the same submission copies into a buffer that maps for reading. addChunk(values, first,
-     * last) adds the values of the reads, in their order, chunk after chunk. The work of the next chunk is encoded and
-     * submitted while the GPU works on the chunk before it, and the rows of V of the next chunk are read from the file
-     * while the rows of a chunk go to the GPU (_uploadRows), or after the submission of a chunk that stays on the GPU
-     * (_prefetchV).
+     * last) adds the values of the reads, in their order, chunk after chunk: views of the mapped buffer, with no copy,
+     * which the unmap after addChunk makes empty, so addChunk copies the values that it keeps. The work of the next
+     * chunk is encoded and submitted while the GPU works on the chunk before it, and the rows of V of the next chunk
+     * are read from the file while the rows of a chunk go to the GPU (_uploadRows), or after the submission of a chunk
+     * that stays on the GPU (_prefetchV). The values of a chunk are added after the submission of the next two chunks,
+     * so that its readback has ended then and the page does not wait for it.
      */
     async _readInChunks(encodeChunk, addChunk) {
         const nFrames = this._compression.shape[0];
-        let pending = null;
+        // the readbacks of the last two chunks, which wait for their addChunk, the first one first
+        const pending = [];
         const finish = async ({ staging, offsets, reads, mapping, first, last }) => {
             await pollUntil(mapping);
-            const values = readMappedValues(staging, offsets, reads, { keep: true });
-            this._returnStaging(staging);
+            const mapped = staging.getMappedRange();
+            const values = reads.map(([, arrayType, length], i) => new arrayType(mapped, offsets[i], length));
             await addChunk(values, first, last);
+            staging.unmap();
+            this._returnStaging(staging);
         };
         for (let first = 0; first < nFrames; first += this._chunkFrames) {
             const last = Math.min(first + this._chunkFrames, nFrames);
@@ -2281,12 +2301,14 @@ export class OutOfCoreDemixer extends GPUComputation {
             this._submit(encoder);
             const mapping = staging.mapAsync(GPUMapMode.READ);
             this._prefetchV(last);
-            if (pending !== null) {
-                await finish(pending);
+            if (pending.length === 2) {
+                await finish(pending.shift());
             }
-            pending = { staging, offsets, reads, mapping, first, last };
+            pending.push({ staging, offsets, reads, mapping, first, last });
         }
-        await finish(pending);
+        for (const chunk of pending) {
+            await finish(chunk);
+        }
     }
 
     /**
@@ -2302,12 +2324,12 @@ export class OutOfCoreDemixer extends GPUComputation {
     }
 
     /**
-     * staging, a buffer of _takeStaging, unmapped, back for the next chunks: two such buffers suffice, one for the
-     * chunk that the GPU works on and one for the chunk that the page reads, so the smallest of more goes
+     * staging, a buffer of _takeStaging, unmapped, back for the next chunks: three such buffers suffice, one for the
+     * chunk that _readInChunks encodes and two for the chunks whose readbacks wait, so the smallest of more goes
      */
     _returnStaging(staging) {
         this._staging.push(staging);
-        if (this._staging.length > 2) {
+        if (this._staging.length > 3) {
             this._staging.sort((a, b) => a.size - b.size);
             this._staging.shift().destroy();
         }
@@ -2322,7 +2344,7 @@ export class OutOfCoreDemixer extends GPUComputation {
         const nPadded = roundUp(window, 4);
         const v = this._windowMovie.temporalCompressed;
         // the read of the next chunk is not that of these rows
-        this._prefetched = null;
+        this._dropPrefetch();
         for (let start = 0; start < window; start += this._chunkFrames) {
             const n = Math.min(this._chunkFrames, window - start);
             await this._uploadRows(first + start, first + start + n, start + n < window ? first + start + n : null);
@@ -2354,44 +2376,74 @@ export class OutOfCoreDemixer extends GPUComputation {
 
     /**
      * the rows of the file of V of the frames first:last into their buffer on the GPU [chunk frames, vFileColumns],
-     * through the mapped buffers of an UploadPool: those that _prefetchV reads, if it reads these, else read now. The
-     * read of the rows from next, the rows that the caller writes next if not null, starts once these are here
-     * (_prefetchV), so that it runs while these go to the GPU. The copies come after the GPU work submitted before,
-     * which may still read the rows before them
+     * piece by piece as the worker reads them (_readPieces), through the mapped buffers of an UploadPool: the pieces
+     * that _prefetchV reads, if it reads these rows, else read now. The reads of the rows from next, the rows that the
+     * caller writes next if not null, queue behind these (_prefetchV), so that they run while these go to the GPU. The
+     * copies come after the GPU work submitted before, which may still read the rows before them
      */
     async _uploadRows(first, last, next = null) {
-        let rows;
+        let pieces;
         if (this._prefetched !== null && this._prefetched.first === first) {
-            rows = await this._prefetched.rows;
+            pieces = this._prefetched.pieces;
+            this._prefetched = null;
         } else {
-            rows = await this._compression.vFile.read(first, last);
+            this._dropPrefetch();
+            pieces = this._readPieces(first, last);
         }
-        this._prefetched = null;
         if (next !== null) {
             this._prefetchV(next);
         }
-        await this._uploads.write(this._getRowsBuffer(), rows);
+        const rowBytes = 4 * this._compression.vFileColumns;
+        for (const [start, read] of pieces) {
+            const rows = await read;
+            await this._uploads.write(this._getRowsBuffer(), rows, rowBytes * (start - first));
+            this._readBuffers.push(rows.buffer);
+        }
     }
 
     /**
-     * the read of the rows of the file of V of the chunk from frame first, while the rows before them go to the GPU and
-     * the GPU works on the chunk before, unless these rows are read already, the chunk stays on the GPU or first is the
-     * end of the frames
+     * the reads of the rows of the file of V of the chunk from frame first, while the rows before them go to the GPU
+     * and the GPU works on the chunk before, unless these rows are read already, the chunk stays on the GPU or first is
+     * the end of the frames
      */
     _prefetchV(first) {
         if (this._prefetched !== null && this._prefetched.first === first) {
             return;
         }
         const nFrames = this._compression.shape[0];
-        this._prefetched = null;
+        this._dropPrefetch();
         if (first >= nFrames || this._resident.has(Math.floor(first / this._chunkFrames))) {
             return;
         }
         const last = Math.min(first + this._chunkFrames, nFrames);
-        const rows = this._compression.vFile.read(first, last);
-        // an error of the read shows where _uploadRows awaits it
-        rows.catch(() => {});
-        this._prefetched = { first, rows };
+        this._prefetched = { first, pieces: this._readPieces(first, last) };
+    }
+
+    /**
+     * the reads of the rows of the file of V of the frames first:last in pieces, one buffer of the uploads each
+     * (UPLOAD_CHUNK_BYTES), into buffers of _readBuffers, which come back with the rows: [the first frame of the piece,
+     * the promise of its rows] of each piece, in their order, which is that of the reads in the worker
+     */
+    _readPieces(first, last) {
+        const nColumns = this._compression.vFileColumns;
+        const pieceFrames = Math.max(1, Math.floor(UPLOAD_CHUNK_BYTES / (4 * nColumns)));
+        const pieces = [];
+        for (let start = first; start < last; start += pieceFrames) {
+            const buffer = this._readBuffers.pop() ?? new ArrayBuffer(4 * pieceFrames * nColumns);
+            const read = this._compression.vFile.read(start, Math.min(start + pieceFrames, last), buffer);
+            // an error of the read shows where _uploadRows awaits it
+            read.catch(() => {});
+            pieces.push([start, read]);
+        }
+        return pieces;
+    }
+
+    /** the reads of _prefetchV dropped: their buffers back into _readBuffers once they are read */
+    _dropPrefetch() {
+        for (const [, read] of this._prefetched?.pieces ?? []) {
+            read.then((rows) => this._readBuffers.push(rows.buffer), () => {});
+        }
+        this._prefetched = null;
     }
 
     /** the buffer of the rows of the file of V of a chunk [chunk frames, vFileColumns] */

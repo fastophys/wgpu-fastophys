@@ -47,11 +47,14 @@ const OPERATIONS = {
         return [null, []];
     },
 
-    /** the bytes bytes from the byte at of the file, in a new ArrayBuffer */
-    read({ folder, name, at, bytes }) {
-        const buffer = new ArrayBuffer(bytes);
-        readAll(getHandle(folder, name), new Uint8Array(buffer), at);
-        return [buffer, [buffer]];
+    /**
+     * the bytes bytes from the byte at of the file, at the start of buffer, an ArrayBuffer of at least these bytes, if
+     * given, else in a new ArrayBuffer
+     */
+    read({ folder, name, at, bytes, buffer }) {
+        const target = buffer ?? new ArrayBuffer(bytes);
+        readAll(getHandle(folder, name), new Uint8Array(target, 0, bytes), at);
+        return [target, [target]];
     },
 
     async flush({ folder, name }) {

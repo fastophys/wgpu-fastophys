@@ -626,25 +626,40 @@ the means, in float32 with `rows_combination.wgsl`, as `CompressionFilters` subt
 The demixing of an out-of-core compression, as `OutOfCoreDemixer` of the Python version: V read from its file in
 chunks of 64 MiB of V, the traces c `[2 n_signals, nFrames]`, a signal per row, and q1 of the ring term
 `[nFrames, ring rank padded]` in the memory of the page. The Python version holds c as `[nFrames, 2 n_signals]`. A
-read writes c of each chunk to the GPU with one copy per signal, through an array of the chunk that the reads reuse
-(`_writeC`). The first chunks of V stay on the GPU after their first read, as many as fit. The others go to the GPU
-as the rows of the file, through the mapped buffers of an `UploadPool` of at most two chunks of rows, and
-`v_columns.wgsl` selects, offsets and transposes them. The read of the rows of the next chunk starts as soon as the rows
-of a chunk are read (`_uploadRows`, `_prefetchV`), so that the read of a chunk, the upload of the chunk before it and
-the GPU work of the chunk before that run at the same time. Its HALS, correlation images, merges and ring model are
-those of the demixing in the GPU memory on a movie of a chunk of frames, with the sums over all frames from the reads
-(`OutOfCoreCorrelationImages`, `OutOfCoreMerger`, `OutOfCoreFluctuatingBaseline` of `background.js`). The products of
+read writes c of each chunk to the GPU with one copy per signal into an array of the chunk that the reads reuse, then
+through the mapped buffers of the `UploadPool` of the rows of V (`_writeC`), and q1 and q1ᵀ of the chunk in the same
+way (`_writeQ1`). In Firefox, `writeBuffer` took about 6 times as long as the copy of the same bytes into a mapped
+buffer. The first chunks of V stay on the GPU after their first read, as many as fit. The others go to the GPU as the
+rows of the file, through the mapped buffers of this `UploadPool`, and `v_columns.wgsl` selects, offsets and transposes
+them. The pool holds at most two chunks of rows, also for the uploads of c, q1 and q1ᵀ: its buffers take GPU memory on
+the RTX A1000, and the demixing of the movie of 100,000 frames ran out of it there with 48 MiB more of them. The worker
+reads the rows of a chunk in pieces of one mapped buffer, 8 MiB, into buffers that come back to it after their upload
+(`_readPieces`), and the page copies each piece into a mapped buffer as soon as it is read. The reads of the next chunk
+queue behind those of a chunk (`_uploadRows`, `_prefetchV`), so that the reads, the uploads and the GPU work of the
+chunk before run at the same time. Its HALS,
+correlation images, merges and ring model are those of the demixing in the GPU memory on a movie of a chunk of frames,
+with the sums over all frames from the reads (`OutOfCoreCorrelationImages`, `OutOfCoreMerger`,
+`OutOfCoreFluctuatingBaseline` of `background.js`). The local correlation images of its windows use the kernels of
+`OutOfCoreLocalCorrelationImage` (`local_correlation.js`), the browser versions of the kernels of the Python version:
+`out_of_core/residual_traces_bounds.wgsl` with the sums of each pixel in named vec4s,
+`out_of_core/trace_statistics_workgroup.wgsl` with the medians from three passes of a histogram in workgroup memory, its
+prefix sums from a scan in workgroup memory instead of subgroups, and `out_of_core/neighbor_correlations_bounds.wgsl`
+with the values staged by vec4 of frames. The page detrends their traces with an `OutOfCoreSplineDetrender`
+(`detrender.js`), whose right-hand sides come from `out_of_core/spline_products.wgsl`. They give the values of
+`LocalCorrelationImage` and `SplineDetrender`, bit for bit. The products of
 the ring model with these sums run on the GPU in float32: phi = V v_bkgdᵀ and psi = c v_bkgdᵀ of each SVD, and
 q1 = A Qᵀ M, V q1ᵀ and c q1ᵀ of `writeRingRight`, q1 in chunks of the rows of Qᵀ M of at most 16 MiB. The Python
 version computes them on the CPU in float64.
 
-The main read of each iteration (`_readTraces`), the second read of each SVD of the ring model and the read of q1 after
-a deletion of signals (`_readRingRight`) add the sums of their chunks on the GPU in float32 (`GpuSums` of `sums.js`,
-`out_of_core/add_into.wgsl`): the spatial sums of HALS, V cᵀ, c cᵀ, c q1ᵀ, Y and c Ω, the Gram matrix, V (Qᵀ M)ᵀ and
-c (Qᵀ M)ᵀ of the right term, and V q1ᵀ, q1 q1ᵀ and q1 1. A read downloads them once, and for each chunk only c, Qᵀ M
-or q1; the ring model uses its sums on the GPU. The Python version adds the downloaded sums of each chunk in float64.
-The buffers of the readbacks of a read go back to a pool for its next chunks (`_takeStaging`). The other reads, less
-frequent, still add their downloads in float64.
+The read of V and c of each iteration for the temporal update of HALS (`_readTraces`), the second read of each SVD of
+the ring model and the read of q1 after a deletion of signals (`_readRingRight`) add the sums of their chunks on the
+GPU in float32 (`GpuSums` of `sums.js`, `out_of_core/add_into.wgsl`): the spatial sums of HALS, V cᵀ, c cᵀ, c q1ᵀ, Y
+and c Ω, the Gram matrix, V (Qᵀ M)ᵀ and c (Qᵀ M)ᵀ of the right term, and V q1ᵀ, q1 q1ᵀ and q1 1. A read downloads them
+once, and for each chunk only c, Qᵀ M or q1; the ring model uses its sums on the GPU. The Python version adds the
+downloaded sums of each chunk in float64.
+The buffers of the readbacks of a read go back to a pool for its next chunks (`_takeStaging`), and the read adds the
+values of a chunk in place in the mapped buffer, with no copy, after it has submitted the next two chunks, so that the
+page does not wait for the readback. The other reads, less frequent, still add their downloads in float64.
 
 | Member | Role |
 |---|---|
@@ -698,7 +713,9 @@ With the motion correction, the movie of the compression holds int16 values. The
 `subtract_trend.wgsl` writes the detrended values rounded to int16.
 
 The detrender reads the kernel config when it is created. `encodeMaximin(encoder, traces, nTraces, { tiledWidth })`
-encodes the envelopes alone, for the tuner.
+encodes the envelopes alone, for the tuner. `_setRightSides` gives the kernels of the right-hand sides, Bᵀy and
+Bᵀ(y − Bc), which `OutOfCoreSplineDetrender` (`out_of_core/detrender.js`) replaces with those of
+`out_of_core/spline_products.wgsl`, as `_set_right_sides` of the Python version.
 
 ## `CompressionBuffers`: `compression.js`
 
@@ -719,8 +736,9 @@ encodes the envelopes alone, for the tuner.
 The Python version's cells have the side of the gcd of the block starts, the block sizes and the field of view, so that
 every cell lies in the same blocks. Its kernels need a side that is a multiple of 4, which many fields of view do not
 give. The browser version's cells have 16 x 16 pixels on any field of view. Its kernels of the cells are browser-only
-copies of the Python kernels, the `*_bounds.wgsl` kernels: the same sums, the pixels outside the field of view skipped,
-and 2D grids of cells. `cell_gram_bounds.wgsl` and `standard_image_bitmasks_bounds.wgsl` stage the columns of a cell
+copies of the Python kernels, the `*_bounds.wgsl` kernels, also those of the out-of-core demixing in
+`../../kernels/out_of_core/`: the same sums, the pixels outside the field of view skipped, and 2D grids of cells.
+`cell_gram_bounds.wgsl` and `standard_image_bitmasks_bounds.wgsl` stage the columns of a cell
 in parts that fit the workgroup memory, for the cells at the edge. On a field of view whose Python cells have 16 x 16
 pixels, such as the raw test movie, the cells and the results are those of the Python version, bit for bit. On other
 fields of view, the sums over the pixels of a cell differ, and the results differ by rounding.
@@ -1078,7 +1096,7 @@ readback can take 100 ms.
 
 | Constraint | What the code does |
 |---|---|
-| Firefox has no subgroups. | The local correlation image uses `trace_statistics_workgroup.wgsl` or its variant. The Python version uses `trace_statistics.wgsl` with subgroups. |
+| Firefox has no subgroups. | The local correlation image uses `trace_statistics_workgroup.wgsl` or its variant, and out of core `out_of_core/trace_statistics_workgroup.wgsl`, whose prefix sums of the counts of its histograms go through a scan in workgroup memory. The Python version uses `trace_statistics.wgsl` and `out_of_core/trace_statistics.wgsl` with subgroups. |
 | Firefox gave storage bindings of 1 GiB on the development machine. | The compression splits each row group into parts of one binding each. |
 | A pipeline can exceed the workgroup memory of the device. | `ComputeShader` checks the workgroup memory of each pipeline and throws an error above the limit of the device. |
 | Many GPUs give 32 KiB of workgroup memory. | `gemm_nt.wgsl`, `block_svd.wgsl` and `neighbor_correlations.wgsl` choose with `getFittingConstant` how much they stage in workgroup memory at once (`tile_k`, `pair_batch`, `chunk4`). The results are the same. The other kernels need at most 32 KiB. |
@@ -1091,7 +1109,7 @@ readback can take 100 ms.
 | On the Radeon 780M, a dispatch can read old values of a storage buffer that it writes. | No dispatch reads a storage buffer that it also writes. |
 | The driver resets the GPU when one submission runs for seconds: amdgpu after about 10 s on the Radeon 780M, Windows after 2 s. Firefox then loses the device or crashes. | The loops that submit much work keep each submission small: at most `getSubmissionTraces()` traces of `SplineDetrender.encode`, at 23,711 frames about 13 ms on an RTX A1000 and 18 ms on a Radeon 780M in the Python version, in the local correlation image and the stages of the compression, at most 16 decomposed or simulated blocks of the compression, and at most the frames of a chunk of the motion correction. The local correlation image submits each band on its own. In Safari, the submissions are sized by measured time, about 1 s from submit to completion at most (`getSubmissionUnits`, `SUBMISSION_BUDGET_MS`, `nextSubmissionTraces`). The results are the same, since the traces, blocks and frames are independent. |
 | Safari 27.2 loses the device when a submission waits about 3 s from its submit to its completion, also when the GPU time of each submission is short (measured on an Apple M4: 8 submissions of 0.5 s at once lost the device at 3.05 s; with at most 2 in flight, 12 ran). Chrome and Firefox do not. The local correlation image, which submitted all its bands at once, and the compression lost the device. | Backpressure, in Safari only (`navigator.vendor`): those loops wait after each submission until at most `MAX_SUBMISSIONS_IN_FLIGHT` (2) are in flight (`_submitAndWait`, `waitForQueue`), so the GPU runs one while the next waits, and no submission waits behind more than one. With the submissions of the row above, of about 1 s at most from submit to completion, the longest wait measured in Safari's engine on an Apple M4, over the motion correction, the compression, the initialization and a pass of the raw test movie, was 1.1 s. In Firefox, which sees the completion of a submission only when it polls the device, the waits and the sizing made the compression of the 2p test crop 15% slower on an RTX 3080, so the other browsers neither wait nor size by time. |
-| WebKit 27.2 zeroes each workgroup variable at the start of each workgroup with a loop over its bytes (`__wgslZeroWorkgroupVar`, in the strings of its `WebGPU.framework`). On an Apple M4 its time depends on the byte size: for two arrays of n floats in 49,152 workgroups, n = 1,801 took 88 ms and 1,832 took 11 ms, 3,767 took 449 ms and 3,768 took 37 ms; multiples of 32 bytes were the fastest, other multiples of 16 bytes took about twice as long, other sizes 4 to 12 times. | The two arrays of `maximin.wgsl` have a multiple of 8 floats (`CAPACITY_MULTIPLE`, `SplineDetrender._getSegments`): before, some segment lengths made it up to 7 times as slow (164 ms instead of 29 ms), and the jumps differed between the tuner's grid points and a movie. The workgroup variables of the other kernels are not checked. |
+| WebKit 27.2 zeroes each workgroup variable at the start of each workgroup with a loop over its bytes (`__wgslZeroWorkgroupVar`, in the strings of its `WebGPU.framework`). On an Apple M4 its time depends on the byte size: for two arrays of n floats in 49,152 workgroups, n = 1,801 took 88 ms and 1,832 took 11 ms, 3,767 took 449 ms and 3,768 took 37 ms; multiples of 32 bytes were the fastest, other multiples of 16 bytes took about twice as long, other sizes 4 to 12 times. | The two arrays of `maximin.wgsl` have a multiple of 8 floats (`CAPACITY_MULTIPLE`, `SplineDetrender._getSegments`): before, some segment lengths made it up to 7 times as slow (164 ms instead of 29 ms), and the jumps differed between the tuner's grid points and a movie. The workgroup variables of the kernels of the local correlation images and of the detrender of the out-of-core demixing (`out_of_core/*_bounds.wgsl`, `out_of_core/trace_statistics_workgroup.wgsl`, `out_of_core/spline_products.wgsl`) have multiples of 32 bytes too. The workgroup variables of the other kernels are not checked. |
 | A submission too small to fill the GPU takes more time per unit of work. With a budget of 100 ms, the decompositions of the compression had one block per submission on an Apple M4, since one block took 0.14 to 0.22 s from submit to completion: `block_sketch`, before its splits of 1,024 frames, ran in 2 workgroups on its 10 GPU cores, and the compression of the raw test movie took 84 s instead of 31 s. | `SUBMISSION_BUDGET_MS` is 1 s: far below the 3 s of Safari and the 2 s of Windows, and above the time of the batches of 16 blocks, which fill the M4 (batches of 32 were not faster). |
 | naga 29 panics when a function uses an override constant that the module declares after the function. | `loadShader` puts `fft.wgsl` after the kernel whose `line`, `twiddles` and `max_length` it uses. |
 | The NVIDIA compiler simplifies some float expressions, for example `(h + a) - (h + b)` to `a - b`. The result then has a different rounding. | `subpixel_shifts.wgsl` reads the points of its grids from workgroup memory, so that the compiler cannot combine them. |
@@ -1392,9 +1410,10 @@ read, 6 s per pass of 40 iterations for each such chunk. Before `destroy` freed 
 the correlation images of the out-of-core demixer, the demixer of the filtered demixing held them on the GPU during the
 one-photon demixing, which then kept 9 to 12 of its 13 chunks, and took 93 to 104 s on the RTX A1000.
 
-Of the 11.6 s of the two-photon demixing on the RTX A1000, the reads of V took 5.1 s (the main reads 3.1 s, those of
-the SVDs of the ring model 2.2 s), the updates of the supports 1.7 s, `writeRingRight` 1.3 s, and the copies of c of
-each chunk from c of all frames in the memory of the page (`_writeC`) 1.1 s. Before the products of the ring model ran
+Of the 11.6 s of the two-photon demixing on the RTX A1000, the reads of V took 5.1 s (the reads of V and c of the
+temporal updates, `_readTraces`, 3.1 s, those of the SVDs of the ring model 2.2 s), the updates of the supports 1.7 s,
+`writeRingRight` 1.3 s, and the copies of c of each chunk from c of all frames in the memory of the page (`_writeC`)
+1.1 s. Before the products of the ring model ran
 on the GPU, a float64 loop of `writeRingRight` in JavaScript took 32 s of the 56 s of the two-photon demixing, and the
 subtraction of the global signal on the CPU 31 s of the 63 s of the one-photon filters. Before the sums of the reads
 were added on the GPU, their downloads, the new staging buffer of each readback and their float64 additions took 3.7 s
@@ -1428,7 +1447,7 @@ These points keep the UI fast:
 | Item | Python version | Browser version |
 |---|---|---|
 | QR and eigendecompositions of the ring model | numpy on the CPU | WGSL on the GPU (`linalg.js`) |
-| Statistics of the traces of the local correlation image | `trace_statistics.wgsl`, with subgroups | `trace_statistics_workgroup.wgsl` |
+| Statistics of the traces of the local correlation image | `trace_statistics.wgsl`, with subgroups; out of core `out_of_core/trace_statistics.wgsl`, with subgroups | `trace_statistics_workgroup.wgsl`; out of core `out_of_core/trace_statistics_workgroup.wgsl` |
 | Least squares of the reassignment | numpy | ml-matrix, one SVD per group of signals |
 | Gaussian weights of the detrender | torch, float32 | Computed in float64, then rounded to float32. Some weights differ by 1 float32 step. |
 | Export of the results | `get_results`, then the `export` of masknmf's `DemixingResults`, with h5py | `getResults`, then `writeDemixingResults`, streamed as a download (`writeHdf5`, `DownloadWriter`). The file has the same groups, datasets, types and attributes, without the three ROI averages, which masknmf's constructor computes when `from_hdf5` reads the file. V of an out-of-core demixing is a chunked dataset of blocks of frames, as the page writes it from its file. |
@@ -1443,4 +1462,4 @@ These points keep the UI fast:
 | Steps after the out-of-core compression | The filters out of core (`OutOfCoreFilters`), and the demixing in the GPU memory (`get_gpu_compression`) or out of core (`OutOfCoreDemixer`), as the scripts choose. | In the GPU memory if V fits in one storage binding and the movie has at most the frames of the demixing, else out of core (`OutOfCoreFilters`, `OutOfCoreDemixer`). |
 | Global signal filter out of core | V' = V − P R − means into a file, which the highpass reads. The products with V on the CPU in float64. | V' computed where V is read, no file: on the GPU in float32 for the highpass and the max projections (`OutOfCoreVChunks`), on the CPU in float64 for a frame alone (`GlobalRemovedV`). The products with V on the GPU in float32 for each chunk of frames, added over the chunks in float64. |
 | Ring model out of core | The QR of Y, the eigendecomposition of the Gram matrix of Qᵀ M, and the products of the sums of the reads (phi, psi, q1, V q1ᵀ, c q1ᵀ) on the CPU in float64 | On the GPU, as the ring model in the GPU memory computes them, from the sums of the reads in float32. |
-| Sums over the chunks of the reads of the out-of-core demixing | The downloaded sums of each chunk added on the CPU in float64 (`add_to_sums`) | For the main read and the reads of the ring model, added on the GPU in float32 (`GpuSums`) and downloaded once; for the other reads as the Python version. |
+| Sums over the chunks of the reads of the out-of-core demixing | The downloaded sums of each chunk added on the CPU in float64 (`add_to_sums`) | For the reads of V and c of the temporal updates (`_readTraces`) and the reads of the ring model, added on the GPU in float32 (`GpuSums`) and downloaded once; for the other reads as the Python version. |

@@ -141,8 +141,9 @@ fn residual_products(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocatio
     block_sums(wid.x * wg_size, wid.y, lid, true);
 }
 
-// the partial sums of the trace of a workgroup of function_sums
-var<workgroup> trace_partials: array<f32, n_blocks * n_slots>;
+// the partial sums of the trace of a workgroup of function_sums, in a multiple of 8 floats: WebKit zeroes workgroup
+// memory far more slowly for sizes that are not multiples of 32 bytes (js/CLAUDE.md)
+var<workgroup> trace_partials: array<f32, (n_blocks * n_slots + 7u) / 8u * 8u>;
 
 // r[i] of each trace and function, the sum of the partial sums of the blocks of the support of function i in block
 // order, as block_sums of spline_coefficients.wgsl adds them, from the offsets of block_offsets. One workgroup per
