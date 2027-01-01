@@ -74,8 +74,8 @@ function getHighestBit(n) {
  * slots are in bands of rows of at most maxBandBytes each (FrameBands), by default the size of a storage binding, so
  * that only the GPU memory limits it. After the last frame, the ring buffer is freed. The blocks are those of masknmf
  * by default: blockShape, starting at getBlockStarts, overlapping by half, in rows. offset [height * width] is
- * subtracted from the frames as they enter the ring buffer, the template of the motion correction. As FirstRead of the
- * Python version.
+ * subtracted from the frames as they enter the ring buffer, the template of the motion correction. addFrames uploads
+ * the frames through uploads, an UploadPool, if given (FrameBands.write). As FirstRead of the Python version.
  */
 export class FirstRead extends GPUComputation {
     constructor(
@@ -85,7 +85,14 @@ export class FirstRead extends GPUComputation {
         offset,
         omegaSeed,
         chunkFrames,
-        { detrender = null, nColumns = 28, origins = null, gramBufferBytes = null, maxBandBytes = null } = {}
+        {
+            detrender = null,
+            nColumns = 28,
+            origins = null,
+            gramBufferBytes = null,
+            maxBandBytes = null,
+            uploads = null,
+        } = {}
     ) {
         super();
         const device = getDevice();
@@ -125,7 +132,7 @@ export class FirstRead extends GPUComputation {
             this.ringFrames += 2 * detrender.reach + detrender.longestPiece;
         }
         this.ringFrames = Math.min(this.ringFrames, nFrames);
-        this.ring = new FrameBands(this.ringFrames, fovShape, blockHeight, origins, maxBandBytes);
+        this.ring = new FrameBands(this.ringFrames, fovShape, blockHeight, origins, maxBandBytes, uploads);
         this._maxBandBytes = maxBandBytes;
         // the virtual frames of the trend (_writeTrendFrames), in bands as the ring buffer
         this._trendFrames = null;
@@ -257,7 +264,7 @@ export class FirstRead extends GPUComputation {
         for (let written = 0; written < n; ) {
             const slot = (first + written) % this.ringFrames;
             const count = Math.min(n - written, this.ringFrames - slot);
-            this.ring.write(frames.slice(written, written + count), slot);
+            await this.ring.write(frames.slice(written, written + count), slot);
             written += count;
         }
         await this.ring.subtractOffset(this._offset, first, n);
@@ -446,7 +453,7 @@ export class FirstRead extends GPUComputation {
                 m.set(rowsM, row * frameSize);
                 row += rowsU.length / frameSize;
             }
-            [trendFrames, nSlots] = this._writeTrendFrames(u, m);
+            [trendFrames, nSlots] = await this._writeTrendFrames(u, m);
             trend = this._shader("out_of_core/block_gram", "cycled trend");
             setConstantsAndResources(trend, { ...this._getGramSizes(), ring_frames: 2 * nSlots }, {});
         }
@@ -704,7 +711,7 @@ export class FirstRead extends GPUComputation {
             this._trendRows.push([u, m]);
             return;
         }
-        const [frames, nSlots] = this._writeTrendFrames(u, m);
+        const [frames, nSlots] = await this._writeTrendFrames(u, m);
         const encoder = this._newEncoder();
         for (const part of this.gramParts) {
             const gram = this._shader("out_of_core/block_gram", `trend ${part.first}`);
@@ -719,7 +726,7 @@ export class FirstRead extends GPUComputation {
      * the rows u and m [n * nPixels] of TrendSums as virtual frames: u in the slots 0:n, m in the slots
      * nSlots:nSlots + n of frames in bands as the ring buffer, of at least 2 n slots. Returns [them, nSlots].
      */
-    _writeTrendFrames(u, m) {
+    async _writeTrendFrames(u, m) {
         const [height, width] = this._fovShape;
         const frameSize = height * width;
         const n = u.length / frameSize;
@@ -736,8 +743,8 @@ export class FirstRead extends GPUComputation {
         const nSlots = Math.floor(this._trendFrames.nSlots / 2);
         const splitFrames = (rows) =>
             Array.from({ length: n }, (_, i) => rows.subarray(i * frameSize, (i + 1) * frameSize));
-        this._trendFrames.write(splitFrames(u), 0);
-        this._trendFrames.write(splitFrames(m), nSlots);
+        await this._trendFrames.write(splitFrames(u), 0);
+        await this._trendFrames.write(splitFrames(m), nSlots);
         return [this._trendFrames, nSlots];
     }
 

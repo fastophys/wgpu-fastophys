@@ -18,7 +18,7 @@ import {
  * maxBandBytes, by default the size of a storage binding, and all bands but the last have at least blockHeight rows:
  * a block of blockHeight rows then lies in at most 2 bands, the band of its first row and the next one. Frame t of a
  * movie goes to slot t % nSlots: write from the CPU, writeTiles from the tiles of the motion correction, then
- * subtractOffset.
+ * subtractOffset. write uploads the frames through uploads, an UploadPool, if given, else with writeBuffer.
  *
  * The kernels per pixel (subtract_offset.wgsl, untile_frames.wgsl, noise_frames.wgsl, pixel_sums.wgsl and
  * trend_products.wgsl) run a dispatch per band, with the buffer of the band and its row of getPixelBands. The kernels
@@ -29,8 +29,9 @@ import {
  * blocks of a band are consecutive. As FrameBands of the Python version.
  */
 export class FrameBands extends GPUComputation {
-    constructor(nSlots, [height, width], blockHeight, origins, maxBandBytes = null) {
+    constructor(nSlots, [height, width], blockHeight, origins, maxBandBytes = null, uploads = null) {
         super();
+        this._uploads = uploads;
         const { limits } = getDevice();
         const bindingBytes = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
         const maxBytes = maxBandBytes === null ? bindingBytes : Math.min(maxBandBytes, bindingBytes);
@@ -122,15 +123,23 @@ export class FrameBands extends GPUComputation {
         return dispatches;
     }
 
-    /** writes the frames, Float32Arrays [height * width] of a frame each, to the slots slot:slot + frames.length */
-    write(frames, slot) {
+    /**
+     * writes the frames, Float32Arrays [height * width] of a frame each, to the slots slot:slot + frames.length: the
+     * rows of each band through the UploadPool of the bands with no copy, or with writeBuffer from one array
+     */
+    async write(frames, slot) {
         const width = this._fovShape[1];
-        this.bandRanges.forEach(([r0, r1], band) => {
+        for (const [band, [r0, r1]] of this.bandRanges.entries()) {
             const bandPixels = this.getBandPixels(band);
-            const values = new Float32Array(frames.length * bandPixels);
-            frames.forEach((frame, i) => values.set(frame.subarray(r0 * width, r1 * width), i * bandPixels));
-            writeBuffer(this.buffers[band], values, 4 * slot * bandPixels);
-        });
+            const rows = frames.map((frame) => frame.subarray(r0 * width, r1 * width));
+            if (this._uploads !== null) {
+                await this._uploads.write(this.buffers[band], rows, 4 * slot * bandPixels);
+            } else {
+                const values = new Float32Array(frames.length * bandPixels);
+                rows.forEach((frameRows, i) => values.set(frameRows, i * bandPixels));
+                writeBuffer(this.buffers[band], values, 4 * slot * bandPixels);
+            }
+        }
     }
 
     /**

@@ -1,7 +1,7 @@
 // masknmf's compression of a long movie out of core (docs/out_of_core/out_of_core_svd.pdf), see OutOfCoreCompressor,
 // as python/w_fastophys/out_of_core/_compressor.py.
 
-import { createEmptyBuffer, getDevice } from "../core/gpu.js";
+import { UploadPool, createEmptyBuffer, getDevice } from "../core/gpu.js";
 import {
     CORRECTION_BYTES,
     N_SIMULATIONS,
@@ -41,6 +41,10 @@ const CHUNK_PART = 0.5;
 // the frames that a motion correction corrects at once, masknmf's frame_batch_size, and the most frames of a read of a
 // movie without one
 const BATCH_FRAMES = 300;
+// without a motion correction: the most bytes of the UploadPool of the frames of the reads, which the layout counts,
+// and the most bytes of the float32 rows of the batches read ahead while the GPU works on a batch (readBatches)
+const FRAME_UPLOAD_BYTES = 2 ** 26;
+const READ_AHEAD_BYTES = 2 ** 29;
 // the bytes of V of a chunk of frames of OutOfCoreCompression.fromCompression without a given chunk, as the chunks of
 // OutOfCoreDemixer
 const FILE_CHUNK_BYTES = 2 ** 26;
@@ -58,6 +62,42 @@ function getMedianFrame(frames) {
         const middle = Math.floor(n / 2);
         return n % 2 === 1 ? values[middle] : Math.fround(Math.fround(values[middle - 1] + values[middle]) / 2);
     });
+}
+
+/**
+ * the batches of the reads of a movie of nFrames frames without a motion correction, [start, stop] each: the frames of
+ * each chunk of chunkFrames frames in batches of at most BATCH_FRAMES frames, so that a batch ends at the end of its
+ * chunk
+ */
+function getReadBatches(nFrames, chunkFrames) {
+    const batches = [];
+    for (let start = 0; start < nFrames; start += chunkFrames) {
+        const end = Math.min(start + chunkFrames, nFrames);
+        for (let batch = start; batch < end; batch += BATCH_FRAMES) {
+            batches.push([batch, Math.min(batch + BATCH_FRAMES, end)]);
+        }
+    }
+    return batches;
+}
+
+/**
+ * An async generator of the float32 rows of movie of each batch of batches in order, as movie.getRows gives them: the
+ * reads of the next batches are in flight while the caller works on a batch, as many as READ_AHEAD_BYTES hold, none if
+ * a batch of BATCH_FRAMES frames needs more
+ */
+async function* readBatches(movie, batches) {
+    const { height, width } = movie;
+    const nAhead = Math.floor(READ_AHEAD_BYTES / (4 * BATCH_FRAMES * height * width));
+    // the reads in flight, of the batches from the next one to yield on
+    const reads = [];
+    let nRequested = 0;
+    for (let i = 0; i < batches.length; i++) {
+        while (nRequested < batches.length && nRequested <= i + nAhead) {
+            const [start, stop] = batches[nRequested++];
+            reads.push(movie.getRows(start, stop, 0, height));
+        }
+        yield await reads.shift();
+    }
 }
 
 /**
@@ -410,7 +450,8 @@ export class OutOfCoreCompressor {
         // chunk: streamingChunkFrames, the frames of a chunk of the reads and of V, for which the ring buffer of
         // FirstRead fits too, and whether the parts of the Gram matrices go in turn through one buffer
         // (gramBufferBytes). With the motion correction, its batches go to the first read, at most chunk frames each,
-        // and the buffers of the estimation and the corrected frames of a batch take GPU memory too.
+        // and the buffers of the estimation and the corrected frames of a batch take GPU memory too; without it, the
+        // UploadPool of the frames of the reads.
         const rowStarts = getBlockStarts(height, blockHeight);
         const columnStarts = getBlockStarts(width, blockWidth);
         const nBlocks = rowStarts.length * columnStarts.length;
@@ -418,7 +459,9 @@ export class OutOfCoreCompressor {
         let extraBytes = FirstRead.getBufferBytes([height, width], blockShape, nBlocks);
         let minFrames = 16;
         let batchSize = BATCH_FRAMES;
-        if (correction !== null) {
+        if (correction === null) {
+            extraBytes += FRAME_UPLOAD_BYTES;
+        } else {
             batchSize = Math.min(motionCorrector === null ? BATCH_FRAMES : motionCorrector.batchSize, nFrames);
             minFrames = batchSize;
             extraBytes += CORRECTION_BYTES + getTileBytes([nFrames, height, width], batchSize);
@@ -463,11 +506,13 @@ export class OutOfCoreCompressor {
             thresholds = statistics.map((values) => percentile(values, this._simConf));
         }
 
-        // the first read
+        // the first read, the frames of the movie through an UploadPool without a motion correction
         const tiles = correction === null ? null : createEmptyBuffer(getTileBytes([nFrames, height, width], batchSize));
+        const uploads = correction === null ? new UploadPool(FRAME_UPLOAD_BYTES) : null;
         const first = new FirstRead(nFrames, [height, width], blockShape, offset, getSeeds(seed)[0], chunk, {
             detrender,
             gramBufferBytes,
+            uploads,
         });
         if (correction === null) {
             await this._readFrames(movie, chunk, 1, report, "first read", (frames) => first.addFrames(frames));
@@ -535,7 +580,7 @@ export class OutOfCoreCompressor {
             mean,
             noiseStd,
             decompositions.map(({ e }) => e),
-            { detrender, coefficients }
+            { detrender, coefficients, uploads }
         );
         if (second.nRows === 0) {
             throw new Error("no block has components");
@@ -543,12 +588,15 @@ export class OutOfCoreCompressor {
         const temporalSums = new TemporalSums(second.nRows);
         const nRows = second.nRows;
         const vFile = await VFile.create(vName, nFrames, nRows);
+        // without a motion correction, the rows of the batches of getReadBatches, read ahead also across the chunks
+        const reads = correction === null ? readBatches(movie, getReadBatches(nFrames, chunk)) : null;
         for (let start = 0; start < nFrames; start += chunk) {
             const n = Math.min(chunk, nFrames - start);
             if (correction === null) {
                 for (let batch = start; batch < start + n; batch += BATCH_FRAMES) {
                     const stop = Math.min(batch + BATCH_FRAMES, start + n);
-                    await second.writeFrames(await movie.getRows(batch, stop, 0, height), batch - start, chunk);
+                    const { value: frames } = await reads.next();
+                    await second.writeFrames(frames, batch - start, chunk);
                     report(2 + nFrames + stop, `second read, frames ${stop} of ${nFrames}`);
                 }
             } else {
@@ -571,6 +619,7 @@ export class OutOfCoreCompressor {
         second.destroy();
         correction?.destroy();
         tiles?.destroy();
+        uploads?.destroy();
 
         // masknmf's rank selection of each block
         const roughness = temporalSums.getRoughness();
@@ -681,18 +730,18 @@ export class OutOfCoreCompressor {
 
     /**
      * the frames of movie as it is, read in chunks of chunk frames and in batches of at most BATCH_FRAMES frames in
-     * each chunk, so that the sums of the reads run on the chunks of the Python version; await addFrames(frames) of
-     * each batch, Float32Arrays of a frame each, with report(firstStep + its last frame, ...)
+     * each chunk, so that the sums of the reads run on the chunks of the Python version, with the next batches read
+     * ahead (readBatches); await addFrames(frames) of each batch, Float32Arrays of a frame each, with
+     * report(firstStep + its last frame, ...)
      */
     async _readFrames(movie, chunk, firstStep, report, what, addFrames) {
-        const { nFrames, height } = movie;
-        for (let start = 0; start < nFrames; start += chunk) {
-            const end = Math.min(start + chunk, nFrames);
-            for (let batch = start; batch < end; batch += BATCH_FRAMES) {
-                const stop = Math.min(batch + BATCH_FRAMES, end);
-                await addFrames(await movie.getRows(batch, stop, 0, height));
-                report(firstStep + stop, `${what}, frames ${stop} of ${nFrames}`);
-            }
+        const { nFrames } = movie;
+        const batches = getReadBatches(nFrames, chunk);
+        let index = 0;
+        for await (const frames of readBatches(movie, batches)) {
+            await addFrames(frames);
+            const stop = batches[index++][1];
+            report(firstStep + stop, `${what}, frames ${stop} of ${nFrames}`);
         }
     }
 }

@@ -21,7 +21,8 @@ export const SECOND_READ_SHADERS = [
  * [r_b, p] of each block, in the order of origins, at most 28 rows each, as Float64Arrays. The trend, with a detrender,
  * is that of the coefficients [rank of the basis, height * width] of the values less offset, see TrendSums. The frames
  * of a chunk are in bands of rows of at most maxBandBytes each (FrameBands), by default the size of a storage binding.
- * As SecondRead of the Python version.
+ * writeFrames uploads the frames through uploads, an UploadPool, if given (FrameBands.write). As SecondRead of the
+ * Python version.
  */
 export class SecondRead extends GPUComputation {
     constructor(
@@ -32,9 +33,10 @@ export class SecondRead extends GPUComputation {
         mean,
         noiseStd,
         projections,
-        { detrender = null, coefficients = null, maxBandBytes = null } = {}
+        { detrender = null, coefficients = null, maxBandBytes = null, uploads = null } = {}
     ) {
         super();
+        this._uploads = uploads;
         this._detrender = detrender;
         this._coefficients = coefficients;
         const nPixels = blockShape[0] * blockShape[1];
@@ -88,7 +90,8 @@ export class SecondRead extends GPUComputation {
                 this._fovShape,
                 this._blockShape[0],
                 this._origins,
-                this._maxBandBytes
+                this._maxBandBytes,
+                this._uploads
             );
         }
         return this._frames;
@@ -100,7 +103,7 @@ export class SecondRead extends GPUComputation {
      */
     async writeFrames(frames, slot, chunkFrames) {
         const chunk = this.getChunkFrames(chunkFrames);
-        chunk.write(frames, slot);
+        await chunk.write(frames, slot);
         await chunk.subtractOffset(this._offset, slot, frames.length);
     }
 

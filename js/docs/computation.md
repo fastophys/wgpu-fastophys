@@ -587,6 +587,15 @@ With `motionCorrection`, both reads correct the raw movie on the GPU. With `moti
 piecewise rigid shifts (`OutOfCoreMotionCorrection` of `motion_correction.js`), and a read of its own estimates rigid
 shifts before the first read, because masknmf's window of rigid shifts depends on the largest shift of all frames.
 
+Without `motionCorrection` and `motionCorrector`, both reads take the float32 rows of the frames from `movie.getRows`,
+in batches of at most 300 frames that end at the end of their chunk (`getReadBatches`). While the GPU works on a batch,
+the reads of the next batches are in flight, also across the chunks: as many as 512 MiB of their rows hold
+(`READ_AHEAD_BYTES` of `readBatches`), none if one batch needs more, as for frames of 1,024 x 1,024 pixels. The frames
+go to the GPU through an `UploadPool` of at most 64 MiB (`FRAME_UPLOAD_BYTES`), which the layout counts, in place of
+`writeBuffer` (`FrameBands.write`). Firefox's `writeBuffer` uploaded about 1.5 GB/s, and the reads of the two-photon
+crop upload 5.7 GB of float32 frames each, for which the GPU waited. The same values go into the same buffers in the
+same order, so the results do not change.
+
 `compress` returns an `OutOfCoreCompression`:
 
 | Field or method | Content |
@@ -1464,6 +1473,14 @@ more of the two-photon demixing, and 15 s more of the one-photon demixing.
 
 On the two-photon crop, a pass of 12 iterations took 13.6 s out of core and 9.8 s in the GPU memory on the RTX A1000,
 18.5 s and 12.2 s on the Radeon 780M.
+
+The upload of the frames of the out-of-core compression through an `UploadPool` and the read-ahead of its batches
+(`OutOfCoreCompressor`) made the compression faster, with the same results bit for bit at the same chunk and Gram
+layout. On the RTX A1000, the two-photon crop with chunks of 3,139 frames took 32.5 to 33.4 s before and 25.5 to
+26.0 s after, the one-photon crop with chunks of 2,700 frames 66.6 s and 49.9 s. On the Radeon 780M, the two-photon
+crop with chunks of 4,064 frames took 37.6 to 38.4 s before and 30.0 s after in the fast state of the GPU, and 49.6 to
+49.7 s and 42.1 to 42.3 s in its slow state. In the slow state, the mean busy percent of the GPU (`gpu_busy_percent` of
+amdgpu) went from 64% to 77% in the first read, and from 29% to 38% to 41% in the second read.
 
 Before the splits of `block_sketch` and the sums of `noise_projection` in registers, on an Apple M4 (10 GPU cores) in WebKit 27.2, the engine of Safari 27.2, with the raw test movie and its rigid motion
 correction, measured with timestamp queries on each compute pass (scratch `ui_profile.mjs`): the motion correction took
