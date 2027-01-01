@@ -2420,7 +2420,10 @@ the width of the frame and not with its height. Figure 60 shows the bands of a f
 
 For each band, four kernels compute the sums of $\tilde{e}_x(t)\, \tilde{e}_{x'}(t)$ for the pixels of the band, and
 after the last band, `neighbor_average` computes the image. Table 20 lists these kernels in the order in which they run.
-`LocalCorrelationImage` requires subgroups of at least 32 invocations, and at most 32,768 frames.
+`LocalCorrelationImage` requires subgroups of at least 32 invocations, and at most 32,768 frames. For a movie of more
+than 10,000 frames, the `Demixer` computes the image of windows of 10,000 frames that overlap by half, each with a
+`LocalCorrelationImage` of its frames of $\mathbf{V}$, and keeps the largest value of each pixel over the windows
+(`WindowedCorrelationImage` in `demix/_windows.py`).
 
 **Table 20** Kernels of the local correlation image
 
