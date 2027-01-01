@@ -41,6 +41,9 @@ const CHUNK_PART = 0.5;
 // the frames that a motion correction corrects at once, masknmf's frame_batch_size, and the most frames of a read of a
 // movie without one
 const BATCH_FRAMES = 300;
+// the bytes of V of a chunk of frames of OutOfCoreCompression.fromCompression without a given chunk, as the chunks of
+// OutOfCoreDemixer
+const FILE_CHUNK_BYTES = 2 ** 26;
 
 /**
  * the median of each pixel over the frames, Float32Arrays of a frame each, as numpy's median of float32 values: the
@@ -64,13 +67,60 @@ function getMedianFrame(frames) {
  * the compressor writes the temporal components of all candidates of the blocks, its rank selection keeps some, and
  * the file then keeps only their columns. The mean and noise std images, and with a detrender masknmf's trend:
  * trendCoefficients [rank of the basis, nPixels], float32, and the detrender, whose basis less its mean over the frames
- * is the temporal trend basis; the mean of the trend is in the mean image. streamingChunkFrames is that of the
- * compression, for the steps that read V after it. motionCorrection holds the shifts of the compression, or null. As
- * OutOfCoreCompression of the Python version.
+ * is the temporal trend basis; the mean of the trend is in the mean image. A compression in the GPU memory written into
+ * a file (fromCompression) holds masknmf's trend bases instead: spatialTrendBasis [nPixels, rank of the basis] and
+ * temporalTrendBasis [rank of the basis, nFrames]. streamingChunkFrames is that of the compression, for the steps that
+ * read V after it. motionCorrection holds the shifts of the compression, or null. As OutOfCoreCompression of the
+ * Python version.
  */
 export class OutOfCoreCompression {
     constructor(fields) {
-        Object.assign(this, { vOffsets: null, trendCoefficients: null, detrender: null }, fields);
+        const trend = { trendCoefficients: null, detrender: null, spatialTrendBasis: null, temporalTrendBasis: null };
+        Object.assign(this, { vOffsets: null, ...trend }, fields);
+    }
+
+    /**
+     * The out-of-core compression of result, a compression in the GPU memory as Compressor.compress gives it, for the
+     * steps after it out of core, as the opposite of toCompression: V [rank, nFrames] written into the file name of the
+     * folder of the page, in place of a file before, a frame per row, in chunks of streamingChunkFrames frames, which
+     * the steps after it read, by default chunks of FILE_CHUNK_BYTES of V. U, its local projector, the images, the
+     * trend bases and the motion correction stay those of result. The Python version has no such conversion.
+     */
+    static async fromCompression(result, name, streamingChunkFrames = null) {
+        const [nFrames] = result.shape;
+        const { rank, v } = result;
+        streamingChunkFrames ??= Math.max(64, Math.floor(FILE_CHUNK_BYTES / (4 * rank) / 4) * 4);
+        const vFile = await VFile.create(name, nFrames, rank);
+        for (let start = 0; start < nFrames; start += streamingChunkFrames) {
+            const last = Math.min(start + streamingChunkFrames, nFrames);
+            const rows = new Float32Array((last - start) * rank);
+            // the transpose in groups of 16 rows of V, whose values each group reads in order
+            for (let first = 0; first < rank; first += 16) {
+                const stop = Math.min(first + 16, rank);
+                for (let t = start; t < last; t++) {
+                    for (let j = first; j < stop; j++) {
+                        rows[(t - start) * rank + j] = v[j * nFrames + t];
+                    }
+                }
+            }
+            await vFile.write(start, rows);
+        }
+        await vFile.flush();
+        return new OutOfCoreCompression({
+            shape: result.shape,
+            rank,
+            u: result.u,
+            uLocalProjector: result.uLocalProjector,
+            vFile,
+            vFileColumns: rank,
+            vColumns: Uint32Array.from({ length: rank }, (_, j) => j),
+            meanImage: result.meanImage,
+            noiseStdImage: result.noiseStdImage,
+            streamingChunkFrames,
+            spatialTrendBasis: result.spatialTrendBasis,
+            temporalTrendBasis: result.temporalTrendBasis,
+            motionCorrection: result.motionCorrection,
+        });
     }
 
     get nFrames() {
@@ -99,13 +149,6 @@ export class OutOfCoreCompression {
             v.forEach((value, i) => (v[i] = value - this.vOffsets[i % this.rank]));
         }
         return v;
-    }
-
-    /** whether V [rank, nFrames] fits in one binding of the GPU, as the steps in the GPU memory hold it */
-    fitsGpuBinding() {
-        const { limits } = getDevice();
-        const bindingBytes = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
-        return 4 * this.rank * 4 * Math.ceil(this.shape[0] / 4) <= bindingBytes;
     }
 
     /**
@@ -166,10 +209,13 @@ export class OutOfCoreCompression {
 
     /**
      * [masknmf's spatial trend basis [nPixels, rank of the basis], its temporal trend basis [rank of the basis,
-     * nFrames]], float32, from the coefficients and the basis of the detrender less its mean over the frames; [null,
-     * null] without a detrender
+     * nFrames]], float32: those of fromCompression, else from the coefficients and the basis of the detrender less its
+     * mean over the frames; [null, null] without a trend
      */
     getTrendBases() {
+        if (this.spatialTrendBasis !== null) {
+            return [this.spatialTrendBasis, this.temporalTrendBasis];
+        }
         const [nFrames, height, width] = this.shape;
         let spatialTrendBasis = null;
         let temporalTrendBasis = null;

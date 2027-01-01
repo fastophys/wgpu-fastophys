@@ -36,13 +36,12 @@ from ..demix._hals import HALS
 from ..demix._merge import SignalMerger
 from ..demix._results import get_demixing_results
 from ..demix._superpixels import get_patch_pairs, get_patches, select_pure_superpixels
+from ..demix._windows import WINDOW_FRAMES, WindowedCorrelationImage
 from ._background import OutOfCoreFluctuatingBaseline
 from ._compressor import OutOfCoreCompression, get_sparse_tensor
 from ._local_correlation import OutOfCoreLocalCorrelationImage
 from ._sums import add_to_sums
 
-# the frames of the windows of the local correlation image of an initialization, which overlap by half
-WINDOW_FRAMES = 10_000
 # the bytes of V of a chunk of frames by default
 CHUNK_BYTES = 64 << 20
 # the bytes of each write_buffer of the rows of V of a chunk: write_buffer holds the queue while it copies the data,
@@ -52,15 +51,6 @@ UPLOAD_PIECE_BYTES = 8 << 20
 # stay on the GPU take, and the bytes that it leaves free besides
 RESIDENT_PART = 0.8
 RESIDENT_MARGIN_BYTES = 512 << 20
-
-
-def get_window_starts(n_frames: int, window_frames: int) -> list[int]:
-    """the first frames of the windows of window_frames frames every window_frames // 2 frames, the last one ending at
-    the last frame"""
-    if n_frames <= window_frames:
-        return [0]
-    starts = list(range(0, n_frames - window_frames + 1, window_frames // 2))
-    return starts if starts[-1] + window_frames == n_frames else starts + [n_frames - window_frames]
 
 
 @dataclass
@@ -314,14 +304,20 @@ class OutOfCoreDemixer(GPUComputation):
             self._chunk_frames,
         )
         # the mean of the rows of V over all frames, float64, from the reads of the windows or of a custom
-        # initialization, that from the windows, and the robust noise term of each window by its first frame
+        # initialization, and that from the windows
         self._v_mean = None
         self._window_v_mean = None
-        self._window_noise = {}
-        # the movie of window_frames frames of get_correlation_image and its local correlation image, made at the first
-        # use
-        self._window_movie = None
-        self._window_local = None
+        # the local correlation images of the windows of get_correlation_image, the movie of a window made at the first
+        # image
+        self._windows = WindowedCorrelationImage(
+            self._spatial,
+            compression.mean_image,
+            compression.noise_std_image,
+            n_frames,
+            self.window_frames,
+            OutOfCoreLocalCorrelationImage,
+            frame_batch_size,
+        )
         # the local correlation image, the peaks and the pure superpixels of the last initialize_signals
         self._superpixels = None
         # whether the outputs of the last pass of demix are computed, and its global residual correlation image, which
@@ -663,83 +659,40 @@ class OutOfCoreDemixer(GPUComputation):
         """
         The largest value of each pixel over masknmf's local correlation images of U V, or of the residual
         U V - a c^T - U q0 q1 of signals, the signals of demix with their ring term, in windows of window_frames frames
-        every window_frames // 2 frames, the last one ending at the last frame (get_window_starts): each as the Demixer
-        computes it for a movie of the frames of the window, with the robust noise term of these frames
-        (CorrelationImages, LocalCorrelationImage), its traces detrended by detrender, a SplineDetrender of
-        window_frames frames, if given. c and q1 of each window come from their arrays. V of a window goes to the GPU
-        as the rows of the file of V (_write_window_v). With a ring term, V - q0 q1 of the window replaces V in its
-        buffer (out_of_core/subtract_ring.wgsl, the sums of subtract_ring.wgsl in VRAM), and its local correlation image
-        is that of the signals without the ring term (LocalCorrelationImage then needs no buffer of its own for
-        V - q0 q1). Keeps the mean of the rows of V over all frames, computed at the first call from the frames of each
-        window after those of the window before.
+        that overlap by half (WindowedCorrelationImage, with the kernels of OutOfCoreLocalCorrelationImage), its traces
+        detrended by detrender, a SplineDetrender of window_frames frames, if given. V of a window goes to the GPU as
+        the rows of the file of V (_write_window_v), c and q1 of each window come from their arrays. Keeps the mean of
+        the rows of V over all frames, computed at the first call from the frames of each window after those of the
+        window before.
         """
         device = pygfx.renderers.wgpu.get_shared().device
         comp = self._compression
-        n_frames, height, width = comp.shape
+        n_frames = comp.shape[0]
         window = self.window_frames
         n_frames_padded = round_up(window, 4)
-        # the movie of a window and its local correlation image, kept so that the largest buffers are not made again
-        # for each image, and the signals on the movie, whose V and c each window overwrites
-        if self._window_local is None:
-            v_buffer = create_empty_buffer(device, 4 * comp.rank * n_frames_padded)
-            self._window_movie = self._spatial.with_temporal(v_buffer, comp.mean_image, comp.noise_std_image, window)
-            self._window_local = OutOfCoreLocalCorrelationImage(self._window_movie)
-        movie, local = self._window_movie, self._window_local
-        v_buffer = movie.temporal_compressed
-        window_signals = None
-        subtract = None
-        if signals is not None:
-            s = signals.structures
-            window_signals = SignalBuffers.from_buffers(
-                movie,
-                s["a_pixels"].astype(np.int64),
-                np.repeat(np.arange(signals.n_signals), np.diff(s["a_ptr"])),
-                signals.n_signals,
-                signals.buffers["a_values"],
-                create_empty_buffer(device, 4 * signals.n_signals * n_frames_padded),
-                signals.buffers["b"],
-                self._frame_batch_size,
-            )
-            if signals.ring_rank > 0:
-                # V - q0 q1 of the window in place, q1 of its frames in a buffer of their own
-                rrp = signals.ring_rank_padded
-                window_q1 = self._buffer("window_q1", 4 * rrp * n_frames_padded)
-                subtract = self._shader("out_of_core/subtract_ring")
-                set_constants_and_resources(
-                    subtract,
-                    {"rank": comp.rank, "n4": n_frames_padded // 4, "ring_rank_padded": rrp},
-                    {0: v_buffer, 1: signals.buffers["ring_left"], 2: window_q1},
-                )
-        image = np.full((height, width), -np.inf, dtype=np.float32)
-        # the sums of the rows of V for their mean, at the first call
+        # the sums of the rows of V for their mean, at the first call, and the end of the window before
         v_sums = np.zeros(comp.rank) if self._window_v_mean is None else None
         previous_end = 0
-        for first in get_window_starts(n_frames, window):
-            # the frames of the window after those of the window before, from the file, for the sums
-            if v_sums is not None:
-                v_sums += comp.read_v(max(previous_end, first), first + window).sum(axis=0, dtype=np.float64)
-            previous_end = first + window
 
-            # V of the window on the GPU, for its robust noise term and the image
+        def write_v(first: int, v: wgpu.GPUBuffer):
+            # the frames of the window after those of the window before, from the file, for the sums
+            nonlocal previous_end
+            if v_sums is not None:
+                v_sums[:] += comp.read_v(max(previous_end, first), first + window).sum(axis=0, dtype=np.float64)
+            previous_end = first + window
             self._write_window_v(first)
-            if first not in self._window_noise:
-                correlation = CorrelationImages(movie)
-                self._window_noise[first] = correlation.robust_noise
-                correlation.destroy()
-            if window_signals is not None:
-                c = np.zeros((signals.n_signals, n_frames_padded), dtype=np.float32)
-                c[:, :window] = self._c[first : first + window][:, self.columns].T
-                device.queue.write_buffer(window_signals.buffers["temporal_demixed"], 0, c)
-            if subtract is not None:
-                q1 = np.zeros((rrp, n_frames_padded), dtype=np.float32)
-                q1[:, :window] = self._q1[first : first + window].T
-                device.queue.write_buffer(window_q1, 0, q1)
-                encoder = self._new_encoder()
-                # workgroups of 256 vec4s of frames of 8 rows
-                subtract.encode(encoder, -(-(n_frames_padded // 4) // 256), -(-comp.rank // 8))
-                self._submit(encoder)
-            local.compute(self._window_noise[first], mad_threshold, sign, window_signals, detrender)
-            np.maximum(image, local.get_image(), out=image)
+
+        def write_c(first: int, buffer: wgpu.GPUBuffer):
+            c = np.zeros((signals.n_signals, n_frames_padded), dtype=np.float32)
+            c[:, :window] = self._c[first : first + window][:, self.columns].T
+            device.queue.write_buffer(buffer, 0, c)
+
+        def write_q1(first: int, buffer: wgpu.GPUBuffer):
+            q1 = np.zeros((signals.ring_rank_padded, n_frames_padded), dtype=np.float32)
+            q1[:, :window] = self._q1[first : first + window].T
+            device.queue.write_buffer(buffer, 0, q1)
+
+        image = self._windows.compute(write_v, write_c, write_q1, mad_threshold, sign, signals, detrender)
         if v_sums is not None:
             self._window_v_mean = v_sums / n_frames
         self._v_mean = self._window_v_mean
@@ -1709,7 +1662,7 @@ class OutOfCoreDemixer(GPUComputation):
         to 4], 0 beyond them: v_columns.wgsl from the rows of the file of V of each chunk of frames of the window"""
         window = self.window_frames
         n_padded = round_up(window, 4)
-        v = self._window_movie.temporal_compressed
+        v = self._windows.movie.temporal_compressed
         # the rows of the next chunk on the GPU are overwritten
         self._rows_chunk = None
         for start in range(0, window, self._chunk_frames):
@@ -1813,7 +1766,7 @@ class OutOfCoreDemixer(GPUComputation):
         window4 = round_up(self.window_frames, 4)
         chunk4 = round_up(self._chunk_frames, 4)
         reserved = 0
-        if self._window_local is None:
+        if self._windows.local is None:
             # V of the window, the traces of a band of rows and the band before, the partial sums
             reserved += 4 * comp.rank * window4 + 4 * (self._spatial.cell_size + 1) * width * window4 + 128 * n_pixels
         # the envelopes of the detrender of a band of the local correlation image
@@ -1832,13 +1785,14 @@ class OutOfCoreDemixer(GPUComputation):
         return reserved
 
     def destroy(self):
-        """frees the chunks of V on the GPU and the buffers by name now, after the upload of _prefetch_v, see
-        GPUComputation.destroy"""
+        """frees the chunks of V on the GPU, the movie of a window and the buffers by name now, after the upload of
+        _prefetch_v, see GPUComputation.destroy"""
         self._wait_for_upload()
         self._rows_chunk = None
         for buffer in self._resident.values():
             buffer.destroy()
         self._resident.clear()
+        self._windows.destroy()
         super().destroy()
 
     def _find_peaks(self, image: np.ndarray, mad_correlation_threshold: float, min_peak_distance: int) -> np.ndarray:

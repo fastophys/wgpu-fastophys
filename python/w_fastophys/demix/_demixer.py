@@ -32,6 +32,7 @@ from ._correlation import CorrelationImages
 from ._merge import SignalMerger
 from ._local_correlation import LocalCorrelationImage
 from ._results import get_demixing_results
+from ._windows import WINDOW_FRAMES, WindowedCorrelationImage
 from ._superpixels import get_patches, get_patch_pairs, select_pure_superpixels
 
 
@@ -150,7 +151,9 @@ class Demixer(GPUComputation):
     masknmf's demixing of a dataset (InitializingState, DemixingState) on the GPU: ``initialize_signals`` finds new
     signals in the residual of the signals by superpixels, ``initialize_signals_custom`` fits given footprints and
     traces, ``demix`` runs a pass from initial signals one iteration at a time, the signals of the current iteration in
-    ``signals``, and computes masknmf's outputs at the end of the pass, which ``get_results`` exports.
+    ``signals``, and computes masknmf's outputs at the end of the pass, which ``get_results`` exports. The local
+    correlation images of a movie of more than window_frames frames are the largest value of each pixel over windows of
+    window_frames frames that overlap by half, as those of OutOfCoreDemixer.
 
     Parameters
     ----------
@@ -161,9 +164,19 @@ class Demixer(GPUComputation):
 
     frame_batch_size: int
         masknmf's frame_batch_size (SignalDemixer's default), the max number of signals of a group
+
+    window_frames: int
+        the frames of the windows of the local correlation images; a movie of at most these frames has the image of
+        all its frames, as masknmf
     """
 
-    def __init__(self, compression: CompressionBuffers, compression_results: dict, frame_batch_size: int = 5000):
+    def __init__(
+        self,
+        compression: CompressionBuffers,
+        compression_results: dict,
+        frame_batch_size: int = 5000,
+        window_frames: int = WINDOW_FRAMES,
+    ):
         super().__init__()
         device = pygfx.renderers.wgpu.get_shared().device
         height, width = compression.fov_shape
@@ -172,7 +185,27 @@ class Demixer(GPUComputation):
         self._frame_batch_size = frame_batch_size
         self._correlation = CorrelationImages(compression)
         self._merger = SignalMerger(compression, frame_batch_size)
-        self._local_correlation = LocalCorrelationImage(compression)
+        # the frames of the windows of the local correlation images: a movie of at most window_frames frames has the
+        # image of all its frames, a movie of more frames the largest value of each pixel over windows of
+        # window_frames frames that overlap by half, as OutOfCoreDemixer, and the image of the last windows and its
+        # buffer
+        self.window_frames = min(window_frames, compression.n_frames)
+        self._local_correlation = None
+        self._windows = None
+        if compression.n_frames <= window_frames:
+            self._local_correlation = LocalCorrelationImage(compression)
+        else:
+            self._windows = WindowedCorrelationImage(
+                compression,
+                compression_results["mean_img"].numpy(),
+                compression_results["var_img"].numpy(),
+                compression.n_frames,
+                window_frames,
+                LocalCorrelationImage,
+                frame_batch_size,
+            )
+        self._window_image = None
+        self._window_image_buffer = None
         # the ring model of the downsampling factor and ring radius of the last pass
         self._background = None
         self._background_parameters = None
@@ -203,8 +236,8 @@ class Demixer(GPUComputation):
         masknmf's superpixel initialization (InitializingState._initialize_signals_superpixels, superpixel_init) on the
         residual of ``signals``, the signals of the last pass of ``demix``, with their ring term if carry_background, or
         on U V before the first pass. The local correlation image of the residual with mad_threshold and sign, its
-        traces detrended by detrender if given, is computed again after a pass or when mad_threshold or
-        carry_background change, masknmf ignores a change of sign or detrender.
+        traces detrended by detrender, a SplineDetrender of window_frames frames, if given, is computed again after a
+        pass or when mad_threshold or carry_background change, masknmf ignores a change of sign or detrender.
         Its peaks above mad_correlation_threshold, the max of their windows of min_peak_distance pixels around them,
         are one-pixel signals, updated with the signals by one temporal and one spatial HALS update without a ring term.
         Of them the pure superpixels of each patch of patch_size pixels are selected by successive projection with
@@ -214,19 +247,18 @@ class Demixer(GPUComputation):
         carry_background. The signals of the Demixer do not change. Raises NoSignalsDetectedError without peaks or
         pure superpixels.
         """
-        correlation = self._correlation
         signals = self._signals
         if signals is not None and not carry_background and signals.ring_rank > 0:
             signals = self._without_ring_term(signals)
         if self._initialization_image != (mad_threshold, carry_background):
-            self._local_correlation.compute(correlation.robust_noise, mad_threshold, sign, signals, detrender)
+            self._compute_image(mad_threshold, sign, signals, detrender)
             self._initialization_image = (mad_threshold, carry_background)
 
         peaks = self._get_superpixels(mad_correlation_threshold, min_peak_distance)
         superpixels = self._update_superpixels(signals, peaks)
         n_old = 0 if signals is None else signals.n_signals
         pure = self._select_pure_superpixels(superpixels, n_old, peaks, patch_size, residual_threshold)
-        self._superpixels = (self._local_correlation.get_image(), peaks, peaks[pure])
+        self._superpixels = (self._get_image(), peaks, peaks[pure])
 
         # the signals, as they are, followed by the pure superpixels as superpixels has them
         initialized = self._extend_signals(signals, peaks[pure])
@@ -341,7 +373,7 @@ class Demixer(GPUComputation):
                 "radius": min_peak_distance,
                 "threshold": float(mad_correlation_threshold),
             },
-            {0: self._local_correlation.image, 1: peaks},
+            {0: self._get_image_buffer(), 1: peaks},
         )
         encoder = self._new_encoder()
         shader.encode(encoder, *dispatch_grid(-(-height * width // 256)))
@@ -352,6 +384,62 @@ class Demixer(GPUComputation):
                 "No Signals passed correlation threshold. Lower the threshold or verify input data quality."
             )
         return pixels
+
+    def _compute_image(
+        self, mad_threshold: int, sign: str, signals: SignalBuffers | None, detrender: SplineDetrender | None
+    ):
+        """
+        masknmf's local correlation image of the residual of signals, or of U V without signals, with mad_threshold
+        and sign, its traces detrended by detrender, a SplineDetrender of window_frames frames, if given: that of all
+        frames (LocalCorrelationImage), or for a movie of more than window_frames frames the largest value of each
+        pixel over its windows (WindowedCorrelationImage), with V, c and q1 of the frames of each window from their
+        buffers on the GPU (gather_columns.wgsl)
+        """
+        if self._local_correlation is not None:
+            self._local_correlation.compute(self._correlation.robust_noise, mad_threshold, sign, signals, detrender)
+            return
+        device = pygfx.renderers.wgpu.get_shared().device
+        comp = self._compression
+        window = self.window_frames
+        window_padded = round_up(window, 4)
+
+        def gather(key: str, x: wgpu.GPUBuffer, n_rows: int, first: int, out: wgpu.GPUBuffer):
+            # the columns of the frames of the window from first of x [n_rows, n_frames_padded] into out
+            shader = self._shader("gather_columns", key)
+            set_constants_and_resources(
+                shader,
+                {"n_rows": n_rows, "x_stride": comp.n_frames_padded, "n_columns": window, "n_out_cols": window_padded},
+                {0: x, 1: create_buffer(device, np.arange(first, first + window, dtype=np.uint32)), 2: out},
+            )
+            encoder = self._new_encoder()
+            shader.encode(encoder, -(-window_padded // 256), *dispatch_grid(n_rows))
+            self._submit(encoder)
+
+        image = self._windows.compute(
+            lambda first, v: gather("window_v", comp.temporal_compressed, comp.rank, first, v),
+            lambda first, c: gather("window_c", signals.buffers["temporal_demixed"], signals.n_signals, first, c),
+            lambda first, q1: gather("window_q1", signals.buffers["ring_right"], signals.ring_rank_padded, first, q1),
+            mad_threshold,
+            sign,
+            signals,
+            detrender,
+        )
+        if self._window_image_buffer is not None:
+            self._window_image_buffer.destroy()
+        self._window_image = image
+        self._window_image_buffer = create_buffer(device, np.ascontiguousarray(image.reshape(-1)))
+
+    def _get_image_buffer(self) -> wgpu.GPUBuffer:
+        """the buffer of the image of the last _compute_image [height * width]"""
+        if self._local_correlation is not None:
+            return self._local_correlation.image
+        return self._window_image_buffer
+
+    def _get_image(self) -> np.ndarray:
+        """the image of the last _compute_image [height, width]"""
+        if self._local_correlation is not None:
+            return self._local_correlation.get_image()
+        return self._window_image.copy()
 
     def _extend_signals(self, signals: SignalBuffers | None, pixels: np.ndarray) -> SignalBuffers:
         """new signals: those of signals, their a and c copied, followed by signals of one entry each at pixels, their
@@ -527,7 +615,8 @@ class Demixer(GPUComputation):
         """
         A pass of masknmf's demix from signals, with its parameters: a generator that yields each iteration after it
         and computes the outputs of the pass after the last one, the residual and background-to-signal correlation
-        images and the global residual correlation image, its traces detrended by detrender if given. b of signals is
+        images and the global residual correlation image, its traces detrended by detrender, a SplineDetrender of
+        window_frames frames, if given. b of signals is
         set to 0, as masknmf's static baseline is in its loop. The temporal update of the last iteration is
         unconstrained. The random matrices of the ring model are drawn on the GPU from seed. The pass starts from the
         ring term of signals and its rank with carry_background, as masknmf's SignalDemixer.demix, otherwise without a
@@ -619,7 +708,7 @@ class Demixer(GPUComputation):
             self._correlation.set_uv_norms(signals)
             self._correlation.update_residual(signals, np.zeros(0, dtype=np.int64))
         self._correlation.set_background_images(signals)
-        self._local_correlation.compute(self._correlation.robust_noise, 1, sign, signals, detrender)
+        self._compute_image(1, sign, signals, detrender)
         self._pass_done = True
 
     def _set_signals(self, signals: SignalBuffers):
@@ -774,6 +863,14 @@ class Demixer(GPUComputation):
         """masknmf's DemixingResults of the last pass of ``demix``, see ``get_demixing_results``"""
         if not self._pass_done:
             raise RuntimeError("get_results needs a finished pass of demix")
-        return get_demixing_results(
-            self._compression_results, self._signals, self._correlation, self._local_correlation.get_image()
-        )
+        return get_demixing_results(self._compression_results, self._signals, self._correlation, self._get_image())
+
+    def destroy(self):
+        """frees the buffers by name, and those of the windows of the local correlation images and of their image,
+        now, see GPUComputation.destroy"""
+        if self._windows is not None:
+            self._windows.destroy()
+        if self._window_image_buffer is not None:
+            self._window_image_buffer.destroy()
+            self._window_image_buffer = None
+        super().destroy()

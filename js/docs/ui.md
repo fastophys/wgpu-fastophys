@@ -16,6 +16,7 @@ images and the plots, and 2D canvases for the colorbars.
 | Element | `id` or class | Role |
 |---|---|---|
 | Device menu | `power` | One entry for each adapter that the browser gives, see `listAdapters`. The value of an entry is a power preference: `high-performance` or `low-power`. `main.js` reads it at the first drop only. |
+| GPU memory limit | `memory-limit` | A number of GiB for the adapter of the device menu, empty by default (placeholder "auto"). The computations take it as their GPU memory, less the GPU buffers that they hold (`setMemoryLimit`, `getComputationBytes` in `gpu.js`), in place of the measurement of `measureDeviceMemory`: for the choice of the out-of-core compression and of the out-of-core steps, the layout of the compression, the chunks of the out-of-core compression and the chunks of V that the out-of-core demixing keeps on the GPU. Safari on a Mac reloads a page that takes too much memory, also when memory is free, as the GPU and the CPU share it; the title of the field says so. `localStorage` keeps one limit for each adapter, by the key of its config (`MEMORY_LIMITS_KEY`), and the field shows the limit of the adapter of the device menu (`showMemoryLimit`). A change applies to the open device at once, also between two runs (`storeMemoryLimit`). An empty field, or a value not above 0, removes the limit. |
 | Tuning button | `tuning` | Opens the tuning panel. Disabled until the tuning ends. |
 | Tuning overlay | `tuning-overlay`, with `tuning-step` and `tuning-progress` | A box at the bottom right, visible while the page tunes the kernels: the adapter, the part of the tuning, and a progress bar of all parts of all adapters. |
 | Tuning panel | `tuning-panel`, with `tune-again` | A modal `dialog` with the stored config of each adapter, see `tuning_panel.js`. "tune again" removes the stored configs and reloads the page. It is disabled after the first drop. |
@@ -42,6 +43,9 @@ images and the plots, and 2D canvases for the colorbars.
 | Region plot | `region-plots` | The traces of the region before and after the compression (`LinePlots`), in the tab of the compression after a run. |
 | Signal plots | `signal-plots` | The traces of the chosen signals (`LinePlots`), in the tab of the demixing. At most 3 subplots in view, more in a scroll. |
 | Slider | `slider` | The frame that the images show. As wide as the viewer. |
+| Crop selector | `crop-canvas` | Over the images and their colorbars while the button "Spatial crop" is on: the full frames of the file with the rectangle of the spatial crop, see "The spatial crop and the temporal subset". |
+| Subset selector | `subset-bar`, with `subset-start-handle`, `subset-stop-handle`, `subset-start`, `subset-stop` | Below the slider while the button "Temporal subset" is on: a range selector of two handles and the spinboxes "start" and "stop" of the temporal subset. |
+| Region progress | `region-progress` | Above the plot of the region, in the tab of the compression, while `computeMovieTraces` reads the traces of a region: the frames read. |
 | Playback | `step-back`, `play`, `step-forward`, `fps` | Above the slider, for all tabs: a frame back, play or pause, a frame forward, and the frame rate of the playback, an integer from 1 to 1000 with a minus and a plus button. The start dialog sets the frame rate to that of the movie, rounded. The playback shows each frame before the next one, at most at that rate, and the first frame after the last one (`setPlaying`). A step pauses it, and so does a run, which makes the textures of the frames again. |
 | Frame label | `frame` | "frame t", above the slider, after the playback. |
 | Colormap menu | class `colormap-menu`, with class `colormap-item` | The menu of a right click on a colorbar, see `colormap_menu.js`. |
@@ -60,7 +64,7 @@ steps, in the order of `STEPS`:
 
 | Step | Title | Run button | Function of the run |
 |---|---|---|---|
-| `motionCorrection` | Motion correction | `motion-correct`, and the export button `export-motion-correction` | `motionCorrect` |
+| `motionCorrection` | Motion correction | `motion-correct`, the export button `export-motion-correction`, and the buttons `spatial-crop` and `temporal-subset` | `motionCorrect` |
 | `compression` | Compression | `compress` | `compress` |
 | `initialization` | Initialization | `initialize` | `initialize` |
 | `demixing` | Demixing | `demix`, and the export button `export-demixing` | `demix` |
@@ -105,8 +109,9 @@ demixing are optional. The frame rate has no default: its empty input shows "req
 across the values of a step and against the movie, for example shifts of less than half the frame, patches of more
 than twice the overlaps, blocks of at most 64 columns and 1,024 pixels, and a support threshold that does not grow. A
 value with an error shows the error under it, and the run button of its card stays disabled. A locked field
-(`setLock` of a card) shows its locked value with its control disabled and a note under it, as the out-of-core switch
-of a movie with more frames than the local correlation image holds.
+(`setLock` of a card) shows its locked value with its control disabled and a note under it. No field uses it now: the
+out-of-core switch was locked on for movies with more frames than the local correlation image held, before the
+windows of the local correlation images and the automatic out-of-core steps.
 
 The status of a card is in its header:
 
@@ -184,7 +189,9 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `device` | The `GPUDevice` of the computations and of three.js. | `loadMovie`, at the first drop |
 | `renderer` | The `THREE.WebGPURenderer` of the image canvas, on `device`. | `loadMovie`, at the first drop |
 | `scene`, `camera` | The three.js scene and its `OrthographicCamera`. | `loadMovie`. `resize` sets the left and right of the camera. |
-| `movie`, `movieName` | The `TiffMovie`, the `ScanImageTiff` of a ScanImage file, the `Hdf5Movie` or `ZarrMovie` of an array of an HDF5 file or a zarr folder, or the `AviMovie` of the AVI files of a folder. Its name, with the path of the array in an HDF5 file or a folder. | `loadMovie` |
+| `movie`, `movieName` | The movie of the steps: `sourceMovie`, or a `MovieView` of its spatial crop and its temporal subset. Its name, with the path of the array in an HDF5 file or a folder. | `loadMovie`, `applySelection` |
+| `sourceMovie`, `spatialCrop`, `temporalSubset` | The movie of the file or folder: the `TiffMovie`, the `ScanImageTiff` of a ScanImage file, the `Hdf5Movie` or `ZarrMovie` of an array of an HDF5 file or a zarr folder, or the `AviMovie` of the AVI files of a folder. The spatial crop `{ top, left, height, width }` and the temporal subset `[first, stop]` of `movie`, each `null` for all of it. | `loadMovie`, `applySelection`, `clearMovie` |
+| `cropSelector`, `subsetSelector`, `subsetMovie`, `cropButton`, `subsetButton` | The `CropSelector` and the `SubsetSelector` while their buttons are on, else `null`, and the movie with the spatial crop and all frames of the file, which the image of the movie shows while the subset selector is on. The buttons "Spatial crop" and "Temporal subset" of the card of the motion correction. | `toggleSpatialCrop`, `toggleTemporalSubset`, `closeSelectors`; the buttons `createSteps` |
 | `opening`, `exporting` | `true` while `loadMovie` opens a movie, and while `downloadDemixingResults` writes the HDF5 file of the results. | `loadMovie`, `downloadDemixingResults` |
 | `raw`, `imageNames` | Whether the movie is a raw movie, of 8-bit or 16-bit integers. The names of the images of the row: `RAW_IMAGE_NAMES` for a raw movie, else `IMAGE_NAMES`. | `loadMovie` |
 | `movieTexture`, `movieRange` | The `r32float` texture of the movie frame that the movie image shows, and the contrast range of the movie image. | `addMovieImage`, `loadMovie`. `showFrame` writes the texture. |
@@ -194,8 +201,8 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `runs` | The last run of each step by step: `{ values, detail }`, the values of the card at the run and the text after the status. `null` without a result. | `runStep`, `prepareRun`, and `compress` for the shifts that it estimates |
 | `gpuStep` | The index in `STEP_ORDER` of the last step that ran on the GPU since `clearImages`, -1 after it. | `prepareRun`, `clearImages` |
 | `motionCorrection` | The motion correction of the raw movie: the result of `motionCorrect`, of `compress` or of `loadMotionCorrection`, on the CPU, or `null`. | `showMotionCorrection`, `prepareRun` |
-| `compression`, `compressionBuffers` | The result of `compress` on the CPU, and its `CompressionBuffers` on the GPU. After an out-of-core compression, the result of `toCompression` if the later steps run in the GPU memory, else the `OutOfCoreCompression`. | `showCompression`, `prepareRun` |
-| `outOfCoreCompression`, `outOfCoreFrames`, `fileTrace` | The `OutOfCoreCompression` of the last out-of-core compression, or `null`. While V stays in its file: the `OutOfCoreFrames` of the compressed image, those of the demixing tab, and the trace of the region after the compression, `{ pixels, buffer, getValue }`. | `compressOutOfCore`, `showFileCompression`, `computeMovieTraces`; `prepareRun`, `clearImages` and `clearMovie` remove them |
+| `compression`, `compressionBuffers` | The result of `compress` on the CPU, and its `CompressionBuffers` on the GPU, if the later steps run in the GPU memory: after an out-of-core compression the result of `toCompression`. If they run out of core, the `OutOfCoreCompression`, also that of `writeCompressionFile`. | `showCompression`, `prepareRun` |
+| `outOfCoreCompression`, `outOfCoreFrames`, `fileTrace` | The `OutOfCoreCompression` of the last out-of-core compression or of `writeCompressionFile`, or `null`. While V stays in its file: the `OutOfCoreFrames` of the compressed image, those of the demixing tab, and the trace of the region after the compression, `{ pixels, buffer, getValue }`. | `compressOutOfCore`, `writeCompressionFile`, `showFileCompression`, `computeMovieTraces`; `prepareRun`, `clearImages` and `clearMovie` remove them |
 | `region`, `movieTrace` | The region of the compression tab, the indices of its pixels in the field of view as a sorted `Uint32Array`, or `null`, and the last trace of the movie before the compression, `{ pixels, values }`. Both stay for a new run of a later step. | `setRegion`, `computeMovieTraces`, `prepareRun`, `clearMovie` |
 | `regionOverlay`, `regionTraces` | The overlay of the region over the images of the compression, and the `RegionTraces` of the compression. | `showCompression` |
 | `requestedTrace`, `tracing` | The region whose trace before the compression `setRegion` asked for during the computation of another one, and the promise of those computations. | `setRegion`, `computeMovieTraces` |
@@ -216,7 +223,7 @@ Each image has a title above it (`IMAGE_TITLES`): "Raw" ("Movie" for a float32 m
 | `colorbarSpan` | The width of a colorbar in the units of the scene, pixels of the movie. | `resize` |
 | `view` | A vec4 uniform: first column, first row, width and height of the view, in pixels. | `loadMovie`, `zoomImages`, `pan` |
 | `frames` | The `DemixingFrames`. | `showCompression` |
-| `demixer` | The `Demixer`, or the `OutOfCoreDemixer` of an out-of-core compression whose later steps run out of core, after the first initialization. | `computeInitialization`, `createDemixer` |
+| `demixer` | The `Demixer`, or the `OutOfCoreDemixer` of a compression whose later steps run out of core, after the first initialization. | `computeInitialization`, `createDemixer` |
 | `signals` | The `SignalBuffers` that the AC and residual images show, or the `OutOfCoreSignalBuffers` of an `OutOfCoreDemixer`. | `showSignals` |
 | `deconvolution` | `{ deconvolver, signals }` of the last deconvolution: its `Deconvolver`, whose outputs stay on the GPU, and the `SignalBuffers` that it deconvolved, or `null`. | `deconvolve`, `removeDeconvolution`, `clearImages` |
 | `rois` | `{ signals, contours, centers, values }` of the signals of the last contours. | `updateRois` |
@@ -329,17 +336,18 @@ A test cannot give the entry of a folder. So `dropFile` of `tests/helpers.mjs` d
 4. `preloadShaders` fetches all WGSL files of the computations from `../../kernels/`.
 5. `main.js` creates the renderer on the image canvas and the device, and the two colormaps.
 6. If a movie is open, `clearMovie()` clears it, see "A drop of a new movie: `clearImages()` and `clearMovie()`".
-7. `openMovie()` gives the movie: a `TiffMovie`, a `ScanImageTiff`, an `Hdf5Movie`, a `ZarrMovie` or an `AviMovie`. A
-   movie whose `dtype` is not `"float32"` is a raw movie.
-8. `main.js` creates the scene and the camera. It sets the view to the whole field of view.
-9. The contrast range of the movie image, `movieRange`, is the minimum and maximum of 10 frames spread over the movie.
-10. `addMovieImage()` creates the movie texture with `createTexture`, and adds the movie image and its colorbar.
-11. The frame rate of the movie, or `null`, goes into the card of the compression, and the cards check their values
-    against the movie. `main.js` hides the drop zone, shows the viewer, calls `resize()` and shows frame 0. For a raw
-    movie, it also shows the shifts canvas.
-12. The status shows "name: N dtype frames of H x W pixels". For an HDF5 file or a folder, the path of the array
+7. `openMovie()` gives the movie: a `TiffMovie`, a `ScanImageTiff`, an `Hdf5Movie`, a `ZarrMovie` or an `AviMovie`, the
+   movie of the steps and `sourceMovie`. A movie whose `dtype` is not `"float32"` is a raw movie.
+8. The frame rate of the movie, or `null`, goes into the card of the compression. `main.js` hides the drop zone and
+   shows the viewer.
+9. `showMovie()` creates the scene and the camera, and sets the view to the whole field of view. The contrast range of
+   the movie image, `movieRange`, is the minimum and maximum of 10 frames spread over the movie. `addMovieImage()`
+   creates the movie texture with `createTexture`, and adds the movie image and its colorbar. The cards check their
+   values against the movie, and `main.js` calls `resize()` and shows frame 0. A new spatial crop or temporal subset
+   shows its movie with `showMovie()` too.
+10. The status shows "name: N dtype frames of H x W pixels". For an HDF5 file or a folder, the path of the array
     follows the name.
-13. `chooseStart(name)` opens the start dialog, see the next section.
+11. `chooseStart(name)` opens the start dialog, see the next section.
 
 Steps 1 to 5 occur at the first drop only. A drop closes an open start dialog first.
 
@@ -375,7 +383,9 @@ does not close the dialog. A drop of a new movie closes it.
 ### A drop of a new movie: `clearImages()` and `clearMovie()`
 
 `loadMovie` clears the open movie before it opens a new one, so a new movie needs no reload of the page. `clearMovie`
-first calls `clearImages`, which does these steps:
+first turns the selectors of the spatial crop and the temporal subset off without their selections
+(`closeSelectors`), then clears the results of all steps (`clearResults`), which first calls `clearImages`.
+`clearImages` does these steps:
 
 1. It waits for the frame that `showFrame` reads.
 2. It increments `clearCount` and `roisRequests`, so that the UI does not show the contours of `updateRois` of the
@@ -388,14 +398,61 @@ first calls `clearImages`, which does these steps:
    a buffer without references only when it collects the buffer.
 6. It sets the state on the GPU to `null`, and `gpuStep` to -1. The movie, the region and the results on the CPU stay.
 
-Then `clearMovie` stops the workers of the movie (`movie.destroy()`), sets the movie and the results to their first
-values, clears the messages and the frame rate of the cards, and shows the drop zone.
+Then `clearResults` removes the files of V and sets the results, the runs, the messages of the cards, the projections
+and the frame to their first values. `clearMovie` stops the workers of the movie (`sourceMovie.destroy()`), sets the
+movie, the spatial crop and the temporal subset to `null`, clears the frame rate of the card of the compression, and
+shows the drop zone.
+
+### The spatial crop and the temporal subset: `toggleSpatialCrop()`, `toggleTemporalSubset()`
+
+The card of the motion correction has the buttons "Spatial crop" and "Temporal subset" (`spatial-crop`,
+`temporal-subset`). They choose the pixels and the frames of the file that all steps read. Each button turns its
+selector on, and shows `aria-pressed="true"` while it is on. While the selector of the crop is on, its button reads
+"Set spatial crop", which sets the crop of the rectangle, beside the button "Clear spatial crop"
+(`clear-spatial-crop`, `clearSpatialCrop`), which turns the selector off and clears the crop. A second click on
+"Temporal subset" sets the subset. `updateSteps` enables them for a movie that
+starts with the motion correction, while no step runs, one at a time. A movie that starts with the compression skips
+the card, so it gets no crop or subset. While a selector is on, no step can run (`canRun`), only the first tab is
+enabled, the tab shows only the image of the movie, without its rolling mean and its plots.
+
+- "Spatial crop" on: the canvas `crop-canvas` covers the images and their colorbars (`CropSelector` of
+  `crop_selector.js`). It shows the full frame of the file at the frame of the slider, with the colormap and the
+  contrast limits of the image of the movie, fitted to the box of the images, which `resize` sizes for the frames of
+  the file. The pixels outside the rectangle of the crop are darker, and its outline is white, with a white square
+  handle at each corner. The rectangle starts as the crop of the movie; without one, there is no rectangle. A drag of a
+  handle moves its corner, the opposite corner fixed. A drag outside the rectangle, without one, or over a rectangle of
+  the whole frame draws a new one from the pixel where it starts, and a drag inside a smaller rectangle moves it, in
+  whole pixels within the frame. The cursor shows a resize over a handle and a move inside the rectangle. The rectangle
+  has at least the height and the width of the smallest movie of the pipeline with the values of the cards
+  (`getSelectionLimits`, `getMovieLimits`), for example 40 x 40 pixels in the two-photon pipeline.
+- "Temporal subset" on: the bar `subset-bar` below the slider (`SubsetSelector` of `subset_selector.js`): a range
+  selector of two handles, the range inputs `subset-start-handle` and `subset-stop-handle` over each other, and the
+  spinboxes "start" and "stop" (`subset-start`, `subset-stop`). The frames start:stop are the subset, stop excluded, as
+  in a Python slice, at least the frames of the smallest movie of the pipeline, at least 10. A handle stops at that
+  distance from the other one, and a spinbox takes the nearest value that fits. The handles and the spinboxes always
+  show the same values. The slider spans all frames of the file, and the image of the movie shows them with the
+  spatial crop (`subsetMovie`).
+- "Set spatial crop", "Clear spatial crop" or a second click on "Temporal subset": `applySelection(crop, subset)`
+  applies the selection: no rectangle, the whole frame, a clear or all frames give `null`.
+  If the crop or the subset changed, it clears the results of all steps (`clearResults`), as a drop of a new movie
+  does, makes the movie of the steps a `MovieView` of the file (`io/movie_view.js`), or the movie of the file without
+  a crop and a subset, and shows it from its first frame (`showMovie`). The values of the cards, the pipeline and the
+  frame rate stay. Without a change, the page shows the movie again as before the selector.
+
+The crop and the subset belong to the movie: a new movie starts without them (`clearMovie`), and the page does not
+store them for the next visit. The exported files describe the movie of the steps, without the crop or the subset. A
+dropped motion correction must have the frame size (`openMotionCorrection`) and the frames (`MotionCorrection`) of the
+movie of the steps, else its drop shows an error.
 
 ### A run of a step: `runStep(step, run)`
 
 The run button of a card calls `runStep` with the function of its step. `runStep` does these steps:
 
-1. It sets `running`, which disables all run buttons and the form of the card.
+1. It sets `running`, which disables all run buttons and the form of the card, and makes the tab of the step active.
+   The tab stays blank until the end of the run: no images, titles, options and plots (`isBlankTab`). The tab of a
+   pass of the demixing shows its frames while it runs, without interactions: the class `locked` of the viewer takes
+   the pointer away from the images, their colorbars, the options of the view and the plots (`theme.css`), and
+   `updateTabs` disables the slider and the playback. After the run, `layoutTab` shows the results of the step.
 2. `prepareRun(step, card)` drops the results of the step and of the steps after it, see below.
 3. `run(values, card)` runs the step with the values of its card. It shows its progress in the card and in the
    status (`showStepProgress`). It returns the status, the text after the status of the card, and the message of the
@@ -509,42 +566,96 @@ button without a motion correction, and for a loaded file without a template.
 1. `main.js` makes the compression detrender with `getSplineDetrender(nFrames, values.frameRate, 40, 25, 0.3)`: a
    window of 40 s, a knot every 25 s, a smoothing of 0.3 s. The `Compressor` gets `blockSizes`, `maxComponents`,
    `simConf`, `maxConsecutiveFailures` and `computeNormalizer` of the card.
-2. For a raw movie with a motion correction, the option `{ motionCorrection }` gives its shifts to the compression.
+2. `compressor.fitsGpuMemory(movie, { corrected, weighted })` measures whether the compression holds the movie in the
+   GPU memory: one row group of one row of blocks of all frames and the buffers of a stage, as `compress` lays them
+   out (`_measureLayout`). If not, `compress` calls `compressOutOfCore(values, card, true)`, see "The out-of-core
+   compression". With blocks whose width is not a multiple of 4, or with "compute normalizer" off, it stops with an
+   error instead: "This movie does not fit in GPU memory, so it needs out-of-core compression. Out-of-core
+   compression needs a block width that is a multiple of 4 and compute normalizer turned on."
+3. For a raw movie with a motion correction, the option `{ motionCorrection }` gives its shifts to the compression.
    For a raw movie without one that starts with the motion correction, `createMotionCorrector` creates the corrector
    of the values of the card of the motion correction, and `computeTemplate` computes its template with the progress
    bar of the card of the compression. The option `{ motionCorrector }` gives it to the compression, which estimates
    the shifts. A movie that starts with the compression gets no option: a raw movie is compressed as it is.
-3. `compressor.compress(movie, 0, { onProgress, ...options })` compresses the movie. `onProgress` writes the step to
+4. `compressor.compress(movie, 0, { onProgress, ...options })` compresses the movie. `onProgress` writes the step to
    the card and the status.
-4. `logChecksums` writes the rank, the times and three sums to the console, to compare with the Python version.
-5. For the shifts that the compression estimated, `showMotionCorrection(compression.motionCorrection)` shows them, and
+5. `logChecksums` writes the rank, the times and three sums to the console, to compare with the Python version.
+6. For the shifts that the compression estimated, `showMotionCorrection(compression.motionCorrection)` shows them, and
    the card of the motion correction gets the status "done · in the compression".
-6. `showCompression(compression)` creates `CompressionBuffers` and `DemixingFrames`. `frames.computeVminVmax()` gives
-   the minimum and maximum of 10 PMD frames: the contrast range of the compressed, AC and residual images. `addImage`
-   adds these three images, which show the textures `frames.pmd`, `frames.ac` and `frames.residual`, and the contour
-   overlay of the AC and residual images.
-7. `computeMaxImages(frames, card)` computes the max projection of the compressed movie
-   (`DemixingFrames.computeMaxImages`) into `projectionImages.compression`, with the progress in the card. The console
-   shows its time, which the time of the run includes.
+7. `showCompressionResult(compression, values, card)` shows the compression, see "The steps after the compression".
 
-### The out-of-core compression: `compressOutOfCore(values, card)`
+### The steps after the compression: the out-of-core switches
 
-The switch "out-of-core" in the first row of the card of the compression, off by default, runs the compression out of
-core: `compress` calls `compressOutOfCore`. Its help text: "Compresses the movie in chunks of frames and saves V to a
-file. Use it for movies too large for the GPU memory." The advanced field "streaming chunk frames" shows with the
-switch on. Off, its default, the compression takes a chunk from the free GPU memory. Out of core, the blocks need a
-multiple of 4 columns, and "compute normalizer" must be on (`checkStep`).
+The card of each step after the compression with an out-of-core version has the switch "out-of-core" in its first row,
+off by default: the filters (`filters-out-of-core`), the initialization (`initialization-out-of-core`), the filtered
+demixing (`filtered-demixing-out-of-core`) and the demixing (`demixing-out-of-core`). The motion correction and the
+deconvolution have no out-of-core version. Off, the step runs out of core when it does not fit in the GPU memory; on, it
+always runs out of core (`isOutOfCore`). The help texts: "Filters V in chunks of frames from a file. Runs this way
+automatically when the filters don't fit in GPU memory; turn it on to always use it." for the filters, and "Reads V in
+chunks of frames from a file. Runs this way automatically when the demixing doesn't fit in GPU memory; turn it on to
+always use it." for the demixing steps, with "The demixing step after it uses the same demixer, so it also runs out of
+core." for the initialization.
 
-A movie with more frames than the local correlation image holds on the device (`LocalCorrelationImage.getMaxFrames`)
-locks the switch on (`updateOutOfCoreLock`, in `updateSteps`): the switch is on and disabled, also after "defaults",
-and the note below it says, for 1,024 invocations: "Movies with more than 32,768 frames always use out-of-core
-compression." The lock is `setLock` of the card (`Form.setLock`): the field keeps the value of the user, which
-`setValues` changes during the lock and which the stored values keep. A movie with fewer frames, or no movie, unlocks
-the switch, and it shows the value of the user again.
+`isOutOfCore(step)` estimates the GPU memory of the step with the compressions of the page in the GPU memory
+(`Demixer.getMemoryBytes`), with the background downsampling factor of the card of its demixing: the filters during
+their run (`CompressionFilters.getMemoryBytes`), the initialization with one demixing, beside V of the filtered
+compressions in the one-photon pipeline, and the demixing of the one-photon pipeline also with the demixer of the
+filtered demixing if it is in the GPU memory. `Demixer.fitsGpuMemory` then gives whether the step fits: V
+`[rank, nFrames]` in one storage binding, a window of the local correlation images with at most the frames of
+`LocalCorrelationImage.getMaxFrames`, and the estimate at most 80% of the GPU memory that the device can allocate, less
+512 MiB (`measureDeviceMemory`). The console says where each step runs.
 
-1. The click of the run asks the browser for persistent storage (`requestPersistentStorage` in `out_of_core/v_file.js`),
-   because the browser shows its prompt only in a click. Without it, Firefox allows 10 GiB for the site. Nothing waits
-   for the answer.
+The initialization and the pass after it (the demixing of the two-photon pipeline, the filtered demixing of the
+one-photon pipeline) use one demixer, as in masknmf. So the initialization also runs out of core with the switch of
+the pass on, and the pass runs as the initialization ran, or out of core with its switch on. If the switch of the pass
+turns on after an initialization in the GPU memory, the pass first runs the initialization again out of core, with
+the values of its last run (`prepareRun`).
+
+Before a step runs, `prepareRun` moves V of the compression that it reads where it runs (`moveCompressions`): the
+compression, or the filtered compressions for the initialization and the filtered demixing of the one-photon pipeline,
+which move together. The page keeps a copy in the GPU memory and one in a file once a step needed it
+(`compressionInMemory`, `outOfCoreCompression`, `filteredCopies`), so it writes or reads each V at most once:
+
+- Into a file, `writeCompressionFile` writes V of the compression into the file `v.bin` of the folder of the page
+  (`OutOfCoreCompression.fromCompression`), in chunks of the streaming chunk frames of the run of the compression, or
+  of 64 MiB of V, and `writeFilteredFiles` writes V of the filtered compressions into `v_global.bin` and
+  `v_highpassed.bin`. They ask for persistent storage, outside the click.
+- Into the GPU memory, `toCompression` reads V from the file.
+
+When V moved, `prepareRun` frees the GPU memory and shows the results of the steps before again, as after a run of a
+later step: `showFileCompression` shows a compression in its file, whose frames `OutOfCoreFrames` computes from the
+rows of V and whose region traces come from the file (`fileTrace`), and `showFilters` shows the filtered compressions
+in their files, or in the GPU memory with U of the compression on the GPU (`withTemporal` of the buffers of the
+demixing tab). The other compressions stay where they are. The demixing of the one-photon pipeline takes the signals of
+the filtered demixing from either demixer: `getCustomSignals` gives their footprints and traces in the form of the
+custom initialization of its demixer.
+
+After the compression, `showCompressionResult(result, values, card)` puts V where the step after the compression runs
+(the filters in the one-photon pipeline, the initialization in the other), with the streaming chunk frames of the card,
+and shows it:
+
+1. In the GPU memory, `showCompression` creates `CompressionBuffers` and `DemixingFrames`. `frames.computeVminVmax()`
+   gives the minimum and maximum of 10 PMD frames: the contrast range of the compressed, AC and residual images.
+   `addImage` adds these three images, which show the textures `frames.pmd`, `frames.ac` and `frames.residual`, and the
+   contour overlay of the AC and residual images.
+2. Out of core, `showFileCompression` shows it from the file.
+3. `computeMaxImages(frames, card)` computes the max projection of the compressed movie
+   (`DemixingFrames.computeMaxImages`), from the file if V is there, into `projectionImages.compression`, with the
+   progress in the card. The console shows its time, which the time of the run includes.
+
+### The out-of-core compression: `compressOutOfCore(values, card, automatic)`
+
+`compress` calls `compressOutOfCore` for a movie that does not fit in the GPU memory (`automatic`), and always with the
+switch "out-of-core" in the first row of the card of the compression on. The switch is off by default. Its help text:
+"Compresses the movie in chunks of frames and saves V to a file. Movies too large for the GPU memory use it
+automatically; turn it on to always use it." The advanced field "streaming chunk frames" shows with the switch on.
+Off, its default, the compression takes a chunk from the free GPU memory. Out of core, the blocks need a multiple of 4
+columns, and "compute normalizer" must be on (`checkStep` with the switch on, `compress` without it).
+
+1. With the switch on, the click of the run asks the browser for persistent storage (`requestPersistentStorage` in
+   `out_of_core/v_file.js`), because the browser shows its prompt only in a click. Without the switch,
+   `compressOutOfCore` asks at its start, outside the click. Without persistent storage, Firefox allows 10 GiB for the
+   site. Nothing waits for the answer.
 2. `compressOutOfCore` removes the files of V of the page (`removeVFiles`) and opens the folder of the page in the
    origin private file system (OPFS) of the site (`checkVFolder`). A window without OPFS, such as a private window,
    stops the run at once: "This window cannot store the V file: browser storage is off, as in a private window."
@@ -553,26 +664,21 @@ the switch, and it shows the value of the user again.
    file `v.bin` of the folder (`VFile`). A file larger than the space left for the site stops the run, for example:
    "The V file needs 12.3 GiB of browser storage, but this site can store only 9.8 GiB more. Allow this site to use
    persistent storage, or free disk space, then run the step again." An error or an abort removes the file.
-4. `showOutOfCoreCompression` shows the compression. If V fits in one storage binding (`fitsGpuBinding`) and the movie
-   has at most the frames of the demixing (`LocalCorrelationImage.getMaxFrames`), `toCompression` reads V into a
-   compression in memory, which `showCompression` shows as after `compress`, and the later steps run as after
-   `compress`. Else `showFileCompression` shows it from the file: `OutOfCoreFrames` computes the compressed frame of
-   each frame from its row of V, the region traces after the compression come from the file (`fileTrace`), and the
-   later steps run out of core, see "The steps after an out-of-core compression". Then `computeMaxImages` computes the
-   max projection of the compressed movie, from the file if V stays there.
+4. `showCompressionResult` shows the compression where the step after it runs, see "The steps after the compression":
+   in the GPU memory with V read from the file, or from the file.
 
 Each page has its own folder in OPFS, `fastophys-v-` and a random UUID, and holds a Web Lock of its name while it
 lives. The files of V of the page go when a new movie opens (`clearMovie`) or the compression runs again
 (`prepareRun`). At its load, a page removes the folders whose lock no page holds (`removeStaleFolders`): those of the
 pages before a reload, a close or a crash.
 
-### The steps after an out-of-core compression
+### The steps out of core
 
-With V in its file, the steps after the compression run out of core, with the same cards, values, statuses and tabs:
+With V in its file, a step after the compression runs out of core, with the same card, values, statuses and tab:
 
 | Step | Computation |
 |---|---|
-| Filters | `OutOfCoreFilters` in place of `CompressionFilters` (`filterCompression`): the global signal filter subtracts the global signal where the highpass reads V, and the spatial highpass writes its V into the file `v_highpassed.bin` of the folder of the page. The click of the run asks for persistent storage, as that of the compression. `showFilters` shows both from their files (`OutOfCoreFrames`). |
+| Filters | `OutOfCoreFilters` in place of `CompressionFilters` (`filterCompression`): the global signal filter subtracts the global signal where the highpass reads V, and the spatial highpass writes its V into the file `v_highpassed.bin` of the folder of the page. The click of the run asks for persistent storage, as that of the compression with its switch on. `showFilters` shows both from their files (`OutOfCoreFrames`). |
 | Initialization, demixing | An `OutOfCoreDemixer` in place of the `Demixer` (`createDemixer`). Its local correlation images come from windows of 10,000 frames that overlap by half, so the demixing detrender is that of a window (`getDemixingDetrender`). Its signals hold their traces in the memory of the page: `OutOfCoreSignalBuffers` gives them to the frames, the contours and the plots (`getInitializedSignals`, `getDemixerSignals`). |
 | Deconvolution | As after `compress`: the traces of the signals of the last pass in one storage buffer (`OutOfCoreSignalBuffers.getTracesBuffer`). |
 | Export | `OutOfCoreDemixer.getResults` with the demixing detrender, then the HDF5 file as after `compress`, with V from its file. |
@@ -584,10 +690,18 @@ With V in its file, the steps after the compression run out of core, with the sa
 1. The progress bar of the card moves without a value.
 2. At the first initialization, `Demixer.create(compressionBuffers, compression, { frameBatchSize: 300 })` prepares
    the demixing.
-3. `getDemixingDetrender()` makes the demixing detrender, `getSplineDetrender(nFrames, frameRate, 20, 20, 0.3)` at the
-   frame rate of the last run of the compression.
-4. `demixer.initializeSignals({ ...values, detrender })` gives the first signals, with `madCorrelationThreshold`,
-   `sign`, `madThreshold`, `minPeakDistance`, `residualThreshold` and `patchSize` of the card.
+3. `getDemixingDetrender()` makes the demixing detrender, `getSplineDetrender(windowFrames, frameRate, 20, 20, 0.3)`
+   at the frame rate of the last run of the compression, for the frames of a window of the local correlation images
+   (`demixer.windowFrames`): all frames of a movie of at most 10,000 frames, else 10,000.
+4. `demixer.initializeSignals({ ...values, detrender, onProgress })` gives the first signals, with
+   `madCorrelationThreshold`, `sign`, `madThreshold`, `minPeakDistance`, `residualThreshold` and `patchSize` of the
+   card. For a movie of more than 10,000 frames, the local correlation image is the largest value of each pixel over
+   the images of windows of 10,000 frames that overlap by half, as in the Python version. `onProgress` writes the
+   progress into the card (`showStepProgress`). During the local correlation image, the message is "initializing: local
+   correlation image, window i of n...", and the progress bar shows the windows done, with the bands of the current
+   window that the GPU has run. After the peaks, the message is "initializing: pure superpixels...". Out of core, the
+   progress bar then shows the frames of V read, else it moves without a value. An abort stops the initialization at
+   the next report, except at the report of a band, which comes after the GPU work, outside the run.
 5. `showSignals` shows them. The initialization does not wait for their contours.
 6. `showSuperpixels` adds the image of the initialization with its superpixel overlay.
 
@@ -1010,7 +1124,9 @@ of 220 CSS pixels with two traces, the mean over the region in each frame, both 
 
 The trace before the compression takes a new read of the rows of the region in all frames. `setRegion` asks for it
 (`requestedTrace`), and `computeMovieTraces` computes the traces that it asks for one after the other, the last one
-only if several wait. The status shows the frames read, then "the traces of a region of n pixels". While it computes,
+only if several wait. The progress bar `region-progress` above the plot shows the frames read, in the tab of the
+compression, and moves without a value before the first of them; at the end the status shows "the traces of a region
+of n pixels". While it computes,
 the runs of the steps and the drops wait (`isBusy`). The region and its trace before the compression stay for a new run
 of a later step, and go with a new compression or a new movie.
 

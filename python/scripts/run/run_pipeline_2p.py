@@ -320,8 +320,8 @@ def update():
         request = "initializing"
     elif request == "initializing":
         start = time.perf_counter()
-        # masknmf's demixing detrender
-        detrender = get_spline_detrender(n_frames, frame_rate, 20, 20, 0.3)
+        # masknmf's demixing detrender, of the frames of the windows of the local correlation images of the demixer
+        detrender = get_spline_detrender(demixer.window_frames, frame_rate, 20, 20, 0.3)
         try:
             initial_signals = demixer.initialize_signals(**get_parameters(demixing_pass.InitConfig, detrender))
             demixing_seconds = time.perf_counter() - start

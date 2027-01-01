@@ -21,6 +21,9 @@ import {
     getPointers,
     linspace,
 } from "../core/arrays.js";
+import { CELL_SIZE, getCellColumnCounts, getColumnBlocks } from "../compress/compression.js";
+import { measureDeviceMemory } from "../compress/compressor.js";
+import { MAX_ENVELOPE_BYTES } from "../core/detrender.js";
 import { BACKGROUND_SHADERS, FluctuatingBaseline } from "./background.js";
 import { CORRELATION_SHADERS, CorrelationImages } from "./correlation.js";
 import { HALS, HALS_SHADERS, SignalBuffers, computeHalsSchedule, computeOverlapGraph } from "./hals.js";
@@ -28,6 +31,7 @@ import { LOCAL_CORRELATION_SHADERS, LocalCorrelationImage } from "./local_correl
 import { MERGE_SHADERS, SignalMerger } from "./merge.js";
 import { getDemixingResults } from "./results.js";
 import { getPatchPairs, getPatches, selectPureSuperpixels } from "./superpixels.js";
+import { WINDOWS_SHADERS, WINDOW_FRAMES, WindowedCorrelationImage, getWindowReport } from "./windows.js";
 
 // the WGSL files of Demixer, for preloadShaders
 export const DEMIXER_SHADERS = [
@@ -37,6 +41,7 @@ export const DEMIXER_SHADERS = [
         ...HALS_SHADERS,
         ...LOCAL_CORRELATION_SHADERS,
         ...MERGE_SHADERS,
+        ...WINDOWS_SHADERS,
         "a_spmm_t.wgsl",
         "a_spmv.wgsl",
         "local_peaks.wgsl",
@@ -65,6 +70,11 @@ const DESPECKLE_OFFSETS = {
         [1, 1],
     ],
 };
+
+// the part of the GPU memory that the device can allocate, less MEMORY_MARGIN_BYTES, that the estimate of the steps in
+// the GPU memory may take (Demixer.fitsGpuMemory), as the chunks of V of OutOfCoreDemixer that stay on the GPU
+const MEMORY_PART = 0.8;
+const MEMORY_MARGIN_BYTES = 2 ** 29;
 
 /**
  * masknmf's despeckle (masknmf.demixing.despeckle) of the footprints a, given as their entries sorted by (signal,
@@ -368,23 +378,45 @@ export function fitAffineScales(
  * masknmf's demixing of a dataset (InitializingState, DemixingState) on the GPU: initializeSignals finds new signals in
  * the residual of the signals by superpixels, initializeSignalsCustom takes given footprints and traces, demix runs a
  * pass from initial signals one iteration at a time, the signals of the current iteration in signals, and computes
- * masknmf's outputs at the end of the pass, which getResults reads back as masknmf's DemixingResults. Created by
- * create.
+ * masknmf's outputs at the end of the pass, which getResults reads back as masknmf's DemixingResults. The local
+ * correlation images of a movie of more than windowFrames frames are the largest value of each pixel over windows of
+ * windowFrames frames that overlap by half, as those of OutOfCoreDemixer. Created by create.
  */
 export class Demixer extends GPUComputation {
     /**
      * compression: CompressionBuffers. compressionResults: the result of Compressor.compress, U for the ring model.
      * frameBatchSize: masknmf's frame_batch_size (SignalDemixer's default), the max number of signals of a group.
-     * Without the correlation images, see create.
+     * windowFrames: the frames of the windows of the local correlation images; a movie of at most these frames has the
+     * image of all its frames, as masknmf. Without the correlation images, see create.
      */
-    constructor(compression, compressionResults, { frameBatchSize = 5000 } = {}) {
+    constructor(compression, compressionResults, { frameBatchSize = 5000, windowFrames = WINDOW_FRAMES } = {}) {
         super();
         this._compression = compression;
         this._compressionResults = compressionResults;
         this._frameBatchSize = frameBatchSize;
         this._correlation = null;
         this._merger = new SignalMerger(compression, frameBatchSize);
-        this._localCorrelation = new LocalCorrelationImage(compression);
+        // the frames of the windows of the local correlation images: a movie of at most windowFrames frames has the
+        // image of all its frames, a movie of more frames the largest value of each pixel over windows of windowFrames
+        // frames that overlap by half, as OutOfCoreDemixer, and the image of the last windows and its buffer
+        this.windowFrames = Math.min(windowFrames, compression.nFrames);
+        this._localCorrelation = null;
+        this._windows = null;
+        if (compression.nFrames <= windowFrames) {
+            this._localCorrelation = new LocalCorrelationImage(compression);
+        } else {
+            this._windows = new WindowedCorrelationImage(
+                compression,
+                compressionResults.meanImage,
+                compressionResults.noiseStdImage,
+                compression.nFrames,
+                windowFrames,
+                LocalCorrelationImage,
+                frameBatchSize
+            );
+        }
+        this._windowImage = null;
+        this._windowImageBuffer = null;
         // the ring model of the downsampling factor and ring radius of the last pass
         this._background = null;
         this._backgroundParameters = null;
@@ -410,15 +442,84 @@ export class Demixer extends GPUComputation {
     }
 
     /**
+     * An estimate of the GPU memory of nDemixings demixings of a compression in the GPU memory, as the one-photon
+     * pipeline holds two, from its shape, rank and U on the CPU (the result of Compressor.compress, or an
+     * OutOfCoreCompression), with the ring model of downsamplingFactor: V and U and its local projector in tiles
+     * (CompressionBuffers), and for each demixing the local correlation image of a window of windowFrames frames, the
+     * three buffers of the Gram matrices of the cells of CorrelationImages, the work buffers of the ring model for its
+     * largest rank (backgroundSketch + 5 columns of FluctuatingBaseline) as they grow, and the buffers of the signals
+     * for a signal per 200 pixels, at least 1000, as the estimate of OutOfCoreDemixer (_getReservedBytes)
+     */
+    static getMemoryBytes(
+        { shape, rank, u },
+        downsamplingFactor,
+        { windowFrames = WINDOW_FRAMES, nDemixings = 1 } = {}
+    ) {
+        const [nFrames, height, width] = shape;
+        const nPixels = height * width;
+        const frames4 = roundUp(nFrames, 4);
+        const window4 = roundUp(Math.min(windowFrames, nFrames), 4);
+        const counts = getCellColumnCounts(getColumnBlocks(u, rank, [height, width]), rank, [height, width]);
+        const nTileCols = counts.reduce((total, n) => total + n, 0);
+        const gramSize = counts.reduce((total, n) => total + roundUp(n, 4) ** 2, 0);
+        // V, and U and its local projector in tiles
+        const compressionBytes = 4 * rank * frames4 + 2 * 4 * CELL_SIZE ** 2 * nTileCols;
+        // V of a window or V - q0 q1, the traces of a band of rows and the band before, the partial sums and the
+        // envelopes of the detrender of a band of the local correlation image
+        let bytes = 4 * rank * window4 + 4 * (CELL_SIZE + 1) * width * window4 + 128 * nPixels;
+        bytes += Math.min(MAX_ENVELOPE_BYTES, 4 * CELL_SIZE * width * window4);
+        // the Gram matrices of the cells of CorrelationImages, and their copies for the ring model and the background
+        // correlation images
+        bytes += 3 * 4 * gramSize;
+        // the downsampled movie and its copies [n_bins4, frames], the random matrix, the rows of Q^T M, q1 and q1^T
+        // [k8, frames], left_t, x_t and wx_t [k8, n_pixels] and the partial sums of the two projections [k8, tile
+        // columns of U] each up to 1.5 times its size as checkBufferSize grows it, and p1, z, phi, the products and
+        // V q1^T [rank, k8] of the ring model
+        const nBins4 = roundUp(Math.ceil(height / downsamplingFactor) * Math.ceil(width / downsamplingFactor), 4);
+        const k8 = roundUp(300 + 5, 8);
+        bytes += 4 * 4 * nBins4 * frames4 + 4 * 4 * k8 * frames4;
+        bytes += Math.floor(1.5 * 4 * k8 * (3 * nPixels + 2 * nTileCols)) + 5 * 4 * rank * k8;
+        // W and the sums of the signals [rank, n4], and six buffers of their frames: c, the ring term and the partial
+        // sums of HALS, c~ of CorrelationImages twice, and the copy of a merge or a deletion
+        const n4 = roundUp(Math.max(1000, Math.floor(nPixels / 200)), 4);
+        bytes += 4 * 4 * rank * n4 + 6 * 4 * n4 * frames4;
+        return compressionBytes + nDemixings * bytes;
+    }
+
+    /**
+     * Whether the demixing of compression runs in the GPU memory with an estimate of bytes of GPU memory for the steps
+     * after the compression (getMemoryBytes): V [rank, nFrames] in one storage binding, as CompressionBuffers holds
+     * it, the windows of the local correlation images within the frames of LocalCorrelationImage (getMaxFrames), and
+     * bytes within MEMORY_PART of the GPU memory that the device can allocate less MEMORY_MARGIN_BYTES
+     * (measureDeviceMemory). Else the page runs these steps out of core (OutOfCoreDemixer). The Python version has no
+     * such check.
+     */
+    static async fitsGpuMemory(compression, bytes) {
+        const device = getDevice();
+        const nFrames = compression.shape[0];
+        const bindingBytes = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
+        if (4 * compression.rank * roundUp(nFrames, 4) > bindingBytes) {
+            return false;
+        }
+        if (roundUp(Math.min(WINDOW_FRAMES, nFrames), 4) > LocalCorrelationImage.getMaxFrames()) {
+            return false;
+        }
+        const free = await measureDeviceMemory(device, 2 ** 28, MEMORY_MARGIN_BYTES + Math.ceil(bytes / MEMORY_PART));
+        return bytes <= MEMORY_PART * (free - MEMORY_MARGIN_BYTES);
+    }
+
+    /**
      * masknmf's superpixel initialization (InitializingState._initialize_signals_superpixels, superpixel_init) on the
      * residual of signals, the signals of the last pass of demix, with their ring term if carryBackground, or on U V
      * before the first pass. The local correlation image of the residual with madThreshold and sign, its traces
-     * detrended by detrender (SplineDetrender) if given, is computed again after a pass or when madThreshold or
-     * carryBackground change, masknmf ignores a change of sign or detrender. Its peaks above madCorrelationThreshold,
-     * the max of their windows of minPeakDistance pixels around them, are one-pixel signals, updated with the signals
-     * by one temporal and one spatial HALS update without a ring term. Of them the pure superpixels of each patch of
-     * patchSize [height, width] pixels are selected by successive projection with residualThreshold. onProgress(what),
-     * if given, is called once the peaks are found, before the selection of the pure superpixels.
+     * detrended by detrender, a SplineDetrender of windowFrames frames, if given, is computed again after a pass or
+     * when madThreshold or carryBackground change, masknmf ignores a change of sign or detrender. Its peaks above
+     * madCorrelationThreshold, the max of their windows of minPeakDistance pixels around them, are one-pixel signals,
+     * updated with the signals by one temporal and one spatial HALS update without a ring term. Of them the pure
+     * superpixels of each patch of patchSize [height, width] pixels are selected by successive projection with
+     * residualThreshold. onProgress(what, done, total), if given, is called at the start of each window of the local
+     * correlation image and once the GPU has run each band of it, done of total windows done (getWindowReport), and
+     * once the peaks are found, before the selection of the pure superpixels, without done and total.
      *
      * Returns the signals, unchanged, followed by the pure superpixels, with the ring term of the signals if
      * carryBackground, as SignalBuffers. The signals of the Demixer do not change. Throws NoSignalsDetectedError
@@ -439,24 +540,26 @@ export class Demixer extends GPUComputation {
         if (signals !== null && !carryBackground && signals.ringRank > 0) {
             signals = this._withoutRingTerm(signals);
         }
-        const [imageThreshold, imageCarryBackground] = this._initializationImage ?? [];
-        if (imageThreshold !== madThreshold || imageCarryBackground !== carryBackground) {
-            await this._localCorrelation.compute(this._correlation.robustNoise, {
-                madThreshold,
-                sign,
-                signals,
-                detrender,
-            });
-            this._initializationImage = [madThreshold, carryBackground];
+        // the progress of the local correlation image, until the readback of its peaks has waited for its bands, or an
+        // error
+        const [reportWindows, stopWindows] = getWindowReport(onProgress);
+        let peaks;
+        try {
+            const [imageThreshold, imageCarryBackground] = this._initializationImage ?? [];
+            if (imageThreshold !== madThreshold || imageCarryBackground !== carryBackground) {
+                await this._computeImage(madThreshold, sign, signals, detrender, reportWindows);
+                this._initializationImage = [madThreshold, carryBackground];
+            }
+            peaks = await this._getSuperpixels(madCorrelationThreshold, minPeakDistance);
+        } finally {
+            stopWindows();
         }
-
-        const peaks = await this._getSuperpixels(madCorrelationThreshold, minPeakDistance);
-        onProgress?.("the pure superpixels");
+        onProgress?.("pure superpixels");
         const superpixels = this._updateSuperpixels(signals, peaks);
         const nOld = signals === null ? 0 : signals.nSignals;
         const pure = await this._selectPureSuperpixels(superpixels, nOld, peaks, patchSize, residualThreshold);
         const purePeaks = Uint32Array.from(pure, (i) => peaks[i]);
-        this._superpixels = [await this._localCorrelation.getImage(), peaks, purePeaks];
+        this._superpixels = [await this._getImage(), peaks, purePeaks];
 
         // the signals, as they are, followed by the pure superpixels as superpixels has them
         const initialized = this._extendSignals(signals, purePeaks);
@@ -626,7 +729,7 @@ export class Demixer extends GPUComputation {
         setConstantsAndResources(
             shader,
             { height, width, radius: minPeakDistance, threshold: madCorrelationThreshold },
-            { 0: this._localCorrelation.image, 1: peaks }
+            { 0: this._getImageBuffer(), 1: peaks }
         );
         const encoder = this._newEncoder();
         shader.encode(encoder, ...dispatchGrid(Math.ceil((height * width) / 256)));
@@ -644,6 +747,74 @@ export class Demixer extends GPUComputation {
             );
         }
         return Uint32Array.from(pixels);
+    }
+
+    /**
+     * masknmf's local correlation image of the residual of signals, or of U V without signals, with madThreshold and
+     * sign, its traces detrended by detrender, a SplineDetrender of windowFrames frames, if given: that of all frames
+     * (LocalCorrelationImage), or for a movie of more than windowFrames frames the largest value of each pixel over its
+     * windows (WindowedCorrelationImage), with V, c and q1 of the frames of each window from their buffers on the GPU
+     * (gather_columns.wgsl). reportWindows(done, nWindows), if given, gets the progress of the windows, see
+     * WindowedCorrelationImage.compute
+     */
+    async _computeImage(madThreshold, sign, signals, detrender, reportWindows = null) {
+        if (this._localCorrelation !== null) {
+            // all frames in one window
+            reportWindows?.(0, 1);
+            await this._localCorrelation.compute(this._correlation.robustNoise, {
+                madThreshold,
+                sign,
+                signals,
+                detrender,
+                onBand: reportWindows === null ? null : (band, nBands) => reportWindows(band / nBands, 1),
+            });
+            return;
+        }
+        const comp = this._compression;
+        const window = this.windowFrames;
+        const windowPadded = roundUp(window, 4);
+        // the columns of the frames of the window from first of x [nRows, nFramesPadded] into out
+        const gather = (key, x, nRows, first, out) => {
+            const shader = this._shader("gather_columns", key);
+            const columns = createBuffer(Uint32Array.from({ length: window }, (_, f) => first + f));
+            setConstantsAndResources(
+                shader,
+                { n_rows: nRows, x_stride: comp.nFramesPadded, n_columns: window, n_out_cols: windowPadded },
+                { 0: x, 1: columns, 2: out }
+            );
+            const encoder = this._newEncoder();
+            shader.encode(encoder, Math.ceil(windowPadded / 256), ...dispatchGrid(nRows));
+            this._submit(encoder);
+            columns.destroy();
+        };
+        const writes = {
+            writeV: (first, v) => gather("window_v", comp.temporalCompressed, comp.rank, first, v),
+            writeC: (first, c) => gather("window_c", signals.buffers.temporalDemixed, signals.nSignals, first, c),
+            writeQ1: (first, q1) => gather("window_q1", signals.buffers.ringRight, signals.ringRankPadded, first, q1),
+        };
+        const image = await this._windows.compute(writes, {
+            madThreshold,
+            sign,
+            signals,
+            detrender,
+            onProgress: reportWindows,
+        });
+        this._windowImageBuffer?.destroy();
+        this._windowImage = image;
+        this._windowImageBuffer = createBuffer(image);
+    }
+
+    /** the buffer of the image of the last _computeImage [height * width] */
+    _getImageBuffer() {
+        return this._localCorrelation !== null ? this._localCorrelation.image : this._windowImageBuffer;
+    }
+
+    /** the image of the last _computeImage [height * width] */
+    async _getImage() {
+        if (this._localCorrelation !== null) {
+            return this._localCorrelation.getImage();
+        }
+        return Float32Array.from(this._windowImage);
     }
 
     /**
@@ -808,8 +979,9 @@ export class Demixer extends GPUComputation {
      * attributes to the signals moves into c, unconstrained (FluctuatingBaseline.reassignBackgroundToSignal), and out
      * of the ring term (FluctuatingBaseline.applyReassignmentBackgroundTerm). After the last iteration the generator
      * computes the outputs of the pass: the residual and background-to-signal correlation images and the global
-     * residual correlation image, its traces detrended by detrender if given. Not ported: denoise, which is a no-op in
-     * masknmf, and the refit of dilated supports after the last iteration.
+     * residual correlation image, its traces detrended by detrender, a SplineDetrender of windowFrames frames, if
+     * given. Not ported: denoise, which is a no-op in masknmf, and the refit of dilated supports after the last
+     * iteration.
      */
     async *demix(
         signals,
@@ -933,12 +1105,7 @@ export class Demixer extends GPUComputation {
             this._correlation.updateResidual(final, new Uint32Array(0));
         }
         this._correlation.setBackgroundImages(final);
-        await this._localCorrelation.compute(this._correlation.robustNoise, {
-            madThreshold: 1,
-            sign,
-            signals: final,
-            detrender,
-        });
+        await this._computeImage(1, sign, final, detrender);
         this._passDone = true;
     }
 
@@ -1143,11 +1310,17 @@ export class Demixer extends GPUComputation {
         if (!this._passDone) {
             throw new Error("getResults needs a finished pass of demix");
         }
-        return getDemixingResults(
-            this._compressionResults,
-            this._signals,
-            this._correlation,
-            await this._localCorrelation.getImage()
-        );
+        return getDemixingResults(this._compressionResults, this._signals, this._correlation, await this._getImage());
+    }
+
+    /**
+     * frees the buffers by name, and those of the windows of the local correlation images and of their image, now, see
+     * GPUComputation.destroy
+     */
+    destroy() {
+        this._windows?.destroy();
+        this._windowImageBuffer?.destroy();
+        this._windowImageBuffer = null;
+        super.destroy();
     }
 }

@@ -149,6 +149,20 @@ reads the page, because one `File.slice` per page costs too much time at the ope
 `isScanImageTiff(file)` reads the first 20 bytes of a `File`. It returns `true` for a little-endian BigTIFF file with
 ScanImage's header. The UI opens such a file as a `ScanImageTiff`, and other files as a `TiffMovie`.
 
+## `MovieView`: `movie_view.js`
+
+`new MovieView(movie, { first, stop, top, left, height, width })` gives the frames first:stop of a movie of a file,
+each cropped to its rows top:top + height and its columns left:left + width: the spatial crop and the temporal subset
+of the buttons "Spatial crop" and "Temporal subset" of the card of the motion correction (`main.js`). It has the fields
+of the movie classes for these frames and pixels (`nFrames`, `height`, `width`, `dtype`, `frameRate`, `path`, `file`)
+and their readers, `getFrame`, `readRowsPerFrame` and `getRows`, which read the frames and rows of the file and copy
+the columns of the crop into new typed arrays, or give the arrays of the file without a crop of the columns. The
+motion correction, the compression, the out-of-core compression, the region traces and the frames of the page read it
+as a movie of a file. On the raw movie of the tests, with a crop of 300 x 400 pixels and a subset of 2,500 frames, the
+exports of the motion correction and of the results of all steps were equal, bit for bit, to those of a TIFF file of
+the same pixels and frames, on the Radeon 780M and the RTX A1000. The Python version has no such class: its scripts
+slice their arrays.
+
 ## `RigidMotionCorrector`: `motion_correction.js`
 
 masknmf's rigid motion correction of a raw movie: the template, and the shift of each frame onto the template. It
@@ -483,7 +497,10 @@ the first motion correction read, before the first decompositions.
 `compress` does these steps:
 
 1. It measures the GPU memory that the device can allocate, up to what the largest layout needs, and keeps 0.5 GiB
-   free. `deviceMemoryGb` can give less memory.
+   free (`measureDeviceMemory`). `deviceMemoryGb` can give less memory. With the GPU memory limit of the user
+   (`setMemoryLimit` of `gpu.js`), the memory is that limit less the GPU buffers of the computations, without a
+   measurement. If one row of blocks of all frames and the buffers of a stage do not fit, `compress` stops with a
+   `GpuMemoryError`.
 2. It puts consecutive rows of blocks into row groups. A row group holds as many rows of blocks as fit in the memory
    and in 2 GiB. Its columns are in parts, one storage binding each. With the motion correction, it puts consecutive
    row groups into motion correction reads. A read holds as many row groups as fit in the memory together
@@ -511,6 +528,7 @@ groups plus one.
 
 | Method | Result |
 |---|---|
+| `fitsGpuMemory(movie, { corrected, weighted })` | Whether `compress` holds `movie` in the GPU memory, with the measurement of step 1 and without other work: `false` where `compress` would stop with a `GpuMemoryError`. `corrected`: a raw movie that `compress` motion corrects, with `motionCorrection` or `motionCorrector`; `weighted`: blocks with a pixel weighting or the shift mask of `motionCorrector`. `main.js` runs the out-of-core compression when it gives `false`. The Python version has no such method. |
 | `getTimings()` | Seconds of the last `compress`: `movie` (wait for rows), `gpu` (wait for stages), `reads` and `uploads`. |
 | `getLayout()` | The layout of the last `compress`: `availableBytes`, `rowsOfBlocks`, `parts`, `partWidth`, `bytes`, `reads`, the number of motion correction reads, else `null`, and `estimationInRead`: with `motionCorrector`, whether the read estimated the shifts, else `null`. |
 
@@ -576,10 +594,11 @@ shifts before the first read, because masknmf's window of rigid shifts depends o
 | `shape`, `rank`, `u`, `uLocalProjector`, `meanImage`, `noiseStdImage`, `motionCorrection` | As in the result of `Compressor.compress`. |
 | `vFile`, `vFileColumns`, `vColumns`, `vOffsets` | The `VFile` of V, the values of each of its rows, the columns of V in a row, and the offsets that `readV` subtracts, or `null`. After the compression the file holds only the columns of the kept components (`compact`). |
 | `trendCoefficients`, `detrender` | With a detrender: the coefficients of the trend of each pixel, and the `OutOfCoreDetrender`. |
+| `spatialTrendBasis`, `temporalTrendBasis` | `null`, except after `fromCompression`: masknmf's trend bases of the compression in the GPU memory, in place of `trendCoefficients` and `detrender`. |
 | `streamingChunkFrames` | The frames of a chunk of the compression. |
 | `readV(first, last)` | The frames `first` to `last` of V, `[last - first, rank]` float32, from `vFile`. |
-| `fitsGpuBinding()` | Whether V `[rank, nFrames]` fits in one storage binding, as `CompressionBuffers` holds it. |
-| `toCompression()` | The result of `Compressor.compress`, with V read from `vFile`, for the steps after the compression. |
+| `toCompression()` | The result of `Compressor.compress`, with V read from `vFile`, for the steps after the compression in the GPU memory. |
+| `OutOfCoreCompression.fromCompression(result, name, streamingChunkFrames)` | The opposite of `toCompression`: an `OutOfCoreCompression` of `result`, a result of `Compressor.compress`, for the steps after the compression out of core. V goes into the file `name` of the folder of the page, a frame per row, in chunks of `streamingChunkFrames` frames, by default chunks of 64 MiB of V, which the later steps read. The Python version has no such conversion. |
 | `getTemporalChunks()`, `getTrendBases()` | V `[rank, nFrames]` in chunks of frames of at most 16 MiB for the HDF5 file of the results, and the trend bases of masknmf's results. |
 
 `compress(movie, vName, options)` writes V into the file `vName` of the folder of the page in the origin private file
@@ -639,8 +658,11 @@ queue behind those of a chunk (`_uploadRows`, `_prefetchV`), so that the reads, 
 chunk before run at the same time. Its HALS,
 correlation images, merges and ring model are those of the demixing in the GPU memory on a movie of a chunk of frames,
 with the sums over all frames from the reads (`OutOfCoreCorrelationImages`, `OutOfCoreMerger`,
-`OutOfCoreFluctuatingBaseline` of `background.js`). The local correlation images of its windows use the kernels of
-`OutOfCoreLocalCorrelationImage` (`local_correlation.js`), the browser versions of the kernels of the Python version:
+`OutOfCoreFluctuatingBaseline` of `background.js`). Its windows of the local correlation images, with V of a window,
+the robust noise of each window and the largest value of each pixel over the windows, are those of
+`WindowedCorrelationImage` (`demix/windows.js`), which the `Demixer` in the GPU memory uses too. The local correlation
+images of its windows use the kernels of `OutOfCoreLocalCorrelationImage` (`local_correlation.js`), the browser
+versions of the kernels of the Python version:
 `out_of_core/residual_traces_bounds.wgsl` with the sums of each pixel in named vec4s,
 `out_of_core/trace_statistics_workgroup.wgsl` with the medians from three passes of a histogram in workgroup memory, its
 prefix sums from a scan in workgroup memory instead of subgroups, and `out_of_core/neighbor_correlations_bounds.wgsl`
@@ -861,9 +883,16 @@ same rows.
 
 ## `Demixer`: `demixer.js`
 
-`await Demixer.create(compressionBuffers, compression, { frameBatchSize = 5000 })` creates the demixer. It computes the
-parts of the correlation images that depend on the compression only, with one readback. `frameBatchSize` is masknmf's
-`frame_batch_size`: the largest number of signals in a group of the HALS updates. `main.js` uses 300.
+`await Demixer.create(compressionBuffers, compression, { frameBatchSize = 5000, windowFrames = 10000 })` creates the
+demixer. It computes the parts of the correlation images that depend on the compression only, with one readback.
+`frameBatchSize` is masknmf's `frame_batch_size`: the largest number of signals in a group of the HALS updates.
+`main.js` uses 300. `windowFrames` (`WINDOW_FRAMES` of `demix/windows.js`) are the frames of a window of the local
+correlation images, at most the frames of the movie (`windowFrames` of the demixer). A movie with more frames gets the
+local correlation image of windows that overlap by half, the last one at the end of the movie, as the Python version:
+the largest value of each pixel over the images of the windows (`WindowedCorrelationImage`), each window with its V
+gathered from V of the movie (`gather_columns.wgsl`) and its own robust noise. So the frames of a window must fit in a
+workgroup of `trace_statistics_workgroup.wgsl` (`LocalCorrelationImage.getMaxFrames`: 32 frames per invocation),
+not the frames of the movie. `destroy()` frees the buffers of the windows and of the image.
 
 ### `initializeSignals(options)`
 
@@ -882,6 +911,7 @@ if it finds no peak or no pure superpixel.
 | `detrender` | `null` | The demixing detrender | Detrends the residual traces of the local correlation image. |
 | `sign` | `"unconstrained"` | `"positive"` | The sign of the trace values that the local correlation image keeps. |
 | `carryBackground` | `false` | `false` | Keep the ring term of the current signals. |
+| `onProgress` | `null` | Writes the progress into the card | `onProgress(what, done, total)`. For the local correlation image: `what` is "local correlation image, window i of n" (`getWindowReport` in `windows.js`), and `done` of `total` windows are done. The call comes at the start of each window and once the GPU has run each band of its image (`LocalCorrelationImage.compute` with `onBand`, through `queue.onSubmittedWorkDone`), so the reports add no wait. The report of a band that comes after the image is read does nothing. Then `what` is "pure superpixels", once the peaks are found, without `done` and `total`. The `OutOfCoreDemixer` also calls it at the start of each chunk of the read of V after the peaks, with `done` of `total` frames read. An exception of `onProgress` stops the initialization, except in the report of a band: there the next report stops it. |
 
 ### `demix(signals, options)`
 
@@ -932,6 +962,17 @@ correlation image. The generator then ends without a value.
 | `backgroundRank` | The rank of the ring term, or `null` until the ring model estimates it. |
 | `getSuperpixels()` | `[image, peaks, purePeaks]` of the last `initializeSignals`: the local correlation image `[height * width]`, and the pixels of the superpixels and of the pure superpixels, row-major. `null` before the first initialization. |
 | `async getResults()` | masknmf's `DemixingResults` of the last pass of `demix`, read back from the GPU: `getDemixingResults` of `results.js`. An error before the end of a pass. |
+| `Demixer.getMemoryBytes(compression, downsamplingFactor, { windowFrames, nDemixings })` | An estimate of the GPU memory of `nDemixings` demixings of a compression in the GPU memory, from its shape, rank and U on the CPU: V and U and its local projector in tiles once, and for each demixing the buffers of the local correlation image of a window, the three buffers of the Gram matrices of the cells of `CorrelationImages`, the work buffers of the ring model for its largest rank, and the buffers of the signals for a signal per 200 pixels, at least 1,000, as the estimate of `OutOfCoreDemixer`. |
+| `await Demixer.fitsGpuMemory(compression, bytes)` | Whether the steps after the compression run in the GPU memory with an estimate of `bytes`: V `[rank, nFrames]` in one storage binding, a window of the local correlation images within `LocalCorrelationImage.getMaxFrames`, and `bytes` within 80% of the GPU memory that the device can allocate less 512 MiB (`measureDeviceMemory`). `main.js` runs these steps out of core when it gives `false`. The Python version has no such check. |
+
+`CompressionFilters.getMemoryBytes(compression)` estimates the GPU memory of the filters of a compression in the GPU
+memory besides it, `{ during, after }`: during the filters, V of each filtered compression, and V and the new V of the
+spatial highpass in rows; after them, V of the two filtered compressions, as `destroy` frees the other buffers.
+
+On the crops of the tests of the port, on the RTX A1000 with 6 GiB, the estimate of the demixing of the two-photon
+crop was 2.59 GB (with the Gram matrices counted six times), and the largest `memory.used` of nvidia-smi during the
+demixing in the GPU memory 2,449 MiB. For the one-photon crop, the estimate of the filters and the two demixings was
+larger than the GPU memory, and the demixing in the GPU memory, forced, ran out of GPU memory at its second demixing.
 
 `results.js` repeats `demix/_results.py`:
 
@@ -1055,6 +1096,7 @@ frames, oasis took 8.6 s, the module in Node 4.0 s on one core, and the page in 
 | `createBuffer(typedArray)`, `createEmptyBuffer(nbytes)` | Storage buffers that can also be copied from and to. `createBuffer` writes the data in pieces of at most `MAX_WRITE_BYTES` (16 MiB), each submitted at once, see "WebGPU constraints". |
 | `createTexture(descriptor)`, `createUploadBuffer(nbytes)` | A texture. A `MAP_WRITE` buffer for uploads, with `mappedAtCreation`. |
 | `destroyComputations()` | Destroys the buffers and textures of `createBuffer`, `createEmptyBuffer`, `createTexture` and `createUploadBuffer`, and the uniform buffers of `ComputeShader`. The UI calls it when a drop clears the movie. Firefox frees the GPU memory of a buffer without references only when it collects the buffer. The helpers keep a `WeakRef` of each buffer and texture, so they keep none alive. three.js creates its own buffers and textures, which `destroyComputations` does not destroy. |
+| `setMemoryLimit(bytes)`, `getMemoryLimit()`, `getComputationBytes()` | The GPU memory limit of the user, in bytes, or `null`, and the bytes of the buffers of these helpers that are not destroyed: the helpers wrap `destroy` of each buffer. With a limit, `measureDeviceMemory` of `compressor.js` gives the limit less these bytes, at most the bytes that it measures for, and allocates nothing. Textures do not count. The Python version has no limit. |
 | `writeBuffer(buffer, typedArray, offset)` | Writes the data into an existing buffer in pieces of at most `MAX_WRITE_BYTES`, each submitted at once, as `createBuffer` does. |
 | `UploadPool` | `await write(buffer, data, offset)` uploads `data`, a typed array or a list of typed arrays whose bytes follow each other, through a pool of `MAP_WRITE` buffers of 8 MiB, at most `uploadBytes` of the kernel config and at most the `maxBytes` of `new UploadPool(maxBytes)`. The motion correction uploads its raw frames with it. `MotionCorrection` gives 128 MiB, which the compression counts in its GPU memory: on the RTX A1000, `MAP_WRITE` buffers take GPU memory. `RigidMotionCorrector` gives 512 MiB, see "`RigidMotionCorrector`". The compression has its own pool in `_writeTiledMovie`. |
 | `getFittingConstant(filename, constants, name, values)` | The first of `values` for the override constant `name` whose workgroup memory, with the other `constants`, fits the device. |
@@ -1391,7 +1433,8 @@ Measured on a Radeon 780M in Firefox, with a movie of 11,796 frames of 512 x 512
 | Motion correction | The raw movie: 11,796 frames of 512 x 512 int16 pixels, a file of 6.2 GB. The template took 7.2 s and the shifts 8.0 s on the Radeon 780M. The RTX A1000 took 4.9 s and 6.4 s, the RTX 3080 5.0 s and 8.4 s. The read of the file takes most of this time: Firefox read it at 1.2 GB/s in the test container. The Python version takes 3.9 s and 4.3 s on the Radeon 780M. A movie of 1,000 frames of 2,048 x 2,048 pixels took 75 s and 12 s on the Radeon 780M. The RTX A1000 took 44 s and 8.4 s, the RTX 3080 31 s and 5.8 s. The piecewise rigid motion correction of the raw movie took 8.6 s and 12.2 s on the Radeon 780M. The RTX A1000 took 6.5 s and 10.3 s. The Python version takes 5.5 s and 11.3 s on the Radeon 780M. For 1,000 frames of 2,048 x 2,048 pixels, the piecewise rigid motion correction took 96 s and 29 s on the Radeon 780M. The RTX A1000 took 67 s and 26 s. |
 
 The out-of-core steps on the crops of the tests of the port, in Firefox, with the values of the cards by default and
-`fitsGpuBinding` false, so that V stays in its file and the steps after the compression run out of core. The
+the steps after the compression forced out of core (`fitsGpuBinding` false then, `Demixer.fitsGpuMemory` false now),
+so that V stays in its file. The
 two-photon crop has 11,796 frames of 300 x 400 pixels, the one-photon crop 23,711 frames of 352 x 400 pixels:
 
 | Step | Two-photon crop, RTX A1000 | Two-photon crop, Radeon 780M | One-photon crop, RTX A1000 | One-photon crop, Radeon 780M |
@@ -1459,7 +1502,9 @@ These points keep the UI fast:
 | Random selection of the chunks of the template | Python's `random.Random(seed).sample` | `PythonRandom`, which repeats CPython's Mersenne Twister and its `sample`. It gives the same chunks. |
 | Export of the motion correction | The `export` of masknmf's `RigidRegistrationArray` or `PiecewiseRigidRegistrationArray`, with h5py | `exportMotionCorrection`, with h5wasm. The files have the same groups, datasets, types and attributes. |
 | File of V of the out-of-core compression | A path, which the scripts give (`v_folder`), read with numpy's `memmap` | A file of the origin private file system of the site (`VFile`), which a worker writes and reads. |
-| Steps after the out-of-core compression | The filters out of core (`OutOfCoreFilters`), and the demixing in the GPU memory (`get_gpu_compression`) or out of core (`OutOfCoreDemixer`), as the scripts choose. | In the GPU memory if V fits in one storage binding and the movie has at most the frames of the demixing, else out of core (`OutOfCoreFilters`, `OutOfCoreDemixer`). |
+| Steps after the out-of-core compression | The filters out of core (`OutOfCoreFilters`), and the demixing in the GPU memory (`get_gpu_compression`) or out of core (`OutOfCoreDemixer`), as the scripts choose. | Each step with its switch "out-of-core": out of core with the switch on or when it does not fit in the GPU memory (`isOutOfCore` of `main.js`, `Demixer.fitsGpuMemory`), else in the GPU memory. The page moves V of the compression that a step reads into a file (`OutOfCoreCompression.fromCompression`) or into the GPU memory (`toCompression`) before the step. |
+| Choice of the out-of-core compression | The scripts choose. | Automatic for a movie that the compression in the GPU memory does not hold (`Compressor.fitsGpuMemory`), or with the switch "out-of-core". |
+| GPU memory | Measured (`measure_device_memory`). | Measured, or the GPU memory limit of the user less the buffers of the computations (`setMemoryLimit`). |
 | Global signal filter out of core | V' = V − P R − means into a file, which the highpass reads. The products with V on the CPU in float64. | V' computed where V is read, no file: on the GPU in float32 for the highpass and the max projections (`OutOfCoreVChunks`), on the CPU in float64 for a frame alone (`GlobalRemovedV`). The products with V on the GPU in float32 for each chunk of frames, added over the chunks in float64. |
 | Ring model out of core | The QR of Y, the eigendecomposition of the Gram matrix of Qᵀ M, and the products of the sums of the reads (phi, psi, q1, V q1ᵀ, c q1ᵀ) on the CPU in float64 | On the GPU, as the ring model in the GPU memory computes them, from the sums of the reads in float32. |
 | Sums over the chunks of the reads of the out-of-core demixing | The downloaded sums of each chunk added on the CPU in float64 (`add_to_sums`) | For the reads of V and c of the temporal updates (`_readTraces`) and the reads of the ring model, added on the GPU in float32 (`GpuSums`) and downloaded once; for the other reads as the Python version. |

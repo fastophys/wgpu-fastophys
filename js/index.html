@@ -31,6 +31,13 @@
                     <!-- the adapters that the browser gives, see listAdapters in main.js -->
                     <select id="power"></select>
                 </label>
+                <label>
+                    GPU memory limit
+                    <!-- the GPU memory limit of the adapter of the device menu, with its title, see storeMemoryLimit
+                         in main.js -->
+                    <input id="memory-limit" type="number" min="0" step="any" placeholder="auto" />
+                    GiB
+                </label>
                 <!-- the stored parameters of the kernels of each adapter, see tuning_panel.js -->
                 <button id="tuning" disabled>tuning</button>
             </span>
@@ -182,6 +189,9 @@
                         <!-- the row and the column of the pixel of the crosshair, at the top right of the image under
                              the pointer, see drawCrosshair in main.js -->
                         <span id="crosshair-pixel" hidden></span>
+                        <!-- the full frames of the movie with the rectangle of the spatial crop, over the images while
+                             the button "Spatial crop" is on, see crop_selector.js -->
+                        <canvas id="crop-canvas" hidden></canvas>
                     </div>
                     <!-- the frame index above the slider -->
                     <div class="frame-controls">
@@ -202,11 +212,25 @@
                             <span id="frame">frame 0</span>
                         </div>
                         <input id="slider" type="range" min="0" max="0" value="0" disabled />
+                        <!-- the temporal subset of the movie while the button "Temporal subset" is on: a range
+                             selector of two handles and the spinboxes of its start and stop frames, see
+                             subset_selector.js -->
+                        <div id="subset-bar" hidden>
+                            <div class="subset-range">
+                                <input id="subset-start-handle" type="range" aria-label="start" />
+                                <input id="subset-stop-handle" type="range" aria-label="stop" />
+                            </div>
+                            <label>start <input id="subset-start" type="number" /></label>
+                            <label>stop <input id="subset-stop" type="number" /></label>
+                        </div>
                     </div>
                     <!-- the plots of line_plots.js: the mean shifts of the motion correction and the shifts of the
                          chosen patches, the traces of the region before and after the compression, and the traces of
                          the chosen signals -->
                     <div id="shift-plots" class="plots" hidden></div>
+                    <!-- the progress of the reads of the traces of a region of the compression, above their plot, see
+                         computeMovieTraces in main.js -->
+                    <progress id="region-progress" hidden></progress>
                     <div id="region-plots" class="plots" hidden></div>
                     <div id="signal-plots" class="plots" hidden></div>
                 </div>

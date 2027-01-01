@@ -93,9 +93,13 @@ export class LocalCorrelationImage extends GPUComputation {
      * The local correlation image of the residual U V - a c^T - U q0 q1 of signals (SignalBuffers) with their ring
      * term, or of U V without signals, with masknmf's robust noise term noise (CorrelationImages.robustNoise), the
      * residual traces detrended by detrender (SplineDetrender) if given. A madThreshold of 0 keeps all frames whatever
-     * the sign, as masknmf does. Resolves once the last band is submitted.
+     * the sign, as masknmf does. Resolves once the last band is submitted. onBand(done, nBands), if given, is called
+     * once the GPU has run each band, without a wait for it: an error of onBand is ignored.
      */
-    async compute(noise, { madThreshold = 1, sign = "unconstrained", signals = null, detrender = null } = {}) {
+    async compute(
+        noise,
+        { madThreshold = 1, sign = "unconstrained", signals = null, detrender = null, onBand = null } = {}
+    ) {
         const comp = this._compression;
         if (!(sign in SIGNS)) {
             throw new Error(`sign must be one of ${Object.keys(SIGNS).join(", ")}, got: ${sign}`);
@@ -225,6 +229,10 @@ export class LocalCorrelationImage extends GPUComputation {
             encoder.copyBufferToBuffer(this._traces, 16 * lastRow * n4, this._carryTraces, 0, 16 * bandWidth * n4);
             encoder.copyBufferToBuffer(this._stats, 16 * lastRow, this._carryStats, 0, 16 * bandWidth);
             const waiting = this._submitAndWait(encoder);
+            if (onBand !== null) {
+                const done = band + 1;
+                getDevice().queue.onSubmittedWorkDone().then(() => onBand(done, nCellsY)).catch(() => {});
+            }
             if (waiting !== null) {
                 await waiting;
             }

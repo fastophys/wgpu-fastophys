@@ -28,6 +28,7 @@ import { HALS, SignalBuffers } from "../demix/hals.js";
 import { SignalMerger } from "../demix/merge.js";
 import { getDemixingResults } from "../demix/results.js";
 import { getPatchPairs, getPatches, selectPureSuperpixels } from "../demix/superpixels.js";
+import { WINDOWS_SHADERS, WINDOW_FRAMES, WindowedCorrelationImage, getWindowReport } from "../demix/windows.js";
 import { OutOfCoreFluctuatingBaseline, RING_CHUNK_VALUES } from "./background.js";
 import { OUT_OF_CORE_DETRENDER_SHADERS } from "./detrender.js";
 import { destroySpatialBuffers, getSpatialBuffers } from "./filters.js";
@@ -42,40 +43,20 @@ export const OUT_OF_CORE_DEMIXER_SHADERS = [
         ...DEMIXER_SHADERS,
         ...OUT_OF_CORE_LOCAL_CORRELATION_SHADERS,
         ...OUT_OF_CORE_DETRENDER_SHADERS,
+        ...WINDOWS_SHADERS,
         "out_of_core/add_into.wgsl",
         "out_of_core/normal_frames.wgsl",
-        "out_of_core/subtract_ring.wgsl",
         "out_of_core/superpixel_traces.wgsl",
         "out_of_core/v_columns.wgsl",
     ]),
 ];
 
-// the frames of the windows of the local correlation image of an initialization, which overlap by half
-export const WINDOW_FRAMES = 10000;
 // the bytes of V of a chunk of frames by default
 const CHUNK_BYTES = 2 ** 26;
 // the part of the free GPU memory, less the estimated buffers that the steps make later, that the chunks of V that stay
 // on the GPU take, and the bytes that it leaves free besides
 const RESIDENT_PART = 0.8;
 const RESIDENT_MARGIN_BYTES = 2 ** 29;
-
-/**
- * the first frames of the windows of windowFrames frames every windowFrames / 2 frames, the last one ending at the last
- * frame, as get_window_starts of the Python version
- */
-export function getWindowStarts(nFrames, windowFrames) {
-    if (nFrames <= windowFrames) {
-        return [0];
-    }
-    const starts = [];
-    for (let first = 0; first <= nFrames - windowFrames; first += Math.floor(windowFrames / 2)) {
-        starts.push(first);
-    }
-    if (starts.at(-1) + windowFrames !== nFrames) {
-        starts.push(nFrames - windowFrames);
-    }
-    return starts;
-}
 
 /** the values of x at indices, a typed array of the type of x */
 function take(x, indices) {
@@ -343,14 +324,20 @@ export class OutOfCoreDemixer extends GPUComputation {
             this._chunkFrames
         );
         // the mean of the rows of V over all frames, float64, from the reads of the windows or of a custom
-        // initialization, that from the windows, and the robust noise term of each window by its first frame
+        // initialization, and that from the windows
         this._vMean = null;
         this._windowVMean = null;
-        this._windowNoise = new Map();
-        // the movie of windowFrames frames of getCorrelationImage and its local correlation image, made at the first
-        // use
-        this._windowMovie = null;
-        this._windowLocal = null;
+        // the local correlation images of the windows of getCorrelationImage, the movie of a window made at the first
+        // image
+        this._windows = new WindowedCorrelationImage(
+            this._spatial,
+            compression.meanImage,
+            compression.noiseStdImage,
+            nFrames,
+            this.windowFrames,
+            OutOfCoreLocalCorrelationImage,
+            frameBatchSize
+        );
         // the local correlation image, the peaks and the pure superpixels of the last initializeSignals
         this._superpixels = null;
         // whether the outputs of the last pass of demix are computed, and its global residual correlation image, which
@@ -390,7 +377,9 @@ export class OutOfCoreDemixer extends GPUComputation {
      * pixels around them, are one-pixel signals, updated with the signals by one temporal and one spatial HALS update
      * over all frames (spatial_temporal_ini_uv). Of them the pure superpixels of each patch of patchSize pixels are
      * selected by successive projection with residualThreshold, from the products of their traces over all frames.
-     * onProgress(what), if given, is called once the peaks are found.
+     * onProgress(what, done, total), if given, is called as Demixer.initializeSignals calls it for the local
+     * correlation image, then once the peaks are found and at the start of each chunk of the read of V after them, done
+     * of total frames read.
      *
      * Returns the signals, unchanged, followed by the pure superpixels, their traces in the memory of the page, without
      * a ring term: demix starts without one. The signals of the demixer do not change. Throws NoSignalsDetectedError
@@ -413,9 +402,17 @@ export class OutOfCoreDemixer extends GPUComputation {
         }
         const comp = this._compression;
         const [nFrames, height, width] = comp.shape;
-        const image = await this.getCorrelationImage(madThreshold, sign, detrender);
+        // the progress of the local correlation image, until it is read or an error
+        const [reportWindows, stopWindows] = getWindowReport(onProgress);
+        let image;
+        try {
+            image = await this.getCorrelationImage(madThreshold, sign, detrender, null, reportWindows);
+        } finally {
+            stopWindows();
+        }
         const peaks = await this._findPeaks(image, madCorrelationThreshold, minPeakDistance);
-        onProgress?.("the pure superpixels");
+        const reportFrames = onProgress === null ? null : (done) => onProgress("pure superpixels", done, nFrames);
+        reportFrames?.(0);
         const [patches, patchPtr, members] = getPatches(peaks, [height, width], patchSize);
         const [neighborPtr, neighbors] = getPatchPairs(patches, patchPtr, members);
         const rows = this._getURows(peaks);
@@ -432,7 +429,8 @@ export class OutOfCoreDemixer extends GPUComputation {
             Float32Array.from(baselines),
             neighborPtr,
             neighbors,
-            traces
+            traces,
+            reportFrames
         );
 
         // masknmf's spatial HALS update (spatial_update_hals) of the values 1 with the traces c, with the baseline
@@ -512,9 +510,17 @@ export class OutOfCoreDemixer extends GPUComputation {
             { frameBatchSize: this._frameBatchSize }
         );
         const imageSignals = carryBackground ? old : withoutRing;
-        const image = await this.getCorrelationImage(madThreshold, sign, detrender, imageSignals);
+        // the progress of the local correlation image, until it is read or an error
+        const [reportWindows, stopWindows] = getWindowReport(onProgress);
+        let image;
+        try {
+            image = await this.getCorrelationImage(madThreshold, sign, detrender, imageSignals, reportWindows);
+        } finally {
+            stopWindows();
+        }
         const peaks = await this._findPeaks(image, madCorrelationThreshold, minPeakDistance);
-        onProgress?.("the pure superpixels");
+        const reportFrames = onProgress === null ? null : (done) => onProgress("pure superpixels", done, nFrames);
+        reportFrames?.(0);
         const n = nOld + peaks.length;
         const pixels = new Uint32Array(n - nOld + oldPixels.length);
         pixels.set(oldPixels);
@@ -590,6 +596,7 @@ export class OutOfCoreDemixer extends GPUComputation {
         writeBuffer(ones, new Float32Array(n).fill(1));
         const c = new Float32Array(n * nPadded);
         for (let first = 0; first < nFrames; first += this._chunkFrames) {
+            reportFrames?.(first);
             const last = Math.min(first + this._chunkFrames, nFrames);
             await this._writeV(first, last);
             c.fill(0);
@@ -828,115 +835,72 @@ export class OutOfCoreDemixer extends GPUComputation {
 
     /**
      * The largest value of each pixel over masknmf's local correlation images of U V, or of the residual U V - a c^T -
-     * U q0 q1 of signals, the signals of demix with their ring term, in windows of windowFrames frames every
-     * windowFrames / 2 frames, the last one ending at the last frame (getWindowStarts): each as the Demixer computes it
-     * for a movie of the frames of the window, with the robust noise term of these frames (CorrelationImages), with the
-     * kernels of OutOfCoreLocalCorrelationImage, its traces detrended by detrender, a SplineDetrender of windowFrames
-     * frames, if given, an OutOfCoreSplineDetrender from the page. c and q1 of each window come from their arrays. V of
-     * a window goes to the GPU as the rows of the file of V (_writeWindowV). With a ring term, V - q0 q1 of the window
-     * replaces V in its buffer (out_of_core/subtract_ring.wgsl), and its local correlation image is that of the signals
-     * without the ring term.
-     * Keeps the mean of the rows of V over all frames, computed at the first call from the frames of each window after
-     * those of the window before. Returns the image [height * width].
+     * U q0 q1 of signals, the signals of demix with their ring term, in windows of windowFrames frames that overlap by
+     * half (WindowedCorrelationImage, with the kernels of OutOfCoreLocalCorrelationImage), its traces detrended by
+     * detrender, a SplineDetrender of windowFrames frames, if given, an OutOfCoreSplineDetrender from the page. V of a
+     * window goes to the GPU as the rows of the file of V (_writeWindowV), c and q1 of each window come from their
+     * arrays. Keeps the mean of the rows of V over all frames, computed at the first call from the frames of each
+     * window after those of the window before. reportWindows(done, nWindows), if given, gets the progress of the
+     * windows, see WindowedCorrelationImage.compute. Returns the image [height * width].
      */
-    async getCorrelationImage(madThreshold = 1, sign = "unconstrained", detrender = null, signals = null) {
+    async getCorrelationImage(
+        madThreshold = 1,
+        sign = "unconstrained",
+        detrender = null,
+        signals = null,
+        reportWindows = null
+    ) {
         const comp = this._compression;
-        const [nFrames, height, width] = comp.shape;
+        const nFrames = comp.shape[0];
         const rank = comp.rank;
         const window = this.windowFrames;
         const nFramesPadded = roundUp(window, 4);
-        // the movie of a window and its local correlation image, kept so that the largest buffers are not made again
-        // for each image, and the signals on the movie, whose V and c each window overwrites
-        if (this._windowLocal === null) {
-            const vBuffer = createEmptyBuffer(4 * rank * nFramesPadded);
-            this._windowMovie = this._spatial.withTemporal(vBuffer, comp.meanImage, comp.noiseStdImage, window);
-            this._windowLocal = new OutOfCoreLocalCorrelationImage(this._windowMovie);
-        }
-        const [movie, local] = [this._windowMovie, this._windowLocal];
-        const vBuffer = movie.temporalCompressed;
-        let windowSignals = null;
-        let subtract = null;
-        let windowQ1 = null;
-        const rrp = signals === null ? 0 : signals.ringRankPadded;
-        if (signals !== null) {
-            const s = signals.structures;
-            windowSignals = SignalBuffers.fromBuffers(
-                movie,
-                s.aPixels,
-                getEntryGroups(s.aPtr),
-                signals.nSignals,
-                signals.buffers.aValues,
-                createEmptyBuffer(4 * signals.nSignals * nFramesPadded),
-                signals.buffers.b,
-                { frameBatchSize: this._frameBatchSize }
-            );
-            if (signals.ringRank > 0) {
-                // V - q0 q1 of the window in place, q1 of its frames in a buffer of their own
-                windowQ1 = this._buffer("window_q1", 4 * rrp * nFramesPadded);
-                subtract = this._shader("out_of_core/subtract_ring");
-                setConstantsAndResources(
-                    subtract,
-                    { rank, n4: nFramesPadded / 4, ring_rank_padded: rrp },
-                    { 0: vBuffer, 1: signals.buffers.ringLeft, 2: windowQ1 }
-                );
-            }
-        }
-        const image = new Float32Array(height * width).fill(-Infinity);
-        // the sums of the rows of V for their mean, at the first call
+        // the sums of the rows of V for their mean, at the first call, and the end of the window before
         const vSums = this._windowVMean === null ? new Float64Array(rank) : null;
         let previousEnd = 0;
-        for (const first of getWindowStarts(nFrames, window)) {
-            // the frames of the window after those of the window before, from the file, for the sums
-            if (vSums !== null) {
-                const start = Math.max(previousEnd, first);
-                const v = await comp.readV(start, first + window);
-                const windowSums = new Float64Array(rank);
-                for (let t = 0; t < first + window - start; t++) {
-                    for (let r = 0; r < rank; r++) {
-                        windowSums[r] += v[t * rank + r];
+        const writes = {
+            writeV: async (first) => {
+                // the frames of the window after those of the window before, from the file, for the sums
+                if (vSums !== null) {
+                    const start = Math.max(previousEnd, first);
+                    const v = await comp.readV(start, first + window);
+                    const windowSums = new Float64Array(rank);
+                    for (let t = 0; t < first + window - start; t++) {
+                        for (let r = 0; r < rank; r++) {
+                            windowSums[r] += v[t * rank + r];
+                        }
                     }
+                    addFloat64ToSums(vSums, windowSums);
                 }
-                addFloat64ToSums(vSums, windowSums);
-            }
-            previousEnd = first + window;
-
-            // V of the window on the GPU, for its robust noise term and the image
-            await this._writeWindowV(first);
-            if (!this._windowNoise.has(first)) {
-                const correlation = await CorrelationImages.create(movie);
-                this._windowNoise.set(first, correlation.robustNoise);
-                correlation.destroy();
-            }
-            if (windowSignals !== null) {
+                previousEnd = first + window;
+                await this._writeWindowV(first);
+            },
+            writeC: (first, buffer) => {
                 const c = new Float32Array(signals.nSignals * nFramesPadded);
                 for (let i = 0; i < signals.nSignals; i++) {
                     const start = this.rows[i] * nFrames + first;
                     c.set(this._c.subarray(start, start + window), i * nFramesPadded);
                 }
-                writeBuffer(windowSignals.buffers.temporalDemixed, c);
-            }
-            if (subtract !== null) {
+                writeBuffer(buffer, c);
+            },
+            writeQ1: (first, buffer) => {
+                const rrp = signals.ringRankPadded;
                 const q1 = new Float32Array(rrp * nFramesPadded);
                 for (let t = 0; t < window; t++) {
                     for (let r = 0; r < rrp; r++) {
                         q1[r * nFramesPadded + t] = this._q1[(first + t) * this._q1Stride + r];
                     }
                 }
-                writeBuffer(windowQ1, q1);
-                const encoder = this._newEncoder();
-                // workgroups of 256 vec4s of frames of 8 rows
-                subtract.encode(encoder, Math.ceil(nFramesPadded / 4 / 256), Math.ceil(rank / 8));
-                this._submit(encoder);
-            }
-            await local.compute(this._windowNoise.get(first), {
-                madThreshold,
-                sign,
-                signals: windowSignals,
-                detrender,
-            });
-            const windowImage = await local.getImage();
-            windowImage.forEach((value, p) => (image[p] = Math.max(image[p], value)));
-        }
+                writeBuffer(buffer, q1);
+            },
+        };
+        const image = await this._windows.compute(writes, {
+            madThreshold,
+            sign,
+            signals,
+            detrender,
+            onProgress: reportWindows,
+        });
         if (vSums !== null) {
             this._windowVMean = Float64Array.from(vSums, (sum) => sum / nFrames);
         }
@@ -2342,7 +2306,7 @@ export class OutOfCoreDemixer extends GPUComputation {
     async _writeWindowV(first) {
         const window = this.windowFrames;
         const nPadded = roundUp(window, 4);
-        const v = this._windowMovie.temporalCompressed;
+        const v = this._windows.movie.temporalCompressed;
         // the read of the next chunk is not that of these rows
         this._dropPrefetch();
         for (let start = 0; start < window; start += this._chunkFrames) {
@@ -2483,7 +2447,7 @@ export class OutOfCoreDemixer extends GPUComputation {
         const chunk4 = roundUp(this._chunkFrames, 4);
         const cellSize = this._spatial.cellSize;
         let reserved = 0;
-        if (this._windowLocal === null) {
+        if (this._windows.local === null) {
             // V of the window, the traces of a band of rows and the band before, the partial sums
             reserved += 4 * comp.rank * window4 + 4 * (cellSize + 1) * width * window4 + 128 * nPixels;
         }
@@ -2520,15 +2484,11 @@ export class OutOfCoreDemixer extends GPUComputation {
         this._uploads.destroy();
         this._resident.forEach((buffer) => buffer.destroy());
         this._resident.clear();
-        this._windowLocal?.destroy();
+        this._windows.destroy();
         this._correlation?.destroy();
         this._merger?.destroy();
-        for (const movie of [this._movie, this._windowMovie]) {
-            movie?.meanImage.destroy();
-            movie?.noiseVarianceImage.destroy();
-        }
-        this._windowMovie?.temporalCompressed.destroy();
-        this._windowMovie = this._windowLocal = null;
+        this._movie.meanImage.destroy();
+        this._movie.noiseVarianceImage.destroy();
         destroySpatialBuffers(this._spatial);
         this._vColumns.destroy();
         this._vOffsets.destroy();
@@ -2624,10 +2584,11 @@ export class OutOfCoreDemixer extends GPUComputation {
      * The sums over all frames of the traces of the one-pixel signals at the pixels of the rows of U rows
      * (_encodeTraces), V read once in chunks: the sum of each trace, its product with itself and with the traces of the
      * pairs of neighbors of getPatchPairs (trace_products.wgsl), and V c at the nonzero columns of rows
-     * (superpixel_traces.wgsl). The traces go to traces [n_signals, n_frames]. Returns [sums, self products, pair
-     * products, V c at the nonzeros of rows], float64.
+     * (superpixel_traces.wgsl). The traces go to traces [n_signals, n_frames]. reportFrames(first), if given, is called
+     * at the start of each chunk, from frame first. Returns [sums, self products, pair products, V c at the nonzeros of
+     * rows], float64.
      */
-    async _getSuperpixelSums(rows, baselines, neighborPtr, neighbors, traces) {
+    async _getSuperpixelSums(rows, baselines, neighborPtr, neighbors, traces, reportFrames = null) {
         const nFrames = this._compression.shape[0];
         const n4 = roundUp(this._chunkFrames, 4) / 4;
         const nSignals = rows.indptr.length - 1;
@@ -2647,6 +2608,7 @@ export class OutOfCoreDemixer extends GPUComputation {
             3: createBuffer(baselines),
         };
         for (let first = 0; first < nFrames; first += this._chunkFrames) {
+            reportFrames?.(first);
             const last = Math.min(first + this._chunkFrames, nFrames);
             const c = await this._encodeTraces(rowBuffers, nSignals, first, last);
             const encoder = this._newEncoder();

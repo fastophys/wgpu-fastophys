@@ -57,7 +57,8 @@ v = compression["v"].to(masknmf_device)
 n_frames, height, width = compression["shape"]
 n_pixels = height * width
 gpu_compression = CompressionBuffers(dmr_path)
-demixer = Demixer(gpu_compression, compression, frame_batch_size)
+# the local correlation image of all frames at once, as masknmf's
+demixer = Demixer(gpu_compression, compression, frame_batch_size, window_frames=n_frames)
 quiet = contextlib.redirect_stdout(io.StringIO())
 
 

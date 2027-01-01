@@ -20,12 +20,51 @@ export function getDevice() {
 // The GPU buffers and textures of the computations, as WeakRefs, which destroyComputations destroys: the UI frees the
 // GPU memory of a movie at once when it opens another one, since Firefox frees a buffer without references only when
 // it collects it. A WeakRef keeps no resource alive. The WeakRefs of collected resources are dropped when the set
-// reaches pruneSize.
+// reaches pruneSize. The resources that are destroyed, for getComputationBytes.
 const computationResources = new Set();
 let pruneSize = 1024;
+const destroyedResources = new WeakSet();
 
-/** resource, a GPUBuffer or GPUTexture of the computations, kept for destroyComputations */
+// the GPU memory in bytes that the computations may use, set by the user, or null to measure the free GPU memory
+// (measureDeviceMemory in compress/compressor.js)
+let memoryLimit = null;
+
+/**
+ * the GPU memory that the computations may use, bytes or null: with a limit, the free GPU memory is the limit less the
+ * buffers of the computations (getComputationBytes), with nothing measured. Safari reloads a tab whose memory grows
+ * too large, also when the computer has memory left, and on a Mac the GPU memory is that memory
+ */
+export function setMemoryLimit(bytes) {
+    memoryLimit = bytes;
+}
+
+/** the GPU memory that the computations may use, bytes, or null to measure the free GPU memory */
+export function getMemoryLimit() {
+    return memoryLimit;
+}
+
+/**
+ * the bytes of the buffers of the computations that are not destroyed: those of createEmptyBuffer, createBuffer,
+ * createUploadBuffer and createReadbackBuffer and the uniforms of ComputeShader. Textures are not counted.
+ */
+export function getComputationBytes() {
+    let bytes = 0;
+    for (const reference of computationResources) {
+        const resource = reference.deref();
+        if (resource instanceof GPUBuffer && !destroyedResources.has(resource)) {
+            bytes += resource.size;
+        }
+    }
+    return bytes;
+}
+
+/** resource, a GPUBuffer or GPUTexture of the computations, kept for destroyComputations and getComputationBytes */
 function trackResource(resource) {
+    const destroy = resource.destroy.bind(resource);
+    resource.destroy = () => {
+        destroyedResources.add(resource);
+        destroy();
+    };
     computationResources.add(new WeakRef(resource));
     if (computationResources.size >= pruneSize) {
         for (const reference of computationResources) {

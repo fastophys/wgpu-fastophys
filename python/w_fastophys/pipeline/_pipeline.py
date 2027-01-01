@@ -414,12 +414,11 @@ class CalciumPipeline(ABC):
         """masknmf's run_multipass: the initialization and demix of each pass, the first from signals if given, with
         the demixing detrender, until an initialization without signals, which raises for the first pass"""
         # a detrender of this demixing only: its shaders keep the last traces they detrended bound, those of the
-        # local correlation image of the demixer, of the frames of its windows out of core, with the kernels of
+        # local correlation image of the demixer, of the frames of its windows, out of core with the kernels of
         # OutOfCoreSplineDetrender
-        n_frames = self._movie.shape[0]
+        n_frames = self.demixer.window_frames
         detrender_class = SplineDetrender
         if isinstance(self.demixer, OutOfCoreDemixer):
-            n_frames = self.demixer.window_frames
             detrender_class = OutOfCoreSplineDetrender
         self._demixing_detrender = detrender_class(
             n_frames, **get_spline_parameters(n_frames, self._frame_rate, **self.demixing_detrender)

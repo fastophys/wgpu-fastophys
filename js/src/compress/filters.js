@@ -167,6 +167,17 @@ export class CompressionFilters extends GPUComputation {
     }
 
     /**
+     * An estimate of the GPU memory of the filters of a compression in the GPU memory besides the compression, from its
+     * shape and rank, { during, after }: during the filters V of the filtered compression of each filter, and V^T and
+     * the new V^T of the spatial highpass [frames, rank rounded up to 4]; after them, which frees their other buffers
+     * (destroy), V of the two filtered compressions
+     */
+    static getMemoryBytes({ shape, rank }) {
+        const vBytes = 4 * roundUp(rank, 4) * roundUp(shape[0], 4);
+        return { during: 4 * vBytes, after: 2 * vBytes };
+    }
+
+    /**
      * masknmf's filter_global_signal_compression_array: the top rank components G s R of a randomized SVD of U V with
      * rank + numOversamples random columns (truncated_random_svd_compressed_array) are subtracted from V after the
      * projection of G s onto the spatial basis with U's local projector, V' = V - U_proj^T (G s) R, then V' is centered

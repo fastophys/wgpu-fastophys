@@ -8,8 +8,10 @@ import {
     createBuffer,
     createUploadBuffer,
     dispatchGrid,
+    getComputationBytes,
     getDevice,
     getFittingConstant,
+    getMemoryLimit,
     getSubmissionUnits,
     getTiledWidth,
     loadShader,
@@ -80,6 +82,14 @@ export const CORRECTION_BYTES = 5 * MAX_CORRECTION_BYTES;
 const CHUNK_BYTES = 2 ** 23;
 const DEFAULT_UPLOAD_BYTES = 2 ** 26;
 const UPLOAD_POLL_MS = 2;
+
+/** the error of a compression whose row of blocks does not fit in the GPU memory or in its bindings (getMovieLayout) */
+export class GpuMemoryError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "GpuMemoryError";
+    }
+}
 
 /** numpy's SeedSequence(seed).generate_state(nWords), as numpy/random/bit_generator.pyx mixes its entropy */
 function generateState(seed, nWords) {
@@ -159,9 +169,15 @@ export function getBlockStarts(fovSize, blockSize) {
  * The bytes of GPU memory that device can allocate, at most maxBytes: buffers of bufferBytes until one cannot be
  * allocated, then of half that size down to MIN_MEASURED_BYTES, freed again. The device reports a buffer that it cannot
  * allocate as an out-of-memory error in an error scope. As measure_device_memory of
- * python/w_fastophys/compress/_compressor.py.
+ * python/w_fastophys/compress/_compressor.py. With the GPU memory limit of the user (setMemoryLimit), which the Python
+ * version does not have, that limit less the buffers of the computations (getComputationBytes), at most maxBytes, with
+ * nothing allocated.
  */
 export async function measureDeviceMemory(device, bufferBytes, maxBytes) {
+    const limit = getMemoryLimit();
+    if (limit !== null) {
+        return Math.min(maxBytes, Math.max(0, limit - getComputationBytes()));
+    }
     const buffers = [];
     let total = 0;
     let size = bufferBytes;
@@ -243,7 +259,8 @@ export function getBatchedDecompositionBytes(nBlocks, nPixels, rank, nFramesPadd
  * rows, parts, width of a part), in budgetBytes: two for a row group and the next one. It has as few parts as fit in
  * one binding of bindingBytes each, at most maxParts, the same number of consecutive columns of blocks in each, the
  * last one at most. The bytes are those of the residentGroups row groups and of the other buffers of a stage. As
- * get_movie_layout of python/w_fastophys/compress/_compressor.py.
+ * get_movie_layout of python/w_fastophys/compress/_compressor.py. Throws a GpuMemoryError if one row of blocks does
+ * not fit.
  */
 export function getMovieLayout(
     rowStarts,
@@ -303,10 +320,12 @@ export function getMovieLayout(
 
     const smallest = getLayoutBytes(1);
     if (smallest === null) {
-        throw new Error(`a row of blocks of all frames needs more than ${maxParts} bindings of ${bindingBytes} bytes`);
+        throw new GpuMemoryError(
+            `a row of blocks of all frames needs more than ${maxParts} bindings of ${bindingBytes} bytes`
+        );
     }
     if (smallest[0] > budgetBytes) {
-        throw new Error(
+        throw new GpuMemoryError(
             `${residentGroups} row group(s) of one row of blocks and a stage need ${smallest[0]} bytes of GPU ` +
                 `memory, ${Math.round(budgetBytes)} are available`
         );
@@ -820,49 +839,47 @@ export class Compressor extends GPUComputation {
     }
 
     /**
-     * The decompositions of the blocks of movie (see compress), in row groups of consecutive rows of blocks, each in
-     * parts of consecutive columns of blocks in one buffer binding each (see getMovieLayout), the rows of each part in
-     * tiles (see TILE_WIDTH): read with movie.getRows in float32, tiled on the GPU (_writeTiledMovie) one row group at
-     * a time; or with motionCorrection or motionCorrector motion corrected on the GPU (MotionCorrection) into int16
-     * values, in motion correction reads of the raw movie (see getMotionCorrectionReads). With a detrender,
-     * detrended in place. One GPU stage per row group, submitted without waiting for the stages before. Returns the
-     * components that each block keeps, blocks in masknmf's order (see _getKeptComponents), selected with thresholds,
-     * a promise of masknmf's spatial and temporal roughness thresholds, as the results of each row group arrive, so
-     * that only the kept ones are held; the mean and noise std images, with a detrender the coefficients of the trend
-     * of each pixel [n_pixels, spline_rank], and motionCorrection as compress returns it.
-     * Reports each row group to onProgress if given, see compress.
+     * Whether compress holds movie in the GPU memory: one row group of one row of blocks of all frames and the buffers
+     * of a stage, in their bindings and in deviceMemoryGb or in the GPU memory that the device can allocate less
+     * RESERVE_BYTES, as compress measures it (_measureLayout). corrected: the movie is a raw movie that compress motion
+     * corrects, with motionCorrection or motionCorrector; weighted: its blocks are weighted, with a pixel weighting or
+     * with the shift mask of a motionCorrector. compress stops with a GpuMemoryError when they do not fit.
      */
-    async _decomposeMovie(
-        movie,
-        rowStarts,
-        colStarts,
-        seed,
-        thresholds,
-        onProgress,
-        motionCorrection = null,
-        motionCorrector = null
-    ) {
-        const device = getDevice();
+    async fitsGpuMemory(movie, { corrected = false, weighted = this._pixelWeighting !== null } = {}) {
         const { nFrames, height, width } = movie;
+        checkFovSize([height, width]);
+        this._setMovieShape(nFrames, [height, width]);
         const [blockHeight, blockWidth] = this._blockShape;
-        // masknmf limits the components of a block to the number of frames
-        const maxComponents = Math.min(this._maxComponents, nFrames);
-        const [blocksSeed] = getSeeds(seed);
-        // the motion correction, with motionCorrector created once the layout is known
-        const corrected = motionCorrection !== null || motionCorrector !== null;
-        let correction = motionCorrection === null ? null : new MotionCorrection(movie, motionCorrection);
-        const valueBytes = corrected ? 2 : 4;
+        const rowStarts = getBlockStarts(height, blockHeight);
+        const colStarts = getBlockStarts(width, blockWidth);
+        try {
+            await this._measureLayout(nFrames, width, rowStarts, colStarts, corrected, weighted);
+            return true;
+        } catch (error) {
+            if (error instanceof GpuMemoryError) {
+                return false;
+            }
+            throw error;
+        }
+    }
 
-        // The row groups and their parts, the first column of blocks of each part: in deviceMemoryGb, or in the GPU
-        // memory that the device can allocate less RESERVE_BYTES, measured up to what the largest layout needs. The
-        // float32 path holds a row group and the next one, with the uploads and the chunks of rows that wait for them,
-        // which hold up to the rows of a row group when its uploads wait for the stage before. The motion corrected
-        // path holds the row groups of a motion correction read, at least one, and the buffers of the motion
-        // correction, see getMotionCorrectionReads.
+    /**
+     * The row groups of a movie of nFrames frames and of rows of width pixels, and their parts, the first column of
+     * blocks of each part (getMovieLayout): in deviceMemoryGb, or in the GPU memory that the device can allocate less
+     * RESERVE_BYTES, measured up to what the largest layout needs. The float32 path holds a row group and the next one,
+     * with the uploads and the chunks of rows that wait for them, which hold up to the rows of a row group when its
+     * uploads wait for the stage before. The motion corrected path (corrected) holds the row groups of a motion
+     * correction read, at least one, and the buffers of the motion correction, see getMotionCorrectionReads. weighted:
+     * the blocks are weighted. Returns { budgetBytes, availableBytes, nBlockRows, nBlockCols, partWidth, layoutBytes,
+     * rowGroups }, rowGroups the rows of blocks and the rows of each row group of the layout and the bytes of each and
+     * of its stage. Throws a GpuMemoryError if one row of blocks does not fit.
+     */
+    async _measureLayout(nFrames, width, rowStarts, colStarts, corrected, weighted) {
+        const device = getDevice();
+        const blockHeight = this._blockShape[0];
+        const valueBytes = corrected ? 2 : 4;
         const bindingBytes = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
         const residentGroups = corrected ? 1 : 2;
-        // the blocks are weighted with a pixel weighting or with the shift mask of motionCorrector
-        const weighted = this._pixelWeighting !== null || motionCorrector !== null;
         const getStageBytes = (nBlocks, nRows, nParts, partWidth) =>
             this._getStageBytes(nBlocks, nRows, nParts, partWidth) +
             (weighted ? 4 * nBlocks * this._nPixels : 0) +
@@ -907,7 +924,50 @@ export class Compressor extends GPUComputation {
         const availableBytes = await measureDeviceMemory(device, bindingBytes, largestBytes + RESERVE_BYTES);
         budgetBytes = Math.min(budgetBytes, availableBytes - RESERVE_BYTES);
         const [nBlockRows, nBlockCols, partWidth, layoutBytes] = getLayout(budgetBytes);
-        const [blockRowGroups, rowRanges, groupBytes, stageBytes] = getRowGroups(nBlockRows, nBlockCols, partWidth);
+        const rowGroups = getRowGroups(nBlockRows, nBlockCols, partWidth);
+        return { budgetBytes, availableBytes, nBlockRows, nBlockCols, partWidth, layoutBytes, rowGroups };
+    }
+
+    /**
+     * The decompositions of the blocks of movie (see compress), in row groups of consecutive rows of blocks, each in
+     * parts of consecutive columns of blocks in one buffer binding each (see getMovieLayout), the rows of each part in
+     * tiles (see TILE_WIDTH): read with movie.getRows in float32, tiled on the GPU (_writeTiledMovie) one row group at
+     * a time; or with motionCorrection or motionCorrector motion corrected on the GPU (MotionCorrection) into int16
+     * values, in motion correction reads of the raw movie (see getMotionCorrectionReads). With a detrender,
+     * detrended in place. One GPU stage per row group, submitted without waiting for the stages before. Returns the
+     * components that each block keeps, blocks in masknmf's order (see _getKeptComponents), selected with thresholds,
+     * a promise of masknmf's spatial and temporal roughness thresholds, as the results of each row group arrive, so
+     * that only the kept ones are held; the mean and noise std images, with a detrender the coefficients of the trend
+     * of each pixel [n_pixels, spline_rank], and motionCorrection as compress returns it.
+     * Reports each row group to onProgress if given, see compress.
+     */
+    async _decomposeMovie(
+        movie,
+        rowStarts,
+        colStarts,
+        seed,
+        thresholds,
+        onProgress,
+        motionCorrection = null,
+        motionCorrector = null
+    ) {
+        const device = getDevice();
+        const { nFrames, height, width } = movie;
+        const [blockHeight, blockWidth] = this._blockShape;
+        // masknmf limits the components of a block to the number of frames
+        const maxComponents = Math.min(this._maxComponents, nFrames);
+        const [blocksSeed] = getSeeds(seed);
+        // the motion correction, with motionCorrector created once the layout is known
+        const corrected = motionCorrection !== null || motionCorrector !== null;
+        let correction = motionCorrection === null ? null : new MotionCorrection(movie, motionCorrection);
+        const valueBytes = corrected ? 2 : 4;
+
+        // the blocks are weighted with a pixel weighting or with the shift mask of motionCorrector
+        const weighted = this._pixelWeighting !== null || motionCorrector !== null;
+        const bindingBytes = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
+        const { budgetBytes, availableBytes, nBlockRows, nBlockCols, partWidth, layoutBytes, rowGroups } =
+            await this._measureLayout(nFrames, width, rowStarts, colStarts, corrected, weighted);
+        const [blockRowGroups, rowRanges, groupBytes, stageBytes] = rowGroups;
         // with the motion correction, the row groups of each motion correction read, and the position of each row group
         // in its read
         const reads = corrected ? getMotionCorrectionReads(groupBytes, stageBytes, budgetBytes) : null;

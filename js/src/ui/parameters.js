@@ -42,6 +42,23 @@ const MAX_LIMIT = 4096;
 const isPiecewise = (values) => values.kind === "piecewise rigid";
 const hasFinalPass = (values) => values.finalMadCorrelationThreshold !== null;
 
+/**
+ * the switch of the out-of-core version of a step, the first row of its card: off, the step runs out of core when it
+ * does not fit in the GPU memory; on, always (isOutOfCore in main.js)
+ */
+const outOfCoreField = (id, help) => ({
+    key: "outOfCore",
+    label: "out-of-core",
+    type: "toggle",
+    defaultValue: false,
+    id,
+    help,
+});
+// the help text of the switch of the steps that read V of the compression in chunks of frames from a file
+const READS_V_HELP =
+    "Reads V in chunks of frames from a file. Runs this way automatically when the demixing doesn't fit in GPU " +
+    "memory; turn it on to always use it.";
+
 // the fields of masknmf's NMFConfig, of the cards of the demixing passes
 const NMF_FIELDS = [
     {
@@ -285,16 +302,11 @@ export const STEP_FIELDS = {
         },
     ],
     compression: [
-        {
-            key: "outOfCore",
-            label: "out-of-core",
-            type: "toggle",
-            defaultValue: false,
-            id: "out-of-core",
-            help:
-                "Compresses the movie in chunks of frames and saves V to a file. Use it for movies too large for the " +
-                "GPU memory.",
-        },
+        outOfCoreField(
+            "out-of-core",
+            "Compresses the movie in chunks of frames and saves V to a file. Movies too large for the GPU memory use " +
+                "it automatically; turn it on to always use it."
+        ),
         {
             key: "frameRate",
             label: "frame rate",
@@ -371,6 +383,11 @@ export const STEP_FIELDS = {
         },
     ],
     filters: [
+        outOfCoreField(
+            "filters-out-of-core",
+            "Filters V in chunks of frames from a file. Runs this way automatically when the filters don't fit in " +
+                "GPU memory; turn it on to always use it."
+        ),
         {
             key: "rank",
             label: "global signal rank",
@@ -408,6 +425,10 @@ export const STEP_FIELDS = {
         },
     ],
     initialization: [
+        outOfCoreField(
+            "initialization-out-of-core",
+            `${READS_V_HELP} The demixing step after it uses the same demixer, so it also runs out of core.`
+        ),
         {
             key: "madCorrelationThreshold",
             label: "mad correlation threshold",
@@ -463,6 +484,7 @@ export const STEP_FIELDS = {
         },
     ],
     filteredDemixing: [
+        outOfCoreField("filtered-demixing-out-of-core", READS_V_HELP),
         {
             key: "passes",
             label: "passes",
@@ -477,6 +499,7 @@ export const STEP_FIELDS = {
         ...NMF_FIELDS,
     ],
     demixing: [
+        outOfCoreField("demixing-out-of-core", READS_V_HELP),
         ...NMF_FIELDS,
         {
             key: "finalMadCorrelationThreshold",
