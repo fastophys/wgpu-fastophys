@@ -110,7 +110,8 @@ def compare_frames(case: str, signals) -> list[dict]:
 
 
 results = compare_frames("no signals", None)
-demixer = Demixer(gpu_compression, compression)
+# the local correlation image of all frames at once, as masknmf's
+demixer = Demixer(gpu_compression, compression, window_frames=n_frames)
 signals = demixer.initialize_signals()
 results += compare_frames(f"initialized, {signals.n_signals} signals", signals)
 start = time.perf_counter()

@@ -20,12 +20,51 @@ export function getDevice() {
 // The GPU buffers and textures of the computations, as WeakRefs, which destroyComputations destroys: the UI frees the
 // GPU memory of a movie at once when it opens another one, since Firefox frees a buffer without references only when
 // it collects it. A WeakRef keeps no resource alive. The WeakRefs of collected resources are dropped when the set
-// reaches pruneSize.
+// reaches pruneSize. The resources that are destroyed, for getComputationBytes.
 const computationResources = new Set();
 let pruneSize = 1024;
+const destroyedResources = new WeakSet();
 
-/** resource, a GPUBuffer or GPUTexture of the computations, kept for destroyComputations */
+// the GPU memory in bytes that the computations may use, set by the user, or null to measure the free GPU memory
+// (measureDeviceMemory in compress/compressor.js)
+let memoryLimit = null;
+
+/**
+ * the GPU memory that the computations may use, bytes or null: with a limit, the free GPU memory is the limit less the
+ * buffers of the computations (getComputationBytes), with nothing measured. Safari reloads a tab whose memory grows
+ * too large, also when the computer has memory left, and on a Mac the GPU memory is that memory
+ */
+export function setMemoryLimit(bytes) {
+    memoryLimit = bytes;
+}
+
+/** the GPU memory that the computations may use, bytes, or null to measure the free GPU memory */
+export function getMemoryLimit() {
+    return memoryLimit;
+}
+
+/**
+ * the bytes of the buffers of the computations that are not destroyed: those of createEmptyBuffer, createBuffer,
+ * createUploadBuffer and createReadbackBuffer and the uniforms of ComputeShader. Textures are not counted.
+ */
+export function getComputationBytes() {
+    let bytes = 0;
+    for (const reference of computationResources) {
+        const resource = reference.deref();
+        if (resource instanceof GPUBuffer && !destroyedResources.has(resource)) {
+            bytes += resource.size;
+        }
+    }
+    return bytes;
+}
+
+/** resource, a GPUBuffer or GPUTexture of the computations, kept for destroyComputations and getComputationBytes */
 function trackResource(resource) {
+    const destroy = resource.destroy.bind(resource);
+    resource.destroy = () => {
+        destroyedResources.add(resource);
+        destroy();
+    };
     computationResources.add(new WeakRef(resource));
     if (computationResources.size >= pruneSize) {
         for (const reference of computationResources) {
@@ -63,6 +102,13 @@ export function createUploadBuffer(nbytes) {
     );
 }
 
+/** a buffer of nbytes that the GPU copies to and the CPU maps for reading, for readbacks that reuse their buffer */
+export function createReadbackBuffer(nbytes) {
+    return trackResource(
+        device.createBuffer({ size: nbytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+    );
+}
+
 const shaderSources = new Map();
 
 /**
@@ -86,7 +132,8 @@ export async function preloadShaders(filenames) {
     );
 }
 
-function getShaderSource(filename) {
+/** the text of the preloaded WGSL file filename, a path in kernels/ (preloadShaders) */
+export function getShaderSource(filename) {
     const source = shaderSources.get(filename);
     if (source === undefined) {
         throw new Error(`${filename} was not preloaded, see preloadShaders`);
@@ -446,25 +493,55 @@ export async function readBuffer(buffer, arrayType, length, { poll = true, offse
  * movie: the submits of that work then resolve the readback
  */
 export async function readBuffers(reads, { poll = true } = {}) {
+    const encoder = device.createCommandEncoder();
+    const [staging, offsets] = encodeReadback(encoder, reads);
+    device.queue.submit([encoder.finish()]);
+    const mapping = staging.mapAsync(GPUMapMode.READ);
+    await (poll ? pollUntil(mapping) : mapping);
+    return readMappedValues(staging, offsets, reads);
+}
+
+/** the bytes of the buffer of encodeReadback for reads, [buffer, arrayType, length] each */
+export function getReadbackBytes(reads) {
+    return reads.reduce((total, [, type, length]) => total + roundUp(length * type.BYTES_PER_ELEMENT, 4), 0);
+}
+
+/**
+ * copies of the values of each [buffer, arrayType, length] of reads from the start of the buffer into one buffer that
+ * maps for reading, encoded into encoder: staging if given, unmapped and of at least getReadbackBytes(reads), else a
+ * new one. Returns [the buffer, the byte offsets of the values in it]
+ */
+export function encodeReadback(encoder, reads, staging = null) {
     const sizes = reads.map(([, arrayType, length]) => roundUp(length * arrayType.BYTES_PER_ELEMENT, 4));
     const offsets = sizes.map((_, i) => sizes.slice(0, i).reduce((total, size) => total + size, 0));
-    const total = offsets.at(-1) + sizes.at(-1);
-    const staging = device.createBuffer({ size: Math.max(total, 4), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const encoder = device.createCommandEncoder();
+    const total = offsets.length === 0 ? 0 : offsets.at(-1) + sizes.at(-1);
+    staging ??= device.createBuffer({
+        size: Math.max(total, 4),
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
     reads.forEach(([buffer], i) => {
         if (sizes[i] > 0) {
             encoder.copyBufferToBuffer(buffer, 0, staging, offsets[i], sizes[i]);
         }
     });
-    device.queue.submit([encoder.finish()]);
-    const mapping = staging.mapAsync(GPUMapMode.READ);
-    await (poll ? pollUntil(mapping) : mapping);
+    return [staging, offsets];
+}
+
+/**
+ * the values of reads from the buffer of encodeReadback at offsets, mapped for reading, which is then destroyed, or
+ * with keep unmapped, for a later readback
+ */
+export function readMappedValues(staging, offsets, reads, { keep = false } = {}) {
     const mapped = staging.getMappedRange();
     const data = reads.map(
         ([, arrayType, length], i) =>
             new arrayType(mapped.slice(offsets[i], offsets[i] + length * arrayType.BYTES_PER_ELEMENT))
     );
-    staging.destroy();
+    if (keep) {
+        staging.unmap();
+    } else {
+        staging.destroy();
+    }
     return data;
 }
 
@@ -488,7 +565,9 @@ export function loadShader(
     if (fft) {
         wgsl = wgsl + getShaderSource("fft.wgsl");
     }
-    return new ComputeShader(wgsl, { entryPoint: entryPoint ?? filename.replace(/\.wgsl$/, ""), label });
+    // the entry point of the file's name without its folder, as the stem of the Python version
+    const stem = filename.replace(/^.*\//, "").replace(/\.wgsl$/, "");
+    return new ComputeShader(wgsl, { entryPoint: entryPoint ?? stem, label });
 }
 
 /**
@@ -629,21 +708,38 @@ export class ComputeShader {
         this._uniformRows = new Map();
         this._shaderModule = null;
         this._pipeline = null;
-        // one bind group per row of the uniforms that have a row per dispatch
+        // one bind group per row of the uniforms that have a row per dispatch, and per buffer of the resources that
+        // have a buffer per dispatch
         this._bindGroups = null;
     }
 
-    /** a GPUBuffer or GPUTexture at a binding of group 0, a buffer with clear cleared to zeros before each encode */
+    /**
+     * a GPUBuffer or GPUTexture at a binding of group 0, a buffer with clear cleared to zeros before each encode; or an
+     * array of GPUBuffers with one per dispatch: encode binds the one given by uniformEntry, as the row of a uniform
+     * with a row per dispatch
+     */
     setResource(index, resource, { clear = false } = {}) {
         const old = this._resources.get(index);
         if (old?.kind === "uniform") {
             throw new Error(`binding index ${index} is already used as a uniform, choose a different index`);
         }
-        if (clear && !(resource instanceof GPUBuffer)) {
+        if (Array.isArray(resource)) {
+            if (resource.length === 0 || !resource.every((buffer) => buffer instanceof GPUBuffer)) {
+                throw new Error("a resource with one buffer per dispatch must be an array of GPUBuffers");
+            }
+            if (clear) {
+                throw new Error("can only clear a single buffer");
+            }
+        } else if (clear && !(resource instanceof GPUBuffer)) {
             throw new Error("can only clear a buffer, not a texture");
         }
-        if (old?.resource === resource && old?.clear === clear) {
+        const same = (a, b) =>
+            a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => x === b[i]));
+        if (same(old?.resource, resource) && old?.clear === clear) {
             return;
+        }
+        if (Array.isArray(resource)) {
+            resource = [...resource];
         }
         if (resource == null) {
             this._resources.delete(index);
@@ -702,7 +798,9 @@ export class ComputeShader {
 
     _getBindings(entry) {
         const bindings = [];
-        for (const [index, { resource, kind }] of this._resources) {
+        for (const [index, { resource: value, kind }] of this._resources) {
+            // buffer `entry` of a resource with one buffer per dispatch
+            const resource = Array.isArray(value) ? value[value.length > 1 ? entry : 0] : value;
             if (kind === "uniform") {
                 // row `entry` of a uniform with a row per dispatch, otherwise its only row
                 const { nRows, stride, rowSize } = this._uniformRows.get(index);
@@ -749,11 +847,20 @@ export class ComputeShader {
             });
         }
 
-        // one bind group per row of the uniforms that have a row per dispatch
+        // one bind group per row of the uniforms that have a row per dispatch and per buffer of the resources that have
+        // a buffer per dispatch
         if (this._bindGroups === null) {
-            const nEntries = new Set([...this._uniformRows.values()].map(({ nRows }) => nRows).filter((n) => n > 1));
+            const nEntries = new Set([
+                ...[...this._uniformRows.values()].map(({ nRows }) => nRows).filter((n) => n > 1),
+                ...[...this._resources.values()]
+                    .filter(({ resource }) => Array.isArray(resource) && resource.length > 1)
+                    .map(({ resource }) => resource.length),
+            ]);
             if (nEntries.size > 1) {
-                throw new Error("uniforms with a row per dispatch must have the same number of rows");
+                throw new Error(
+                    "uniforms with a row per dispatch and resources with a buffer per dispatch must have the same " +
+                        "number of rows and buffers"
+                );
             }
             const layout = this._pipeline.getBindGroupLayout(0);
             this._bindGroups = Array.from({ length: nEntries.size === 0 ? 1 : [...nEntries][0] }, (_, entry) =>
@@ -765,7 +872,8 @@ export class ComputeShader {
 
     /**
      * record the dispatch into a command encoder as one compute pass, so that several dispatches can be submitted
-     * together. uniformEntry is the row of the uniforms that have a row per dispatch.
+     * together. uniformEntry is the row of the uniforms that have a row per dispatch, and the buffer of the resources
+     * that have a buffer per dispatch.
      */
     encode(encoder, nx, ny = 1, nz = 1, uniformEntry = 0) {
         const bindGroup = this._checkBindGroups()[uniformEntry];

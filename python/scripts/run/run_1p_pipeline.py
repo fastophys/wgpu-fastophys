@@ -3,7 +3,8 @@ Interactive 1p pipeline of masknmf (OnePhotonCalciumPipeline) on a motion correc
 (OnePhotonPipeline): compress compresses the movie with the spline detrender and filters the compression, demix
 filtered runs the demixing passes on the filtered compression and demix unfiltered those on the compression from the
 signals of the filtered passes, each pass viewed while it runs, and export writes masknmf's DemixingResults of the last
-pass next to the movie. The frame rate sets the windows of the detrenders.
+pass next to the movie. The frame rate sets the windows of the detrenders. With v_folder, compress runs out of core and
+writes V to files there; the demixing then needs V in the GPU memory.
 
 On top: the frames of the movie, the frames of masknmf's PMD array of the compression of the current demixing (the
 filtered compression, then the compression), the local correlation image of the last superpixel initialization with
@@ -42,6 +43,11 @@ frame_rate = 11.0
 n_frames, height, width = movie.shape
 results_path = movie_path.with_name(f"{movie_path.stem}_1p_results.hdf5")
 pipeline = OnePhotonPipeline(movie, frame_rate)
+# optional, for movies whose frames do not fit in the GPU memory: the folder of the files of V of the out-of-core
+# compression and filters (OutOfCoreCompressor, OutOfCoreFilters), None to compress in the GPU memory, and the frames of
+# a chunk of V, None for the default from the free GPU memory
+v_folder = None
+streaming_chunk_frames = None
 
 image_names = ["movie", "pmd", "initialized", "ac", "residual"]
 figure = fpl.Figure(
@@ -265,11 +271,19 @@ def update():
         request = "compressing"
     elif request == "compressing":
         start = time.perf_counter()
-        pipeline.compress()
+        pipeline.compress(v_folder=v_folder, streaming_chunk_frames=streaming_chunk_frames)
         seconds = time.perf_counter() - start
-        show_compression(pipeline.filtered_compression[0])
-        stage = "compressed"
-        status = f"compressed and filtered in {seconds:.1f} s, rank {pipeline.compression[0].rank}"
+        if pipeline.filtered_compression is None:
+            # out of core, V of the filtered compression larger than a binding of the GPU
+            stage = "compressed out of core"
+            status = (
+                f"compressed and filtered out of core in {seconds:.1f} s, rank "
+                f"{pipeline.out_of_core_compression.rank}; V does not fit in the GPU memory for the demixing"
+            )
+        else:
+            show_compression(pipeline.filtered_compression[0])
+            stage = "compressed"
+            status = f"compressed and filtered in {seconds:.1f} s, rank {pipeline.compression[0].rank}"
         request = None
     elif request == "demix filtered":
         iterations = pipeline.demix_filtered()

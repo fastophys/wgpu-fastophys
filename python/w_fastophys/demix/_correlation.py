@@ -184,11 +184,8 @@ class CorrelationImages(GPUComputation):
         self._v_sums = create_empty_buffer(device, 4 * compression.rank)
         noise_std = create_empty_buffer(device, 4 * n_pixels)
         encoder = self._new_encoder()
-        v = compression.temporal_compressed
-        n_frames = compression.n_frames
-        n_frames_padded = compression.n_frames_padded
-        self._encode_cell_gram(encoder, "v", v, v, n_frames_padded, n_frames_padded, self._gram, symmetric=True)
-        self._encode_row_sums(encoder, "v", v, n_frames_padded, 0, n_frames, self._v_sums, compression.rank)
+        n_frames = self.n_frames
+        self._encode_v_gram(encoder)
         self._encode_quadratic_form(
             encoder, "noise_std", self._gram, self._v_sums, 1, n_frames, noise_std, self._unused
         )
@@ -212,6 +209,20 @@ class CorrelationImages(GPUComputation):
             float(noise_term),
         )
         self._submit(encoder)
+
+    @property
+    def n_frames(self) -> int:
+        """the frames over which the correlation images are computed, those of the compression"""
+        return self._compression.n_frames
+
+    def _encode_v_gram(self, encoder: wgpu.GPUCommandEncoder):
+        """the Gram matrices of the rows of V of the columns of U of each cell into _gram, and the row sums of V into
+        _v_sums"""
+        comp = self._compression
+        v = comp.temporal_compressed
+        n_frames_padded = comp.n_frames_padded
+        self._encode_cell_gram(encoder, "v", v, v, n_frames_padded, n_frames_padded, self._gram, symmetric=True)
+        self._encode_row_sums(encoder, "v", v, n_frames_padded, 0, comp.n_frames, self._v_sums, comp.rank)
 
     def _encode_cell_gram(
         self,
@@ -301,18 +312,9 @@ class CorrelationImages(GPUComputation):
         encoder = self._new_encoder()
         gram = self._gram
         if rrp > 0:
-            q0, q1 = signals.buffers["ring_left"], signals.buffers["ring_right"]
-            # X sums all frames and the correction cancels much of V V^T, so more splits and shorter sums in each: for
-            # a ring rank of 40 the default target gives 5 splits of 3904 frames, with twice masknmf's error of uv_norms
-            # (sanity_check_correlation.py)
-            x = self._buffer("x", 4 * comp.rank * rrp)
-            g = self._gemm("x", target_workgroups=2048)
-            g.set_arguments(comp.temporal_compressed, q1, x, comp.rank, rrp, comp.n_frames_padded)
-            g.encode(encoder)
-            h = self._buffer("h", 4 * rrp * rrp)
-            g = self._gemm("h")
-            g.set_arguments(q1, q1, h, rrp, rrp, comp.n_frames_padded)
-            g.encode(encoder)
+            q0 = signals.buffers["ring_left"]
+            x = self._encode_v_q1(encoder, signals)
+            h = self._encode_q1_gram(encoder, signals)
             # q0 H, as q0 H^T: H is exactly symmetric, both entries are the same products in the same order
             y = self._buffer("y", 4 * comp.rank * rrp)
             g = self._gemm("y")
@@ -327,6 +329,54 @@ class CorrelationImages(GPUComputation):
                 )
         self._encode_quadratic_form(encoder, "uv_norms", gram, self._v_sums, 2, 1, self._uv_norms, self._unused)
         self._submit(encoder)
+
+    def _encode_v_q1(self, encoder: wgpu.GPUCommandEncoder, signals: SignalBuffers) -> wgpu.GPUBuffer:
+        """X = V q1^T [rank, ring_rank_padded] with the ring term of signals"""
+        comp = self._compression
+        rrp = signals.ring_rank_padded
+        # X sums all frames and the correction cancels much of V V^T, so more splits and shorter sums in each: for a
+        # ring rank of 40 the default target gives 5 splits of 3904 frames, with twice masknmf's error of uv_norms
+        # (sanity_check_correlation.py)
+        x = self._buffer("x", 4 * comp.rank * rrp)
+        g = self._gemm("x", target_workgroups=2048)
+        q1 = signals.buffers["ring_right"]
+        g.set_arguments(comp.temporal_compressed, q1, x, comp.rank, rrp, comp.n_frames_padded)
+        g.encode(encoder)
+        return x
+
+    def _encode_q1_gram(self, encoder: wgpu.GPUCommandEncoder, signals: SignalBuffers) -> wgpu.GPUBuffer:
+        """H = q1 q1^T [ring_rank_padded, ring_rank_padded] with the ring term of signals"""
+        rrp = signals.ring_rank_padded
+        q1 = signals.buffers["ring_right"]
+        h = self._buffer("h", 4 * rrp * rrp)
+        g = self._gemm("h")
+        g.set_arguments(q1, q1, h, rrp, rrp, self._compression.n_frames_padded)
+        g.encode(encoder)
+        return h
+
+    def _encode_q1_sums(self, encoder: wgpu.GPUCommandEncoder, signals: SignalBuffers) -> wgpu.GPUBuffer:
+        """q1 1 in the first row of a [4, ring_rank_padded] matrix with the ring term of signals"""
+        comp = self._compression
+        rrp = signals.ring_rank_padded
+        q1_sums = self._buffer("q1_sums", 16 * rrp)
+        encoder.clear_buffer(q1_sums)
+        self._encode_row_sums(
+            encoder, "q1", signals.buffers["ring_right"], comp.n_frames_padded, 0, comp.n_frames, q1_sums, n_rows=rrp
+        )
+        return q1_sums
+
+    def _encode_c_q1(
+        self, encoder: wgpu.GPUCommandEncoder, c_tilde: wgpu.GPUBuffer, signals: SignalBuffers
+    ) -> wgpu.GPUBuffer:
+        """c~ q1^T [round_up(n_signals, 4), ring_rank_padded] from the standardized traces c~ of _encode_standardize
+        and the ring term of signals"""
+        n4 = round_up(signals.n_signals, 4)
+        rrp = signals.ring_rank_padded
+        c_q1 = self._buffer("c_q1", 4 * n4 * rrp)
+        g = self._gemm("c_q1")
+        g.set_arguments(c_tilde, signals.buffers["ring_right"], c_q1, n4, rrp, self._compression.n_frames_padded)
+        g.encode(encoder)
+        return c_q1
 
     def set_background_images(self, signals: SignalBuffers):
         """
@@ -344,11 +394,8 @@ class CorrelationImages(GPUComputation):
             encoder.clear_buffer(self._bkgd_corr_img_normalizer)
             self._submit(encoder)
             return
-        q0, q1 = signals.buffers["ring_left"], signals.buffers["ring_right"]
-        h = self._buffer("h", 4 * rrp * rrp)
-        g = self._gemm("h")
-        g.set_arguments(q1, q1, h, rrp, rrp, comp.n_frames_padded)
-        g.encode(encoder)
+        q0 = signals.buffers["ring_left"]
+        h = self._encode_q1_gram(encoder, signals)
         # q0 H, as q0 H^T: H is exactly symmetric, both entries are the same products in the same order
         y = self._buffer("y", 4 * comp.rank * rrp)
         g = self._gemm("y")
@@ -358,9 +405,7 @@ class CorrelationImages(GPUComputation):
         self._encode_cell_gram(encoder, "background", q0, y, rrp, rrp, gram, symmetric=False)
 
         # q0 q1 1: q1 1 in the first row of a [4, rrp] matrix, q0 q1 1 in the first column of [rank, 4]
-        q1_sums = self._buffer("q1_sums", 16 * rrp)
-        encoder.clear_buffer(q1_sums)
-        self._encode_row_sums(encoder, "q1", q1, comp.n_frames_padded, 0, comp.n_frames, q1_sums, n_rows=rrp)
+        q1_sums = self._encode_q1_sums(encoder, signals)
         ring_v = self._buffer("ring_v", 16 * comp.rank)
         g = self._gemm("ring_v")
         g.set_arguments(q0, q1_sums, ring_v, comp.rank, 4, rrp)
@@ -380,7 +425,7 @@ class CorrelationImages(GPUComputation):
             gram,
             background_sums,
             0,
-            comp.n_frames,
+            self.n_frames,
             self._bkgd_corr_img_normalizer,
             self._bkgd_corr_img_mean,
         )
@@ -405,6 +450,72 @@ class CorrelationImages(GPUComputation):
         )
         shader.encode(encoder, n)
         return c_tilde, stats, max_abs
+
+    def _encode_w(
+        self,
+        encoder: wgpu.GPUCommandEncoder,
+        key: str,
+        c_tilde: wgpu.GPUBuffer,
+        signals: np.ndarray,
+        out: wgpu.GPUBuffer,
+    ):
+        """
+        W = V c~ [rank, round_up(signals.size, 4)] of the signals ``signals``, all signals or the last ones, from their
+        rows of the standardized traces c~ of _encode_standardize, into out
+        """
+        comp = self._compression
+        n_frames_padded = comp.n_frames_padded
+        n4 = round_up(signals.size, 4)
+        if signals.size > 0 and signals[0] > 0:
+            # the rows of c~ of the last signals, in a buffer of their own
+            source = self._buffer(f"{key}_c_tilde", 4 * n4 * n_frames_padded)
+            encoder.clear_buffer(source)
+            encoder.copy_buffer_to_buffer(
+                c_tilde, 4 * int(signals[0]) * n_frames_padded, source, 0, 4 * signals.size * n_frames_padded
+            )
+            c_tilde = source
+        # 8 splits of the frames: the residual normalizer cancels much of each pixel's energy, with 1 split its error
+        # was 5 times masknmf's (sanity_check_residual.py). The splits add into W, their partial products would be
+        # 8 times its size
+        g = self._gemm(key, n_splits=8, accumulate_splits=True)
+        g.set_arguments(comp.temporal_compressed, c_tilde, out, comp.rank, n4, n_frames_padded)
+        g.encode(encoder)
+
+    def _encode_trace_products(
+        self,
+        encoder: wgpu.GPUCommandEncoder,
+        key: str | None,
+        signals: SignalBuffers,
+        c_tilde: wgpu.GPUBuffer,
+        graph: tuple[np.ndarray, np.ndarray],
+        graph_buffers: tuple[wgpu.GPUBuffer, wgpu.GPUBuffer],
+        products: wgpu.GPUBuffer,
+        self_products: wgpu.GPUBuffer | None,
+    ):
+        """
+        products[e] = c_s . c~_i for each edge e = (i, s) of the graph (neighbor_ptr, neighbors) of the signals, on the
+        host and in graph_buffers, and self_products[i] = c_i . c~_i if self_products is given (trace_products.wgsl),
+        from the standardized traces c~ of _encode_standardize
+        """
+        comp = self._compression
+        constants = {"n4": comp.n_frames_padded // 4}
+        if self_products is None:
+            constants["compute_self_products"] = False
+        shader = self._shader("trace_products", key, reductions=True)
+        set_constants_and_resources(
+            shader,
+            constants,
+            {
+                0: signals.buffers["temporal_demixed"],
+                1: c_tilde,
+                2: graph_buffers[0],
+                3: graph_buffers[1],
+                4: products,
+                5: self._unused if self_products is None else self_products,
+            },
+        )
+        shader.set_uniform(6, np.array([signals.n_signals, 0, 0, 0], dtype=np.uint32))
+        shader.encode(encoder, *dispatch_grid(signals.n_signals))
 
     def _next_w(self, nbytes: int) -> wgpu.GPUBuffer:
         """the other of the two buffers of W, so that the previous W can be read while the next one is written"""
@@ -436,12 +547,7 @@ class CorrelationImages(GPUComputation):
         # which overwrites those of the last update_residual
         self._residual_buffers = None
         w = self._next_w(4 * comp.rank * n4)
-        # 8 splits of the frames: the residual normalizer cancels much of each pixel's energy, with 1 split its error
-        # was 5 times masknmf's (sanity_check_residual.py). The splits add into W, their partial products would be
-        # 8 times its size
-        g = self._gemm("w", n_splits=8, accumulate_splits=True)
-        g.set_arguments(comp.temporal_compressed, c_tilde, w, comp.rank, n4, comp.n_frames_padded)
-        g.encode(encoder)
+        self._encode_w(encoder, "w", c_tilde, np.arange(n), w)
         self._w = (w, n4)
         bits = self._buffer("bits", 4 * n * row_words)
         encoder.clear_buffer(bits)
@@ -527,7 +633,6 @@ class CorrelationImages(GPUComputation):
         n = signals.n_signals
         n4 = round_up(n, 4)
         rank = comp.rank
-        n_frames_padded = comp.n_frames_padded
         preserved = np.arange(n) if preserved is None else np.asarray(preserved)
         n_added = n - preserved.size
 
@@ -539,16 +644,9 @@ class CorrelationImages(GPUComputation):
         added_n4 = round_up(n_added, 4)
         w_added = self._unused
         if n_added > 0:
-            added_c_tilde = self._buffer("added_c_tilde", 4 * added_n4 * n_frames_padded)
-            encoder.clear_buffer(added_c_tilde)
-            encoder.copy_buffer_to_buffer(
-                c_tilde, 4 * preserved.size * n_frames_padded, added_c_tilde, 0, 4 * n_added * n_frames_padded
-            )
             w_added = self._buffer("w_added", 4 * rank * added_n4)
             # 8 splits as for W in get_merge_pairs, the default target gives 1 split for 257 or more signals
-            g = self._gemm("w_added", n_splits=8, accumulate_splits=True)
-            g.set_arguments(comp.temporal_compressed, added_c_tilde, w_added, rank, added_n4, n_frames_padded)
-            g.encode(encoder)
+            self._encode_w(encoder, "w_added", c_tilde, np.arange(preserved.size, n), w_added)
         w = self._next_w(4 * rank * n4)
         shader = self._shader("assemble_columns")
         set_constants_and_resources(
@@ -565,11 +663,8 @@ class CorrelationImages(GPUComputation):
         w_prime = w
         v_prime = self._v_sums
         if rrp > 0:
-            q0, q1 = b["ring_left"], b["ring_right"]
-            c_q1 = self._buffer("c_q1", 4 * n4 * rrp)
-            g = self._gemm("c_q1")
-            g.set_arguments(c_tilde, q1, c_q1, n4, rrp, n_frames_padded)
-            g.encode(encoder)
+            q0 = b["ring_left"]
+            c_q1 = self._encode_c_q1(encoder, c_tilde, signals)
             ring_w = self._buffer("ring_w", 4 * rank * n4)
             g = self._gemm("ring_w")
             g.set_arguments(q0, c_q1, ring_w, rank, n4, rrp)
@@ -578,9 +673,7 @@ class CorrelationImages(GPUComputation):
             self._encode_x_sub_y(encoder, "w_prime", w, ring_w, w_prime, rank * n4, 1)
 
             # q1 1 in the first row of a [4, rrp] matrix, q0 q1 1 in the first column of [rank, 4]
-            q1_sums = self._buffer("q1_sums", 16 * rrp)
-            encoder.clear_buffer(q1_sums)
-            self._encode_row_sums(encoder, "q1", q1, n_frames_padded, 0, comp.n_frames, q1_sums, n_rows=rrp)
+            q1_sums = self._encode_q1_sums(encoder, signals)
             ring_v = self._buffer("ring_v", 16 * rank)
             g = self._gemm("ring_v")
             g.set_arguments(q0, q1_sums, ring_v, rank, 4, rrp)
@@ -591,30 +684,25 @@ class CorrelationImages(GPUComputation):
         # c_s . c~_i for the signals that overlap
         products = self._buffer("products", 4 * s["neighbors"].size)
         self_products = self._buffer("self_products", 4 * n)
-        shader = self._shader("trace_products", reductions=True)
-        set_constants_and_resources(
-            shader,
-            {"n4": n_frames_padded // 4},
-            {
-                0: b["temporal_demixed"],
-                1: c_tilde,
-                2: b["neighbor_ptr"],
-                3: b["neighbors"],
-                4: products,
-                5: self_products,
-            },
+        self._encode_trace_products(
+            encoder,
+            None,
+            signals,
+            c_tilde,
+            (s["neighbor_ptr"], s["neighbors"]),
+            (b["neighbor_ptr"], b["neighbors"]),
+            products,
+            self_products,
         )
-        shader.set_uniform(6, np.array([n, 0, 0, 0], dtype=np.uint32))
-        shader.encode(encoder, *dispatch_grid(n))
 
-        noise_term = np.float32(comp.n_frames) * np.float32(self._robust_noise) ** 2
+        noise_term = np.float32(self.n_frames) * np.float32(self._robust_noise) ** 2
         sizes = np.array([n4, 0], dtype=np.uint32)
         sizes[1:] = np.array([noise_term], dtype=np.float32).view(np.uint32)
         n_pixels = self._n_pixels
         norm2 = self._buffer("norm2", 4 * n_pixels)
         x_entries = self._buffer("x_entries", 4 * s["a_pixels"].size)
         uv_sums = self._buffer("uv_sums", 4 * n_pixels)
-        constants = {"cell_size": comp.cell_size, "n_cells_x": comp.n_cells[1], "n_frames": float(comp.n_frames)}
+        constants = {"cell_size": comp.cell_size, "n_cells_x": comp.n_cells[1], "n_frames": float(self.n_frames)}
         shader = self._shader("residual_pixels", entry_point="residual_pixels_x")
         set_constants_and_resources(
             shader,
@@ -763,21 +851,16 @@ class CorrelationImages(GPUComputation):
         neighbor_ptr_buffer = create_buffer(device, neighbor_ptr.astype(np.uint32))
         neighbors_buffer = create_buffer(device, neighbors.astype(np.uint32))
         products = self._buffer("dilated_products", 4 * neighbors.size)
-        shader = self._shader("trace_products", "dilated", reductions=True)
-        set_constants_and_resources(
-            shader,
-            {"n4": comp.n_frames_padded // 4, "compute_self_products": False},
-            {
-                0: b["temporal_demixed"],
-                1: self._residual_buffers["c_tilde"],
-                2: neighbor_ptr_buffer,
-                3: neighbors_buffer,
-                4: products,
-                5: self._unused,
-            },
+        self._encode_trace_products(
+            encoder,
+            "dilated",
+            signals,
+            self._residual_buffers["c_tilde"],
+            (neighbor_ptr, neighbors),
+            (neighbor_ptr_buffer, neighbors_buffer),
+            products,
+            None,
         )
-        shader.set_uniform(6, np.array([n, 0, 0, 0], dtype=np.uint32))
-        shader.encode(encoder, *dispatch_grid(n))
         values = self._buffer("dilated_values", 4 * pixels.size)
         dilated_x = self._buffer("dilated_x", 4 * pixels.size)
         dilated_ptr_buffer = create_buffer(device, dilated_ptr.astype(np.uint32))

@@ -1,8 +1,9 @@
 """
 Copies the browser version into one folder, ready to upload to a static web server with HTTPS, in the layout of the
 repository: the page of js/ (index.html, src/ and vendor/) without the documentation, the tests and the npm files of
-js/, the WGSL kernels of kernels/ that src/core/gpu.js loads from ../../../kernels/, and the files that js/index.html
-loads from js/node_modules/ with the modules that they import and the licenses of their packages. At the top and in
+js/, the WGSL kernels of kernels/ and kernels/out_of_core/ that src/core/gpu.js loads from ../../../kernels/, and the
+files that js/index.html loads from js/node_modules/ with the modules that they import and the licenses of their
+packages. At the top and in
 every other folder without one, an index.html that opens js/, so that no web server lists the files of a folder: only
 the page of js/ can be browsed. The files that the page loads stay public, as a browser must load them. At the top, an
 .htaccess file gives every file the header "Cache-Control: no-store" on an Apache web server with mod_headers, so that
@@ -106,7 +107,8 @@ def main():
         add_umami(destination / "js" / "index.html", os.environ["UMAMI_WEBSITE_ID"])
     for folder in ("src", "vendor"):
         shutil.copytree(PAGE / folder, destination / "js" / folder)
-    for source in (REPOSITORY / "kernels").glob("*.wgsl"):
+    # the kernels, those of the out-of-core compression in kernels/out_of_core/ too
+    for source in (REPOSITORY / "kernels").rglob("*.wgsl"):
         copy(source, destination)
 
     # the scripts and modules of index.html in node_modules, and the licenses of their packages

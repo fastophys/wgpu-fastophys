@@ -38,12 +38,26 @@ const SIGNS = { unconstrained: 0, positive: 1, negative: 2 };
  * given, the statistics of each trace (trace_statistics_workgroup.wgsl, which needs no subgroups) and the correlations
  * with the pixels to the left and above (neighbor_correlations_bounds.wgsl, the row above from the previous band), then
  * the means (neighbor_average.wgsl). A band is nCells[1] cells wide, its pixels outside the field of view have traces
- * of 0 and no correlations. At most 32768 frames. Each band is a submission of its own, and the detrender of a band
- * several, of the traces of the measured time (SplineDetrender.nextSubmissionTraces), and in Safari each
+ * of 0 and no correlations. At most getMaxFrames frames. Each band is a submission of its own, and the detrender of a
+ * band several, of the traces of the measured time (SplineDetrender.nextSubmissionTraces), and in Safari each
  * submission waits until at most two are in flight (_submitAndWait): Windows resets the GPU when a submission runs for
  * 2 s, and Safari 27.2 lost the device when a submission waited 3 s behind the bands before it.
  */
 export class LocalCorrelationImage extends GPUComputation {
+    // the kernels of the residual traces of a band, of the statistics of the traces and of the correlations of adjacent
+    // pixels, files of kernels/ without their extension, which a subclass can replace with kernels of the same values
+    _residualTracesKernel = "residual_traces_bounds";
+    _traceStatisticsKernel = "trace_statistics_workgroup";
+    _neighborCorrelationsKernel = "neighbor_correlations_bounds";
+
+    /**
+     * the most frames of a trace that trace_statistics_workgroup.wgsl holds on the device: 8 vec4s of frames per
+     * invocation of a workgroup
+     */
+    static getMaxFrames() {
+        return 4 * 8 * getDevice().limits.maxComputeInvocationsPerWorkgroup;
+    }
+
     /**
      * compression: CompressionBuffers. nFrameGroups: the frames of the correlations are split into this many groups,
      * summed by separate workgroups
@@ -54,8 +68,7 @@ export class LocalCorrelationImage extends GPUComputation {
         this._nGroups = nFrameGroups;
         const [height, width] = compression.fovShape;
         const nPixels = height * width;
-        // 8 vec4s of frames per invocation of a workgroup
-        const maxFrames = 4 * 8 * getDevice().limits.maxComputeInvocationsPerWorkgroup;
+        const maxFrames = LocalCorrelationImage.getMaxFrames();
         if (compression.nFramesPadded > maxFrames) {
             throw new Error(
                 `trace_statistics_workgroup.wgsl holds at most ${maxFrames} frames per trace on this device, got ` +
@@ -80,9 +93,13 @@ export class LocalCorrelationImage extends GPUComputation {
      * The local correlation image of the residual U V - a c^T - U q0 q1 of signals (SignalBuffers) with their ring
      * term, or of U V without signals, with masknmf's robust noise term noise (CorrelationImages.robustNoise), the
      * residual traces detrended by detrender (SplineDetrender) if given. A madThreshold of 0 keeps all frames whatever
-     * the sign, as masknmf does. Resolves once the last band is submitted.
+     * the sign, as masknmf does. Resolves once the last band is submitted. onBand(done, nBands), if given, is called
+     * once the GPU has run each band, without a wait for it: an error of onBand is ignored.
      */
-    async compute(noise, { madThreshold = 1, sign = "unconstrained", signals = null, detrender = null } = {}) {
+    async compute(
+        noise,
+        { madThreshold = 1, sign = "unconstrained", signals = null, detrender = null, onBand = null } = {}
+    ) {
         const comp = this._compression;
         if (!(sign in SIGNS)) {
             throw new Error(`sign must be one of ${Object.keys(SIGNS).join(", ")}, got: ${sign}`);
@@ -129,7 +146,7 @@ export class LocalCorrelationImage extends GPUComputation {
 
         // the band of each dispatch, and whether a band is above it
         const bands = Array.from({ length: nCellsY }, (_, band) => new Uint32Array([band, band > 0 ? 1 : 0, 0, 0]));
-        const traces = this._shader("residual_traces_bounds");
+        const traces = this._shader(this._residualTracesKernel);
         setConstantsAndResources(
             traces,
             { cell_size: cellSize, n_cells_x: nCellsX, height, width, max_cell_cols: comp.maxCellCols, n4 },
@@ -147,7 +164,7 @@ export class LocalCorrelationImage extends GPUComputation {
             }
         );
         traces.setUniform(10, bands);
-        const statistics = this._shader("trace_statistics_workgroup", null, { reductions: true });
+        const statistics = this._shader(this._traceStatisticsKernel, null, { reductions: true });
         // invocations per trace, the smallest power of two of at least 64 with at most 8 vec4s of frames each
         const wgSize = Math.max(64, nextPowerOfTwo(Math.ceil(n4 / 8)));
         setConstantsAndResources(
@@ -165,7 +182,7 @@ export class LocalCorrelationImage extends GPUComputation {
         // T s^2 in float32, as masknmf computes it, passed as its bits
         const noiseTerm = new Float32Array([Math.fround(comp.nFrames) * Math.fround(Math.fround(noise) ** 2)]);
         statistics.setUniform(2, new Uint32Array([nBandPixels, new Uint32Array(noiseTerm.buffer)[0], 0, 0]));
-        const correlations = this._shader("neighbor_correlations_bounds");
+        const correlations = this._shader(this._neighborCorrelationsKernel);
         const constants = {
             cell_size: cellSize,
             n_cells_x: nCellsX,
@@ -178,7 +195,7 @@ export class LocalCorrelationImage extends GPUComputation {
         };
         // the vec4s of frames staged at once, as many as the workgroup memory of the device holds
         const chunks = Array.from({ length: 8 }, (_, i) => 8 - i);
-        constants.chunk4 = getFittingConstant("neighbor_correlations_bounds.wgsl", constants, "chunk4", chunks);
+        constants.chunk4 = getFittingConstant(`${this._neighborCorrelationsKernel}.wgsl`, constants, "chunk4", chunks);
         setConstantsAndResources(correlations, constants, {
             0: this._traces,
             1: this._carryTraces,
@@ -212,6 +229,10 @@ export class LocalCorrelationImage extends GPUComputation {
             encoder.copyBufferToBuffer(this._traces, 16 * lastRow * n4, this._carryTraces, 0, 16 * bandWidth * n4);
             encoder.copyBufferToBuffer(this._stats, 16 * lastRow, this._carryStats, 0, 16 * bandWidth);
             const waiting = this._submitAndWait(encoder);
+            if (onBand !== null) {
+                const done = band + 1;
+                getDevice().queue.onSubmittedWorkDone().then(() => onBand(done, nCellsY)).catch(() => {});
+            }
             if (waiting !== null) {
                 await waiting;
             }

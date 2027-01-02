@@ -12,7 +12,7 @@ js/vendor/oasis.LICENSE. These files are under the GPL-3.0:
     kernels/trace_decay.wgsl
     kernels/oasis_ar1.wgsl
 
-Their source code, with that of the rest of the app, is at https://github.com/fastophys/stupid-fast-ophys.
+Their source code, with that of the rest of the app, is at https://github.com/fastophys/wgpu-fastophys.
 
 Everything else is licensed under the PolyForm Noncommercial License 1.0.0
 (https://polyformproject.org/licenses/noncommercial/1.0.0), whose text is in LICENSE: free for noncommercial use,

@@ -429,28 +429,58 @@ def compute_shader_objects():
 
 
 @figure
-def uniform_rows():
-    """the uniform buffer of temporal_hals.wgsl with one row per group, and the dispatch that reads each row"""
-    fig, ax = new_figure(34, 13.6)
+def uniform_rows(sets: bool = False):
+    """
+    the uniform buffer of temporal_hals.wgsl with one row per group, and the dispatch that reads each row; with sets,
+    in the names of docs/optimizations_demixing.md: the groups as sets of signals, and the list of the signals of all
+    groups in place of the bind groups and the calls of encode
+    """
+    fig, ax = new_figure(34, 15.0 if sets else 13.6)
     left, cell, top, h = 4.0, 2.4, 2.2, 1.3
     words = ["start\n= 0", "count\n= 2", "", "", "", "", "", "", "start\n= 2", "count\n= 1", "", ""]
     for i, label in enumerate(words):
         box(ax, left + i * cell, top, cell, h, label, fill="white" if label else LIGHT, size=8)
         text(ax, left + (i + 0.5) * cell, top + h + 0.45, str(4 * i), size=7.5)
     text(ax, left - 0.3, top + h + 0.45, "byte", size=7.5, ha="right")
-    bracket(ax, left + 0.05, left + 4 * cell - 0.05, top - 0.1, "row 0, offset 0: group 0")
-    bracket(ax, left + 8 * cell + 0.05, left + 12 * cell - 0.05, top - 0.1, "row 1, offset 32: group 1")
+    groups = ["the group {0, 2}", "the group {1}"] if sets else ["group 0", "group 1"]
+    bracket(ax, left + 0.05, left + 4 * cell - 0.05, top - 0.1, f"row 0, offset 0: {groups[0]}")
+    bracket(ax, left + 8 * cell + 0.05, left + 12 * cell - 0.05, top - 0.1, f"row 1, offset 32: {groups[1]}")
     text(ax, left + 6 * cell, top - 0.55, "padding to the\noffset alignment", size=7.5)
-    for g, (count, signals) in enumerate([(2, "signals 0 and 2"), (1, "signal 1")]):
-        x = left + 8 * g * cell
-        box(ax, x, 6.0, 4 * cell, 1.6, f"bind group {g}: the 16 bytes\nat offset {32 * g}", size=8.5, lw=1.2)
-        arrow(ax, (x + 2 * cell, 6.0), (x + 2 * cell, top + h + 0.85))
-        box(ax, x - 1.0, 9.4, 4 * cell + 2.0, 2.0, "", lw=1.4)
-        text(ax, x + 2 * cell, 10.0, f"encode(encoder, nx, {count},", family="monospace", size=8.5)
-        text(ax, x + 2 * cell, 10.8, f"       uniform_entry={g})", family="monospace", size=8.5)
-        text(ax, x + 2 * cell, 12.2, f"group {g}: the workgroups of {signals}", size=8.5)
-        arrow(ax, (x + 2 * cell, 9.4), (x + 2 * cell, 7.6))
-    save(fig, "uniform_rows")
+    if sets:
+        # the dispatch of each group reads its row, and its workgroups update the signals of the group, which they find
+        # in the list of the signals of all groups: three positions of the list, each as wide as a row
+        lt, lw = 9.8, 4 * cell
+        for g, (positions, x) in enumerate([((0, 1), left), ((2,), left + 8 * cell)]):
+            box(ax, x, 6.0, 4 * cell, 1.6, f"the dispatch of temporal_hals\nfor {groups[g]}", size=8.5, lw=1.4)
+            arrow(ax, (x + 2 * cell, 6.0), (x + 2 * cell, top + h + 0.85))
+            for p in positions:
+                arrow(ax, (x + 2 * cell + 2.4 * (p - positions[0]), 7.6), (left + (p + 0.5) * lw, lt))
+        for p, signal in enumerate([0, 2, 1]):
+            box(ax, left + p * lw, lt, lw, h, f"signal {signal}", size=8.5)
+            text(ax, left + (p + 0.5) * lw, lt + h + 0.45, str(p), size=7.5)
+        text(ax, left - 0.3, lt + h / 2, "list", size=8.5, ha="right")
+        text(ax, left - 0.3, lt + h + 0.45, "position", size=7.5, ha="right")
+        for k, line in enumerate(["list: the signals of all groups, group after group",
+                                  "start: the position of the first signal of the group in the list",
+                                  "count: the number of signals of the group"]):
+            text(ax, left, lt + h + 1.5 + 0.8 * k, line, size=8.5, ha="left")
+    else:
+        for g, (count, signals) in enumerate([(2, "signals 0 and 2"), (1, "signal 1")]):
+            x = left + 8 * g * cell
+            box(ax, x, 6.0, 4 * cell, 1.6, f"bind group {g}: the 16 bytes\nat offset {32 * g}", size=8.5, lw=1.2)
+            arrow(ax, (x + 2 * cell, 6.0), (x + 2 * cell, top + h + 0.85))
+            box(ax, x - 1.0, 9.4, 4 * cell + 2.0, 2.0, "", lw=1.4)
+            text(ax, x + 2 * cell, 10.0, f"encode(encoder, nx, {count},", family="monospace", size=8.5)
+            text(ax, x + 2 * cell, 10.8, f"       uniform_entry={g})", family="monospace", size=8.5)
+            text(ax, x + 2 * cell, 12.2, f"group {g}: the workgroups of {signals}", size=8.5)
+            arrow(ax, (x + 2 * cell, 9.4), (x + 2 * cell, 7.6))
+    save(fig, "uniform_rows_sets" if sets else "uniform_rows")
+
+
+@figure
+def uniform_rows_sets():
+    """uniform_rows in the names of docs/optimizations_demixing.md"""
+    uniform_rows(sets=True)
 
 
 # gemm_nt
@@ -968,24 +998,25 @@ def tile_column_vec4s():
 
 
 @figure
-def signal_supports():
+def signal_supports(cells: tuple[str, str] = ("cell (0, 0)", "cell (0, 1)"),
+                    note: str = "Pixels 0 to 31 of row 0. The dark pixels are the support of each signal.",
+                    number_size: float = 6, name: str = "signal_supports", save_figure=save):
     """the supports of the three signals of the example, in row 0 of a frame"""
     fig, ax = new_figure(32, 6.4)
     left, top, px, h = 5.4, 1.4, 0.8, 0.8
     supports = {0: [5, 6, 9], 1: [6, 7], 2: [20, 21, 22, 23]}
     for p in range(32):
-        text(ax, left + (p + 0.5) * px, top - 0.35, str(p), size=6)
+        text(ax, left + (p + 0.5) * px, top - 0.35, str(p), size=number_size)
     for s, pixels in supports.items():
         y = top + s * h
         text(ax, left - 0.3, y + h / 2, f"signal {s}", size=8, ha="right")
         for p in range(32):
             box(ax, left + p * px, y, px, h, fill=DARK if p in pixels else "white", lw=0.5)
     y = top + 3 * h + 0.2
-    bracket(ax, left + 0.05, left + 16 * px - 0.05, y, "cell (0, 0)", below=True)
-    bracket(ax, left + 16 * px + 0.05, left + 32 * px - 0.05, y, "cell (0, 1)", below=True)
-    text(ax, left + 16 * px, y + 1.6, "Pixels 0 to 31 of row 0. The dark pixels are the support of each signal.",
-         size=8.5)
-    save(fig, "signal_supports")
+    bracket(ax, left + 0.05, left + 16 * px - 0.05, y, cells[0], below=True)
+    bracket(ax, left + 16 * px + 0.05, left + 32 * px - 0.05, y, cells[1], below=True)
+    text(ax, left + 16 * px, y + 1.6, note, size=8.5)
+    save_figure(fig, name)
 
 
 @figure
@@ -1016,20 +1047,23 @@ def signal_entries():
 
 
 @figure
-def signal_pairs():
+def signal_pairs(pairs: tuple[str, ...] = ("pair 0: signal 0,\nblock at cell (0, 0)",
+                                           "pair 1: signal 1,\nblock at cell (0, 0)",
+                                           "pair 2: signal 2,\nblock at cell (0, 0)",
+                                           "pair 3: signal 2,\nblock at cell (0, 1)"),
+                 values: tuple[str, ...] = ("values 0 to 19", "values 20 to 39", "values 40 to 59", "values 60 to 79"),
+                 note: str = "pair_value_offsets: 0, 20, 40 and 60, for blocks of 20 columns",
+                 name: str = "signal_pairs", save_figure=save):
     """the pairs of signals and blocks, and where the values of each pair start"""
     fig, ax = new_figure(32, 5.8)
     left, w, h = 1.0, 7.5, 1.3
     shade = [GRAY if s == 2 else (LIGHT if s == 1 else "white") for s in (0, 1, 2, 2)]
-    pairs = ["pair 0: signal 0,\nblock at cell (0, 0)", "pair 1: signal 1,\nblock at cell (0, 0)",
-             "pair 2: signal 2,\nblock at cell (0, 0)", "pair 3: signal 2,\nblock at cell (0, 1)"]
     strip(ax, left, 0.8, pairs, w, h, shade, size=8)
-    strip(ax, left, 0.8 + h + 0.5, ["values 0 to 19", "values 20 to 39", "values 40 to 59", "values 60 to 79"],
-          w, 1.0, shade, size=8)
+    strip(ax, left, 0.8 + h + 0.5, values, w, 1.0, shade, size=8)
     for i in range(4):
         arrow(ax, (left + (i + 0.5) * w, 0.8 + h), (left + (i + 0.5) * w, 0.8 + h + 0.5))
-    text(ax, left + 2 * w, 0.8 + h + 2.2, "pair_value_offsets: 0, 20, 40 and 60, for blocks of 20 columns", size=8.5)
-    save(fig, "signal_pairs")
+    text(ax, left + 2 * w, 0.8 + h + 2.2, note, size=8.5)
+    save_figure(fig, name)
 
 
 @figure
@@ -1871,6 +1905,46 @@ def local_correlation_bands():
 
 
 @figure
+def local_correlation_bands_sets():
+    """
+    local_correlation_bands in the set notation of docs/optimizations_demixing.md: the bands H_0, H_1, H_2 and H_31,
+    each the 32 cells C_{16h,0} to C_{16h,496} of the frame rows 16h to 16h + 15, and frame row 15, the last frame row
+    of H_0, that H_1 needs
+    """
+    fig, ax = new_figure(31.6, 13.4)
+    left, top, s = 8.0, 0.9, 2.1
+    bands = [0, 1, 2, None, 31]
+    first_columns = [0, 16, 32, None, 496]
+    for b, h in enumerate(bands):
+        y = top + b * s
+        if h is None:
+            text(ax, left - 2.0, y + s / 2, "⋮", size=9)
+            for c, n0 in enumerate(first_columns):
+                if n0 is not None:
+                    text(ax, left + (c + 0.5) * s, y + s / 2, "⋮", size=9)
+            continue
+        text(ax, left - 0.3, y + s / 2, rf"$\mathcal{{H}}_{{{h}}}$: frame rows {16 * h} to {16 * h + 15}", size=8.5,
+             ha="right")
+        for c, n0 in enumerate(first_columns):
+            if n0 is None:
+                text(ax, left + (c + 0.5) * s, y + s / 2, "⋯", size=9)
+                continue
+            box(ax, left + c * s, y, s, s, fill=GRAY if h == 1 else "white", lw=0.8)
+            text(ax, left + (c + 0.5) * s, y + s / 2, rf"$\mathcal{{C}}_{{{16 * h},{n0}}}$", size=8)
+    # frame row 15, the last frame row of H_0
+    for c, n0 in enumerate(first_columns):
+        if n0 is not None:
+            ax.add_patch(Rectangle((left + c * s, top + s - s / 16), s, s / 16, facecolor=BLACK, edgecolor="none"))
+    right = left + 5 * s
+    callout(ax, r"frame row 15, the last frame row of $\mathcal{H}_0$", (right, top + s - s / 32),
+            (right + 5.6, top + 0.2), size=8.5)
+    callout(ax, r"a cell: $16 \times 16$ pixels", (right, top + 2.5 * s), (right + 5.6, top + 2.5 * s), size=8.5)
+    text(ax, left - 4.6, top + 5 * s + 0.8, r"For the gray band $\mathcal{H}_1$, GPU memory holds its residual traces "
+                                           r"and those of the black frame row above it.", size=8.5, ha="left")
+    save_svg_and_png(fig, "local_correlation_bands_sets")
+
+
+@figure
 def residual_traces_pixels():
     """the 256 pixels of a cell, numbered by the invocation of residual_traces that computes them"""
     fig, ax = new_figure(24.6, 13.4)
@@ -1960,47 +2034,132 @@ def trace_statistics_slots():
 
 
 @figure
-def neighbor_pairs():
-    """the 8 neighbors of pixel x and the pixel that stores the sum of each of them with x"""
+def trace_statistics_slots_sets():
+    """
+    trace_statistics_slots for a trace of 11,796 frames, in the words of docs/optimizations_demixing.md: its 2,949 vec4s
+    in 512 invocations, every 512th vec4 in the 6 slots of an invocation, slot 5 only in the invocations 0 to 388
+    """
+    n4, wg_size = 2949, 512
+    fig, ax = new_figure(32.4, 10.8)
+    left, top, h = 4.2, 1.2, 1.2
+    # the columns of the invocations, and narrow columns of dots between them
+    columns = [0, 1, 2, None, 388, 389, None, 511]
+    widths = [1.8 if lid is None else 4.0 for lid in columns]
+    x = left
+    for lid, w in zip(columns, widths):
+        text(ax, x + w / 2, top - 0.5, "..." if lid is None else f"invocation {lid}", size=8)
+        for slot in range(6):
+            y = top + slot * h
+            v = None if lid is None else lid + wg_size * slot
+            if v is None:
+                text(ax, x + w / 2, y + h / 2, "...", size=8)
+            elif v >= n4:
+                box(ax, x, y, w, h, "no frames", fill=LIGHT, size=8)
+            else:
+                mine = lid == 0
+                box(ax, x, y, w, h, f"frames\n{4 * v:,} to {4 * v + 3:,}", fill=DARK if mine else "white", size=8,
+                    color="white" if mine else BLACK)
+        x += w
+    for slot in range(6):
+        text(ax, left - 0.3, top + (slot + 0.5) * h, f"slot {slot}", size=8, ha="right")
+    for i, line in enumerate(["A trace of 11,796 frames is 2,949 vec4s. Each box is a vec4 of 4 frames, and each "
+                              "invocation holds every 512th vec4",
+                              "of the trace in its slots. Slot 5 holds a vec4 of the trace only in the invocations 0 "
+                              "to 388. Invocation 0 holds the dark vec4s."]):
+        text(ax, 1.0, top + 6 * h + 0.9 + 0.75 * i, line, size=8.5, ha="left")
+    save(fig, "trace_statistics_slots_sets")
+
+
+@figure
+def neighbor_pairs(set_notation: bool = False):
+    """
+    the 8 neighbors of pixel x and the pixel that stores the sum of each of them with x; with set_notation, in the
+    notation of docs/optimizations_demixing.md: the adjacent pixels A_x, numbered with the 512 pixels of a frame row,
+    and the pixel that holds each sum
+    """
     fig, ax = new_figure(24.6, 10.6)
     left, top, s = 2.0, 1.4, 2.6
-    cells = {
-        (0, 0): ("x − w − 1", "at x:\nup left"), (0, 1): ("x − w", "at x:\nup"),
-        (0, 2): ("x − w + 1", "at x:\nup right"),
-        (1, 0): ("x − 1", "at x:\nleft"), (1, 2): ("x + 1", "at x + 1:\nleft"),
-        (2, 0): ("x + w − 1", "at x + w − 1:\nup right"), (2, 1): ("x + w", "at x + w:\nup"),
-        (2, 2): ("x + w + 1", "at x + w + 1:\nup left"),
-    }
+    if set_notation:
+        cells = {
+            (0, 0): ("$x - 513$", "at $x$:\nabove left"), (0, 1): ("$x - 512$", "at $x$:\nabove"),
+            (0, 2): ("$x - 511$", "at $x$:\nabove right"),
+            (1, 0): ("$x - 1$", "at $x$:\nleft"), (1, 2): ("$x + 1$", "at $x + 1$:\nleft"),
+            (2, 0): ("$x + 511$", "at $x + 511$:\nabove right"), (2, 1): ("$x + 512$", "at $x + 512$:\nabove"),
+            (2, 2): ("$x + 513$", "at $x + 513$:\nabove left"),
+        }
+        center, pixel_style, stored_size = "$x$", {"size": 9.5}, 8
+        notes = [r"Each box is a pixel. The 8 boxes around $x$ are the",
+                 r"pixels of $\mathcal{A}_x$. A frame row has 512 pixels, so",
+                 r"$x - 512$ is the pixel above $x$.", "",
+                 "A box gives the pixel that holds the sum of the box's pixel",
+                 "with $x$, and which of the four sums of that pixel it is.", "",
+                 "neighbor_correlations computes the four sums of $x$ with",
+                 "the gray pixels, and $x$ holds them. The pixels to its right,",
+                 "below it, below left and below right hold the other four",
+                 "sums of $x$."]
+    else:
+        cells = {
+            (0, 0): ("x − w − 1", "at x:\nup left"), (0, 1): ("x − w", "at x:\nup"),
+            (0, 2): ("x − w + 1", "at x:\nup right"),
+            (1, 0): ("x − 1", "at x:\nleft"), (1, 2): ("x + 1", "at x + 1:\nleft"),
+            (2, 0): ("x + w − 1", "at x + w − 1:\nup right"), (2, 1): ("x + w", "at x + w:\nup"),
+            (2, 2): ("x + w + 1", "at x + w + 1:\nup left"),
+        }
+        center, pixel_style, stored_size = "x", {"size": 7.5, "weight": "bold"}, 7
+        notes = ["Each box is a pixel, and w is the number of pixels in a row.",
+                 "A box gives the pixel that stores the sum of the box's pixel",
+                 "with x, and which of the four sums of that pixel it is.", "",
+                 "neighbor_correlations computes the four sums of x with",
+                 "the gray pixels. Each of the other four sums of x is a",
+                 "sum of a neighbor of x, stored at that neighbor."]
     for r in range(3):
         for c in range(3):
             x, y = left + c * s, top + r * s
             if (r, c) == (1, 1):
-                box(ax, x, y, s, s, "x", fill=DARK, size=11, color="white")
+                box(ax, x, y, s, s, center, fill=DARK, size=11, color="white")
                 continue
             pixel, stored = cells[(r, c)]
             box(ax, x, y, s, s, fill=GRAY if r == 0 or (r, c) == (1, 0) else "white", lw=1.0)
-            text(ax, x + s / 2, y + 0.55, pixel, size=7.5, weight="bold")
-            text(ax, x + s / 2, y + 1.6, stored, size=7)
+            text(ax, x + s / 2, y + 0.55, pixel, **pixel_style)
+            text(ax, x + s / 2, y + 1.6, stored, size=stored_size)
     right = left + 3 * s + 1.2
-    for i, line in enumerate(["Each box is a pixel, and w is the number of pixels in a row.",
-                              "A box gives the pixel that stores the sum of the box's pixel",
-                              "with x, and which of the four sums of that pixel it is.", "",
-                              "neighbor_correlations computes the four sums of x with",
-                              "the gray pixels. Each of the other four sums of x is a",
-                              "sum of a neighbor of x, stored at that neighbor."]):
+    for i, line in enumerate(notes):
         text(ax, right, top + 0.6 + 0.75 * i, line, size=8.5, ha="left")
-    save(fig, "neighbor_pairs")
+    if set_notation:
+        save_svg_and_png(fig, "neighbor_pairs_sets")
+    else:
+        save(fig, "neighbor_pairs")
 
 
 @figure
-def neighbor_correlations_region():
-    """the region of 17-by-18 pixels in workgroup memory of a workgroup of neighbor_correlations"""
-    fig, ax = new_figure(27.0, 15.0)
-    left, top, s = 6.4, 2.0, 0.62
+def neighbor_pairs_sets():
+    """neighbor_pairs in the notation of docs/optimizations_demixing.md"""
+    neighbor_pairs(set_notation=True)
+
+
+@figure
+def neighbor_correlations_region(set_notation: bool = False):
+    """
+    the region of 17-by-18 pixels in workgroup memory of a workgroup of neighbor_correlations; with set_notation, in the
+    notation of docs/optimizations_demixing.md: the pixel in frame row m_0 + mu and frame column n_0 + nu, for the cell
+    C_{m_0 n_0} and its border
+    """
+    if set_notation:
+        fig, ax = new_figure(27.0, 16.4)
+        left, top, s = 4.6, 2.2, 0.7
+    else:
+        fig, ax = new_figure(27.0, 15.0)
+        left, top, s = 6.4, 2.0, 0.62
     for c in range(18):
-        text(ax, left + (c + 0.5) * s, top - 0.4, str(c - 1), size=6)
+        if set_notation:
+            text(ax, left + (c + 0.5) * s, top - 0.4, f"{c - 1}".replace("-", "−"), size=7.5)
+        else:
+            text(ax, left + (c + 0.5) * s, top - 0.4, str(c - 1), size=6)
     for r in range(17):
-        text(ax, left - 0.3, top + (r + 0.5) * s, "row above" if r == 0 else f"row {r - 1}", size=6.5, ha="right")
+        if set_notation:
+            text(ax, left - 0.3, top + (r + 0.5) * s, f"{r - 1}".replace("-", "−"), size=7.5, ha="right")
+        else:
+            text(ax, left - 0.3, top + (r + 0.5) * s, "row above" if r == 0 else f"row {r - 1}", size=6.5, ha="right")
         for c in range(18):
             outside = r == 0 or c in (0, 17)
             fill = LIGHT if outside else "white"
@@ -2010,40 +2169,101 @@ def neighbor_correlations_region():
                 fill = GRAY
             box(ax, left + c * s, top + r * s, s, s, fill=fill, lw=0.4)
     ax.add_patch(Rectangle((left + s, top + s), 16 * s, 16 * s, facecolor="none", edgecolor=BLACK, lw=1.6))
-    text(ax, left + 9 * s, top - 1.2, "columns of the cell, −1 and 16 outside it", size=8)
     right = left + 18 * s + 1.0
-    for i, line in enumerate(["The thick square is the cell.", "The light pixels are the row",
-                              "above the cell and the columns", "to its left and right.", "",
-                              "Invocation 0 computes the", "dark pixel, row 0 and", "column 0, and reads the",
-                              "gray pixels around it."]):
+    if set_notation:
+        text(ax, left + 9 * s, top - 1.2, r"$\nu$: frame column $n_0 + \nu$", size=8.5)
+        text(ax, left - 1.5, top + 8.5 * s, r"$\mu$: frame row $m_0 + \mu$", size=8.5, rotation=90)
+        notes = [r"The thick square is the cell $\mathcal{C}_{m_0 n_0}$.",
+                 "The light pixels are its border:",
+                 r"the frame row above it, $\mu = -1$,",
+                 "and the frame columns to its left",
+                 r"and right, $\nu = -1$ and $\nu = 16$.", "",
+                 "Invocation 0 computes the dark",
+                 r"pixel, $\mu = \nu = 0$, and reads the",
+                 "gray pixels around it.", "",
+                 "The workgroup copies each value",
+                 "of the region from memory once.",
+                 "Up to 5 invocations read each",
+                 "value: the invocation of its pixel,",
+                 "and those of the pixels to its right,",
+                 "below left, below and below right."]
+        legend_label = "the border of the cell"
+    else:
+        text(ax, left + 9 * s, top - 1.2, "columns of the cell, −1 and 16 outside it", size=8)
+        notes = ["The thick square is the cell.", "The light pixels are the row",
+                 "above the cell and the columns", "to its left and right.", "",
+                 "Invocation 0 computes the", "dark pixel, row 0 and", "column 0, and reads the",
+                 "gray pixels around it."]
+        legend_label = "outside the cell"
+    for i, line in enumerate(notes):
         text(ax, right, top + 0.6 + 0.75 * i, line, size=8.5, ha="left")
-    legend(ax, left, top + 17 * s + 1.0, LIGHT, "outside the cell")
-    save(fig, "neighbor_correlations_region")
+    legend(ax, left, top + 17 * s + 1.0, LIGHT, legend_label)
+    if set_notation:
+        save_svg_and_png(fig, "neighbor_correlations_region_sets")
+    else:
+        save(fig, "neighbor_correlations_region")
 
 
 @figure
-def initialization_flow():
-    """the kernels of initialize_signals, band by band and then for the whole frame"""
+def neighbor_correlations_region_sets():
+    """neighbor_correlations_region in the notation of docs/optimizations_demixing.md"""
+    neighbor_correlations_region(set_notation=True)
+
+
+@figure
+def initialization_flow(set_notation: bool = False):
+    """
+    the kernels of initialize_signals, band by band and then for the whole frame; with set_notation, in the notation of
+    docs/optimizations_demixing.md
+    """
     fig, ax = new_figure(29.4, 26.0)
     x, w = 2.0, 21.0
-    bottom = flow(ax, x, 0.6, w, [
-        ("the signals of the last pass, without their ring term\nunless carry_background", "buffer"),
-        ("subtract_ring: V − q₀q₁, with a ring term", "kernel"),
-        ("for the band: residual_traces, the detrender,\ntrace_statistics, neighbor_correlations", "kernel"),
-        ("neighbor_average: the local correlation image", "kernel"),
-        ("local_peaks: the superpixels", "kernel"),
-        ("row_sums, a_spmv, temporal HALS update,\nrow_sums, a_spmv, spatial HALS update", "kernel"),
-        ("trace_products: the products of the traces\nof the superpixels of each patch", "kernel"),
-        ("successive_projection for each patch", "cpu"),
-        ("the signals of the last pass and the pure superpixels", "buffer"),
-    ], height=1.7, gap=1.0)
+    if set_notation:
+        steps = [
+            ("the signals of the last pass, and their background $\\mathbf{U} q_0 q_1$\nonly with carry_background",
+             "buffer"),
+            ("subtract_ring: $\\mathbf{V} - q_0 q_1$, only with carry_background", "kernel"),
+            ("for the band $\\mathcal{H}_h$: residual_traces, SplineDetrender,\n"
+             "trace_statistics, neighbor_correlations", "kernel"),
+            ("neighbor_average: the local correlation image $\\rho^{\\mathrm{loc}}$", "kernel"),
+            ("local_peaks: the superpixels, the peaks of $\\hat{\\rho}^{\\mathrm{loc}}$", "kernel"),
+            ("row_sums, a_spmv, the temporal update,\nrow_sums, a_spmv, the spatial update", "kernel"),
+            ("trace_products: the dot products $c_i \\cdot c_j$ of the traces\nof the superpixels of each patch",
+             "kernel"),
+            ("the successive projection of each patch, in float64", "cpu"),
+            ("the signals of the last pass and the pure superpixels", "buffer"),
+        ]
+    else:
+        steps = [
+            ("the signals of the last pass, without their ring term\nunless carry_background", "buffer"),
+            ("subtract_ring: V − q₀q₁, with a ring term", "kernel"),
+            ("for the band: residual_traces, the detrender,\ntrace_statistics, neighbor_correlations", "kernel"),
+            ("neighbor_average: the local correlation image", "kernel"),
+            ("local_peaks: the superpixels", "kernel"),
+            ("row_sums, a_spmv, temporal HALS update,\nrow_sums, a_spmv, spatial HALS update", "kernel"),
+            ("trace_products: the products of the traces\nof the superpixels of each patch", "kernel"),
+            ("successive_projection for each patch", "cpu"),
+            ("the signals of the last pass and the pure superpixels", "buffer"),
+        ]
+    bottom = flow(ax, x, 0.6, w, steps, height=1.7, gap=1.0)
     # the loop over the bands
     y_band = 0.6 + 2 * 2.7 + 0.85
     ax.plot([x + w, x + w + 2.5, x + w + 2.5], [y_band + 0.4, y_band + 0.4, y_band - 0.4], color=BLACK, lw=1.0)
     arrow(ax, (x + w + 2.5, y_band - 0.4), (x + w, y_band - 0.4))
     text(ax, x + w + 2.8, y_band, "the next\nband", size=8, ha="left")
-    flow_legend(ax, 1.0, bottom + 1.4, {"kernel": "kernels", "buffer": "signals", "cpu": "work on the CPU"})
-    save(fig, "initialization_flow")
+    flow_legend(ax, 1.0, bottom + 1.4, {"kernel": "kernels",
+                                        "buffer": "signals and their background" if set_notation else "signals",
+                                        "cpu": "work on the CPU"})
+    if set_notation:
+        save_svg_and_png(fig, "initialization_flow_sets")
+    else:
+        save(fig, "initialization_flow")
+
+
+@figure
+def initialization_flow_sets():
+    """initialization_flow in the notation of docs/optimizations_demixing.md"""
+    initialization_flow(set_notation=True)
 
 
 # Demixing
@@ -2074,8 +2294,11 @@ def demix_iteration():
 
 
 @figure
-def ring_pixels():
-    """the pixels of the ring of radius 10 around a pixel: distance from it within 0.5 pixels of the radius"""
+def ring_pixels(sets: bool = False):
+    """
+    the pixels of the ring of radius 10 around a pixel: distance from it within 0.5 pixels of the radius, with sets in
+    the notation of docs/optimizations_demixing.md
+    """
     fig, ax = new_figure(26, 13.8)
     radius, left, top, s = 10, 1.6, 1.4, 0.56
     n = 2 * radius + 1
@@ -2090,39 +2313,96 @@ def ring_pixels():
             box(ax, left + c * s, top + r * s, s, s, fill=fill, lw=0.3)
     ax.add_patch(Rectangle((left, top), n * s, n * s, facecolor="none", edgecolor=BLACK, lw=1.2))
     right = left + n * s + 1.0
-    for i, line in enumerate(["Each square is a pixel. The dark pixel is x,", "and the gray pixels are its ring for",
-                              "ring_radius 10: the pixels whose distance", "from x is between 9.5 and 10.5 pixels,",
-                              f"{n_ring} pixels.", "", "(RH)ₓ is the sum of the rows of H of the", "gray pixels."]):
+    if sets:
+        lines = [r"Each square is a pixel. The dark pixel is $x$.",
+                 r"The gray pixels are its ring $\mathcal{R}(x)$ for",
+                 f"ring_radius 10: the {n_ring} pixels $x'$ whose distance", r"from $x$ is 9.5 to 10.5 pixels.", "",
+                 r"$(\mathcal{R}H)[x, :]$ is the sum of the rows $H[x', :]$",
+                 r"of the gray pixels $x' \in \mathcal{R}(x)$."]
+    else:
+        lines = ["Each square is a pixel. The dark pixel is x,", "and the gray pixels are its ring for",
+                 "ring_radius 10: the pixels whose distance", "from x is between 9.5 and 10.5 pixels,",
+                 f"{n_ring} pixels.", "", "(RH)ₓ is the sum of the rows of H of the", "gray pixels."]
+    for i, line in enumerate(lines):
         text(ax, right, top + 0.6 + 0.75 * i, line, size=8.5, ha="left")
-    save(fig, "ring_pixels")
+    if sets:
+        save_svg_and_png(fig, "ring_pixels_sets")
+    else:
+        save(fig, "ring_pixels")
 
 
 @figure
-def ring_model_flow():
-    """the kernels of an update of the ring model and the factorizations on the CPU between them"""
+def ring_pixels_sets():
+    """ring_pixels in the notation of docs/optimizations_demixing.md"""
+    ring_pixels(sets=True)
+
+
+@figure
+def ring_model_flow(sets: bool = False):
+    """
+    the kernels of an update of the background and the factorizations on the CPU between them, with sets in the
+    notation of docs/optimizations_demixing.md
+    """
     fig, ax = new_figure(24.4, 33.2)
-    flow(ax, 2.0, 0.6, 20.0, [
-        ("a_downsample, rows_combination and transpose: M and Mᵀ", "kernel"),
-        ("normal and gemm_nt: MΩ", "kernel"),
-        ("the QR decomposition of MΩ: Q", "cpu"),
-        ("gemm_nt: QᵀM, gram: its Gram matrix", "kernel"),
-        ("the eigendecomposition of the Gram matrix", "cpu"),
-        ("gemm_nt: N, VNᵀ and CNᵀ", "kernel"),
-        ("cell_spmm: the projected residual, gram: its Gram matrix", "kernel"),
-        ("the eigendecomposition of the Gram matrix: W", "cpu"),
-        ("cell_spmm_t, col_reduce and gemm_nt: Z", "kernel"),
-        ("cell_spmm: H", "kernel"),
-        ("ring and ring_weights: RH and the weights γ", "kernel"),
-        ("cell_spmm_t and col_reduce: q₀", "kernel"),
-        ("gemm_nt: q₁ and q₁ᵀ", "kernel"),
-    ], height=1.4, gap=1.0)
+    if sets:
+        labels = [r"a_downsample, rows_combination and transpose: $M$ and $M^\mathsf{T}$",
+                  r"normal and gemm_nt: $M\Omega$",
+                  r"the QR decomposition of $M\Omega$: $Q$",
+                  r"gemm_nt: $Q^\mathsf{T} M$, gram: its Gram matrix",
+                  r"the eigendecomposition of the Gram matrix: $Y$ and $\Lambda$",
+                  r"gemm_nt: $N$, $\mathbf{V} N^\mathsf{T}$ and $\mathbf{C} N^\mathsf{T}$",
+                  r"cell_spmm: the projected residual $\mathbf{E} N^\mathsf{T}$, gram: its Gram matrix",
+                  r"the eigendecomposition of the Gram matrix: $W$",
+                  r"cell_spmm_t, col_reduce and gemm_nt: $Z$",
+                  r"cell_spmm: $H$",
+                  r"ring and ring_weights: $\mathcal{R}H$ and the weights $\gamma_x$",
+                  r"cell_spmm_t and col_reduce: $q_0$",
+                  r"gemm_nt: $q_1$ and $q_1^\mathsf{T}$"]
+    else:
+        labels = ["a_downsample, rows_combination and transpose: M and Mᵀ", "normal and gemm_nt: MΩ",
+                  "the QR decomposition of MΩ: Q", "gemm_nt: QᵀM, gram: its Gram matrix",
+                  "the eigendecomposition of the Gram matrix", "gemm_nt: N, VNᵀ and CNᵀ",
+                  "cell_spmm: the projected residual, gram: its Gram matrix",
+                  "the eigendecomposition of the Gram matrix: W", "cell_spmm_t, col_reduce and gemm_nt: Z",
+                  "cell_spmm: H", "ring and ring_weights: RH and the weights γ", "cell_spmm_t and col_reduce: q₀",
+                  "gemm_nt: q₁ and q₁ᵀ"]
+    kinds = ["kernel", "kernel", "cpu", "kernel", "cpu", "kernel", "kernel", "cpu", "kernel", "kernel", "kernel",
+             "kernel", "kernel"]
+    flow(ax, 2.0, 0.6, 20.0, list(zip(labels, kinds)), height=1.4, gap=1.0)
     flow_legend(ax, 1.0, 32.4, {"kernel": "kernels", "cpu": "work on the CPU"})
-    save(fig, "ring_model_flow")
+    if sets:
+        save_svg_and_png(fig, "ring_model_flow_sets")
+    else:
+        save(fig, "ring_model_flow")
 
 
 @figure
-def ring_region():
-    """the rectangle of a workgroup of ring, the pixels around it that the rings reach, and the two staged rows"""
+def ring_model_flow_sets():
+    """ring_model_flow in the notation of docs/optimizations_demixing.md"""
+    ring_model_flow(sets=True)
+
+
+@figure
+def ring_region(sets: bool = False):
+    """
+    the rectangle of a workgroup of ring, the pixels around it that the rings reach, and the two staged rows, with sets
+    in the notation of docs/optimizations_demixing.md
+    """
+    if sets:
+        labels = {"rectangle": "the rectangle of one workgroup:\n16 frame rows and 64 frame columns",
+                  "radius columns": "10 frame\ncolumns", "columns": "64 frame columns", "radius rows": "10 frame rows",
+                  "rows": "16 frame rows", "memory": "workgroup memory:\ntwo arrays of one frame row",
+                  "even row": r"frame row $m$, for an even $m$", "next row": r"frame row $m + 1$",
+                  "reached": "the pixels outside the rectangle that its rings reach, 0 outside the frame",
+                  "staged": r"frame row $m$: one of the 36 frame rows that the workgroup copies into workgroup "
+                            "memory, one at a time"}
+    else:
+        labels = {"rectangle": "the rectangle of workgroup (x, y, j):\n16 rows and 64 columns of pixels",
+                  "radius columns": "radius", "columns": "64 columns", "radius rows": "radius\nrows",
+                  "rows": "16 rows", "memory": "rows, in workgroup memory:\ntwo arrays of one row",
+                  "even row": "row k, for an even k", "next row": "row k + 1",
+                  "reached": "the pixels outside the rectangle that its rings reach, 0 outside the frame",
+                  "staged": "the row of these pixels that the workgroup stages, row k"}
     fig, ax = new_figure(33, 13.0)
     left, top = 4.0, 1.6
     halo, rect_w, rect_h = 2.0, 12.8, 4.0
@@ -2132,29 +2412,36 @@ def ring_region():
     for r in range(3):
         for c in range(3):
             if (r, c) == (1, 1):
-                box(ax, xs[c], ys[r], widths[c], heights[r], "the rectangle of workgroup (x, y, j):\n"
-                                                             "16 rows and 64 columns of pixels", size=8.5)
+                box(ax, xs[c], ys[r], widths[c], heights[r], labels["rectangle"], size=8.5)
             else:
                 box(ax, xs[c], ys[r], widths[c], heights[r], fill=LIGHT, lw=1.0)
     total_w, total_h = 2 * halo + rect_w, 2 * halo + rect_h
-    bracket(ax, xs[0] + 0.05, xs[1] - 0.05, top - 0.15, "radius", size=7.5)
-    bracket(ax, xs[1] + 0.05, xs[2] - 0.05, top - 0.15, "64 columns", size=7.5)
-    bracket(ax, xs[2] + 0.05, xs[2] + halo - 0.05, top - 0.15, "radius", size=7.5)
-    text(ax, left - 0.3, top + halo / 2, "radius\nrows", size=7.5, ha="right")
-    text(ax, left - 0.3, top + halo + rect_h / 2, "16 rows", size=7.5, ha="right")
-    text(ax, left - 0.3, top + halo + rect_h + halo / 2, "radius\nrows", size=7.5, ha="right")
-    # row k, staged in workgroup memory
+    bracket(ax, xs[0] + 0.05, xs[1] - 0.05, top - 0.15, labels["radius columns"], size=7.5)
+    bracket(ax, xs[1] + 0.05, xs[2] - 0.05, top - 0.15, labels["columns"], size=7.5)
+    bracket(ax, xs[2] + 0.05, xs[2] + halo - 0.05, top - 0.15, labels["radius columns"], size=7.5)
+    text(ax, left - 0.3, top + halo / 2, labels["radius rows"], size=7.5, ha="right")
+    text(ax, left - 0.3, top + halo + rect_h / 2, labels["rows"], size=7.5, ha="right")
+    text(ax, left - 0.3, top + halo + rect_h + halo / 2, labels["radius rows"], size=7.5, ha="right")
+    # the staged row, in workgroup memory
     yk = top + 0.8
     ax.add_patch(Rectangle((left, yk), total_w, 0.4, facecolor=DARK, edgecolor=BLACK, lw=0.8))
     mx, mw = left + total_w + 3.2, 7.6
-    text(ax, mx, top - 0.4, "rows, in workgroup memory:\ntwo arrays of one row", size=8.5, ha="left")
-    box(ax, mx, top + 0.55, mw, 0.9, "row k, for an even k", fill=DARK, size=8, color="white")
-    box(ax, mx, top + 1.75, mw, 0.9, "row k + 1", size=8)
+    text(ax, mx, top - 0.4, labels["memory"], size=8.5, ha="left")
+    box(ax, mx, top + 0.55, mw, 0.9, labels["even row"], fill=DARK, size=8, color="white")
+    box(ax, mx, top + 1.75, mw, 0.9, labels["next row"], size=8)
     arrow(ax, (left + total_w, yk + 0.2), (mx, top + 1.0))
-    legend(ax, left, top + total_h + 1.2, LIGHT, "the pixels outside the rectangle that its rings reach, 0 outside "
-                                                 "the frame")
-    legend(ax, left, top + total_h + 2.2, DARK, "the row of these pixels that the workgroup stages, row k")
-    save(fig, "ring_region")
+    legend(ax, left, top + total_h + 1.2, LIGHT, labels["reached"])
+    legend(ax, left, top + total_h + 2.2, DARK, labels["staged"])
+    if sets:
+        save_svg_and_png(fig, "ring_region_sets")
+    else:
+        save(fig, "ring_region")
+
+
+@figure
+def ring_region_sets():
+    """ring_region in the notation of docs/optimizations_demixing.md"""
+    ring_region(sets=True)
 
 
 @figure
@@ -2182,25 +2469,55 @@ def temporal_gram_reads():
 
 
 @figure
-def superblocks():
-    """the blocks of U by the cell where they start, and the superblocks of 2-by-2 blocks"""
+def superblocks(sets: bool = False):
+    """
+    the blocks of U by the cell where they start, and the superblocks of 2-by-2 blocks, with sets in the notation of
+    docs/optimizations_demixing.md: the blocks B_{m0 n0} and the superblocks P^(2)_{m0 n0} with m0, n0 < 64
+    """
     fig, ax = new_figure(23.0, 11.4)
     left, top, s = 2.0, 1.6, 2.2
     for r in range(4):
         for c in range(4):
             superblock = (r // 2, c // 2)
             fill = LIGHT if (superblock[0] + superblock[1]) % 2 else "white"
-            box(ax, left + c * s, top + r * s, s, s, f"block at\ncell ({r}, {c})", fill=fill, size=7.5, lw=0.6)
+            if sets:
+                box(ax, left + c * s, top + r * s, s, s, rf"$\mathcal{{B}}_{{{16 * r},{16 * c}}}$", fill=fill, size=9,
+                    lw=0.6)
+            else:
+                box(ax, left + c * s, top + r * s, s, s, f"block at\ncell ({r}, {c})", fill=fill, size=7.5, lw=0.6)
     for r in range(2):
         for c in range(2):
             ax.add_patch(Rectangle((left + 2 * c * s, top + 2 * r * s), 2 * s, 2 * s, facecolor="none",
                                    edgecolor=BLACK, lw=2.4))
+            if sets:
+                # the name of the superblock at its center, where its four blocks meet, on the fill of the superblock
+                text(ax, left + (2 * c + 1) * s, top + (2 * r + 1) * s,
+                     rf"$\mathcal{{P}}^{{(2)}}_{{{32 * r},{32 * c}}}$", size=9,
+                     bbox={"facecolor": LIGHT if (r + c) % 2 else "white", "edgecolor": "none", "pad": 2.0})
     right = left + 4 * s + 1.0
-    for i, line in enumerate(["Each box is a block of 32-by-32 pixels,", "at the cell where it starts. The thick",
-                              "squares are the superblocks: superblock", "(0, 0) holds the blocks at the cells",
-                              "(0, 0), (0, 1), (1, 0) and (1, 1)."]):
+    if sets:
+        lines = [r"Each box is a block $\mathcal{B}_{m_0 n_0}$ of $32 \times 32$ pixels,",
+                 r"at its top-left cell $\mathcal{C}_{m_0 n_0}$. The thick squares are",
+                 r"the superblocks $\mathcal{P}^{(2)}_{m_0 n_0}$ of $2 \times 2$ blocks:",
+                 r"$\mathcal{P}^{(2)}_{0,0} = \{\mathcal{B}_{0,0}, \mathcal{B}_{0,16}, \mathcal{B}_{16,0}, "
+                 r"\mathcal{B}_{16,16}\}$,",
+                 r"the four blocks that contain $\mathcal{C}_{16,16}$."]
+    else:
+        lines = ["Each box is a block of 32-by-32 pixels,", "at the cell where it starts. The thick",
+                 "squares are the superblocks: superblock", "(0, 0) holds the blocks at the cells",
+                 "(0, 0), (0, 1), (1, 0) and (1, 1)."]
+    for i, line in enumerate(lines):
         text(ax, right, top + 0.6 + 0.75 * i, line, size=8.5, ha="left")
-    save(fig, "superblocks")
+    if sets:
+        save_svg_and_png(fig, "superblocks_sets")
+    else:
+        save(fig, "superblocks")
+
+
+@figure
+def superblocks_sets():
+    """superblocks in the notation of docs/optimizations_demixing.md"""
+    superblocks(sets=True)
 
 
 @figure
@@ -2303,6 +2620,75 @@ def spatial_hals_lookup():
 
 
 @figure
+def spatial_hals_lookup_sets():
+    """
+    the case of docs/optimizations_demixing.md, to scale: the 55 values U[x, L_C] of the pixel x = 91,312 of signal 122
+    in the cell C = C_{176,176}, in four runs, one for each block B that contains C, and the six pairs (122, B) of
+    signal 122 in diff, with the values Delta_122[L_B] that the runs multiply
+    """
+    fig, ax = new_figure(34, 13.4)
+    # the pairs of signal 122 in diff, in increasing order of the block: (block, |L_B|, o_{122,B}), and the blocks of
+    # the tile of C_{176,176} with their tile columns
+    pairs = [("160,144", 20, 14566), ("160,160", 20, 14586), ("160,176", 7, 14606), ("176,144", 11, 14613),
+             ("176,160", 20, 14624), ("176,176", 8, 14644)]
+    runs = [("160,160", 0, 19), ("160,176", 20, 26), ("176,160", 27, 46), ("176,176", 47, 54)]
+    unit, h = 0.28, 0.9
+    dl, dt = 7.6, 7.2
+    text(ax, 1.0, 0.6, r"The pixel $x = 91{,}312$ of $\mathcal{S}_{122}$ in $\mathcal{C} = \mathcal{C}_{176,176}$: "
+                       r"$m(x) = 178$, $n(x) = 176$, $\mu = 2$, $\nu = 0$", size=9.5, ha="left")
+
+    # the row 16 mu + nu = 32 of the tile, above the pair (122, B_{160,160}) of diff, one box per value
+    tl, tt = dl + 20 * unit, 3.6
+    text(ax, tl - 0.3, tt - 1.45, r"block $\mathcal{B}$", size=8, ha="right")
+    text(ax, tl - 0.3, tt - 0.55, "tile columns", size=8, ha="right")
+    text(ax, tl - 0.3, tt + h / 2, r"row 32 of $\mathbf{U}_\mathcal{C}$: $\mathbf{U}[x, \mathcal{L}_\mathcal{C}]$",
+         size=8.5, ha="right")
+    for c in range(55):
+        ax.add_patch(Rectangle((tl + c * unit, tt), unit, h, facecolor=DARK, edgecolor=BLACK, lw=0.2))
+    run_centers = {}
+    for block, first, last in runs:
+        x0, x1 = tl + first * unit, tl + (last + 1) * unit
+        ax.add_patch(Rectangle((x0, tt), x1 - x0, h, facecolor="none", edgecolor=BLACK, lw=1.2))
+        text(ax, (x0 + x1) / 2, tt - 1.45, rf"$\mathcal{{B}}_{{{block}}}$", size=8.5)
+        text(ax, (x0 + x1) / 2, tt - 0.55, f"{first} to {last}", size=7.5)
+        run_centers[block] = (x0 + x1) / 2
+
+    # diff: the 86 values of signal 122, between the pairs of signals 121 and 123
+    text(ax, dl - 1.3, dt + h / 2, r"diff, the pairs $(122, \mathcal{B})$", size=8.5, ha="right")
+    text(ax, dl - 1.3, dt + h + 0.55, r"position $o_{122,\mathcal{B}}$", size=8, ha="right")
+    for y in (dt, dt + h):
+        ax.plot([dl - 1.0, dl + 86 * unit + 1.0], [y, y], color=BLACK, lw=0.6)
+    text(ax, dl - 0.5, dt + h / 2, "…", size=9)
+    text(ax, dl + 86 * unit + 0.5, dt + h / 2, "…", size=9)
+    x = dl
+    for block, n_values, offset in pairs:
+        used = block in run_centers
+        for c in range(n_values):
+            ax.add_patch(Rectangle((x + c * unit, dt), unit, h, facecolor=GRAY if used else "white", edgecolor=BLACK,
+                                   lw=0.2))
+        ax.add_patch(Rectangle((x, dt), n_values * unit, h, facecolor="none", edgecolor=BLACK, lw=1.2))
+        text(ax, x + n_values * unit / 2, dt + h / 2, rf"$\mathcal{{B}}_{{{block}}}$", size=7.5,
+             bbox={"facecolor": GRAY if used else "white", "edgecolor": "none", "pad": 1.0})
+        ax.plot([x, x], [dt + h, dt + h + 0.2], color=BLACK, lw=0.8)
+        text(ax, x, dt + h + 0.55, f"{offset:,}", size=7.5)
+        if used:
+            arrow(ax, (run_centers[block], tt + h + 0.05), (x + n_values * unit / 2, dt - 0.05))
+        x += n_values * unit
+
+    # the sum has its limits below it, so the line after it starts lower
+    text(ax, 1.0, dt + h + 1.75, r"$(\mathbf{U}\Delta_{122})_x = \sum_{\mathcal{B} \supseteq \mathcal{C}} "
+                                 r"\mathbf{U}[x, \mathcal{L}_\mathcal{B}]\, \Delta_{122}[\mathcal{L}_\mathcal{B}]$: "
+                                 "four runs of 20, 7, 20 and 8 products. Each run multiplies the values of its pair in "
+                                 "order.", size=9, ha="left")
+    text(ax, 1.0, dt + h + 3.0, r"Pair $(122, \mathcal{B})$ holds $\Delta_{122}[\mathcal{L}_\mathcal{B}]$: position "
+                                r"$o_{122,\mathcal{B}} + l - \min \mathcal{L}_\mathcal{B}$ holds $\Delta_{122}[l]$.",
+         size=9, ha="left")
+    legend(ax, 1.0, dt + h + 4.1, GRAY, r"the 4 pairs $(122, \mathcal{B})$ with $\mathcal{B} \supseteq \mathcal{C}$")
+    legend(ax, 16.0, dt + h + 4.1, "white", r"the 2 other pairs of signal 122")
+    save_svg_and_png(fig, "spatial_hals_lookup_sets")
+
+
+@figure
 def temporal_hals_w_entries():
     """the pixels of the rows of a block: the entries that a workgroup of temporal_hals_w walks and the ones it adds"""
     fig, ax = new_figure(30, 11.6)
@@ -2370,30 +2756,58 @@ def temporal_hals_w_slabs():
 
 
 @figure
-def temporal_hals_partials_reads():
-    """the rows of V and the partial rows of a work item, what workgroup (1, n) and its invocation 0 read and write"""
+def temporal_hals_partials_reads(sets: bool = False):
+    """
+    the rows of V and the partial rows of a work item, what workgroup (1, n) and its invocation 0 read and write; with
+    sets, in the set notation of docs/optimizations_demixing.md, with brackets that name the rows
+    """
+    if sets:
+        third, last = "frames\n514 to 1,023", "frames\n1,024 to $T - 1$"
+        legends = ["the second workgroup of the work item $w$: frames 512 to 1,023",
+                   "its invocation 0: frames 512 and 513 of each row"]
+        note = ("The workgroup reads the rows of $\\mathbf{V}$ and writes the partial rows. The rows are far apart in "
+                "memory.")
+    else:
+        third, last = "frames\n514 to 1023", "frames\n1024 to T − 1"
+        legends = ["read or written by workgroup (1, n): frames 512 to 1023",
+                   "read or written by its invocation 0: frames 512 and 513 of every row"]
+        note = "The rows of V are read, the partial rows written. The rows are far apart in memory."
     fig, ax = new_figure(31, 11.6)
     left, top, w, h = 8.0, 1.8, 4.6, 0.8
-    cols = ["frames\n0 to 511", "frames\n512 and 513", "frames\n514 to 1023", "frames\n1024 to T − 1"]
+    cols = ["frames\n0 to 511", "frames\n512 and 513", third, last]
     for c, label in enumerate(cols):
         text(ax, left + (c + 0.5) * w, top - 0.6, label, size=7.5)
     rows = ["V: column 0 of the work item", "V: column 1 of the work item", "...", "partial row 0", "...",
             "partial row 31"]
     for r, label in enumerate(rows):
         y = top + r * h + (0.4 if r >= 3 else 0)
-        text(ax, left - 0.3, y + h / 2, label, size=7.5, ha="right")
+        if not sets:
+            text(ax, left - 0.3, y + h / 2, label, size=7.5, ha="right")
         for c in range(4):
             if label == "...":
                 text(ax, left + (c + 0.5) * w, y + h / 2, "...", size=7)
                 continue
             fill = DARK if c == 1 else (GRAY if c == 2 else "white")
             box(ax, left + c * w, y, w, h, fill=fill, lw=0.6)
+    if sets:
+        vertical_bracket(ax, top + 0.05, top + 3 * h - 0.05, left - 0.45,
+                         "the rows $\\mathbf{V}[l, :]$,\n$l \\in \\mathcal{L}_w$")
+        vertical_bracket(ax, top + 3 * h + 0.45, top + 6 * h + 0.35, left - 0.45,
+                         "the partial rows $z_{i\\mathcal{P}}$,\n$i \\in \\mathcal{I}_w$, at most 32")
     y = top + 6 * h + 1.2
-    legend(ax, 1.0, y, GRAY, "read or written by workgroup (1, n): frames 512 to 1023")
-    legend(ax, 1.0, y + 1.0, DARK, "read or written by its invocation 0: frames 512 and 513 of every row")
-    text(ax, 1.0, y + 2.0, "The rows of V are read, the partial rows written. The rows are far apart in memory.",
-         size=8.5, ha="left")
-    save(fig, "temporal_hals_partials_reads")
+    legend(ax, 1.0, y, GRAY, legends[0])
+    legend(ax, 1.0, y + 1.0, DARK, legends[1])
+    text(ax, 1.0, y + 2.0, note, size=8.5, ha="left")
+    if sets:
+        save_svg_and_png(fig, "temporal_hals_partials_reads_sets")
+    else:
+        save(fig, "temporal_hals_partials_reads")
+
+
+@figure
+def temporal_hals_partials_reads_sets():
+    """temporal_hals_partials_reads in the set notation of docs/optimizations_demixing.md"""
+    temporal_hals_partials_reads(sets=True)
 
 
 @figure
@@ -2452,31 +2866,51 @@ def standardize_chunks():
 
 
 @figure
-def bitmask_reads():
-    """w_tile and the tile columns of a cell, and what invocation 65 of standard_image_bitmasks reads"""
-    fig, ax = new_figure(35.4, 10.4)
+def bitmask_reads(sets: bool = False):
+    """
+    w_tile and the tile columns of a cell, and what invocation 65 of standard_image_bitmasks reads; with sets, in the
+    set notation of docs/optimizations_demixing.md, for the workgroup of the signals J = {0, ..., 63}
+    """
+    fig, ax = new_figure(35.4, 11.2 if sets else 10.4)
     top, h = 2.6, 0.85
-    rows = ["column 0 of the cell", "column 1 of the cell", "column 2 of the cell", "...", "the last column"]
+    if sets:
+        rows = ["row $l_0$", "row $l_1$", "row $l_2$", "...", "row $l_{r_\\mathcal{C} - 1}$"]
+        tile_rows = ["$\\mathbf{U}[\\mathcal{C}, l_0]$", "$\\mathbf{U}[\\mathcal{C}, l_1]$",
+                     "$\\mathbf{U}[\\mathcal{C}, l_2]$", "...", "$\\mathbf{U}[\\mathcal{C}, l_{r_\\mathcal{C} - 1}]$"]
+        titles = ["$(\\mathbf{V}\\tilde{\\mathbf{C}}^\\mathsf{T})[\\mathcal{L}_\\mathcal{C}, \\mathcal{J}]$ in "
+                  "workgroup memory, $\\mathcal{J} = \\{0, \\ldots, 63\\}$",
+                  "the tile columns $\\mathbf{U}[\\mathcal{C}, l]$, $l \\in \\mathcal{L}_\\mathcal{C}$"]
+        legends = ["the workgroup copies these values of $\\mathbf{V}\\tilde{\\mathbf{C}}^\\mathsf{T}$ once: 64 "
+                   "values, 16 vec4s, for each row $l \\in \\mathcal{L}_\\mathcal{C}$",
+                   "invocation 65 reads: the signals 16 to 31 in each row $l$, and vec4 1 of each tile column"]
+        group_size, vec4_size, row_size = 8, 8, 8
+    else:
+        rows = ["column 0 of the cell", "column 1 of the cell", "column 2 of the cell", "...", "the last column"]
+        tile_rows = ["tile column 0", "tile column 1", "tile column 2", "...", "the last one"]
+        titles = ["w_tile in workgroup memory", "the tile columns of the cell in tiles"]
+        legends = ["copied from w by the workgroup: the 64 signals of the workgroup for each column of U of the cell, "
+                   "16 vec4s", "read by invocation 65: its 16 signals, and its 4 pixels in each tile column"]
+        group_size, vec4_size, row_size = 6.5, 7, 7.5
     left, w = 6.0, 3.0
     groups = ["signals\n0 to 15", "signals\n16 to 31", "signals\n32 to 47", "signals\n48 to 63"]
-    text(ax, left + 2 * w, top - 1.6, "w_tile in workgroup memory", size=8.5)
+    text(ax, left + 2 * w, top - 1.6, titles[0], size=8.5)
     for c, label in enumerate(groups):
-        text(ax, left + (c + 0.5) * w, top - 0.55, label, size=6.5)
+        text(ax, left + (c + 0.5) * w, top - 0.55, label, size=group_size)
     for r, label in enumerate(rows):
         y = top + r * h
-        text(ax, left - 0.3, y + h / 2, label, size=7.5, ha="right")
+        text(ax, left - 0.3, y + h / 2, label, size=row_size, ha="right")
         if label == "...":
             text(ax, left + 2 * w, y + h / 2, "...", size=9)
             continue
         strip(ax, left, y, [""] * 4, w, h, [GRAY, DARK, GRAY, GRAY])
     tl, tw = 22.4, 2.0
-    text(ax, tl + 2.5 * tw, top - 1.6, "the tile columns of the cell in tiles", size=8.5)
+    text(ax, tl + 2.5 * tw, top - 1.6, titles[1], size=8.5)
     vec4s = ["vec4 0", "vec4 1", "...", "vec4 63"]
     for c, label in enumerate(vec4s):
-        text(ax, tl + (c + 0.5) * tw, top - 0.5, label, size=7)
-    for r, label in enumerate(["tile column 0", "tile column 1", "tile column 2", "...", "the last one"]):
+        text(ax, tl + (c + 0.5) * tw, top - 0.5, label, size=vec4_size)
+    for r, label in enumerate(tile_rows):
         y = top + r * h
-        text(ax, tl - 0.3, y + h / 2, label, size=7.5, ha="right")
+        text(ax, tl - 0.3, y + h / 2, label, size=row_size, ha="right")
         if label == "...":
             text(ax, tl + 2 * tw, y + h / 2, "...", size=9)
             continue
@@ -2485,21 +2919,47 @@ def bitmask_reads():
                 text(ax, tl + (c + 0.5) * tw, y + h / 2, "...", size=8)
                 continue
             box(ax, tl + c * tw, y, tw, h, fill=DARK if v == "vec4 1" else "white", lw=0.8)
-    legend(ax, 1.4, top + 5 * h + 1.0, GRAY, "copied from w by the workgroup: the 64 signals of the workgroup for each "
-                                             "column of U of the cell, 16 vec4s")
-    legend(ax, 1.4, top + 5 * h + 2.0, DARK, "read by invocation 65: its 16 signals, and its 4 pixels in each tile "
-                                             "column")
-    save(fig, "bitmask_reads")
+    legend(ax, 1.4, top + 5 * h + 1.0, GRAY, legends[0])
+    legend(ax, 1.4, top + 5 * h + 2.0, DARK, legends[1])
+    if sets:
+        text(ax, 1.4, top + 5 * h + 3.0, "Invocation 65 computes the signals 16 to 31 at the 4 pixels of vec4 1. These "
+                                         "pixels are in frame row $m_0$ and the frame columns $n_0 + 4$ to $n_0 + 7$ "
+                                         "of $\\mathcal{C} = \\mathcal{C}_{m_0 n_0}$.", size=8.5, ha="left")
+        save_svg_and_png(fig, "bitmask_reads_sets")
+    else:
+        save(fig, "bitmask_reads")
 
 
 @figure
-def bitmask_layout():
-    """the words of bits of a signal, 8 for each cell, and the two rows of a cell in each word"""
+def bitmask_reads_sets():
+    """bitmask_reads in the set notation of docs/optimizations_demixing.md"""
+    bitmask_reads(sets=True)
+
+
+@figure
+def bitmask_layout(sets: bool = False):
+    """
+    the words of bits of a signal, 8 for each cell, and the two rows of a cell in each word; with sets, in the set
+    notation of docs/optimizations_demixing.md: the cell C_{0,16} with its words 8 to 15 of the row of the signal, its
+    frame rows and its tile rows
+    """
+    if sets:
+        cells = ["$\\mathcal{C}_{0,0}$:\nwords 0 to 7", "$\\mathcal{C}_{0,16}$:\nwords 8 to 15",
+                 "$\\mathcal{C}_{0,32}$:\nwords 16 to 23", "...", "$\\mathcal{C}_{496,496}$:\nwords 8,184 to 8,191"]
+        title = ("the row of signal $i$ in the buffer $\\mathtt{bits}$: 8 words for each cell, the cells in row-major "
+                 "order")
+        cell_label = "$\\mathcal{C}_{0,16}$: frame rows 0 to 15, frame columns 16 to 31"
+        bits = ["bit 0 of word 8: tile row 0, $x = 16$", "bit 31 of word 8: tile row 31, $x = 543$"]
+    else:
+        cells = ["cell 0:\nwords 0 to 7", "cell 1:\nwords 0 to 7", "cell 2:\nwords 0 to 7", "...",
+                 "the last cell:\nwords 0 to 7"]
+        title = "row i of the buffer bits: the words of signal i"
+        cell_label = "cell 1: 256 pixels"
+        bits = ["bit 0 of word 0: pixel 0", "bit 31 of word 0: pixel 31"]
     fig, ax = new_figure(32, 14.6)
     left, top, w, h = 1.6, 1.6, 5.4, 1.0
-    strip(ax, left, top, ["cell 0:\nwords 0 to 7", "cell 1:\nwords 0 to 7", "cell 2:\nwords 0 to 7", "...",
-                          "the last cell:\nwords 0 to 7"], w, h, ["white", GRAY, "white", None, "white"], size=7.5)
-    text(ax, left, top - 0.5, "row i of the buffer bits: the words of signal i", size=8.5, ha="left")
+    strip(ax, left, top, cells, w, h, ["white", GRAY, "white", None, "white"], size=7.5)
+    text(ax, left, top - 0.5, title, size=8.5, ha="left")
     gl, gt, s = 7.6, top + h + 2.4, 0.5
     for r in range(16):
         word = r // 2
@@ -2509,13 +2969,26 @@ def bitmask_layout():
                 fill = DARK
             box(ax, gl + c * s, gt + r * s, s, s, fill=fill, lw=0.3)
         if r % 2 == 0:
-            text(ax, gl - 0.3, gt + (r + 1) * s, f"word {word}: rows {r} and {r + 1}", size=7, ha="right")
+            if sets:
+                text(ax, gl - 0.3, gt + (r + 1) * s, f"word {8 + word}: frame rows {r} and {r + 1}", size=7.5,
+                     ha="right")
+            else:
+                text(ax, gl - 0.3, gt + (r + 1) * s, f"word {word}: rows {r} and {r + 1}", size=7, ha="right")
     ax.add_patch(Rectangle((gl, gt), 16 * s, 16 * s, facecolor="none", edgecolor=BLACK, lw=1.4))
     arrow(ax, (left + 1.5 * w, top + h), (gl + 8 * s, gt))
-    text(ax, gl + 8 * s, gt + 16 * s + 0.6, "cell 1: 256 pixels", size=8)
-    callout(ax, "bit 0 of word 0: pixel 0", (gl + 0.5 * s, gt + 0.5 * s), (gl + 16 * s + 6.0, gt + 0.4), size=8)
-    callout(ax, "bit 31 of word 0: pixel 31", (gl + 15.5 * s, gt + 1.5 * s), (gl + 16 * s + 6.0, gt + 2.0), size=8)
-    save(fig, "bitmask_layout")
+    text(ax, gl + 8 * s, gt + 16 * s + 0.6, cell_label, size=8)
+    callout(ax, bits[0], (gl + 0.5 * s, gt + 0.5 * s), (gl + 16 * s + 6.0, gt + 0.4), size=8)
+    callout(ax, bits[1], (gl + 15.5 * s, gt + 1.5 * s), (gl + 16 * s + 6.0, gt + 2.0), size=8)
+    if sets:
+        save_svg_and_png(fig, "bitmask_layout_sets")
+    else:
+        save(fig, "bitmask_layout")
+
+
+@figure
+def bitmask_layout_sets():
+    """bitmask_layout in the set notation of docs/optimizations_demixing.md"""
+    bitmask_layout(sets=True)
 
 
 @figure
@@ -2542,23 +3015,39 @@ def merge_union_entries():
 
 
 @figure
-def support_update_flow():
-    """the methods of an update of the supports and their kernels"""
-    fig, ax = new_figure(28, 25.6)
+def support_update_flow(sets: bool = False):
+    """
+    the methods of an update of the supports and their kernels; with sets, with the merge candidates of
+    docs/optimizations_demixing.md in place of the candidate pairs, and the deletion test on the CPU apart from the
+    kernels after a deletion
+    """
+    candidates, merges = (("the merge candidates", "the merge candidates that pass the test") if sets else
+                          ("the candidate pairs", "the pairs to merge"))
+    # with sets, the deletion test on the CPU and the kernels after a deletion in two boxes
+    deletion = ([("get_signals_to_keep: the deletion test", "cpu"),
+                 ("after a deletion: index_select and update_residual", "kernel")] if sets else
+                [("get_signals_to_keep, and after a deletion\nindex_select and update_residual", "cpu")])
+    fig, ax = new_figure(28, 28.2 if sets else 25.6)
     bottom = flow(ax, 2.0, 0.6, 24.0, [
         ("set_uv_norms: gemm_nt, cell_gram, cell_quadratic_form", "kernel"),
         ("get_merge_pairs: standardize, gemm_nt, standard_image_bitmasks", "kernel"),
-        ("the candidate pairs, from the dilated supports", "cpu"),
-        ("get_merge_pairs: bitmask_overlaps, and the pairs to merge", "kernel"),
+        (f"{candidates}, from the dilated supports", "cpu"),
+        (f"get_merge_pairs: bitmask_overlaps, and {merges}", "kernel"),
         ("SignalMerger.merge: rank_1_nmf_fit", "kernel"),
         ("update_residual: standardize, gemm_nt, assemble_columns, x_sub_y,\n"
          "trace_products, residual_pixels, residual_support_values", "kernel"),
-        ("get_signals_to_keep, and after a deletion\nindex_select and update_residual", "cpu"),
+        *deletion,
         ("expand_masks: trace_products, residual_image_values, scatter", "kernel"),
         ("Demixer._set_signals: the new signals for HALS and FluctuatingBaseline", "cpu"),
     ], height=1.6, gap=1.0)
     flow_legend(ax, 1.0, bottom + 1.4, {"kernel": "a method that runs kernels", "cpu": "work on the CPU"})
-    save(fig, "support_update_flow")
+    save(fig, "support_update_flow_sets" if sets else "support_update_flow")
+
+
+@figure
+def support_update_flow_sets():
+    """support_update_flow with the merge candidates of docs/optimizations_demixing.md"""
+    support_update_flow(sets=True)
 
 
 # The 1p pipeline and the viewers
@@ -2958,60 +3447,653 @@ def eager_and_fused():
 
 
 @figure
+def demixing_model():
+    """the matrices of the model U V ≈ A C + U q0 q1 with the sizes of the 2p recording, not to scale"""
+    fig, ax = new_figure(32.6, 14.2)
+    top, tall, rank, signals, background, wide = 2.4, 8.0, 1.6, 1.0, 1.0, 6.0
+
+    def dense(x: float, y: float, w: float, h: float, name: str, size: float = 11):
+        box(ax, x, y, w, h, name, fill=GRAY, size=size)
+
+    def sparse(x: float, y: float, w: float, h: float, name: str, parts: list[tuple[float, float, float, float]]):
+        box(ax, x, y, w, h)
+        for px, py, pw, ph in parts:
+            ax.add_patch(Rectangle((x + px, y + py), pw, ph, facecolor=GRAY, edgecolor="none"))
+        text(ax, x + w / 2, y + h / 2, name, size=11)
+
+    def sizes(x: float, y: float, w: float, h: float, rows: str, cols: str):
+        """the number of rows left of a matrix, rotated, and the number of columns above it"""
+        text(ax, x - 0.35, y + h / 2, rows, size=7.5, rotation=90)
+        text(ax, x + w / 2, y - 0.4, cols, size=7.5)
+
+    p, r, k, r_q = r"$p = 262{,}144$ pixels", r"$r = 10{,}602$", r"$k = 319$", r"$r_q = 232$"
+    frames = r"$T = 11{,}796$ frames"
+    # the columns of U are nonzero on the pixels of their blocks: a band of overlapping blocks
+    u_parts = [(0.2 * i, 0.85 * i, 0.2, 1.7) for i in range(8)]
+    # each footprint is nonzero on a few pixels
+    a_parts = [(0.08, 0.9, 0.18, 0.5), (0.3, 2.6, 0.18, 0.4), (0.52, 4.1, 0.18, 0.6), (0.74, 6.3, 0.18, 0.45)]
+
+    x = 1.0
+    text(ax, x + (rank + 1.0 + wide) / 2, 0.7, r"$\mathbf{U}\mathbf{V}$: the compression of the movie", size=8.5)
+    sparse(x, top, rank, tall, r"$\mathbf{U}$", u_parts)
+    sizes(x, top, rank, tall, p, r)
+    x += rank + 1.0
+    dense(x, top, wide, rank, r"$\mathbf{V}$")
+    sizes(x, top, wide, rank, r, frames)
+    x += wide
+    text(ax, x + 0.7, top + tall / 2, "≈", size=16)
+
+    x += 1.8
+    text(ax, x + (signals + 1.0 + wide) / 2, 0.7, r"$\mathbf{A}\mathbf{C}$: the signals", size=8.5)
+    sparse(x, top, signals, tall, r"$\mathbf{A}$", a_parts)
+    sizes(x, top, signals, tall, p, k)
+    x += signals + 1.0
+    dense(x, top, wide, signals, r"$\mathbf{C}$")
+    sizes(x, top, wide, signals, k, frames)
+    x += wide
+    text(ax, x + 0.7, top + tall / 2, "+", size=16)
+
+    x += 1.8
+    text(ax, x + (rank + 2.0 + background + wide) / 2, 0.7, r"$\mathbf{U} q_0 q_1$: the background", size=8.5)
+    sparse(x, top, rank, tall, r"$\mathbf{U}$", u_parts)
+    sizes(x, top, rank, tall, p, r)
+    x += rank + 1.0
+    dense(x, top, background, rank, r"$q_0$", size=10)
+    sizes(x, top, background, rank, r, r_q)
+    x += background + 1.0
+    dense(x, top, wide, background, r"$q_1$", size=10)
+    sizes(x, top, wide, background, r_q, frames)
+
+    bottom = top + tall
+    text(ax, 1.0, bottom + 1.2, r"$\mathbf{U}$ is sparse: it stores 10.9 million of its 2.78 billion values, 0.39%. "
+                                r"$\mathbf{A}$ is sparse: it stores 62,968 of its 83.6 million values, 0.075%.",
+         size=8.5, ha="left")
+    text(ax, 1.0, bottom + 2.0, r"The dense matrices, in float32: $\mathbf{V}$ 500.2 MB, $\mathbf{C}$ 15.1 MB, "
+                                r"$q_0$ 9.8 MB and $q_1$ 10.9 MB.", size=8.5, ha="left")
+    legend(ax, 1.0, bottom + 3.0, GRAY, "stored values: all values of a dense matrix, the values that a sparse format "
+                                        "keeps, zeros included")
+    save_svg_and_png(fig, "demixing_model")
+
+
+@figure
+def block_cell_sets():
+    """
+    the blocks and cells as sets of pixels at frame rows and columns 160 to 223: the block B_{160,160} and the adjacent
+    block B_{160,176}, which overlap in the cells C_{160,176} and C_{176,176}, and the four blocks that contain the cell
+    C_{176,176}
+    """
+    fig, ax = new_figure(34, 22.6)
+    dashed = (0, (3, 2))
+    hatch = "////"
+
+    def cells(left: float, top: float, s: float, fills: dict):
+        """the 4 × 4 cells of side s from (left, top), cell (i, j) filled with fills[(i, j)], the edges labeled"""
+        for i in range(4):
+            for j in range(4):
+                ax.add_patch(Rectangle((left + j * s, top + i * s), s, s, facecolor=fills.get((i, j), "white"),
+                                       edgecolor=BLACK, lw=0.6))
+        for k in range(5):
+            ax.plot([left + k * s] * 2, [top - 0.15, top], color=BLACK, lw=0.6)
+            ax.plot([left - 0.15, left], [top + k * s] * 2, color=BLACK, lw=0.6)
+            text(ax, left + k * s, top - 0.45, str(160 + 16 * k), size=7.5)
+            text(ax, left - 0.25, top + k * s, str(160 + 16 * k), size=7.5, ha="right")
+
+    # two adjacent blocks: the pixels of the blocks light, the cell dark, their overlap hatched, B_{160,176} dashed
+    left, top, s = 4.6, 3.0, 1.8
+    text(ax, 1.0, 0.6, "Two adjacent blocks and a cell", size=9.5, ha="left")
+    fills = {(i, j): LIGHT for i in (0, 1) for j in (0, 1, 2)}
+    fills[(1, 1)] = DARK
+    cells(left, top, s, fills)
+    # the 16 × 16 pixels of the cell, in lines a little darker than the cell
+    for k in range(1, 16):
+        ax.plot([left + s + k * s / 16] * 2, [top + s, top + 2 * s], color="#6a6a6a", lw=0.3)
+        ax.plot([left + s, left + 2 * s], [top + s + k * s / 16] * 2, color="#6a6a6a", lw=0.3)
+    # the overlap of the two blocks, the cells C_{160,176} and C_{176,176}
+    ax.add_patch(Rectangle((left + s, top), s, 2 * s, facecolor="none", edgecolor=BLACK, lw=0, hatch=hatch))
+    # the name of each cell
+    for i in range(4):
+        for j in range(4):
+            fill = fills.get((i, j), "white")
+            text(ax, left + (j + 0.5) * s, top + (i + 0.5) * s, rf"$\mathcal{{C}}_{{{160 + 16 * i},{160 + 16 * j}}}$",
+                 size=7.5, color="white" if fill == DARK else BLACK,
+                 bbox={"facecolor": fill, "edgecolor": "none", "pad": 1.2})
+    text(ax, left + 2 * s, top - 1.15, r"frame column $n(x)$", size=8)
+    text(ax, left - 1.75, top + 2 * s, r"frame row $m(x)$", size=8, rotation=90)
+    # B_{160,160} on its edges, B_{160,176} dashed on the frame columns 176 and 208, and a little above and below the
+    # frame rows 160 and 192, where the outline of B_{160,160} would hide it
+    ax.add_patch(Rectangle((left, top), 2 * s, 2 * s, facecolor="none", edgecolor=BLACK, lw=2.4))
+    ax.add_patch(Rectangle((left + s, top - 0.16), 2 * s, 2 * s + 0.32, facecolor="none", edgecolor=BLACK, lw=1.8,
+                           linestyle=dashed))
+    # the dimension lines of the frame columns of the two blocks and of their overlap, each label over a cell that no
+    # extension line crosses: (first cell, last cell + 1, cell of the label, label, note)
+    bottom = top + 4 * s
+    spans = [(0, 2, 0.5, "32", r"$\mathcal{B}_{160,160}$: $n(x) = 160, \ldots, 191$"),
+             (1, 3, 2.5, "32", r"$\mathcal{B}_{160,176}$: $n(x) = 176, \ldots, 207$"),
+             (1, 2, 1.5, "16", r"$\mathcal{B}_{160,160} \cap \mathcal{B}_{160,176}$: $n(x) = 176, \ldots, 191$, "
+                               r"$32 \times 16$ pixels")]
+    for k, (j0, j1, label_j, label, note) in enumerate(spans):
+        y = bottom + 1.0 + 0.95 * k
+        for j in (j0, j1):
+            ax.plot([left + j * s] * 2, [bottom + 0.1, y + 0.2], color=BLACK, lw=0.5, linestyle=":")
+        double_arrow(ax, (left + j0 * s, y), (left + j1 * s, y))
+        text(ax, left + label_j * s, y - 0.38, label, size=8)
+        text(ax, left + 4 * s + 0.6, y, note, size=9.5, ha="left")
+    lx, ly = left + 4 * s + 2.0, top + 0.3
+    entries = [(DARK, "-", 0.6, None, r"$\mathcal{C}_{176,176}$, a cell: $16 \times 16$ pixels, $|\mathcal{C}| = 256$"),
+               (LIGHT, "-", 2.4, None, r"$\mathcal{B}_{160,160}$, a block: $32 \times 32$ pixels, "
+                                       r"$|\mathcal{B}| = 1{,}024$"),
+               (LIGHT, dashed, 1.8, None, r"$\mathcal{B}_{160,176}$, the adjacent block to the right"),
+               (LIGHT, "-", 0.6, hatch, r"$\mathcal{B}_{160,160} \cap \mathcal{B}_{160,176} = \mathcal{C}_{160,176} "
+                                        r"\cup \mathcal{C}_{176,176}$"),
+               ("white", "-", 0.6, None, "other pixels")]
+    for k, (fill, style, lw, pattern, label) in enumerate(entries):
+        y = ly + 1.3 * k
+        ax.add_patch(Rectangle((lx, y - 0.35), 0.9, 0.7, facecolor=fill, edgecolor=BLACK, lw=lw, linestyle=style,
+                               hatch=pattern))
+        text(ax, lx + 1.3, y, label, size=9.5, ha="left")
+
+    # the four blocks that contain the cell
+    top, s = 15.9, 1.3
+    text(ax, 1.0, top - 1.4, r"The four blocks that contain $\mathcal{C}_{176,176}$", size=9.5, ha="left")
+    for b, (bi, bj) in enumerate([(0, 0), (0, 1), (1, 0), (1, 1)]):
+        left = 2.0 + b * 8.6
+        fills = {(i, j): LIGHT for i in (bi, bi + 1) for j in (bj, bj + 1)}
+        fills[(1, 1)] = DARK
+        cells(left, top, s, fills)
+        ax.add_patch(Rectangle((left + bj * s, top + bi * s), 2 * s, 2 * s, facecolor="none", edgecolor=BLACK, lw=2.4))
+        text(ax, left + 2 * s, top + 4 * s + 0.75, rf"$\mathcal{{B}}_{{{160 + 16 * bi},{160 + 16 * bj}}}$", size=10)
+    save_svg_and_png(fig, "block_cell_sets")
+
+
+@figure
+def u_block_column():
+    """
+    a column l of U of the block B_{160,160}: as an image of the 512 × 512 frame, zero outside the block, the block
+    enlarged, and the column as a vector of p = 262,144 rows in row-major order, not to scale, nonzero only in 32 runs
+    of 32 rows, one run for each frame row of the block
+    """
+    fig, ax = new_figure(34, 15.2)
+
+    def break_mark(x: float, y: float, width: float):
+        """two slanted lines across a vertical strip of width from x at y: a part of the strip that is not drawn"""
+        xs, ys = [x - 0.2, x + width + 0.2], [y + 0.12, y - 0.12]
+        ax.fill(xs + xs[::-1], [ys[0] - 0.1, ys[1] - 0.1, ys[1] + 0.1, ys[0] + 0.1], facecolor="white",
+                edgecolor="none", zorder=3)
+        for d in (-0.1, 0.1):
+            ax.plot(xs, [ys[0] + d, ys[1] + d], color=BLACK, lw=0.8, zorder=4)
+
+    # the frame, to scale
+    fl, ft, side = 3.0, 3.0, 8.0
+    scale = side / 512
+    text(ax, 1.0, 0.6, r"column $l \in \mathcal{L}_\mathcal{B}$ as a $512 \times 512$ image", size=9.5, ha="left")
+    ax.add_patch(Rectangle((fl, ft), side, side, facecolor="white", edgecolor=BLACK, lw=1.0))
+    bx, by, bs = fl + 160 * scale, ft + 160 * scale, 32 * scale
+    ax.add_patch(Rectangle((bx, by), bs, bs, facecolor=GRAY, edgecolor=BLACK, lw=1.0))
+    for v in (0, 160, 512):
+        ax.plot([fl + v * scale] * 2, [ft - 0.15, ft], color=BLACK, lw=0.6)
+        ax.plot([fl - 0.15, fl], [ft + v * scale] * 2, color=BLACK, lw=0.6)
+        text(ax, fl + v * scale, ft - 0.45, str(v), size=7.5)
+        text(ax, fl - 0.25, ft + v * scale, str(v), size=7.5, ha="right")
+    text(ax, fl + side / 2, ft - 1.15, r"frame column $n(x)$", size=8)
+    text(ax, fl - 1.75, ft + side / 2, r"frame row $m(x)$", size=8, rotation=90)
+    text(ax, fl + 0.6 * side, ft + 0.78 * side, r"$U_{xl} = 0$ for $x \notin \mathcal{B}$", size=9.5)
+    callout(ax, r"$\mathcal{B} = \mathcal{B}_{160,160}$", (bx, by + bs), (bx - 0.6, by + bs + 1.4), size=10)
+
+    # the block, enlarged: 32 rows of 32 pixels, the rows of the runs drawn below dark
+    zl, zt, zs = 15.2, 3.6, 5.6
+    ph = zs / 32
+    marked = (0, 1, 31)
+    text(ax, zl - 1.4, 0.6, r"the block $\mathcal{B}$, enlarged", size=9.5, ha="left")
+    for r in range(32):
+        ax.add_patch(Rectangle((zl, zt + r * ph), zs, ph, facecolor=DARK if r in marked else GRAY, edgecolor=BLACK,
+                               lw=0.3))
+    ax.add_patch(Rectangle((zl, zt), zs, zs, facecolor="none", edgecolor=BLACK, lw=1.0))
+    bracket(ax, zl + 0.05, zl + zs - 0.05, zt - 0.3, r"$n(x) = 160, \ldots, 191$", size=8)
+    vertical_bracket(ax, zt + 0.05, zt + zs - 0.05, zl - 0.35, "$m(x) =$\n$160, \\ldots, 191$", size=8)
+    ax.plot([bx + bs, zl], [by, zt], color=BLACK, lw=0.5)
+    ax.plot([bx + bs, zl], [by + bs, zt + zs], color=BLACK, lw=0.5)
+    text(ax, zl + zs / 2, zt + zs + 0.8, r"pixel $x$ is row $x = 512\,m(x) + n(x)$", size=8.5)
+
+    # the column as a vector of p rows, not to scale: (the row of the block of a run or the kind of the segment, height,
+    # label)
+    vl, vw, vt = 24.4, 1.0, 2.6
+    text(ax, vl - 1.4, 0.6, r"column $l$ as a vector of $p = 262{,}144$ rows", size=9.5, ha="left")
+    segments = [("zero", 2.4, "rows 0 to 82,079: zero"),
+                (0, 0.55, r"rows 82,080 to 82,111: $m(x) = 160$"),
+                ("gap", 0.75, "480 rows: zero"),
+                (1, 0.55, r"rows 82,592 to 82,623: $m(x) = 161$"),
+                ("gap", 0.75, "480 rows: zero"),
+                ("dots", 1.2, "29 more runs"),
+                ("gap", 0.75, "480 rows: zero"),
+                (31, 0.55, r"rows 97,952 to 97,983: $m(x) = 191$"),
+                ("zero", 2.4, "rows 97,984 to 262,143: zero")]
+    y = vt
+    for kind, h, label in segments:
+        run = not isinstance(kind, str)
+        ax.add_patch(Rectangle((vl, y), vw, h, facecolor=DARK if run else "white", edgecolor=BLACK, lw=0.8))
+        text(ax, vl + vw + 0.4, y + h / 2, label, size=8 if run else 7.5, ha="left")
+        if kind == "dots":
+            text(ax, vl + vw / 2, y + h / 2, "⋮", size=9)
+        if kind in ("zero", "dots"):
+            break_mark(vl, y + h / 2 + (0.35 if kind == "dots" else 0.0), vw)
+        if run:
+            arrow(ax, (zl + zs, zt + (kind + 0.5) * ph), (vl, y + h / 2))
+        y += h
+    text(ax, 1.0, y + 0.9, r"At most $|\mathcal{B}| = 1{,}024$ of the $p = 262{,}144$ rows are nonzero, 0.39%: 32 runs "
+                           r"of 32 rows, one for each frame row of $\mathcal{B}$, 512 rows apart.", size=9.5, ha="left")
+    text(ax, 1.0, y + 1.7, r"For $\mathcal{B} = \mathcal{B}_{160,160}$, $\mathcal{L}_\mathcal{B} = \{3{,}760, \ldots, "
+                           r"3{,}779\}$: all 20 columns have this structure.", size=9.5, ha="left")
+    save_svg_and_png(fig, "u_block_column")
+
+
+@figure
+def u_cell_tile():
+    """
+    the tile of the cell C_{176,176}: its 256 rows of U, 16 runs of 16 rows, are nonzero only at the 55 columns of its
+    four blocks, and the submatrix U_C = U[C, L_C] holds these values. Below, the product identity: U_C times the 55
+    rows Phi[L_C, :] of a matrix Phi with r rows gives the 256 rows (U Phi)[C, :]. At the bottom, the storage of the
+    rows per cell and in PyTorch's CSR, to scale
+    """
+    fig, ax = new_figure(34, 30.2)
+    # U, not to scale: the column segments (width, the number of columns of the block of the segment or None) and the
+    # row segments (kind, height, label), kind "run" for 16 rows of the cell
+    ul, ut = 4.9, 3.2
+    cols = [(1.5, None), (1.6, "20"), (0.56, "7"), (1.5, None), (1.6, "20"), (0.64, "8"), (1.5, None)]
+    rows = [("other", 2.6, ""), ("run", 0.6, "rows 90,288 to 90,303"), ("gap", 0.6, ""),
+            ("run", 0.6, "rows 90,800 to 90,815"), ("gap", 0.6, ""), ("dots", 1.0, ""), ("gap", 0.6, ""),
+            ("run", 0.6, "rows 97,968 to 97,983"), ("other", 2.6, "")]
+    uw, uh = sum(w for w, _ in cols), sum(h for _, h, _ in rows)
+    text(ax, ul, 0.6, r"$\mathbf{U}$: $p = 262{,}144$ rows, $r = 10{,}602$ columns, not to scale", size=9, ha="left")
+    ax.add_patch(Rectangle((ul, ut), uw, uh, facecolor="white", edgecolor=BLACK, lw=1.0))
+    y = ut
+    run_centers = []
+    for kind, h, label in rows:
+        if kind == "run":
+            x = ul
+            for w, block in cols:
+                ax.add_patch(Rectangle((x, y), w, h, facecolor=DARK if block else LIGHT, edgecolor=BLACK, lw=0.5))
+                if not block:
+                    text(ax, x + w / 2, y + h / 2, "0", size=7.5)
+                x += w
+            text(ax, ul - 0.25, y + h / 2, label, size=7.5, ha="right")
+            run_centers.append(y + h / 2)
+        elif kind == "dots":
+            text(ax, ul + uw / 2, y + h / 2, "⋮", size=9)
+            text(ax, ul - 1.6, y + h / 2, "⋮", size=9)
+        elif kind == "other":
+            text(ax, ul + uw / 2, y + h / 2, r"rows $x \notin \mathcal{C}$", size=8.5,
+                 bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.5})
+        y += h
+    # the columns of the four blocks: dotted through U, their numbers and their column indices above it
+    edges = [ul]
+    for w, block in cols:
+        if block:
+            text(ax, edges[-1] + w / 2, ut - 0.35, block, size=7.5)
+            for gx in (edges[-1], edges[-1] + w):
+                ax.plot([gx] * 2, [ut, ut + uh], color=BLACK, lw=0.4, linestyle=":")
+        edges.append(edges[-1] + w)
+    for first, last, label in [(1, 3, "3,760 to 3,786"), (4, 6, "4,145 to 4,172")]:
+        bracket(ax, edges[first] + 0.03, edges[last] - 0.03, ut - 0.95, label, size=7.5)
+    text(ax, ul + uw / 2, ut - 1.95, r"columns $l$", size=8)
+    text(ax, ul + uw / 2, ut + uh + 0.6, r"the 256 rows of $\mathcal{C} = \mathcal{C}_{176,176}$: 16 runs of 16 rows, "
+                                         r"512 rows apart", size=9.5)
+
+    # the tile U_C: 16 groups of 16 rows, one for each frame row of the cell, and 55 columns in four groups
+    tl, tt, cw, gh = 17.2, 4.4, 0.2, 0.42
+    groups = [(20, r"$\mathcal{B}_{160,160}$"), (7, r"$\mathcal{B}_{160,176}$"), (20, r"$\mathcal{B}_{176,160}$"),
+              (8, r"$\mathcal{B}_{176,176}$")]
+    tw = 55 * cw
+    text(ax, tl + tw / 2, 0.6, r"$\mathbf{U}_\mathcal{C} = \mathbf{U}[\mathcal{C}, \mathcal{L}_\mathcal{C}]$: "
+                               r"$256 \times 55$", size=10)
+    ax.add_patch(Rectangle((tl, tt), tw, 16 * gh, facecolor=DARK, edgecolor=BLACK, lw=1.0))
+    for g in range(1, 16):
+        ax.plot([tl, tl + tw], [tt + g * gh] * 2, color=BLACK, lw=0.3)
+    x = tl
+    for n, label in groups:
+        for c in range(1, n):
+            ax.plot([x + c * cw] * 2, [tt, tt + 16 * gh], color=BLACK, lw=0.15)
+        ax.plot([x] * 2, [tt, tt + 16 * gh], color=BLACK, lw=1.0)
+        text(ax, x + n * cw / 2, tt - 0.35, str(n), size=7.5)
+        text(ax, x + n * cw / 2, tt - 1.0, label, size=9.5)
+        x += n * cw
+    for g, label in [(0, "rows 0 to 15, $\\mu = 0$:\n$m(x) = 176$"),
+                     (15, "rows 240 to 255, $\\mu = 15$:\n$m(x) = 191$")]:
+        text(ax, tl + tw + 0.3, tt + (g + 0.5) * gh, label, size=7.5, ha="left")
+    text(ax, tl + tw + 1.0, tt + 8 * gh, "⋮", size=9, ha="left")
+    for center, g in zip(run_centers, (0, 1, 15)):
+        arrow(ax, (ul + uw + 0.1, center), (tl - 0.1, tt + (g + 0.5) * gh))
+    tb = tt + 16 * gh
+    text(ax, tl + tw / 2, tb + 0.7, r"$\mathcal{L}_\mathcal{C} = \{3{,}760, \ldots, 3{,}786\} \cup "
+                                    r"\{4{,}145, \ldots, 4{,}172\}$, $r_\mathcal{C} = 55$", size=9.5)
+
+    # the product identity in the order of its formula, (U Phi)[C, :] = U_C Phi[L_C, :], the rows of the three matrices
+    # to scale, and Phi to the right of it, not to scale, with arrows from its rows L_C to Phi[L_C, :]
+    pt = 15.6
+    text(ax, 1.0, pt, r"The product identity, for a matrix $\Phi$ with $r = 10{,}602$ rows", size=9.5, ha="left")
+    unit, pw, top = 0.017, 3.0, pt + 2.3
+    center, below = top + 128 * unit, top + 256 * unit
+    x = 2.0
+    text(ax, x + 5.0, pt + 1.1, r"$(\mathbf{U}\Phi)[\mathcal{C}, :] = \mathbf{U}_\mathcal{C}\, "
+                                r"\Phi[\mathcal{L}_\mathcal{C}, :]$", size=11)
+    # (U Phi)[C, :], 256 rows
+    ax.add_patch(Rectangle((x, top), pw, 256 * unit, facecolor=GRAY, edgecolor=BLACK, lw=1.0))
+    text(ax, x + pw / 2, below + 0.5, r"$(\mathbf{U}\Phi)[\mathcal{C}, :]$", size=9.5)
+    text(ax, x + pw / 2, below + 1.2, "256 rows", size=8)
+    x += pw
+    text(ax, x + 0.7, center, "=", size=12)
+    x += 1.4
+    # U_C, 256 × 55, with its four groups of columns
+    ax.add_patch(Rectangle((x, top), 55 * unit, 256 * unit, facecolor=DARK, edgecolor=BLACK, lw=1.0))
+    gx = x
+    for n, _ in groups[:-1]:
+        gx += n * unit
+        ax.plot([gx] * 2, [top, below], color=BLACK, lw=0.5)
+    text(ax, x + 55 * unit / 2, below + 0.5, r"$\mathbf{U}_\mathcal{C}$", size=9.5)
+    text(ax, x + 55 * unit / 2, below + 1.2, r"$256 \times 55$", size=8)
+    x += 55 * unit
+    text(ax, x + 0.7, center, "×", size=12)
+    x += 1.4
+    # Phi[L_C, :], 55 rows: the 27 rows of B_{160,160} and B_{160,176}, then the 28 rows of B_{176,160} and B_{176,176}
+    bt = center - 27.5 * unit
+    ax.add_patch(Rectangle((x, bt), pw, 55 * unit, facecolor=DARK, edgecolor=BLACK, lw=1.0))
+    ax.plot([x, x + pw], [bt + 27 * unit] * 2, color=BLACK, lw=0.5)
+    text(ax, x + pw / 2, below + 0.5, r"$\Phi[\mathcal{L}_\mathcal{C}, :]$", size=9.5)
+    text(ax, x + pw / 2, below + 1.2, "55 rows", size=8)
+    targets, bx = [bt + 13.5 * unit, bt + 41 * unit], x + pw
+    # Phi, not to scale: (kind, height, label), the rows L_C dark
+    fx, fw, ft = 16.6, 1.0, pt + 1.7
+    text(ax, fx - 0.4, pt + 1.1, r"$\Phi$: $r = 10{,}602$ rows, not to scale", size=8.5, ha="left")
+    segments = [("other", 1.8, "rows 0 to 3,759"), ("run", 0.45, "rows 3,760 to 3,786"),
+                ("other", 0.9, "rows 3,787 to 4,144"), ("run", 0.45, "rows 4,145 to 4,172"),
+                ("other", 2.4, "rows 4,173 to 10,601")]
+    y = ft
+    for kind, h, label in segments:
+        run = kind == "run"
+        ax.add_patch(Rectangle((fx, y), fw, h, facecolor=DARK if run else "white", edgecolor=BLACK, lw=0.8))
+        text(ax, fx + fw + 0.35, y + h / 2, label, size=8 if run else 7.5, ha="left")
+        if run:
+            arrow(ax, (fx - 0.05, y + h / 2), (bx + 0.1, targets.pop(0)))
+        y += h
+    text(ax, fx + fw + 6.6, (ft + y) / 2 - 0.4, "The product reads only the 55 rows $\\mathcal{L}_\\mathcal{C}$ of "
+                                               "$\\Phi$,\nand none of its other 10,547 rows.", size=8.5, ha="left")
+
+    # the storage of the 256 rows, to scale: (name, parts as (bytes, label, fill), total)
+    sy, bl, bh, per_unit = 25.6, 6.6, 1.0, 7600
+    text(ax, 1.0, sy - 0.9, r"The storage of the 256 rows of $\mathcal{C}_{176,176}$, to scale", size=9.5, ha="left")
+    bars = [("fastophys, per cell", [(56320, r"$\mathbf{U}_\mathcal{C}$: 55 columns of 256 float32", DARK),
+                                     (220, "", BLACK)], "56,540 bytes"),
+            ("masknmf, PyTorch CSR", [(56320, "values: 14,080 float32", DARK),
+                                      (112640, r"column indices: $\mathcal{L}_\mathcal{C}$ in each of 256 rows, int64",
+                                       GRAY),
+                                      (2048, "", "white")], "171,008 bytes")]
+    for k, (name, parts, total) in enumerate(bars):
+        y = sy + k * 1.9
+        text(ax, bl - 0.3, y + bh / 2, name, size=8.5, ha="right")
+        x = bl
+        for n_bytes, label, fill in parts:
+            w = max(n_bytes / per_unit, 0.12)
+            box(ax, x, y, w, bh, label, fill=fill, size=9.5, color="white" if fill == DARK else BLACK, lw=0.8)
+            x += w
+        text(ax, x + 0.3, y + bh / 2, total, size=8.5, ha="left")
+    callout(ax, r"$\mathcal{L}_\mathcal{C}$: 55 uint32", (bl + 56320 / per_unit + 0.06, sy + bh),
+            (bl + 56320 / per_unit + 2.6, sy + bh + 0.5), size=9.5)
+    end = bl + (56320 + 112640) / per_unit
+    callout(ax, "row starts: 256 int64", (end + 0.13, sy + 1.9 + bh), (end - 1.2, sy + 1.9 + bh + 0.75), size=8.5)
+    save_svg_and_png(fig, "u_cell_tile")
+
+
+@figure
+def tile_column_vec4s_sets():
+    """
+    tile_column_vec4s in the notation of docs/optimizations_demixing.md: the 64 vec4s of a tile column U[C, l] on the
+    16 × 16 pixels of the cell C = C_{m0 n0}, vec4 kappa in frame row m0 + floor(kappa / 4) from frame column
+    n0 + 4 (kappa mod 4)
+    """
+    fig, ax = new_figure(30.8, 15.0)
+    left, top, s = 3.6, 2.4, 0.75
+    text(ax, left + 8 * s, 0.5, r"frame column $n(x)$", size=8)
+    text(ax, 1.2, top + 8 * s, r"frame row $m(x)$", size=8, rotation=90)
+    for c in range(0, 16, 4):
+        first = r"$n_0$" if c == 0 else rf"$n_0 + {c}$"
+        text(ax, left + (c + 2) * s, top - 0.7, f"{first} to\n" + rf"$n_0 + {c + 3}$", size=7.5)
+    for row in range(16):
+        y = top + row * s
+        text(ax, left - 0.3, y + s / 2, r"$m_0$" if row == 0 else rf"$m_0 + {row}$", size=7.5, ha="right")
+        for g in range(4):
+            kappa = 4 * row + g
+            x = left + 4 * g * s
+            box(ax, x, y, 4 * s, s, str(kappa), fill=DARK if kappa == 5 else "white", size=8,
+                color="white" if kappa == 5 else BLACK, lw=1.0)
+            # the 4 pixels of the vec4
+            for i in range(1, 4):
+                ax.plot([x + i * s] * 2, [y + s - 0.1, y + s], color=BLACK, lw=0.4)
+    right = left + 16 * s + 1.2
+    lines = [r"$\mathbf{U}[\mathcal{C}, l]$: the 256 values of column $l$ at the pixels",
+             r"of $\mathcal{C} = \mathcal{C}_{m_0 n_0}$, in increasing order of the pixels.",
+             "",
+             r"Box $\kappa$ is vec4 $\kappa$: the values $4\kappa$ to $4\kappa + 3$. Their 4 pixels",
+             r"are in frame row $m_0 + \lfloor \kappa/4 \rfloor$, from frame column "
+             r"$n_0 + 4\,(\kappa\ \mathrm{mod}\ 4)$.",
+             "",
+             r"Vec4 5, dark: the values 20 to 23, in frame row $m_0 + 1$",
+             r"and the frame columns $n_0 + 4$ to $n_0 + 7$."]
+    for i, line in enumerate(lines):
+        text(ax, right, top + 0.4 + 0.8 * i, line, size=8.5, ha="left")
+    save_svg_and_png(fig, "tile_column_vec4s_sets")
+
+
+@figure
+def cell_spmm_tiles_sets():
+    """
+    a workgroup of cell_spmm in the notation of docs/optimizations_demixing.md, for the cell C = C_{176,176} and a set
+    F of 8 columns of Phi: the 55 × 8 values Phi[L_C, F] in workgroup memory, the 55 tile columns U[C, l], and the 32
+    sums of invocation kappa, which reads vec4 kappa of each tile column
+    """
+    fig, ax = new_figure(34, 17.6)
+    top, h = 2.6, 0.75
+    # the rows (lambda, l_lambda) of L_C = {3,760, ..., 3,786} ∪ {4,145, ..., 4,172}, None for the rows not drawn
+    rows = [(0, 3760), (1, 3761), None, (26, 3786), (27, 4145), None, (54, 4172)]
+
+    # Phi[L_C, F] in workgroup memory: 8 values, 2 vec4s, for each row l
+    left, vw = 5.4, 0.75
+    text(ax, left + 4 * vw, 0.7, r"$\Phi[\mathcal{L}_\mathcal{C}, \mathcal{F}]$ in workgroup memory for "
+                                 r"$\mathcal{C} = \mathcal{C}_{176,176}$: 55 rows of 8 values", size=8.5)
+    bracket(ax, left + 0.05, left + 8 * vw - 0.05, top - 0.3, r"$\mathcal{F}$: 8 columns of $\Phi$", size=8)
+    # the 55 tile columns U[C, l]: 64 vec4s each
+    tl, tw = 21.4, 2.2
+    vec4s = ["vec4 0", "⋯", r"vec4 $\kappa$", "⋯", "vec4 63"]
+    text(ax, tl + 2.5 * tw, 0.7, r"the 55 tile columns $\mathbf{U}[\mathcal{C}, l]$: 64 vec4s, 1 KB each", size=8.5)
+    for c, label in enumerate(vec4s):
+        text(ax, tl + (c + 0.5) * tw, top - 0.45, label, size=8)
+    for r, row in enumerate(rows):
+        y = top + r * h
+        if row is None:
+            for x in (left + 4 * vw, tl + 2.5 * tw):
+                text(ax, x, y + h / 2, "⋮", size=9)
+            continue
+        lam, l = row
+        number = f"{l:,}".replace(",", "{,}")
+        text(ax, left - 0.3, y + h / 2, rf"row $l_{{{lam}}} = {number}$", size=8, ha="right")
+        for v in range(8):
+            ax.add_patch(Rectangle((left + v * vw, y), vw, h, facecolor=GRAY, edgecolor=BLACK, lw=0.4))
+        for g in range(2):
+            ax.add_patch(Rectangle((left + 4 * g * vw, y), 4 * vw, h, facecolor="none", edgecolor=BLACK, lw=1.2))
+        text(ax, tl - 0.3, y + h / 2, rf"$\mathbf{{U}}[\mathcal{{C}}, l_{{{lam}}}]$", size=8, ha="right")
+        for c, label in enumerate(vec4s):
+            if label == "⋯":
+                text(ax, tl + (c + 0.5) * tw, y + h / 2, "⋯", size=8)
+                continue
+            box(ax, tl + c * tw, y, tw, h, fill=DARK if c == 2 else "white", lw=0.8)
+            # the 4 values of the vec4
+            for i in range(1, 4):
+                ax.plot([tl + c * tw + i * tw / 4] * 2, [y + h - 0.1, y + h], color=BLACK, lw=0.4)
+
+    # invocation kappa: the outer product of its 4 values U_xl and the 8 values Phi[l, F], added to its 32 sums
+    gx, gy, s = 14.0, 10.6, 0.6
+    bottom = top + len(rows) * h
+    for v in range(8):
+        ax.add_patch(Rectangle((gx + v * s, gy - 1.0), s, s, facecolor=GRAY, edgecolor=BLACK, lw=0.4))
+    text(ax, gx - 0.3, gy - 0.7, r"$\Phi[l, \mathcal{F}]$", size=8.5, ha="right")
+    arrow(ax, (left + 4 * vw, bottom + 0.1), (gx + 4 * s, gy - 1.05))
+    for i in range(4):
+        ax.add_patch(Rectangle((gx + 8 * s + 0.4, gy + i * s), s, s, facecolor=DARK, edgecolor=BLACK, lw=0.4))
+        for v in range(8):
+            ax.add_patch(Rectangle((gx + v * s, gy + i * s), s, s, facecolor="white", edgecolor=BLACK, lw=0.4))
+    ax.add_patch(Rectangle((gx, gy), 8 * s, 4 * s, facecolor="none", edgecolor=BLACK, lw=1.2))
+    text(ax, gx + 9 * s + 0.7, gy + 2 * s, r"$U_{xl}$ at its 4 pixels $x$", size=8.5, ha="left")
+    arrow(ax, (tl + 2.5 * tw, bottom + 0.1), (gx + 8.5 * s + 0.4, gy - 0.05))
+    invocation(ax, gx - 1.3, gy + 2 * s, r"$\kappa$")
+    text(ax, gx - 2.2, gy + 2 * s, "invocation", size=8.5, ha="right")
+    text(ax, gx + 4 * s, gy + 4 * s + 0.55, r"its 32 sums $(\mathbf{U}\Phi)[x, \mathcal{F}]$, in registers", size=8.5)
+
+    y = gy + 4 * s + 1.7
+    legend(ax, 1.4, y, GRAY, r"the workgroup copies these values of $\Phi$ once, and all 64 invocations read them")
+    legend(ax, 1.4, y + 1.0, DARK, r"invocation $\kappa$ reads vec4 $\kappa$ of each tile column")
+    text(ax, 1.4, y + 2.0, r"For each $l \in \mathcal{L}_\mathcal{C}$, invocation $\kappa$ adds $U_{xl}\, "
+                           r"\Phi[l, \mathcal{F}]$ to the 8 sums of each of its 4 pixels $x$: 32 multiply-adds.",
+         size=8.5, ha="left")
+    save_svg_and_png(fig, "cell_spmm_tiles_sets")
+
+
+@figure
+def signal_supports_sets():
+    """signal_supports in the notation of docs/optimizations_demixing.md: frame row 0 of C_{0,0} and of C_{0,16}"""
+    signal_supports((r"frame row 0 of $\mathcal{C}_{0,0}$", r"frame row 0 of $\mathcal{C}_{0,16}$"),
+                    r"The pixels 0 to 31 of frame row 0. The dark pixels of signal $i$ are its support "
+                    r"$\mathcal{S}_i$.", 7.5, "signal_supports_sets", save_svg_and_png)
+
+
+@figure
+def signal_entries_sets():
+    """
+    signal_entries in the notation of docs/optimizations_demixing.md: the entries (x, i) of the example in a_pixels and
+    a_values, signal after signal, and in pixel_entries and pixel_signals, pixel after pixel
+    """
+    fig, ax = new_figure(33, 12.4)
+    left, w, h = 5.8, 2.9, 0.95
+    shade = {0: "white", 1: LIGHT, 2: GRAY}
+    # the entries (x, i) in the order of a_values, signal after signal
+    entries = [(5, 0), (6, 0), (9, 0), (6, 1), (7, 1), (20, 2), (21, 2), (22, 2), (23, 2)]
+
+    def row(y: float, name: str, labels: list[str], signals: list[int]):
+        text(ax, left - 0.3, y + h / 2, name, size=8, ha="right")
+        for e, (label, i) in enumerate(zip(labels, signals)):
+            box(ax, left + e * w, y, w, h, label, fill=shade[i], size=8)
+
+    text(ax, 1.0, 0.6, "CSC: the entries signal after signal", size=9, ha="left")
+    y = 1.9
+    text(ax, left - 0.3, y - 0.4, "position", size=8, ha="right")
+    for e in range(9):
+        text(ax, left + (e + 0.5) * w, y - 0.4, str(e), size=7.5)
+    signals = [i for _, i in entries]
+    row(y, "a_pixels", [str(x) for x, _ in entries], signals)
+    row(y + h, "a_values", [rf"$a_{{{x},{i}}}$" for x, i in entries], signals)
+    for i, (first, count) in enumerate([(0, 3), (3, 2), (5, 4)]):
+        bracket(ax, left + first * w + 0.05, left + (first + count) * w - 0.05, y + 2 * h + 0.35,
+                f"signal {i}, from a_ptr[{i}] = {first}", below=True, size=7.5)
+
+    text(ax, 1.0, 5.6, "CSR order: the same entries pixel after pixel", size=9, ha="left")
+    y = 7.2
+    # the positions of the entries in a_values, pixel after pixel
+    by_pixel = sorted(range(9), key=lambda e: (entries[e][0], e))
+    signals = [entries[e][1] for e in by_pixel]
+    row(y, "pixel_entries", [str(e) for e in by_pixel], signals)
+    row(y + h, "pixel_signals", [str(i) for i in signals], signals)
+    first = 0
+    for x in sorted({x for x, _ in entries}):
+        count = sum(1 for e in by_pixel if entries[e][0] == x)
+        bracket(ax, left + first * w + 0.05, left + (first + count) * w - 0.05, y - 0.35, f"pixel {x}", size=7.5)
+        first += count
+    text(ax, 1.0, y + 2 * h + 0.65, "pixel_entries holds the position of each entry in a_values, and pixel_signals "
+                                    "holds its signal.", size=8.5, ha="left")
+    for i in range(3):
+        legend(ax, left + i * 9.0, y + 2 * h + 1.9, shade[i], f"an entry of signal {i}")
+    save_svg_and_png(fig, "signal_entries_sets")
+
+
+@figure
+def signal_pairs_sets():
+    """signal_pairs in the notation of docs/optimizations_demixing.md: the pairs (i, B) and the positions in diff"""
+    signal_pairs((r"pair $(0, \mathcal{B}_{0,0})$", r"pair $(1, \mathcal{B}_{0,0})$", r"pair $(2, \mathcal{B}_{0,0})$",
+                  r"pair $(2, \mathcal{B}_{0,16})$"),
+                 ("positions 0 to 19", "positions 20 to 39", "positions 40 to 59", "positions 60 to 79"),
+                 r"pair_value_offsets holds the position $o_{i\mathcal{B}}$ of the first value of each pair in diff: "
+                 r"0, 20, 40 and 60. This example has $|\mathcal{L}_\mathcal{B}| = 20$ for each block.",
+                 "signal_pairs_sets", save_svg_and_png)
+
+
+@figure
 def demixing_pass():
-    """the steps of a pass of the demixing: the iterations, the updates of the supports, and the end of the pass"""
-    fig, ax = new_figure(30, 14.6)
-    x, w = 2.0, 20.0
-    bottom = flow(ax, x, 0.6, w, [
-        ("the ring model: q₀ and q₁ of the background", "kernel"),
-        ("the spatial update: the footprints, A", "kernel"),
-        ("the temporal update: the traces, C", "kernel"),
-        ("every 4 iterations: the merge test and the merges, the residual\n"
-         "correlation images and the deletions, the mask expansion", "kernel"),
-        ("after the last iteration: the residual correlation images,\n"
-         "the background images, the local correlation image", "kernel"),
-    ], height=1.6, gap=1.0)
-    # the loop from the update of the supports back to the ring model
-    y_first, y_supports = 0.6 + 0.8, 0.6 + 3 * 2.6 + 0.8
-    ax.plot([x + w, x + w + 2.5, x + w + 2.5], [y_supports, y_supports, y_first], color=BLACK, lw=1.0)
-    arrow(ax, (x + w + 2.5, y_first), (x + w, y_first))
-    text(ax, x + w + 2.8, (y_first + y_supports) / 2, "the next\niteration,\n25 in a pass", size=8, ha="left")
-    text(ax, x, bottom + 1.0, "Each box is a step of masknmf's DemixingState.demix and of Demixer.demix.", size=8.5,
-         ha="left")
-    save(fig, "demixing_pass")
+    """
+    the steps of a pass of the demixing: the iterations, the updates of the supports, and the end of the pass, its last
+    steps and its outputs
+    """
+    fig, ax = new_figure(30, 18.0)
+    x, w, gap = 2.0, 20.0, 1.0
+    # (label, height)
+    steps = [(r"the update of the background: $q_0$ and $q_1$", 1.6),
+             (r"the spatial update: the footprints, $\mathbf{A}$", 1.6),
+             (r"the temporal update: the traces, $\mathbf{C}$", 1.6),
+             ("every 4 iterations, the update of the supports: the merge test and the merges,\n"
+              "the deletion test, the mask expansion", 1.6),
+             ("after the last iteration:\nthe deletion of the small islands of the footprints,\n"
+              "one more update of the background and of the traces,\n"
+              "the move of a part of the background into the traces", 2.6),
+             ("the outputs of the pass:\nthe residual correlation images, the background images, the local correlation "
+              "image", 1.6)]
+    y, middles = 0.6, []
+    for i, (label, height) in enumerate(steps):
+        if i:
+            arrow(ax, (x + w / 2, y - gap), (x + w / 2, y))
+        node(ax, x, y, w, height, label)
+        middles.append(y + height / 2)
+        y += height + gap
+    # the loop from the update of the supports back to the update of the background
+    ax.plot([x + w, x + w + 2.5, x + w + 2.5], [middles[3], middles[3], middles[0]], color=BLACK, lw=1.0)
+    arrow(ax, (x + w + 2.5, middles[0]), (x + w, middles[0]))
+    text(ax, x + w + 2.8, (middles[0] + middles[3]) / 2, "the next\niteration,\n40 in a pass", size=8, ha="left")
+    text(ax, x, y, "Each box is a step of masknmf's DemixingState.demix and of Demixer.demix.", size=8.5, ha="left")
+    save_svg_and_png(fig, "demixing_pass")
 
 
 @figure
 def spatial_sampled_products():
-    """the entries of V C^T that masknmf and spatial_hals_diff compute, for 4 blocks of 4 columns and 6 signals"""
-    fig, ax = new_figure(35, 17.0)
-    # the blocks that each signal overlaps
-    overlaps = {0: (0, 1), 1: (1,), 2: (1, 2), 3: (2,), 4: (2, 3), 5: (3,)}
-    w, h, top = 1.15, 0.6, 2.6
-    panels = [(6.2, "masknmf: every row of V with every trace"),
-              (22.0, "spatial_hals_diff: the rows of the blocks that each signal overlaps")]
+    """
+    the values of V C^T that masknmf computes and the values that the spatial update uses, for 4 blocks B with
+    |L_B| = 4, the rows 0 to 15, and 6 signals
+    """
+    fig, ax = new_figure(35, 17.9)
+    # the blocks that the support of each signal meets
+    meets = {0: (0, 1), 1: (1,), 2: (1, 2), 3: (2,), 4: (2, 3), 5: (3,)}
+    w, h, top = 1.15, 0.6, 3.4
+    panels = [(8.4, r"masknmf: all values of $\mathbf{V}\mathbf{C}^\mathsf{T}$"),
+              (25.0, r"the spatial update: the rows $l \in \mathcal{L}_i$ of each column $i$")]
     for panel, (left, title) in enumerate(panels):
-        text(ax, left + 3 * w, top - 1.7, title, size=8.5)
-        for s in range(6):
-            text(ax, left + (s + 0.5) * w, top - 0.55, f"c{str(s).translate(SUBSCRIPTS)}", size=8)
+        text(ax, left + 3 * w, top - 2.4, title, size=9)
+        text(ax, left + 3 * w, top - 1.3, r"column $i$", size=8)
+        for i in range(6):
+            text(ax, left + (i + 0.5) * w, top - 0.55, str(i), size=8)
+        text(ax, left - 0.55, top - 0.55, r"rows $l$", size=8, ha="right")
         for row in range(16):
             b = row // 4
             y = top + row * h + 0.25 * b
-            for s in range(6):
-                used = panel == 0 or b in overlaps[s]
-                ax.add_patch(Rectangle((left + s * w, y), w, h, facecolor=GRAY if used else "white", edgecolor=BLACK,
+            for i in range(6):
+                used = panel == 0 or b in meets[i]
+                ax.add_patch(Rectangle((left + i * w, y), w, h, facecolor=GRAY if used else "white", edgecolor=BLACK,
                                        lw=0.5))
         for b in range(4):
             y0 = top + 4 * b * h + 0.25 * b
-            vertical_bracket(ax, y0 + 0.05, y0 + 4 * h - 0.05, left - 0.3, f"block {b}", size=7.5)
+            vertical_bracket(ax, y0 + 0.05, y0 + 4 * h - 0.05, left - 0.3,
+                             rf"$\mathcal{{L}}_\mathcal{{B}} = \{{{4 * b}, \ldots, {4 * b + 3}\}}$", size=8)
     bottom = top + 16 * h + 0.75
-    text(ax, 1.0, bottom + 1.0, "A row is a row of V: a column of U of the block. A column is the trace of a "
-                                "signal. Signal 2 overlaps blocks 1 and 2.", size=8.5, ha="left")
-    text(ax, 1.0, bottom + 1.8, "With 1,500 signals: 16.4 million entries, 639 GFLOP, against 206,257 entries, "
-                                "8.0 GFLOP.", size=8.5, ha="left")
-    legend(ax, 1.0, bottom + 2.9, GRAY, "an entry that the update computes: the dot product of the row and "
-                                        "the trace over all frames")
-    save(fig, "spatial_sampled_products")
+    text(ax, 1.0, bottom + 1.0, r"$\mathcal{S}_2$ meets the blocks with $\mathcal{L}_\mathcal{B} = \{4, \ldots, 7\}$ "
+                                r"and $\{8, \ldots, 11\}$, so $\mathcal{L}_2 = \{4, \ldots, 11\}$.", size=9, ha="left")
+    text(ax, 1.0, bottom + 1.9, r"For the recording: masknmf computes all $rk = 3{,}382{,}038$ values, 79.8 GFLOP. "
+                                r"The update uses 42,339 values, 1.0 GFLOP.", size=9, ha="left")
+    legend(ax, 1.0, bottom + 3.1, GRAY, r"a value that masknmf computes or that the spatial update uses: "
+                                        r"$(\mathbf{V}\mathbf{C}^\mathsf{T})_{li} = \mathbf{V}[l, :]\, c_i$, "
+                                        r"a dot product over the $T$ frames")
+    save_svg_and_png(fig, "spatial_sampled_products")
 
 
 # Registers and Local Memory
@@ -3159,78 +4241,95 @@ def partials_scalar_weights():
 @figure
 def temporal_group_fusion():
     """masknmf's operations for a group of the temporal update, and the kernel temporal_hals"""
-    fig, ax = new_figure(36, 18.8)
-    text(ax, 1.0, 0.6, "masknmf: a group of s signals, in a Python loop", size=9, ha="left", weight="bold")
+    fig, ax = new_figure(34, 18.9)
+    text(ax, 1.0, 0.6, r"masknmf: a group $\mathcal{G}$, in a Python loop", size=9, ha="left", weight="bold")
     ops = [
-        ("csr_index_select_rows(ata, group)", "rows of AᵀA; the CPU waits"),
-        ("torch.sparse.mm(a_ia, c.t())", "s × T"),
-        ("torch.index_select(c, 1, group)", "T × s"),
-        ("torch.index_select(cumulator, 0, group)", "s × T"),
-        ("… − a_iaC", "s × T"),
-        ("… / diagonals", "s × T"),
-        ("curr_trace += (…).t()", "T × s, in place"),
-        ("ReLU", "T × s"),
-        ("c[:, group] = curr_trace", "C"),
+        ("csr_index_select_rows(ata, group)",
+         "$(\\mathbf{A}^\\mathsf{T}\\mathbf{A})[\\mathcal{G}, :]$, and\nthe CPU waits for the GPU"),
+        ("torch.sparse.mm(a_ia, c.t())", r"$|\mathcal{G}| \times T$"),
+        ("torch.index_select(c, 1, group)", r"$T \times |\mathcal{G}|$"),
+        ("torch.index_select(cumulator, 0, group)", r"$|\mathcal{G}| \times T$"),
+        ("… − a_iaC", r"$|\mathcal{G}| \times T$"),
+        ("… / diagonals", r"$|\mathcal{G}| \times T$"),
+        ("curr_trace += (…).t()", r"$T \times |\mathcal{G}|$, in place"),
+        ("ReLU", r"$T \times |\mathcal{G}|$"),
+        ("c[:, group] = curr_trace", r"$\mathbf{C}^\mathsf{T}[:, \mathcal{G}]$"),
     ]
-    ox, ow, bx, bw, h, pitch, top = 1.0, 10.0, 12.2, 6.4, 1.1, 1.62, 1.4
+    ox, ow, bx, bw, h, pitch, top = 1.0, 9.4, 11.4, 6.6, 1.2, 1.7, 1.4
     for i, (op, result) in enumerate(ops):
         y = top + i * pitch
-        node(ax, ox, y, ow, h, op, "kernel", size=7.5)
-        node(ax, bx, y, bw, h, result, "buffer", size=7.5)
+        node(ax, ox, y, ow, h, op, "kernel", size=8)
+        node(ax, bx, y, bw, h, result, "buffer", size=8)
         arrow(ax, (ox + ow, y + h / 2), (bx, y + h / 2))
 
-    fx, fw = 20.8, 14.2
-    text(ax, fx, 0.6, "temporal_hals: one dispatch for the group", size=9, ha="left", weight="bold")
-    node(ax, fx, top, fw, 1.6, "cᵢ, the traces of the neighbors of i,\nthe partial rows of i, the ring term",
+    fx, fw = 19.4, 13.6
+    text(ax, fx, 0.6, r"temporal_hals: one dispatch for the group $\mathcal{G}$", size=9, ha="left", weight="bold")
+    node(ax, fx, top, fw, 1.7, "$c_i$, the traces $c_j$ of the neighbors $j \\in \\mathcal{N}(i)$, the partial rows "
+                               "$z_{i\\mathcal{P}}$,\nthe background term $a_i^\\mathsf{T}\\mathbf{U} q_0 q_1$",
          "buffer", size=8)
-    kt, kh = top + 2.6, 8.6
+    kt, kh = top + 2.7, 9.9
     box(ax, fx, kt, fw, kh, lw=1.4)
-    text(ax, fx + 0.4, kt + 0.55, "an invocation: one vec4 of frames of signal i", size=8, ha="left")
-    steps = ["ac = ‖aᵢ‖² cᵢ + Σⱼ (aᵢ · aⱼ) cⱼ", "the sum of the partial rows of i",
-             "minus the ring term and aᵢ · b", "cᵢ + (sum − ac) / ‖aᵢ‖², max(0, ·),\n0 beyond the last frame"]
-    sx, sw, sh, sp, st = fx + 0.8, fw - 1.6, 1.25, 1.85, kt + 1.3
-    arrow(ax, (fx + fw / 2, top + 1.6), (fx + fw / 2, st))
-    for i, step in enumerate(steps):
-        y = st + i * sp
-        box(ax, sx, y, sw, sh, step, size=8)
+    # left of the arrow into the first step
+    text(ax, fx + 0.4, kt + 0.8, "an invocation: 4 frames $t$\nof one trace $c_i$, $i \\in \\mathcal{G}$", size=8,
+         ha="left")
+    # the steps of the update: (label, height)
+    steps = [("the sum of the partial rows: $(a_i^\\mathsf{T}\\mathbf{U}\\mathbf{V})_t = "
+              "∑_\\mathcal{P}\\, (z_{i\\mathcal{P}})_t$", 1.4),
+             ("minus the background term $(a_i^\\mathsf{T}\\mathbf{U} q_0 q_1)_t$", 1.4),
+             ("minus $∑_j\\, (a_i \\cdot a_j)\\, c_j(t)$ for $j \\in \\{i\\} \\cup \\mathcal{N}(i)$", 1.4),
+             ("divided by $\\Vert a_i \\Vert^2$, plus $c_i(t)$, then $\\max(0, \\cdot)$\n"
+              "except in the last iteration and at the end of a pass,\nand 0 for $t \\geq T$", 2.0)]
+    sx, sw, gap, y = fx + 0.6, fw - 1.2, 0.55, kt + 1.6
+    arrow(ax, (fx + fw / 2, top + 1.7), (fx + fw / 2, y))
+    for i, (step, sh) in enumerate(steps):
         if i:
-            arrow(ax, (sx + sw / 2, y - sp + sh), (sx + sw / 2, y))
+            arrow(ax, (sx + sw / 2, y - gap), (sx + sw / 2, y))
+        box(ax, sx, y, sw, sh, step, size=8)
+        y += sh + gap
     out_y = top + 8 * pitch
-    node(ax, fx, out_y, fw, h, "cᵢ, in place", "buffer", size=8)
+    node(ax, fx, out_y, fw, h, "$c_i$, in place", "buffer", size=8)
     arrow(ax, (fx + fw / 2, kt + kh), (fx + fw / 2, out_y))
     flow_legend(ax, 1.0, top + 9 * pitch + 1.0, {"kernel": "an operation or a step of a kernel",
                                                  "buffer": "an array in memory"})
-    save(fig, "temporal_group_fusion")
+    save_svg_and_png(fig, "temporal_group_fusion")
 
 
 @figure
 def local_correlation_fusion():
-    """masknmf's arrays of a tile of the local correlation image, and the kernels of a band"""
-    fig, ax = new_figure(36, 21.0)
-    text(ax, 1.0, 0.6, "masknmf: a tile of 259 × 259 pixels, 4 tiles", size=9, ha="left", weight="bold")
-    arrays = ["Yd = U_t V", "A_t Cᵀ", "(U_t F₁) F₂", "Yd − median", "|Yd − median|", "the condition, bool",
-              "where(condition, 1, nan)", "Yd × weights", "Yd × Yd", "vertical products", "horizontal products",
-              "diagonal products", "antidiagonal products"]
-    left, width, h, pitch, top = 1.0, 12.0, 0.95, 1.25, 1.4
+    """masknmf's arrays of a square of the local correlation image, and the kernels of a band"""
+    fig, ax = new_figure(34, 21.6)
+    text(ax, 1.0, 0.6, "masknmf: a square of 81 × 81 pixels, 49 squares", size=9, ha="left", weight="bold")
+    arrays = [r"$\mathbf{U}\mathbf{V}$", r"$\mathbf{A}\mathbf{C}$", r"$(\mathbf{U} q_0)\, q_1$",
+              r"$e_x(t)$, from the detrender", r"$e_x(t) - \operatorname{med}(e_x)$",
+              r"$|e_x(t) - \operatorname{med}(e_x)|$", r"the condition $t \in \mathcal{T}_x$: bool, 77.4 MB",
+              r"1 for $t \in \mathcal{T}_x$, NaN for $t \notin \mathcal{T}_x$",
+              r"$e_x(t)$ for $t \in \mathcal{T}_x$, NaN for $t \notin \mathcal{T}_x$", r"$(e_x(t) - \bar{e}_x)^2$",
+              r"$\tilde{e}_x(t)\, \tilde{e}_{x+512}(t)$", r"$\tilde{e}_x(t)\, \tilde{e}_{x+1}(t)$",
+              r"$\tilde{e}_x(t)\, \tilde{e}_{x+513}(t)$", r"$\tilde{e}_x(t)\, \tilde{e}_{x-511}(t)$"]
+    left, width, h, pitch, top = 1.0, 11.4, 0.95, 1.25, 1.4
     for i, label in enumerate(arrays):
-        node(ax, left, top + i * pitch, width, h, label, "buffer", size=7.5)
-    vertical_bracket(ax, top + 0.05, top + 12 * pitch + h - 0.05, left + width + 0.9, "")
-    text(ax, left + width + 1.5, top + 6 * pitch + h / 2,
-         "about 13 arrays\nof 67,081 pixels\nby T frames,\n5.2 GB each", size=8, ha="left")
+        node(ax, left, top + i * pitch, width, h, label, "buffer", size=8)
+    vertical_bracket(ax, top + 0.05, top + (len(arrays) - 1) * pitch + h - 0.05, left + width + 0.8, "")
+    text(ax, left + width + 1.4, top + (len(arrays) - 1) / 2 * pitch + h / 2,
+         "about 14 arrays\nof 6,561 pixels\nby $T$ frames,\nmost of them\n310 MB", size=8, ha="left")
 
-    fx, fw = 20.4, 14.6
-    text(ax, fx, 0.6, "The kernels: a band of 16 rows, 32 bands", size=9, ha="left", weight="bold")
+    fx, fw = 18.6, 14.8
+    text(ax, fx, 0.6, "The kernels: a band of 16 frame rows, 32 bands", size=9, ha="left", weight="bold")
     bottom = flow(ax, fx, top, fw, [
-        ("V − q₀q₁: subtract_ring, once, 852 MB", "buffer"),
-        ("residual_traces: the traces of the band", "kernel"),
-        ("traces: 8,192 pixels by T frames, 639 MB", "buffer"),
-        ("trace_statistics: median, MAD, mean and normalizer,\nthe trace in registers", "kernel"),
-        ("4 values per pixel", "buffer"),
-        ("neighbor_correlations: the products with 4\nneighbors, from workgroup memory", "kernel"),
-        ("4 sums per pixel and group of frames", "buffer"),
+        (r"$\mathbf{V} - q_0 q_1$: subtract_ring, once, 500.2 MB", "buffer"),
+        (r"residual_traces: the first two terms of $e_x$", "kernel"),
+        (r"the residual traces: 8,192 pixels by $T$ frames, 386.5 MB", "buffer"),
+        (r"SplineDetrender: subtracts $\operatorname{trend}_x$ in place", "kernel"),
+        (r"trace_statistics: $\operatorname{med}(e_x)$, $\operatorname{MAD}(e_x)$, $\bar{e}_x$ and $1/\zeta_x$,"
+         "\nwith the trace in registers", "kernel"),
+        ("4 values for each pixel", "buffer"),
+        (r"neighbor_correlations: the sums of $\tilde{e}_x(t)\, \tilde{e}_{x'}(t)$ with"
+         "\n4 adjacent pixels $x'$, from workgroup memory", "kernel"),
+        ("4 sums for each pixel and range of frames", "buffer"),
     ], height=1.4, gap=0.8)
-    flow_legend(ax, 1.0, max(bottom, top + 13 * pitch) + 1.3, {"kernel": "a kernel", "buffer": "an array in memory"})
-    save(fig, "local_correlation_fusion")
+    flow_legend(ax, 1.0, max(bottom, top + len(arrays) * pitch) + 1.3,
+                {"kernel": "a kernel", "buffer": "an array in memory"})
+    save_svg_and_png(fig, "local_correlation_fusion")
 
 
 # the gemm_nt examples

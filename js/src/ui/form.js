@@ -4,7 +4,8 @@
 // and a choice a segmented control. An optional value has a switch that turns it off (null). The form keeps the text
 // of each number as the user typed it: a wrong text keeps its error until the user changes it, and the value of its
 // field is null. A value without a default, such as the frame rate, shows "required" in its empty input instead of an
-// error.
+// error. A locked field (setLock) shows its locked value with its control disabled and a note below it, and keeps the
+// value of the user for the end of the lock.
 
 /** the value of the text of a number of a field, or its error: { value, error } */
 function parseNumber(text, element, field) {
@@ -63,8 +64,11 @@ function formatNumber(value) {
 export class Form {
     constructor(fields, { basic, advanced }, values, onChange) {
         this._onChange = onChange;
-        // by key: { field, row, error, value, fieldError, stepError, setControls(value), setDisabled(disabled) }
+        // by key: { field, row, error, note, value, fieldError, stepError, lock, setControls(value),
+        // setDisabled(disabled) }, lock { userValue } while the field is locked, else null
         this._entries = new Map();
+        // whether setDisabled disabled all controls
+        this._disabled = false;
         for (const field of fields) {
             const entry = this._createEntry(field);
             (field.advanced ? advanced : basic).append(entry.row);
@@ -78,6 +82,13 @@ export class Form {
         return Object.fromEntries([...this._entries].map(([key, entry]) => [key, entry.value]));
     }
 
+    /** the values by key as the user set them: a locked field gives the value of the user, not its locked value */
+    get userValues() {
+        return Object.fromEntries(
+            [...this._entries].map(([key, entry]) => [key, entry.lock === null ? entry.value : entry.lock.userValue])
+        );
+    }
+
     /** whether no shown field has an error of its own or of the checks of its step */
     get valid() {
         return [...this._entries.values()].every(
@@ -85,19 +96,47 @@ export class Form {
         );
     }
 
-    /** sets the controls to the values by key: a missing key keeps its value */
+    /**
+     * sets the controls to the values by key: a missing key keeps its value, and a locked field keeps its locked value
+     * and takes the value as the value of the user
+     */
     setValues(values) {
         for (const [key, entry] of this._entries) {
-            if (key in values) {
+            if (!(key in values)) {
+                continue;
+            }
+            if (entry.lock === null) {
                 entry.setControls(values[key]);
+            } else {
+                entry.lock.userValue = values[key];
             }
         }
         this._update();
     }
 
-    /** disables or enables all controls */
+    /** disables or enables all controls; the controls of locked fields stay disabled */
     setDisabled(disabled) {
-        this._entries.forEach((entry) => entry.setDisabled(disabled));
+        this._disabled = disabled;
+        this._entries.forEach((entry) => entry.setDisabled(disabled || entry.lock !== null));
+    }
+
+    /**
+     * locks the field of key at value, its control disabled and note below it, or with value undefined unlocks it: the
+     * field then shows the value of the user again, its value before the lock or the last value of setValues
+     */
+    setLock(key, value, note = "") {
+        const entry = this._entries.get(key);
+        if (value !== undefined) {
+            entry.lock ??= { userValue: entry.value };
+            entry.setControls(value);
+        } else if (entry.lock !== null) {
+            entry.setControls(entry.lock.userValue);
+            entry.lock = null;
+        }
+        entry.note.textContent = entry.lock === null ? "" : note;
+        entry.note.hidden = entry.note.textContent === "";
+        entry.setDisabled(this._disabled || entry.lock !== null);
+        this._update();
     }
 
     /** the errors of the checks of the step (checkStep), shown under their fields */
@@ -130,16 +169,28 @@ export class Form {
         this._onChange(this.values, entry.field.key);
     }
 
-    /** the row of a field: its label, its control and its error */
+    /** the row of a field: its label, its control, its error and the note of its lock */
     _createEntry(field) {
         const label = create("span", "field-label", field.label);
         label.title = field.help ?? "";
         const control = create("span", "field-control");
         const error = create("span", "field-error");
-        const row = create("div", "field", label, control, error);
+        const note = create("span", "field-note");
+        note.hidden = true;
+        const row = create("div", "field", label, control, error, note);
         row.dataset.key = field.key;
         // quiet: a value that the user must give, with an empty input, whose error is not shown
-        const entry = { field, row, error, value: null, fieldError: null, stepError: undefined, quiet: false };
+        const entry = {
+            field,
+            row,
+            error,
+            note,
+            value: null,
+            fieldError: null,
+            stepError: undefined,
+            quiet: false,
+            lock: null,
+        };
         const builders = {
             integer: () => this._buildNumber(entry, control, "integer"),
             number: () => this._buildNumber(entry, control, "number"),

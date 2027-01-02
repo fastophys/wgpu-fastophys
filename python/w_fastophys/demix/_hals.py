@@ -649,6 +649,17 @@ class HALS:
         """
         device = pygfx.renderers.wgpu.get_shared().device
         encoder = device.create_command_encoder() if command_encoder is None else command_encoder
+        self.encode_spatial_sums(encoder)
+        self.encode_spatial_update(encoder)
+        if command_encoder is None:
+            device.queue.submit([encoder.finish()])
+
+    def encode_spatial_sums(self, encoder: wgpu.GPUCommandEncoder, diff_divisor: wgpu.GPUBuffer | None = None):
+        """
+        The sums over the frames of ``spatial_update`` into ``spatial_sums``: c_sum, c_sq and the gram of the
+        overlapping signals (temporal_gram.wgsl), then diff (spatial_hals_diff.wgsl), divided by diff_divisor
+        [n_signals] if given, by c_sq otherwise
+        """
         n_signals = self._signals.n_signals
 
         self._temporal_gram.encode(encoder, *dispatch_grid(n_signals))
@@ -658,16 +669,30 @@ class HALS:
 
         n_items = self._diff_structures["items"].shape[0]
         if n_items > 0:
+            set_constants_and_resources(
+                self._spatial_hals_diff, {}, {7: self._temp["c_sq"] if diff_divisor is None else diff_divisor}
+            )
             self._spatial_hals_diff.encode(encoder, *dispatch_grid(n_items))
 
+    def encode_spatial_update(self, encoder: wgpu.GPUCommandEncoder):
+        """the update of the values of ``a`` of ``spatial_update`` from the sums in ``spatial_sums``"""
         if self._n_spatial_items > 0:
             self._spatial_hals_u_diff.encode(encoder, *dispatch_grid(self._n_spatial_items))
         for group, (_, count) in enumerate(self._spatial_groups):
             if count > 0:
                 self._spatial_hals.encode(encoder, *dispatch_grid(int(count)), uniform_entry=group)
 
-        if command_encoder is None:
-            device.queue.submit([encoder.finish()])
+    @property
+    def spatial_sums(self) -> dict[str, wgpu.GPUBuffer]:
+        """the buffers of the sums of ``encode_spatial_sums``: c_sum, c_sq [n_signals], gram [n_neighbors] and diff
+        [n_pair_values]"""
+        return {name: self._temp[name] for name in ("c_sum", "c_sq", "gram", "diff")}
+
+    @property
+    def ring_c(self) -> wgpu.GPUBuffer:
+        """the buffer of c q1^T [n_signals, ring_rank_padded] of ``encode_spatial_sums`` when the signals have a ring
+        term"""
+        return self._temp["ring_c"]
 
     def temporal_update(
         self, c_nonneg: bool = True, command_encoder: wgpu.GPUCommandEncoder | None = None

@@ -21,6 +21,9 @@ import {
     getPointers,
     linspace,
 } from "../core/arrays.js";
+import { CELL_SIZE, getCellColumnCounts, getColumnBlocks } from "../compress/compression.js";
+import { measureDeviceMemory } from "../compress/compressor.js";
+import { MAX_ENVELOPE_BYTES } from "../core/detrender.js";
 import { BACKGROUND_SHADERS, FluctuatingBaseline } from "./background.js";
 import { CORRELATION_SHADERS, CorrelationImages } from "./correlation.js";
 import { HALS, HALS_SHADERS, SignalBuffers, computeHalsSchedule, computeOverlapGraph } from "./hals.js";
@@ -28,6 +31,7 @@ import { LOCAL_CORRELATION_SHADERS, LocalCorrelationImage } from "./local_correl
 import { MERGE_SHADERS, SignalMerger } from "./merge.js";
 import { getDemixingResults } from "./results.js";
 import { getPatchPairs, getPatches, selectPureSuperpixels } from "./superpixels.js";
+import { WINDOWS_SHADERS, WindowedCorrelationImage, getWindowFrames, getWindowReport } from "./windows.js";
 
 // the WGSL files of Demixer, for preloadShaders
 export const DEMIXER_SHADERS = [
@@ -37,6 +41,7 @@ export const DEMIXER_SHADERS = [
         ...HALS_SHADERS,
         ...LOCAL_CORRELATION_SHADERS,
         ...MERGE_SHADERS,
+        ...WINDOWS_SHADERS,
         "a_spmm_t.wgsl",
         "a_spmv.wgsl",
         "local_peaks.wgsl",
@@ -65,6 +70,11 @@ const DESPECKLE_OFFSETS = {
         [1, 1],
     ],
 };
+
+// the part of the GPU memory that the device can allocate, less MEMORY_MARGIN_BYTES, that the estimate of the steps in
+// the GPU memory may take (Demixer.fitsGpuMemory), as the chunks of V of OutOfCoreDemixer that stay on the GPU
+const MEMORY_PART = 0.8;
+const MEMORY_MARGIN_BYTES = 2 ** 29;
 
 /**
  * masknmf's despeckle (masknmf.demixing.despeckle) of the footprints a, given as their entries sorted by (signal,
@@ -191,26 +201,222 @@ export class NoSignalsDetectedError extends Error {
 }
 
 /**
+ * masknmf's despeckle_spatial: the signals (SignalBuffers) without the entries of a that masknmf's despeckle drops, its
+ * zeros and its small detached islands, with the same c, b and ring term, their groups computed with frameBatchSize
+ */
+export async function despeckleSignals(
+    compression,
+    signals,
+    maxSpeckleSize,
+    connectivity,
+    relThreshold,
+    frameBatchSize
+) {
+    const s = signals.structures;
+    const b = signals.buffers;
+    // the entries of a, by (signal, pixel)
+    const entrySignals = getEntryGroups(s.aPtr);
+    const values = await readBuffer(b.aValues, Float32Array, s.aPixels.length);
+    const keep = despeckle(s.aPixels, entrySignals, values, signals.nSignals, compression.fovShape, {
+        maxSpeckleSize,
+        connectivity,
+        relThreshold,
+    });
+    const kept = [];
+    keep.forEach((isKept, e) => {
+        if (isKept) {
+            kept.push(e);
+        }
+    });
+    const despeckled = SignalBuffers.fromBuffers(
+        compression,
+        Uint32Array.from(kept, (e) => s.aPixels[e]),
+        Uint32Array.from(kept, (e) => entrySignals[e]),
+        signals.nSignals,
+        createBuffer(Float32Array.from(kept, (e) => values[e])),
+        b.temporalDemixed,
+        b.b,
+        { frameBatchSize }
+    );
+    despeckled.setRingTermBuffers(b.ringLeft, b.ringRight, b.ringRightT, signals.ringRank);
+    return despeckled;
+}
+
+/**
+ * masknmf's alternating_least_squares_affine_fit of traces c [n_frames, n] to the footprints a, its entries
+ * { pixels, signals, values } sorted by (signal, pixel): the scales m [n] of the traces, nonnegative if cNonneg, and
+ * the baseline b that minimize ||U V - a diag(m) c^T - b 1^T||, by 25 rounds of a coordinate descent on m in masknmf's
+ * groups of signals (color_and_get_tensors, groups of at most 1500) and the b of m. In float64 from sums over the
+ * supports or the frames: c_i . (a^T U V)_i = (a_i^T U) W_i with W = V c^T [rank, wStride] of at least n columns,
+ * c_i . c_j of getTraceProduct(i, j) on the overlapping signals, cSq and cSums, the squares and the sums of c [n], and
+ * a^T b from a^T 1 (b starts at 1) and a^T (U v_mean), uvMean [n_pixels]. u is U, the entries { rows, cols, values } in
+ * coalesced order. Returns m, a Float64Array.
+ */
+export function fitAffineScales(
+    { pixels, signals, values },
+    u,
+    w,
+    wStride,
+    getTraceProduct,
+    cSq,
+    cSums,
+    uvMean,
+    nFrames,
+    cNonneg
+) {
+    const n = cSq.length;
+    const nPixels = uvMean.length;
+    const rank = w.length / wStride;
+
+    // c_i . (a^T U V)_i = (a_i^T U) W_i, a^T U from the rows of U at the pixels of a, U in coalesced order
+    const uPtr = getPointers(bincount(u.rows, nPixels));
+    const aPtr = getPointers(bincount(signals, n));
+    const atu = new Float64Array(rank);
+    // the signal of the last sum of each column of U, and the columns of the signal at hand
+    const summedBy = new Int32Array(rank).fill(-1);
+    const ctauv = new Float64Array(n);
+    for (let s = 0; s < n; s++) {
+        const columns = [];
+        for (let e = aPtr[s]; e < aPtr[s + 1]; e++) {
+            for (let f = uPtr[pixels[e]]; f < uPtr[pixels[e] + 1]; f++) {
+                const k = u.cols[f];
+                if (summedBy[k] !== s) {
+                    summedBy[k] = s;
+                    atu[k] = 0;
+                    columns.push(k);
+                }
+                atu[k] += values[e] * u.values[f];
+            }
+        }
+        for (const k of columns) {
+            ctauv[s] += atu[k] * w[k * wStride + s];
+        }
+    }
+
+    // a^T a on the overlapping signals in CSR, by pair key i n + j, and c^T c on them; a^T 1 and a^T (U v_mean)
+    const byPixel = countingArgsort(pixels, nPixels);
+    const pixelPtr = getPointers(bincount(pixels, nPixels));
+    const pairs = new Map();
+    for (let p = 0; p < nPixels; p++) {
+        for (let x = pixelPtr[p]; x < pixelPtr[p + 1]; x++) {
+            for (let y = pixelPtr[p]; y < pixelPtr[p + 1]; y++) {
+                const [ei, ej] = [byPixel[x], byPixel[y]];
+                const key = signals[ei] * n + signals[ej];
+                pairs.set(key, (pairs.get(key) ?? 0) + values[ei] * values[ej]);
+            }
+        }
+    }
+    const keys = Float64Array.from(pairs.keys()).sort();
+    const ataPtr = getPointers(bincount(Uint32Array.from(keys, (key) => Math.floor(key / n)), n));
+    const ataCols = Uint32Array.from(keys, (key) => key % n);
+    const ata = Float64Array.from(keys, (key) => pairs.get(key));
+    const ataCtc = new Float64Array(ata.length);
+    const aSq = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+        for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
+            ataCtc[e] = ata[e] * getTraceProduct(i, ataCols[e]);
+            if (ataCols[e] === i) {
+                aSq[i] = ata[e];
+            }
+        }
+    }
+    const aSums = new Float64Array(n);
+    const aUvMean = new Float64Array(n);
+    for (let s = 0; s < n; s++) {
+        for (let e = aPtr[s]; e < aPtr[s + 1]; e++) {
+            aSums[s] += values[e];
+            aUvMean[s] += values[e] * uvMean[pixels[e]];
+        }
+    }
+
+    // masknmf's groups: the colors of the overlap graph of a, in groups of at most 1500 signals
+    const hasSupport = Uint8Array.from({ length: n }, (_, s) => aPtr[s + 1] > aPtr[s]);
+    const [neighborPtr, neighbors] = computeOverlapGraph(pixels, signals, n, nPixels);
+    const [groupPtr, groupSignals] = computeHalsSchedule(hasSupport, neighborPtr, neighbors, 1500);
+
+    // np.nan_to_num(x, nan=0.0)
+    const nanToNum = (x) => {
+        if (Number.isNaN(x)) {
+            return 0;
+        }
+        return Math.max(-Number.MAX_VALUE, Math.min(Number.MAX_VALUE, x));
+    };
+    const m = new Float64Array(n).fill(1);
+    let atb = aSums;
+    const steps = new Float64Array(n);
+    for (let round = 0; round < 25; round++) {
+        for (let group = 0; group + 1 < groupPtr.length; group++) {
+            const members = groupSignals.subarray(groupPtr[group], groupPtr[group + 1]);
+            for (const i of members) {
+                let product = 0;
+                for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
+                    product += ataCtc[e] * m[ataCols[e]];
+                }
+                steps[i] = nanToNum((ctauv[i] - atb[i] * cSums[i] - product) / (cSq[i] * aSq[i]));
+            }
+            for (const i of members) {
+                m[i] += steps[i];
+                if (cNonneg) {
+                    m[i] = Math.max(m[i], 0);
+                }
+            }
+        }
+        const next = new Float64Array(n);
+        for (let i = 0; i < n; i++) {
+            let product = 0;
+            for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
+                product += ata[e] * ((m[ataCols[e]] * cSums[ataCols[e]]) / nFrames);
+            }
+            next[i] = aUvMean[i] - product;
+        }
+        atb = next;
+    }
+    return m;
+}
+
+/**
  * masknmf's demixing of a dataset (InitializingState, DemixingState) on the GPU: initializeSignals finds new signals in
  * the residual of the signals by superpixels, initializeSignalsCustom takes given footprints and traces, demix runs a
  * pass from initial signals one iteration at a time, the signals of the current iteration in signals, and computes
- * masknmf's outputs at the end of the pass, which getResults reads back as masknmf's DemixingResults. Created by
- * create.
+ * masknmf's outputs at the end of the pass, which getResults reads back as masknmf's DemixingResults. The local
+ * correlation images of a movie of more frames than a window (getWindowFrames) are the largest value of each pixel over
+ * windows that overlap by half, as those of OutOfCoreDemixer. Created by create.
  */
 export class Demixer extends GPUComputation {
     /**
      * compression: CompressionBuffers. compressionResults: the result of Compressor.compress, U for the ring model.
      * frameBatchSize: masknmf's frame_batch_size (SignalDemixer's default), the max number of signals of a group.
-     * Without the correlation images, see create.
+     * windowFrames: the frames of the windows of the local correlation images; a movie of at most these frames has the
+     * image of all its frames, as masknmf; null: those of getWindowFrames. Without the correlation images, see create.
      */
-    constructor(compression, compressionResults, { frameBatchSize = 5000 } = {}) {
+    constructor(compression, compressionResults, { frameBatchSize = 5000, windowFrames = null } = {}) {
         super();
         this._compression = compression;
         this._compressionResults = compressionResults;
         this._frameBatchSize = frameBatchSize;
         this._correlation = null;
         this._merger = new SignalMerger(compression, frameBatchSize);
-        this._localCorrelation = new LocalCorrelationImage(compression);
+        // the frames of the windows of the local correlation images: a movie of at most these frames has the image of
+        // all its frames, a movie of more frames the largest value of each pixel over windows of these frames that
+        // overlap by half, as OutOfCoreDemixer, and the image of the last windows and its buffer
+        this.windowFrames = getWindowFrames(compression.nFrames, windowFrames);
+        this._localCorrelation = null;
+        this._windows = null;
+        if (compression.nFrames <= this.windowFrames) {
+            this._localCorrelation = new LocalCorrelationImage(compression);
+        } else {
+            this._windows = new WindowedCorrelationImage(
+                compression,
+                compressionResults.meanImage,
+                compressionResults.noiseStdImage,
+                compression.nFrames,
+                this.windowFrames,
+                LocalCorrelationImage,
+                frameBatchSize
+            );
+        }
+        this._windowImage = null;
+        this._windowImageBuffer = null;
         // the ring model of the downsampling factor and ring radius of the last pass
         this._background = null;
         this._backgroundParameters = null;
@@ -236,15 +442,81 @@ export class Demixer extends GPUComputation {
     }
 
     /**
+     * An estimate of the GPU memory of nDemixings demixings of a compression in the GPU memory, as the one-photon
+     * pipeline holds two, from its shape, rank and U on the CPU (the result of Compressor.compress, or an
+     * OutOfCoreCompression), with the ring model of downsamplingFactor: V and U and its local projector in tiles
+     * (CompressionBuffers), and for each demixing the local correlation image of a window of the frames of
+     * getWindowFrames with windowFrames, the three buffers of the Gram matrices of the cells of CorrelationImages, the
+     * work buffers of the ring model for its largest rank (backgroundSketch + 5 columns of FluctuatingBaseline) as they
+     * grow, and the buffers of the signals for a signal per 200 pixels, at least 1000, as the estimate of
+     * OutOfCoreDemixer (_getReservedBytes)
+     */
+    static getMemoryBytes({ shape, rank, u }, downsamplingFactor, { windowFrames = null, nDemixings = 1 } = {}) {
+        const [nFrames, height, width] = shape;
+        const nPixels = height * width;
+        const frames4 = roundUp(nFrames, 4);
+        const window4 = roundUp(getWindowFrames(nFrames, windowFrames), 4);
+        const counts = getCellColumnCounts(getColumnBlocks(u, rank, [height, width]), rank, [height, width]);
+        const nTileCols = counts.reduce((total, n) => total + n, 0);
+        const gramSize = counts.reduce((total, n) => total + roundUp(n, 4) ** 2, 0);
+        // V, and U and its local projector in tiles
+        const compressionBytes = 4 * rank * frames4 + 2 * 4 * CELL_SIZE ** 2 * nTileCols;
+        // V of a window or V - q0 q1, the traces of a band of rows and the band before, the partial sums and the
+        // envelopes of the detrender of a band of the local correlation image
+        let bytes = 4 * rank * window4 + 4 * (CELL_SIZE + 1) * width * window4 + 128 * nPixels;
+        bytes += Math.min(MAX_ENVELOPE_BYTES, 4 * CELL_SIZE * width * window4);
+        // the Gram matrices of the cells of CorrelationImages, and their copies for the ring model and the background
+        // correlation images
+        bytes += 3 * 4 * gramSize;
+        // the downsampled movie and its copies [n_bins4, frames], the random matrix, the rows of Q^T M, q1 and q1^T
+        // [k8, frames], left_t, x_t and wx_t [k8, n_pixels] and the partial sums of the two projections [k8, tile
+        // columns of U] each up to 1.5 times its size as checkBufferSize grows it, and p1, z, phi, the products and
+        // V q1^T [rank, k8] of the ring model
+        const nBins4 = roundUp(Math.ceil(height / downsamplingFactor) * Math.ceil(width / downsamplingFactor), 4);
+        const k8 = roundUp(300 + 5, 8);
+        bytes += 4 * 4 * nBins4 * frames4 + 4 * 4 * k8 * frames4;
+        bytes += Math.floor(1.5 * 4 * k8 * (3 * nPixels + 2 * nTileCols)) + 5 * 4 * rank * k8;
+        // W and the sums of the signals [rank, n4], and six buffers of their frames: c, the ring term and the partial
+        // sums of HALS, c~ of CorrelationImages twice, and the copy of a merge or a deletion
+        const n4 = roundUp(Math.max(1000, Math.floor(nPixels / 200)), 4);
+        bytes += 4 * 4 * rank * n4 + 6 * 4 * n4 * frames4;
+        return compressionBytes + nDemixings * bytes;
+    }
+
+    /**
+     * Whether the demixing of compression runs in the GPU memory with an estimate of bytes of GPU memory for the steps
+     * after the compression (getMemoryBytes): V [rank, nFrames] in one storage binding, as CompressionBuffers holds
+     * it, the windows of the local correlation images (getWindowFrames with windowFrames) within the frames of
+     * LocalCorrelationImage (getMaxFrames), and bytes within MEMORY_PART of the GPU memory that the device can allocate
+     * less MEMORY_MARGIN_BYTES (measureDeviceMemory). Else the page runs these steps out of core (OutOfCoreDemixer).
+     * The Python version has no such check.
+     */
+    static async fitsGpuMemory(compression, bytes, windowFrames = null) {
+        const device = getDevice();
+        const nFrames = compression.shape[0];
+        const bindingBytes = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
+        if (4 * compression.rank * roundUp(nFrames, 4) > bindingBytes) {
+            return false;
+        }
+        if (roundUp(getWindowFrames(nFrames, windowFrames), 4) > LocalCorrelationImage.getMaxFrames()) {
+            return false;
+        }
+        const free = await measureDeviceMemory(device, 2 ** 28, MEMORY_MARGIN_BYTES + Math.ceil(bytes / MEMORY_PART));
+        return bytes <= MEMORY_PART * (free - MEMORY_MARGIN_BYTES);
+    }
+
+    /**
      * masknmf's superpixel initialization (InitializingState._initialize_signals_superpixels, superpixel_init) on the
      * residual of signals, the signals of the last pass of demix, with their ring term if carryBackground, or on U V
      * before the first pass. The local correlation image of the residual with madThreshold and sign, its traces
-     * detrended by detrender (SplineDetrender) if given, is computed again after a pass or when madThreshold or
-     * carryBackground change, masknmf ignores a change of sign or detrender. Its peaks above madCorrelationThreshold,
-     * the max of their windows of minPeakDistance pixels around them, are one-pixel signals, updated with the signals
-     * by one temporal and one spatial HALS update without a ring term. Of them the pure superpixels of each patch of
-     * patchSize [height, width] pixels are selected by successive projection with residualThreshold. onProgress(what),
-     * if given, is called once the peaks are found, before the selection of the pure superpixels.
+     * detrended by detrender, a SplineDetrender of windowFrames frames, if given, is computed again after a pass or
+     * when madThreshold or carryBackground change, masknmf ignores a change of sign or detrender. Its peaks above
+     * madCorrelationThreshold, the max of their windows of minPeakDistance pixels around them, are one-pixel signals,
+     * updated with the signals by one temporal and one spatial HALS update without a ring term. Of them the pure
+     * superpixels of each patch of patchSize [height, width] pixels are selected by successive projection with
+     * residualThreshold. onProgress(what, done, total), if given, is called at the start of each window of the local
+     * correlation image and once the GPU has run each band of it, done of total windows done (getWindowReport), and
+     * once the peaks are found, before the selection of the pure superpixels, without done and total.
      *
      * Returns the signals, unchanged, followed by the pure superpixels, with the ring term of the signals if
      * carryBackground, as SignalBuffers. The signals of the Demixer do not change. Throws NoSignalsDetectedError
@@ -265,24 +537,26 @@ export class Demixer extends GPUComputation {
         if (signals !== null && !carryBackground && signals.ringRank > 0) {
             signals = this._withoutRingTerm(signals);
         }
-        const [imageThreshold, imageCarryBackground] = this._initializationImage ?? [];
-        if (imageThreshold !== madThreshold || imageCarryBackground !== carryBackground) {
-            await this._localCorrelation.compute(this._correlation.robustNoise, {
-                madThreshold,
-                sign,
-                signals,
-                detrender,
-            });
-            this._initializationImage = [madThreshold, carryBackground];
+        // the progress of the local correlation image, until the readback of its peaks has waited for its bands, or an
+        // error
+        const [reportWindows, stopWindows] = getWindowReport(onProgress);
+        let peaks;
+        try {
+            const [imageThreshold, imageCarryBackground] = this._initializationImage ?? [];
+            if (imageThreshold !== madThreshold || imageCarryBackground !== carryBackground) {
+                await this._computeImage(madThreshold, sign, signals, detrender, reportWindows);
+                this._initializationImage = [madThreshold, carryBackground];
+            }
+            peaks = await this._getSuperpixels(madCorrelationThreshold, minPeakDistance);
+        } finally {
+            stopWindows();
         }
-
-        const peaks = await this._getSuperpixels(madCorrelationThreshold, minPeakDistance);
-        onProgress?.("the pure superpixels");
+        onProgress?.("pure superpixels");
         const superpixels = this._updateSuperpixels(signals, peaks);
         const nOld = signals === null ? 0 : signals.nSignals;
         const pure = await this._selectPureSuperpixels(superpixels, nOld, peaks, patchSize, residualThreshold);
         const purePeaks = Uint32Array.from(pure, (i) => peaks[i]);
-        this._superpixels = [await this._localCorrelation.getImage(), peaks, purePeaks];
+        this._superpixels = [await this._getImage(), peaks, purePeaks];
 
         // the signals, as they are, followed by the pure superpixels as superpixels has them
         const initialized = this._extendSignals(signals, purePeaks);
@@ -391,14 +665,10 @@ export class Demixer extends GPUComputation {
     }
 
     /**
-     * masknmf's alternating_least_squares_affine_fit of the traces c [n_frames, n] to the footprints a: the scales m
-     * [n] of the traces, nonnegative if cNonneg, and the baseline b that minimize ||U V - a diag(m) c^T - b 1^T||, by
-     * 25 rounds of a coordinate descent on m in masknmf's groups of signals (color_and_get_tensors, groups of at most
-     * 1500) and the b of m. In float64 from sums over the supports or the frames: c_i . (a^T U V)_i = (a_i^T U) W_i
-     * with W = V c^T from a GEMM over the frames, a^T a and c^T c on the overlapping signals, the sums of c, and a^T b
-     * from a^T 1 (b starts at 1) and a^T (U v_mean). Returns m, a Float64Array.
+     * masknmf's alternating_least_squares_affine_fit of the traces c [n_frames, n] to the footprints a
+     * (fitAffineScales), W = V c^T from a GEMM over the frames. Returns the scales m of the traces, a Float64Array.
      */
-    async _fitAffineScales({ pixels, signals, values }, c, n, cNonneg) {
+    async _fitAffineScales(footprints, c, n, cNonneg) {
         const comp = this._compression;
         const { nFrames, nFramesPadded, rank } = comp;
         const [height, width] = comp.fovShape;
@@ -424,67 +694,15 @@ export class Demixer extends GPUComputation {
             [w, Float32Array, rank * n4],
             [this._correlation.stdCorrImgMean, Float32Array, nPixels],
         ]);
-
-        // c_i . (a^T U V)_i = (a_i^T U) W_i, a^T U from the rows of U at the pixels of a, U in coalesced order
-        const u = this._compressionResults.u;
-        const uPtr = getPointers(bincount(u.rows, nPixels));
-        const aPtr = getPointers(bincount(signals, n));
-        const atu = new Float64Array(rank);
-        // the signal of the last sum of each column of U, and the columns of the signal at hand
-        const summedBy = new Int32Array(rank).fill(-1);
-        const ctauv = new Float64Array(n);
-        for (let s = 0; s < n; s++) {
-            const columns = [];
-            for (let e = aPtr[s]; e < aPtr[s + 1]; e++) {
-                for (let f = uPtr[pixels[e]]; f < uPtr[pixels[e] + 1]; f++) {
-                    const k = u.cols[f];
-                    if (summedBy[k] !== s) {
-                        summedBy[k] = s;
-                        atu[k] = 0;
-                        columns.push(k);
-                    }
-                    atu[k] += values[e] * u.values[f];
-                }
+        // the products, squares and sums of the traces from their rows in c^T, in float64
+        const getTraceProduct = (i, j) => {
+            const [ci, cj] = [i * nFramesPadded, j * nFramesPadded];
+            let product = 0;
+            for (let t = 0; t < nFrames; t++) {
+                product += cT[ci + t] * cT[cj + t];
             }
-            for (const k of columns) {
-                ctauv[s] += atu[k] * wValues[k * n4 + s];
-            }
-        }
-
-        // a^T a on the overlapping signals in CSR, by pair key i n + j, and c^T c on them; the squares and sums of c,
-        // a^T 1 and a^T (U v_mean)
-        const byPixel = countingArgsort(pixels, nPixels);
-        const pixelPtr = getPointers(bincount(pixels, nPixels));
-        const pairs = new Map();
-        for (let p = 0; p < nPixels; p++) {
-            for (let x = pixelPtr[p]; x < pixelPtr[p + 1]; x++) {
-                for (let y = pixelPtr[p]; y < pixelPtr[p + 1]; y++) {
-                    const [ei, ej] = [byPixel[x], byPixel[y]];
-                    const key = signals[ei] * n + signals[ej];
-                    pairs.set(key, (pairs.get(key) ?? 0) + values[ei] * values[ej]);
-                }
-            }
-        }
-        const keys = Float64Array.from(pairs.keys()).sort();
-        const ataPtr = getPointers(bincount(Uint32Array.from(keys, (key) => Math.floor(key / n)), n));
-        const ataCols = Uint32Array.from(keys, (key) => key % n);
-        const ata = Float64Array.from(keys, (key) => pairs.get(key));
-        // the products and sums of the traces from their rows in c^T, in float64
-        const ataCtc = new Float64Array(ata.length);
-        const aSq = new Float64Array(n);
-        for (let i = 0; i < n; i++) {
-            for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
-                const [ci, cj] = [i * nFramesPadded, ataCols[e] * nFramesPadded];
-                let product = 0;
-                for (let t = 0; t < nFrames; t++) {
-                    product += cT[ci + t] * cT[cj + t];
-                }
-                ataCtc[e] = ata[e] * product;
-                if (ataCols[e] === i) {
-                    aSq[i] = ata[e];
-                }
-            }
-        }
+            return product;
+        };
         const cSq = new Float64Array(n);
         const cSums = new Float64Array(n);
         for (let s = 0; s < n; s++) {
@@ -493,58 +711,8 @@ export class Demixer extends GPUComputation {
                 cSums[s] += cT[t];
             }
         }
-        const aSums = new Float64Array(n);
-        const aUvMean = new Float64Array(n);
-        for (let s = 0; s < n; s++) {
-            for (let e = aPtr[s]; e < aPtr[s + 1]; e++) {
-                aSums[s] += values[e];
-                aUvMean[s] += values[e] * uvMean[pixels[e]];
-            }
-        }
-
-        // masknmf's groups: the colors of the overlap graph of a, in groups of at most 1500 signals
-        const hasSupport = Uint8Array.from({ length: n }, (_, s) => aPtr[s + 1] > aPtr[s]);
-        const [neighborPtr, neighbors] = computeOverlapGraph(pixels, signals, n, nPixels);
-        const [groupPtr, groupSignals] = computeHalsSchedule(hasSupport, neighborPtr, neighbors, 1500);
-
-        // np.nan_to_num(x, nan=0.0)
-        const nanToNum = (x) => {
-            if (Number.isNaN(x)) {
-                return 0;
-            }
-            return Math.max(-Number.MAX_VALUE, Math.min(Number.MAX_VALUE, x));
-        };
-        const m = new Float64Array(n).fill(1);
-        let atb = aSums;
-        const steps = new Float64Array(n);
-        for (let round = 0; round < 25; round++) {
-            for (let group = 0; group + 1 < groupPtr.length; group++) {
-                const members = groupSignals.subarray(groupPtr[group], groupPtr[group + 1]);
-                for (const i of members) {
-                    let product = 0;
-                    for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
-                        product += ataCtc[e] * m[ataCols[e]];
-                    }
-                    steps[i] = nanToNum((ctauv[i] - atb[i] * cSums[i] - product) / (cSq[i] * aSq[i]));
-                }
-                for (const i of members) {
-                    m[i] += steps[i];
-                    if (cNonneg) {
-                        m[i] = Math.max(m[i], 0);
-                    }
-                }
-            }
-            const next = new Float64Array(n);
-            for (let i = 0; i < n; i++) {
-                let product = 0;
-                for (let e = ataPtr[i]; e < ataPtr[i + 1]; e++) {
-                    product += ata[e] * ((m[ataCols[e]] * cSums[ataCols[e]]) / nFrames);
-                }
-                next[i] = aUvMean[i] - product;
-            }
-            atb = next;
-        }
-        return m;
+        const u = this._compressionResults.u;
+        return fitAffineScales(footprints, u, wValues, n4, getTraceProduct, cSq, cSums, uvMean, nFrames, cNonneg);
     }
 
     /**
@@ -558,7 +726,7 @@ export class Demixer extends GPUComputation {
         setConstantsAndResources(
             shader,
             { height, width, radius: minPeakDistance, threshold: madCorrelationThreshold },
-            { 0: this._localCorrelation.image, 1: peaks }
+            { 0: this._getImageBuffer(), 1: peaks }
         );
         const encoder = this._newEncoder();
         shader.encode(encoder, ...dispatchGrid(Math.ceil((height * width) / 256)));
@@ -576,6 +744,74 @@ export class Demixer extends GPUComputation {
             );
         }
         return Uint32Array.from(pixels);
+    }
+
+    /**
+     * masknmf's local correlation image of the residual of signals, or of U V without signals, with madThreshold and
+     * sign, its traces detrended by detrender, a SplineDetrender of windowFrames frames, if given: that of all frames
+     * (LocalCorrelationImage), or for a movie of more than windowFrames frames the largest value of each pixel over its
+     * windows (WindowedCorrelationImage), with V, c and q1 of the frames of each window from their buffers on the GPU
+     * (gather_columns.wgsl). reportWindows(done, nWindows), if given, gets the progress of the windows, see
+     * WindowedCorrelationImage.compute
+     */
+    async _computeImage(madThreshold, sign, signals, detrender, reportWindows = null) {
+        if (this._localCorrelation !== null) {
+            // all frames in one window
+            reportWindows?.(0, 1);
+            await this._localCorrelation.compute(this._correlation.robustNoise, {
+                madThreshold,
+                sign,
+                signals,
+                detrender,
+                onBand: reportWindows === null ? null : (band, nBands) => reportWindows(band / nBands, 1),
+            });
+            return;
+        }
+        const comp = this._compression;
+        const window = this.windowFrames;
+        const windowPadded = roundUp(window, 4);
+        // the columns of the frames of the window from first of x [nRows, nFramesPadded] into out
+        const gather = (key, x, nRows, first, out) => {
+            const shader = this._shader("gather_columns", key);
+            const columns = createBuffer(Uint32Array.from({ length: window }, (_, f) => first + f));
+            setConstantsAndResources(
+                shader,
+                { n_rows: nRows, x_stride: comp.nFramesPadded, n_columns: window, n_out_cols: windowPadded },
+                { 0: x, 1: columns, 2: out }
+            );
+            const encoder = this._newEncoder();
+            shader.encode(encoder, Math.ceil(windowPadded / 256), ...dispatchGrid(nRows));
+            this._submit(encoder);
+            columns.destroy();
+        };
+        const writes = {
+            writeV: (first, v) => gather("window_v", comp.temporalCompressed, comp.rank, first, v),
+            writeC: (first, c) => gather("window_c", signals.buffers.temporalDemixed, signals.nSignals, first, c),
+            writeQ1: (first, q1) => gather("window_q1", signals.buffers.ringRight, signals.ringRankPadded, first, q1),
+        };
+        const image = await this._windows.compute(writes, {
+            madThreshold,
+            sign,
+            signals,
+            detrender,
+            onProgress: reportWindows,
+        });
+        this._windowImageBuffer?.destroy();
+        this._windowImage = image;
+        this._windowImageBuffer = createBuffer(image);
+    }
+
+    /** the buffer of the image of the last _computeImage [height * width] */
+    _getImageBuffer() {
+        return this._localCorrelation !== null ? this._localCorrelation.image : this._windowImageBuffer;
+    }
+
+    /** the image of the last _computeImage [height * width] */
+    async _getImage() {
+        if (this._localCorrelation !== null) {
+            return this._localCorrelation.getImage();
+        }
+        return Float32Array.from(this._windowImage);
     }
 
     /**
@@ -740,8 +976,9 @@ export class Demixer extends GPUComputation {
      * attributes to the signals moves into c, unconstrained (FluctuatingBaseline.reassignBackgroundToSignal), and out
      * of the ring term (FluctuatingBaseline.applyReassignmentBackgroundTerm). After the last iteration the generator
      * computes the outputs of the pass: the residual and background-to-signal correlation images and the global
-     * residual correlation image, its traces detrended by detrender if given. Not ported: denoise, which is a no-op in
-     * masknmf, and the refit of dilated supports after the last iteration.
+     * residual correlation image, its traces detrended by detrender, a SplineDetrender of windowFrames frames, if
+     * given. Not ported: denoise, which is a no-op in masknmf, and the refit of dilated supports after the last
+     * iteration.
      */
     async *demix(
         signals,
@@ -865,12 +1102,7 @@ export class Demixer extends GPUComputation {
             this._correlation.updateResidual(final, new Uint32Array(0));
         }
         this._correlation.setBackgroundImages(final);
-        await this._localCorrelation.compute(this._correlation.robustNoise, {
-            madThreshold: 1,
-            sign,
-            signals: final,
-            detrender,
-        });
+        await this._computeImage(1, sign, final, detrender);
         this._passDone = true;
     }
 
@@ -879,36 +1111,16 @@ export class Demixer extends GPUComputation {
      * its small detached islands, with the same c, b and ring term
      */
     async _despeckle(maxSpeckleSize, connectivity, relThreshold) {
-        const comp = this._compression;
-        const signals = this._signals;
-        const s = signals.structures;
-        const b = signals.buffers;
-        // the entries of a, by (signal, pixel)
-        const entrySignals = getEntryGroups(s.aPtr);
-        const values = await readBuffer(b.aValues, Float32Array, s.aPixels.length);
-        const keep = despeckle(s.aPixels, entrySignals, values, signals.nSignals, comp.fovShape, {
-            maxSpeckleSize,
-            connectivity,
-            relThreshold,
-        });
-        const kept = [];
-        keep.forEach((isKept, e) => {
-            if (isKept) {
-                kept.push(e);
-            }
-        });
-        const despeckled = SignalBuffers.fromBuffers(
-            comp,
-            Uint32Array.from(kept, (e) => s.aPixels[e]),
-            Uint32Array.from(kept, (e) => entrySignals[e]),
-            signals.nSignals,
-            createBuffer(Float32Array.from(kept, (e) => values[e])),
-            b.temporalDemixed,
-            b.b,
-            { frameBatchSize: this._frameBatchSize }
+        this._setSignals(
+            await despeckleSignals(
+                this._compression,
+                this._signals,
+                maxSpeckleSize,
+                connectivity,
+                relThreshold,
+                this._frameBatchSize
+            )
         );
-        despeckled.setRingTermBuffers(b.ringLeft, b.ringRight, b.ringRightT, signals.ringRank);
-        this._setSignals(despeckled);
     }
 
     /**
@@ -1095,6 +1307,17 @@ export class Demixer extends GPUComputation {
         if (!this._passDone) {
             throw new Error("getResults needs a finished pass of demix");
         }
-        return getDemixingResults(this._compressionResults, this._signals, this._correlation, this._localCorrelation);
+        return getDemixingResults(this._compressionResults, this._signals, this._correlation, await this._getImage());
+    }
+
+    /**
+     * frees the buffers by name, and those of the windows of the local correlation images and of their image, now, see
+     * GPUComputation.destroy
+     */
+    destroy() {
+        this._windows?.destroy();
+        this._windowImageBuffer?.destroy();
+        this._windowImageBuffer = null;
+        super.destroy();
     }
 }

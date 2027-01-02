@@ -1,0 +1,31 @@
+\begin{tikzpicture}[x=1cm, y=1cm,
+    eq/.style={font=\small, anchor=west, align=left}]
+  % a chunk of c frames, with the overlapping blocks of the front frame
+  \foreach \k in {2,1} {
+    \filldraw[fill=white, draw=black, line width=0.4pt] (0.3*\k,0.3*\k) rectangle ++(3,3);
+  }
+  \filldraw[fill=white, draw=black, line width=0.4pt] (0,0) rectangle (3,3);
+  \draw[cmid, line width=0.3pt, step=0.6] (0,0) grid (3,3);
+  \filldraw[fill=cgreen, fill opacity=0.7, draw=black, line width=1.1pt] (0.6,1.2) rectangle (1.8,2.4);
+  \draw[black, line width=0.8pt, dashed] (1.2,0.6) rectangle (2.4,1.8);
+  \node[tiny, anchor=south west] at (0.62,2.42) {block $b$};
+  \node[small, anchor=north] at (1.5,-0.1) {chunk $j$: $c$ frames};
+  \node[tiny, anchor=north, text=cgrey, align=center] at (1.5,-0.5) {blocks of $32 \times 32$ pixels,\\overlapping by half};
+  % the block of the chunk as a matrix
+  \filldraw[fill=cgreen, draw=black, line width=0.4pt] (5.2,0) rectangle (6.2,3);
+  \node[small] at (5.7,1.5) {$\mathbf{Y}_{b,j}$};
+  \draw[brace] (5.05,0) -- (5.05,2.2) node[midway, left=5pt, small] {$p_b$};
+  \draw[brace] (5.2,3.15) -- (6.2,3.15) node[midway, above=5pt, small] {$c$};
+  \draw[arrow] (1.85,2.3) .. controls (3.2,3.4) and (4.2,2.8) .. (5.15,2.65);
+  % the two sums of the block
+  \filldraw[fill=cblue, draw=black, line width=0.4pt] (7.7,1.3) rectangle (9.4,3.0);
+  \node[small] at (8.55,2.15) {$\mathbf{G}_b$};
+  \node[eq] at (9.6,2.4) {$\mathbf{G}_b \mathrel{+}= \mathbf{Y}_{b,j}\mathbf{Y}_{b,j}^\top$};
+  \node[eq, note] at (9.6,1.85) {$p_b \times p_b$, one half stored};
+  \filldraw[fill=cyellow, draw=black, line width=0.4pt] (7.7,-0.6) rectangle (8.35,1.1);
+  \node[small] at (8.02,0.25) {$\mathbf{K}_b$};
+  \node[eq] at (9.6,0.5) {$\mathbf{K}_b \mathrel{+}= \mathbf{Y}_{b,j}\boldsymbol{\Omega}_{b,j}$};
+  \node[eq, note, anchor=north west] at (9.6,0.2) {$p_b \times \ell$. $\boldsymbol{\Omega}_{b,j}$ holds $c \times \ell$\\normal values made from the seed,\\$b$ and the frames, never stored.};
+  \draw[arrow] (6.25,2.0) -- (7.65,2.15);
+  \draw[arrow] (6.25,1.0) -- (7.65,0.25);
+\end{tikzpicture}

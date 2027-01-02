@@ -1,20 +1,28 @@
 // The UI of the browser version on a movie, in a headed Firefox with WebGPU: the first-visit dialog and the tuning of
-// the kernels, the error dialog of an uncaught exception with its copy button, the drop of the movie and the start
+// the kernels, the About dialog and the start, Previous and end of the tutorial, the error dialog of an uncaught
+// exception with its copy button, the drop of the movie and the start
 // dialog, the playback, the cards of the steps and the checks of their
-// values, the abort of a pass and of a compression of a raw movie (two-photon pipeline), the
+// values, the abort of a pass and of a compression of a raw movie (two-photon pipeline), the GPU memory limit, the
+// out-of-core compression of a movie that the GPU memory does not hold, without the switch,
+// with its file of V in the browser storage, the
 // compression and its steps, the region of the compression with its traces, an initialization without signals, the
-// initialization and the pass with their progress bars, the switch of the max projection of the residual, the export
+// initialization and the pass with their progress bars, the correlation window frames of the initialization, the
+// switch of the max projection of the residual, the export
 // of the HDF5 file of the results of the pass, a new initialization, the movie options and the crosshair of
 // the demixing, the colorbars, the choice of signals and their plots, pan and zoom, a new run of the pass, the
 // deconvolution with the fit and the spikes of a chosen signal, the export of its results, a new run of it with a given
 // decay time and one with AR(2), a drop of the movie again, which clears the page, and the events of the usage counts
 // of the page. For a raw
-// movie also its motion correction: its run, the motion corrected image, the mean and max switches of the projections
-// of the raw and the motion corrected movie, the shifts, the export of the HDF5 file and its drop in a new Firefox, a
+// movie also the spatial crop and the temporal subset of the buttons of the card of the motion correction, then the
+// whole movie again, and its motion correction: its run, the motion corrected image, the mean and max switches of the
+// projections of the raw and the motion corrected movie, the shifts, the export of the HDF5 file and its drop in a new
+// Firefox, a
 // run with the metrics switch, with the summary of the metrics, their subplots and their group in the exported file;
 // the compression without a run of the motion
 // correction in another new Firefox, and the compression of the raw movie as it is, a start with the compression, in a
-// third one. The one-photon pipeline also
+// third one. Then, in a new Firefox, the out-of-core compression with V in its file: its compressed frames, the traces
+// of a pixel, and the steps after it out of core with the export of their results; then a compression in the GPU
+// memory whose later steps do not fit there, with its V written into a file. The one-photon pipeline also
 // runs its filters, with their tab, and its filtered demixing before the demixing. Usage, from the root of the
 // repository:
 //
@@ -106,7 +114,7 @@ check(
     "the footer has the copyright of the current year, and links to the license and the source code",
     footer.text === expectedFooter &&
         footer.links.join() ===
-            "License ../LICENSE.txt _blank,Source code https://github.com/fastophys/stupid-fast-ophys _blank",
+            "License ../LICENSE.txt _blank,Source code https://github.com/fastophys/wgpu-fastophys _blank",
     `${footer.text}; ${footer.links.join(", ")}`
 );
 await page.waitForFunction(() => document.getElementById("power").options.length > 0, null, { timeout: 10000 });
@@ -184,6 +192,63 @@ check(
         !reloaded.dialog &&
         reloaded.menu === defaultAdapter,
     `${reloadSeconds.toFixed(1)} s, ${reloaded.menu}`
+);
+
+// the About and Tutorial buttons side by side above the cards: About opens its dialog with the links to the source
+// code, the PyTorch implementation, the issues and the email, and "Close" closes it; Tutorial shows the first step
+// without Previous, then the download of the example movie after Next with Previous, the first step again after
+// Previous, and "End tutorial" removes it
+const helpButtons = await page.evaluate(() => {
+    const [about, tutorial] = ["about-button", "tutorial-button"].map((id) =>
+        document.getElementById(id).getBoundingClientRect()
+    );
+    return (
+        Math.abs(about.top - tutorial.top) < 1 &&
+        about.right < tutorial.left &&
+        about.bottom < document.querySelector(".step").getBoundingClientRect().top
+    );
+});
+await page.click("#about-button");
+const aboutLinks = await page.evaluate(() =>
+    [...document.querySelectorAll("#about[open] a")].map((link) => link.getAttribute("href"))
+);
+await page.click("#about .dialog-footer button");
+const aboutClosed = await page.evaluate(() => !document.getElementById("about").open);
+check(
+    "the About button opens the About dialog with its links, and Close closes it",
+    helpButtons &&
+        aboutLinks.join() ===
+            "https://github.com/fastophys/wgpu-fastophys,https://github.com/fastophys/fastophys," +
+                "https://github.com/fastophys/wgpu-fastophys/issues,mailto:kck9126@nyu.edu" &&
+        aboutClosed,
+    aboutLinks.join(", ")
+);
+// the counter of the step that shows, with ", Previous" if its Previous button shows
+const getTutorialStep = () =>
+    page.evaluate(() => {
+        const counter = document.querySelector("#tutorial .tutorial-counter")?.textContent ?? "";
+        return document.getElementById("tutorial-previous")?.hidden === false ? `${counter}, Previous` : counter;
+    });
+await page.click("#tutorial-button");
+const firstStep = await getTutorialStep();
+await page.click("#tutorial-next");
+const secondStep = await getTutorialStep();
+const download = await page.evaluate(
+    () => document.querySelector("#tutorial .tutorial-text a")?.getAttribute("href") ?? ""
+);
+await page.click("#tutorial-previous");
+const previousStep = await getTutorialStep();
+await page.click("#tutorial-end");
+const tutorialEnded = await page.evaluate(() => document.getElementById("tutorial") === null);
+check(
+    "the Tutorial button starts the tutorial, Next shows the download of the example movie, Previous the first step " +
+        "again, and End removes it",
+    /^1 of \d+$/.test(firstStep) &&
+        /^2 of \d+, Previous$/.test(secondStep) &&
+        download === "https://users.flatironinstitute.org/~kkolar/yu_xin_2p.tif" &&
+        previousStep === firstStep &&
+        tutorialEnded,
+    `${firstStep}; ${secondStep}; ${download}; ${previousStep}`
 );
 
 // the error dialog: an exception that no code of the page catches shows its stack trace, the copy button copies it, and
@@ -567,6 +632,107 @@ if (raw) {
         const disabled = await page.isDisabled("#show-highpass");
         check("the highpass switch is disabled without the highpass of the card", disabled);
     }
+    // the spatial crop and the temporal subset of the card of the motion correction: a drag over the full frame in the
+    // canvas of the crop, and the spinboxes of the subset, each applied when its button turns off; then the whole frame
+    // and all frames again, so that the rest of the test runs on the whole movie
+    const getMovieInfo = () => page.textContent("#movie-info");
+    const waitForInfo = (text) =>
+        page.waitForFunction((part) => document.getElementById("movie-info").textContent.includes(part), text, {
+            timeout: OPEN_TIMEOUT,
+        });
+    // the canvas of the crop after the layout of the tab, for dragCrop
+    const openCrop = async () => {
+        await page.click("#spatial-crop");
+        await page.waitForSelector("#crop-canvas:not([hidden])");
+        await page.waitForTimeout(1000);
+    };
+    // a drag in the canvas of the crop from the point [y, x] to [y, x] of the full frame in pixels, [row + 0.5,
+    // col + 0.5] the center of a pixel and [row, col] its top left corner, with the fit of CropSelector, at whole CSS
+    // pixels, as the events of the page carry them
+    const dragCrop = async ([fromY, fromX], [toY, toX]) => {
+        const box = await page.evaluate(() => {
+            const cropCanvas = document.getElementById("crop-canvas");
+            const rect = cropCanvas.getBoundingClientRect();
+            return { x: rect.x, y: rect.y, width: rect.width, pixels: [cropCanvas.width, cropCanvas.height] };
+        });
+        const [canvasWidth, canvasHeight] = box.pixels;
+        const ratio = canvasWidth / box.width;
+        const scale = Math.min(canvasWidth / movieWidth, canvasHeight / movieHeight);
+        const [x0, y0] = [(canvasWidth - movieWidth * scale) / 2, (canvasHeight - movieHeight * scale) / 2];
+        const at = (y, x) => [box.x + (x0 + x * scale) / ratio, box.y + (y0 + y * scale) / ratio].map(Math.round);
+        await page.mouse.move(...at(fromY, fromX));
+        await page.mouse.down();
+        await page.mouse.move(...at(toY, toX), { steps: 5 });
+        await page.mouse.up();
+    };
+    const setSubset = async (start, stop) => {
+        await page.click("#temporal-subset");
+        await page.waitForSelector("#subset-bar:not([hidden])");
+        const sliderMax = Number(await page.getAttribute("#slider", "max"));
+        for (const [id, value] of [
+            ["#subset-stop", stop],
+            ["#subset-start", start],
+        ]) {
+            await page.fill(id, String(value));
+            await page.dispatchEvent(id, "change");
+        }
+        const handles = await page.evaluate(() =>
+            ["subset-start-handle", "subset-stop-handle"].map((id) => document.getElementById(id).value).join()
+        );
+        await page.click("#temporal-subset");
+        return { sliderMax, handles };
+    };
+    await openCrop();
+    const cropping = await page.evaluate(() => ({
+        pressed: document.getElementById("spatial-crop").getAttribute("aria-pressed"),
+        label: document.getElementById("spatial-crop").textContent,
+        clearShown: !document.getElementById("clear-spatial-crop").hidden,
+        subsetDisabled: document.getElementById("temporal-subset").disabled,
+        runDisabled: document.getElementById("motion-correct").disabled,
+    }));
+    const [cropHeight, cropWidth] = [movieHeight - 4, movieWidth - 4];
+    await dragCrop([2.5, 2.5], [movieHeight - 2.5, movieWidth - 2.5]);
+    await page.click("#spatial-crop");
+    await waitForInfo(`${cropHeight} x ${cropWidth} px`);
+    const afterSet = await page.evaluate(() => ({
+        label: document.getElementById("spatial-crop").textContent,
+        clearShown: !document.getElementById("clear-spatial-crop").hidden,
+    }));
+    const subsetting = await setSubset(1, nFrames - 1);
+    await waitForInfo(`${nFrames - 2} frames · ${cropHeight} x ${cropWidth} px`);
+    check(
+        "the buttons Spatial crop and Temporal subset choose a rectangle and frames of the file for all steps: a " +
+            "drag over the full frame and Set spatial crop, beside Clear spatial crop, the spinboxes with their " +
+            "handles and the slider over all frames, no run while a selector is on",
+        cropping.pressed === "true" &&
+            cropping.label === "Set spatial crop" &&
+            cropping.clearShown &&
+            afterSet.label === "Spatial crop" &&
+            !afterSet.clearShown &&
+            cropping.subsetDisabled &&
+            cropping.runDisabled &&
+            subsetting.sliderMax === nFrames - 1 &&
+            subsetting.handles === `1,${nFrames - 1}`,
+        `${JSON.stringify({ cropping, afterSet, subsetting })}; ${await getMovieInfo()}`
+    );
+    // the handle of the bottom right corner of the crop to the last pixel of the frame, the top left corner fixed;
+    // then "Clear spatial crop" and all frames give the movie of the file again
+    await openCrop();
+    await dragCrop([movieHeight - 2, movieWidth - 2], [movieHeight - 0.5, movieWidth - 0.5]);
+    await page.click("#spatial-crop");
+    await waitForInfo(`${nFrames - 2} frames · ${movieHeight - 2} x ${movieWidth - 2} px`);
+    const resized = await getMovieInfo();
+    await openCrop();
+    await page.click("#clear-spatial-crop");
+    await waitForInfo(`${nFrames - 2} frames · ${movieHeight} x ${movieWidth} px`);
+    await setSubset(0, nFrames);
+    await waitForInfo(`${nFrames} frames · ${movieHeight} x ${movieWidth} px`);
+    check(
+        "a handle moves its corner of the crop, and Clear spatial crop and all frames give the movie of the file again",
+        resized.includes(`${movieHeight - 2} x ${movieWidth - 2} px`) &&
+            (await getMovieInfo()).includes(`${nFrames} frames · ${movieHeight} x ${movieWidth} px`),
+        `${resized}; ${await getMovieInfo()}`
+    );
     first = (await getLog()).length;
     await page.click("#motion-correct");
     await waitForStatus(page, "^motion corrected|error", MOTION_CORRECTION_TIMEOUT);
@@ -762,12 +928,165 @@ if (raw) {
     );
 }
 
-// the compression
+// the out-of-core compression: the switch in the first row of the card, off, with its help text, and the field of the
+// chunk only with it on; a run that writes the file of V of the kept components into the browser storage, the
+// compressed frames, and the step after the compression enabled
+const compressionCard = '.step[data-step="compression"]';
+const chunkField = getField("compression", "streamingChunkFrames");
+const getCompressionMessage = () => page.textContent(`${compressionCard} .step-message`);
+const [nextStep, nextRunId] = onePhoton ? ["filters", "#filter"] : ["initialization", "#initialize"];
+const outOfCoreSwitch = await page.evaluate(
+    ([card, field]) => ({
+        key: document.querySelector(`${card} .field`).dataset.key,
+        on: document.getElementById("out-of-core").checked,
+        help: document.querySelector(`${card} .field .field-label`).title,
+        fieldHidden: document.querySelector(field).hidden,
+    }),
+    [compressionCard, chunkField]
+);
+await page.check("#out-of-core");
+const fieldShown = await page.evaluate((field) => !document.querySelector(field).hidden, chunkField);
+check(
+    "the out-of-core switch is the first row of the card of the compression, off, and the chunk shows with it on",
+    outOfCoreSwitch.key === "outOfCore" &&
+        !outOfCoreSwitch.on &&
+        outOfCoreSwitch.help ===
+            "Compresses the movie in chunks of frames and saves V to a file. Movies too large for the GPU memory " +
+                "use it automatically; turn it on to always use it." &&
+        outOfCoreSwitch.fieldHidden &&
+        fieldShown,
+    outOfCoreSwitch.help
+);
+// the out-of-core switch in the first row of the card of each step after the compression with an out-of-core version,
+// off
+const readsVSteps = onePhoton
+    ? ["filters", "initialization", "filteredDemixing", "demixing"]
+    : ["initialization", "demixing"];
+const readsVSwitches = await page.evaluate(
+    (steps) =>
+        steps.map((step) => {
+            const field = document.querySelector(`.step[data-step="${step}"] .field`);
+            return { step, key: field.dataset.key, on: field.querySelector('input[type="checkbox"]').checked };
+        }),
+    readsVSteps
+);
+check(
+    "each step after the compression with an out-of-core version has the out-of-core switch in its first row, off",
+    readsVSwitches.every(({ key, on }) => key === "outOfCore" && !on),
+    JSON.stringify(readsVSwitches)
+);
+// the GPU memory limit of the top bar: empty by default; a limit is stored for the adapter of the device menu, and the
+// computations take it, less their buffers, in place of a measurement (measureDeviceMemory of the module of the page,
+// which then allocates nothing); an empty field removes it
+const setMemoryLimitField = async (text) => {
+    await page.fill("#memory-limit", text);
+    await page.dispatchEvent("#memory-limit", "change");
+};
+const getMemoryLimitState = () =>
+    page.evaluate(async () => {
+        const load = (path) => import(new URL(path, document.baseURI).href);
+        const { getComputationBytes, getDevice, getMemoryLimit } = await load("src/core/gpu.js");
+        const { measureDeviceMemory } = await load("src/compress/compressor.js");
+        const limit = getMemoryLimit();
+        const input = document.getElementById("memory-limit");
+        return {
+            field: input.value,
+            placeholder: input.placeholder,
+            stored: JSON.parse(localStorage.getItem("gpu-memory-limits") ?? "{}"),
+            limit,
+            measured: limit === null ? null : await measureDeviceMemory(getDevice(), 2 ** 28, 2 ** 40),
+            computations: getComputationBytes(),
+        };
+    });
+const noLimit = await getMemoryLimitState();
+await setMemoryLimitField("1.5");
+const limited = await getMemoryLimitState();
+await setMemoryLimitField("");
+const unlimited = await getMemoryLimitState();
+check(
+    "the GPU memory limit is empty by default; a limit is stored for the adapter and replaces the measurement of the " +
+        "GPU memory, less the buffers of the computations, until the field is empty again",
+    noLimit.field === "" &&
+        noLimit.placeholder === "auto" &&
+        noLimit.limit === null &&
+        Object.values(limited.stored).join() === "1.5" &&
+        limited.limit === 1.5 * 2 ** 30 &&
+        limited.measured === Math.max(0, limited.limit - limited.computations) &&
+        unlimited.field === "" &&
+        Object.keys(unlimited.stored).length === 0 &&
+        unlimited.limit === null,
+    JSON.stringify({ noLimit, limited, unlimited })
+);
+// a movie that the compression in the GPU memory does not hold gets the out-of-core compression with the switch off:
+// here fitsGpuMemory of the Compressor of the module of the page gives false
+const setCompressionFits = (fits) =>
+    page.evaluate(async (value) => {
+        const { Compressor } = await import(new URL("src/compress/compressor.js", document.baseURI).href);
+        window.deviceFitsGpuMemory ??= Compressor.prototype.fitsGpuMemory;
+        Compressor.prototype.fitsGpuMemory = value ? window.deviceFitsGpuMemory : async () => false;
+    }, fits);
+await page.uncheck("#out-of-core");
+await setCompressionFits(false);
+// the out-of-core compression of the movie, V into its file of the browser storage; returns the status at its end
+const compressOutOfCore = async () => {
+    await page.click("#compress");
+    await waitForStatus(page, "^compressed out of core|error", COMPRESSION_TIMEOUT);
+    return getStatus(page);
+};
+// the files of V of the page in its origin private file system (out_of_core/v_file.js): [name, bytes] of each
+const getVFiles = () =>
+    page.evaluate(async () => {
+        const files = [];
+        const root = await navigator.storage.getDirectory();
+        for await (const [folder, handle] of root.entries()) {
+            if (handle.kind === "directory" && folder.startsWith("fastophys-v-")) {
+                for await (const [name, file] of handle.entries()) {
+                    files.push([name, (await file.getFile()).size]);
+                }
+            }
+        }
+        return files;
+    });
+const outOfCore = await compressOutOfCore();
+await setCompressionFits(true);
+const outOfCoreRank = Number(/rank (\d+)/.exec(outOfCore)?.[1]);
+const vFiles = await getVFiles();
+check(
+    "a movie that the GPU memory does not hold gets the out-of-core compression with the switch off, which writes " +
+        "the file of V of its kept components into the browser storage",
+    /^compressed out of core, rank \d+$/.test(outOfCore) &&
+        vFiles.length === 1 &&
+        vFiles[0][0] === "v.bin" &&
+        vFiles[0][1] === 4 * nFrames * outOfCoreRank,
+    `${outOfCore}; ${JSON.stringify(vFiles)}`
+);
+check(
+    "the out-of-core compression shows the compressed frames, and the step after it can run",
+    (await getColorbars()).length === 2 && (await getCompressionMessage()) === `rank ${outOfCoreRank}` &&
+        (await page.isEnabled(nextRunId)),
+    await getCompressionMessage()
+);
+await page.uncheck("#out-of-core");
+
+// the compression; its statuses from the click on, after the status of the out-of-core compression. Its tab stays
+// blank while it runs: no images, titles and plots
 first = (await getLog()).length;
 await page.click("#compress");
-await waitForStatus(page, "^compressed|error", COMPRESSION_TIMEOUT);
+await waitForLog("^compressing, step", first, COMPRESSION_TIMEOUT);
+const blankTab = await page.evaluate(() => ({
+    colorbars: [...document.querySelectorAll(".colorbar")].filter((colorbar) => !colorbar.hidden).length,
+    titles: document.getElementById("image-titles").children.length,
+    regionPlots: document.getElementById("region-plots").hidden,
+}));
+await waitForLog("^compressed, rank|error", first, COMPRESSION_TIMEOUT);
+check(
+    "the tab of the compression is blank while it runs",
+    blankTab.colorbars === 0 && blankTab.titles === 0 && blankTab.regionPlots,
+    JSON.stringify(blankTab)
+);
 const compressed = await getStatus(page);
 check("the compression ends", /^compressed, rank \d+$/.test(compressed), compressed);
+check("the compression in the GPU memory removes the file of V of the one before", (await getVFiles()).length === 0);
 const steps = (await getLog()).slice(first).map(({ status }) => status);
 const rowSteps = steps.filter((status) => /^compressing, step \d+ of \d+: rows \d+ to \d+ of \d+$/.test(status));
 check("the status shows each row group of the compression", rowSteps.length > 0, `${rowSteps.length} row groups`);
@@ -916,8 +1235,20 @@ await page.click("#initialize");
 await waitForLog("^initialized|no signals|error", first, DEMIXING_TIMEOUT);
 const initialized = await getStatus(page);
 check("the initialization ends", /^initialized, \d+ signals$/.test(initialized), initialized);
-const initializationBars = (await getLog()).slice(first).map(({ bars }) => bars.initialization);
+const initializationLog = (await getLog()).slice(first);
+const initializationBars = initializationLog.map(({ bars }) => bars.initialization);
 check("the progress bar moves without a value during the initialization", initializationBars.includes("moving"));
+// the windows of the local correlation image, with the bands that the GPU has run as the value of the progress bar,
+// then the pure superpixels
+const windowEntries = initializationLog.filter(({ status }) =>
+    /^initializing: local correlation image, window \d+ of \d+\.\.\.$/.test(status)
+);
+check(
+    "the initialization shows the windows of the local correlation image with a value, then the pure superpixels",
+    windowEntries.some(({ bars }) => /^[\d.]+\/\d+$/.test(bars.initialization)) &&
+        initializationLog.some(({ status }) => status === "initializing: pure superpixels..."),
+    [...new Set(initializationLog.map(({ status }) => status))].join(" / ")
+);
 // the run of the demixing after the initialization: the filtered demixing of the one-photon pipeline
 const nextDemixing = onePhoton ? "#demix-filtered" : "#demix";
 check(`${nextDemixing.slice(1)} is enabled`, await page.isEnabled(nextDemixing));
@@ -938,6 +1269,52 @@ check(
 check(
     "the initialization shows its tab, with the local correlation image",
     (await isSelected("initialization")) && (await getColorbars()).length === 1
+);
+// the correlation window frames of the card: off, windows of 10,000 frames only for a movie of more than 20,000
+// frames; on with half the frames, windows that overlap by half, with a new demixer; off again, the signals of the
+// first initialization. The number of windows of getWindowStarts, and the n of "window i of n" of the last window
+const countWindows = (n, window) => {
+    if (n <= window) {
+        return 1;
+    }
+    const step = Math.floor(window / 2);
+    const count = Math.floor((n - window) / step) + 1;
+    return (count - 1) * step + window === n ? count : count + 1;
+};
+const getWindowCount = (log) => {
+    const statuses = log.map(({ status }) => /window \d+ of (\d+)\.\.\.$/.exec(status)).filter((match) => match);
+    return statuses.length > 0 ? Number(statuses.at(-1)[1]) : 0;
+};
+const windowField = getField("initialization", "windowFrames");
+// the initialization with the value of the field, null with its switch off: its status and its number of windows
+const initializeWithWindow = async (frames) => {
+    await page.evaluate(() => {
+        document.querySelector('.step[data-step="initialization"] details.advanced').open = true;
+    });
+    if (frames === null) {
+        await page.uncheck(`${windowField} input.switch`);
+    } else {
+        await page.check(`${windowField} input.switch`);
+        await page.fill(`${windowField} input[type="number"]`, String(frames));
+    }
+    const start = (await getLog()).length;
+    await page.click("#initialize");
+    await waitForLog("^initialized|no signals|error", start, DEMIXING_TIMEOUT);
+    return [await getStatus(page), getWindowCount((await getLog()).slice(start))];
+};
+const halfWindow = Math.max(100, Math.floor(nFrames / 2));
+const [windowedStatus, windowedCount] = await initializeWithWindow(halfWindow);
+const [unwindowedStatus, unwindowedCount] = await initializeWithWindow(null);
+const defaultCount = nFrames > 20000 ? countWindows(nFrames, 10000) : 1;
+check(
+    "the correlation window frames give the windows of the local correlation image, and off its default windows",
+    getWindowCount(initializationLog) === defaultCount &&
+        /^initialized, \d+ signals$/.test(windowedStatus) &&
+        windowedCount === countWindows(nFrames, halfWindow) &&
+        unwindowedStatus === initialized &&
+        unwindowedCount === defaultCount,
+    `${getWindowCount(initializationLog)} windows by default; ${windowedCount} of ${halfWindow} frames, ` +
+        `${windowedStatus}; ${unwindowedCount} off again, ${unwindowedStatus}`
 );
 // the initialization after the error freed the GPU memory and showed the compression again, with the region
 await page.click("#tab-compression");
@@ -990,10 +1367,24 @@ if (onePhoton) {
     );
 }
 
-// the pass, or the passes of the demixing of the one-photon pipeline
+// the pass, or the passes of the demixing of the one-photon pipeline. While it runs, its tab shows its frames, without
+// interactions: no pointer on the images, a disabled slider
 first = (await getLog()).length;
 await page.click("#demix");
+await waitForLog("iteration \\d+", first, DEMIXING_TIMEOUT);
+const lockedTab = await page.evaluate(() => ({
+    colorbars: [...document.querySelectorAll(".colorbar")].filter((colorbar) => !colorbar.hidden).length,
+    locked: document.getElementById("viewer").classList.contains("locked"),
+    pointer: getComputedStyle(document.getElementById("images")).pointerEvents,
+    slider: document.getElementById("slider").disabled,
+}));
 await waitForLog("^demixed|no signals|error", first, DEMIXING_TIMEOUT);
+const unlocked = await page.evaluate(() => !document.getElementById("viewer").classList.contains("locked"));
+check(
+    "the tab of the demixing shows its frames while it runs, without interactions, and the interactions after it",
+    lockedTab.colorbars > 0 && lockedTab.locked && lockedTab.pointer === "none" && lockedTab.slider && unlocked,
+    JSON.stringify({ lockedTab, unlocked })
+);
 const demixed = await getStatus(page);
 check("the pass ends", /^demixed, \d+ signals$/.test(demixed), demixed);
 const log = (await getLog()).slice(first);
@@ -1624,6 +2015,98 @@ if (raw) {
         `${rawPixel.title}: ${rawPixel.values.join(", ")}`
     );
 }
+// the out-of-core compression with V in its file, in a new Firefox, with the out-of-core switches of the steps after
+// it on. The compressed frames come from the file: another frame changes the compressed image, and a pixel has its
+// traces before and after the compression. Then the steps after the compression run out of core, and the export of the
+// results downloads their HDF5 file
+await openNewFirefox();
+await openMovie(raw ? "compression" : undefined);
+for (const step of readsVSteps) {
+    await page.check(`.step[data-step="${step}"] .field[data-key="outOfCore"] input[type="checkbox"]`);
+}
+await page.check("#out-of-core");
+const inFile = await compressOutOfCore();
+const fileImage = await getImageRect(1);
+const firstFrame = await page.screenshot({ clip: fileImage });
+const middleFrame = Math.floor(nFrames / 2);
+await page.evaluate((index) => {
+    const slider = document.getElementById("slider");
+    slider.value = String(index);
+    slider.dispatchEvent(new Event("input"));
+}, middleFrame);
+await waitForFrame(middleFrame);
+const otherFrame = await page.screenshot({ clip: await getImageRect(1) });
+check(
+    "with V in its file, another frame changes the compressed image, and the step after the compression can run",
+    /^compressed out of core, rank \d+$/.test(inFile) &&
+        (await getColorbars()).length === 2 &&
+        !otherFrame.equals(firstFrame) &&
+        (await page.isEnabled(nextRunId)),
+    inFile
+);
+const fileInput = await getImageRect(0);
+await page.mouse.click(fileInput.x + fileInput.width / 2, fileInput.y + fileInput.height / 2);
+await waitForStatus(page, "^the traces of a region|error", COMPRESSION_TIMEOUT);
+const filePixel = await getRegionPlot();
+check(
+    "with V in its file, a pixel has its traces before and after the compression",
+    filePixel.title === "1 pixel" && hasTraces(filePixel),
+    `${filePixel.title}: ${filePixel.values.join(", ")}`
+);
+// the steps after the compression out of core, the filters writing their file of V, and the export
+const runOutOfCore = async (id, pattern) => {
+    await page.click(id);
+    await waitForStatus(page, `${pattern}|error|no signals`, DEMIXING_TIMEOUT);
+    return getStatus(page);
+};
+const outOfCoreStatuses = [];
+if (onePhoton) {
+    outOfCoreStatuses.push(await runOutOfCore("#filter", "^filtered the compression"));
+}
+const filesAfterFilters = (await getVFiles()).map(([name]) => name).sort();
+outOfCoreStatuses.push(await runOutOfCore("#initialize", "^initialized"));
+if (onePhoton) {
+    outOfCoreStatuses.push(await runOutOfCore("#demix-filtered", "^filtered demixing"));
+}
+outOfCoreStatuses.push(await runOutOfCore("#demix", "^demixed"));
+const outOfCoreDownload = page.waitForEvent("download", { timeout: DEMIXING_TIMEOUT });
+await page.click("#export-demixing");
+const outOfCoreResults = await outOfCoreDownload;
+const outOfCoreResultsPath = join(downloads, `out_of_core_${outOfCoreResults.suggestedFilename()}`);
+await outOfCoreResults.saveAs(outOfCoreResultsPath);
+check(
+    "with V in its file, the steps after the compression run out of core, and the export downloads their HDF5 file",
+    outOfCoreStatuses.every((status) => !/^error|^no signals/.test(status)) &&
+        /^demixed, \d+ signals$/.test(outOfCoreStatuses.at(-1)) &&
+        JSON.stringify(filesAfterFilters) === JSON.stringify(onePhoton ? ["v.bin", "v_highpassed.bin"] : ["v.bin"]) &&
+        readFileSync(outOfCoreResultsPath).subarray(0, 8).equals(HDF5_SIGNATURE),
+    `${outOfCoreStatuses.join("; ")}; files ${filesAfterFilters}; ${statSync(outOfCoreResultsPath).size} bytes`
+);
+// with the switch of the compression off, a compression in the GPU memory whose next step runs out of core by its
+// switch writes its V into the file of V (OutOfCoreCompression.fromCompression), from which another pixel has its
+// traces after the compression
+await page.uncheck("#out-of-core");
+await page.click("#compress");
+await waitForStatus(page, "^compressed, rank|error", COMPRESSION_TIMEOUT);
+const converted = await getStatus(page);
+const convertedRank = Number(/rank (\d+)/.exec(converted)?.[1]);
+const convertedFiles = await getVFiles();
+const convertedInput = await getImageRect(0);
+await page.mouse.click(convertedInput.x + convertedInput.width / 3, convertedInput.y + convertedInput.height / 3);
+await waitForStatus(page, "^the traces of a region|error", COMPRESSION_TIMEOUT);
+const convertedPixel = await getRegionPlot();
+check(
+    "a compression in the GPU memory whose next step runs out of core writes its V into the file of V, from which " +
+        "a pixel has its traces before and after the compression",
+    /^compressed, rank \d+$/.test(converted) &&
+        convertedFiles.length === 1 &&
+        convertedFiles[0][0] === "v.bin" &&
+        convertedFiles[0][1] === 4 * nFrames * convertedRank &&
+        convertedPixel.title === "1 pixel" &&
+        hasTraces(convertedPixel),
+    `${converted}; ${JSON.stringify(convertedFiles)}; ${convertedPixel.title}`
+);
+
 // the size check of the start dialog on SMALL_MOVIE: the error dialog and a disabled start for the one-photon pipeline
 // from the motion correction, then an enabled start for the two-photon pipeline
 if (SMALL_MOVIE !== undefined) {

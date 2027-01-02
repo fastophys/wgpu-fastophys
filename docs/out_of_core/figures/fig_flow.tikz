@@ -1,0 +1,30 @@
+\begin{tikzpicture}[x=1cm, y=1cm,
+    data/.style={draw=black, line width=0.4pt, minimum height=1.1cm, align=center, font=\sffamily\small, inner sep=3pt},
+    stage/.style={font=\sffamily\bfseries\scriptsize, align=center},
+    kern/.style={font=\sffamily\scriptsize, align=center, text=cgrey},
+    row/.style={font=\sffamily\bfseries\small, anchor=west}]
+  % (a) the in-VRAM version, as masknmf computes it
+  \node[row] at (-1.2,4.15) {(a) In-VRAM version, as masknmf};
+  \node[data, fill=clight, minimum width=2.4cm] (rawa) at (0,3.0) {raw movie};
+  \node[data, fill=cgreen, minimum width=3.6cm] (rowa) at (6.1,3.0) {all $T$ frames of a\\row of blocks, in VRAM};
+  \node[data, fill=cblue, minimum width=2.4cm] (uva) at (12.2,3.0) {$\U$, $\V$\\in VRAM};
+  \draw[arrow] (rawa) -- (rowa) node[midway, above=2pt, stage] {one read}
+    node[midway, below=2pt, kern] {motion correction};
+  \draw[arrow] (rowa) -- (uva) node[midway, above=2pt, stage] {11 products per block}
+    node[midway, below=2pt, kern] {start sketch, 4 power\\iterations, projections};
+  % (b) the out-of-core version
+  \node[row] at (-1.2,1.25) {(b) Out-of-core version};
+  \node[data, fill=clight, minimum width=2.4cm] (rawb) at (0,0) {raw movie\\on disk};
+  \node[data, fill=cgreen, minimum width=2.9cm] (sums) at (4.05,0) {per block: $\mathbf{G}_b$, $\mathbf{K}_b$\\per pixel: sums};
+  \node[data, fill=cyellow, minimum width=2.2cm] (small) at (8.15,0) {$\U_b$, $\mathbf{E}_b$};
+  \node[data, fill=cblue, minimum width=2.4cm] (vb) at (12.2,0) {$\V$ on disk, in\\chunks of $c$ frames};
+  \draw[arrow] (rawb) -- (sums) node[midway, above=2pt, stage] {read 1}
+    node[midway, below=2pt, kern] {$c$ frames\\at a time};
+  \draw[arrow] (sums) -- (small) node[midway, above=2pt, stage] {no frames}
+    node[midway, below=2pt, kern] {$q$ power\\iterations};
+  % the second read: the raw movie again, with E_b
+  \draw[arrow] (rawb.south) -- ++(0,-0.75) -| (vb.south);
+  \node[stage, fill=white, inner sep=2pt] at (4.05,-1.33) {read 2: $c$ frames at a time, $\V_b = \mathbf{E}_b \mathbf{Z}_b$};
+  \draw[arrow] (small.south) -- (8.15,-1.18);
+  \node[note, anchor=west, align=left] at (-1.2,-2.1) {VRAM holds $\mathbf{G}_b$, $\mathbf{K}_b$, the sums, one chunk of frames and one chunk of $\V$.\\None of their sizes depends on $T$.};
+\end{tikzpicture}

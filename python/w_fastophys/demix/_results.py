@@ -8,20 +8,20 @@ from masknmf.demixing.demixing_results import DemixingResults
 
 from ._buffers import SignalBuffers
 from ._correlation import CorrelationImages
-from ._local_correlation import LocalCorrelationImage
 
 
 def get_demixing_results(
     compression_results: dict,
     signals: SignalBuffers,
     correlation: CorrelationImages,
-    local_correlation: LocalCorrelationImage,
+    global_residual_correlation_image: np.ndarray,
+    c: np.ndarray | None = None,
+    factorized_ring_term: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> DemixingResults:
     """
     masknmf's DemixingResults at the end of a pass (the end of signal_demixer.py's demix), read back from the GPU
-    after ``correlation.update_residual(signals)``, ``correlation.set_background_images(signals)`` and
-    ``local_correlation.compute`` with a mad_threshold of 1 and the signals. Without a ring term the factorized ring
-    term is the zeros masknmf's DemixingState starts from.
+    after ``correlation.update_residual(signals)`` and ``correlation.set_background_images(signals)``. Without a ring
+    term the factorized ring term is the zeros masknmf's DemixingState starts from.
 
     Parameters
     ----------
@@ -33,11 +33,18 @@ def get_demixing_results(
 
     correlation: CorrelationImages
 
-    local_correlation: LocalCorrelationImage
+    global_residual_correlation_image: np.ndarray
+        [height, width] the local correlation image of the residual with a mad_threshold of 1 and the signals
+
+    c: np.ndarray, optional
+        [n_frames, n_signals] the traces, by default those of signals
+
+    factorized_ring_term: tuple, optional
+        (q0 [rank, ring_rank], q1 [ring_rank, n_frames]), by default that of signals
     """
     n_frames, height, width = compression_results["shape"]
     rank = compression_results["v"].shape[0]
-    ring_term = signals.get_factorized_ring_term()
+    ring_term = signals.get_factorized_ring_term() if factorized_ring_term is None else factorized_ring_term
     if ring_term is None:
         ring_term = (np.zeros((rank, 1), dtype=np.float32), np.zeros((1, n_frames), dtype=np.float32))
 
@@ -55,7 +62,7 @@ def get_demixing_results(
         compression_results["u"],
         compression_results["v"],
         signals.get_a(),
-        torch.from_numpy(signals.get_c()),
+        torch.from_numpy(signals.get_c() if c is None else c),
         mean_image=compression_results["mean_img"],
         noise_variance_image=compression_results["var_img"],
         spatial_compressed_local_projector=compression_results["u_local_projector"],
@@ -71,6 +78,6 @@ def get_demixing_results(
         residual_correlation_image_normalizer=torch.from_numpy(correlation.get_resid_corr_img_normalizer()),
         background_correlation_image_mean=torch.from_numpy(correlation.get_bkgd_corr_img_mean()),
         background_correlation_image_normalizer=torch.from_numpy(correlation.get_bkgd_corr_img_normalizer()),
-        global_residual_correlation_image=torch.from_numpy(local_correlation.get_image()),
+        global_residual_correlation_image=torch.from_numpy(global_residual_correlation_image),
         device="cpu",
     )

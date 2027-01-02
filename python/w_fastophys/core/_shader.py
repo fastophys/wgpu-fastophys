@@ -101,6 +101,8 @@ class ComputeShader:
         self._constants = {}
         # (number of rows, stride between rows in bytes, row size in bytes) of each uniform
         self._uniform_rows = {}
+        # the bytes of the last write of each uniform, which set_uniform does not write again
+        self._uniform_bytes = {}
 
         # Flag to keep track whether this object changed.
         # Note that this says nothing about the contents of buffers/textures used as input.
@@ -110,7 +112,8 @@ class ComputeShader:
         self._device = gfx.renderers.wgpu.Shared.get_instance().device
         self._shader_module = None
         self._pipeline = None
-        # one bind group per row of the uniforms that have a row per dispatch
+        # one bind group per row of the uniforms that have a row per dispatch, and per buffer of the resources that
+        # have a buffer per dispatch
         self._bind_groups = None
 
     @property
@@ -126,7 +129,7 @@ class ComputeShader:
     def set_resource(
         self,
         index: int,
-        resource: Union[gfx.Buffer, gfx.Texture, wgpu.GPUBuffer, wgpu.GPUTexture],
+        resource: Union[gfx.Buffer, gfx.Texture, wgpu.GPUBuffer, wgpu.GPUTexture, list[wgpu.GPUBuffer]],
         *,
         clear=False,
     ):
@@ -136,8 +139,10 @@ class ComputeShader:
         ----------
         index : int
             The binding index to connect this resource to. (The group is hardcoded to zero for now.)
-        resource : buffer | texture
-            The buffer or texture to attach. Can be a wgpu or pygfx resource.
+        resource : buffer | texture | list of buffers
+            The buffer or texture to attach. Can be a wgpu or pygfx resource. A list of wgpu buffers holds one buffer
+            per dispatch: ``encode()`` and ``dispatch()`` bind the one given by ``uniform_entry``, as the row of a
+            uniform with a row per dispatch.
         clear : bool
             When set to True (only possible for a buffer), the resource is cleared to zeros
             right before running the shader.
@@ -145,7 +150,13 @@ class ComputeShader:
         # Check
         if not isinstance(index, int):
             raise TypeError(f"ComputeShader resource index must be int, not {index!r}.")
-        if not isinstance(
+        if isinstance(resource, (list, tuple)):
+            if not resource or not all(isinstance(buffer, wgpu.GPUBuffer) for buffer in resource):
+                raise TypeError("a resource with one buffer per dispatch must be a list of wgpu.GPUBuffer")
+            if clear:
+                raise ValueError("Can only clear a single buffer.")
+            resource = tuple(resource)
+        elif not isinstance(
             resource, (gfx.Buffer, gfx.Texture, wgpu.GPUBuffer, wgpu.GPUTexture)
         ):
             raise TypeError(
@@ -194,6 +205,7 @@ class ComputeShader:
             raise ValueError
 
         # create GPU buffer and write value, similar to set_resource()
+        data = np.ascontiguousarray(rows).tobytes()
         if old_value is None or self._uniform_rows[index] != (n_rows, stride, row_size):
             buffer = self._device.create_buffer(
                 size=size,
@@ -203,11 +215,15 @@ class ComputeShader:
             self._uniform_rows[index] = (n_rows, stride, row_size)
             self._bind_groups = None
             self._changed = True
+        elif self._uniform_bytes.get(index) == data:
+            # the buffer holds these values: each write_buffer costs a staging buffer and waits for the queue
+            return
         else:
             buffer = old_value[0]
+        self._uniform_bytes[index] = data
 
         padded = np.zeros((n_rows, stride), dtype=np.uint8)
-        padded[:, : rows[0].nbytes] = np.ascontiguousarray(rows).view(np.uint8).reshape(n_rows, -1)
+        padded[:, : rows[0].nbytes] = np.frombuffer(data, dtype=np.uint8).reshape(n_rows, -1)
         self._device.queue.write_buffer(buffer, 0, padded.reshape(-1)[:size])
 
     def set_constant(self, name: str, value: Union[bool, int, float, None]):
@@ -247,8 +263,10 @@ class ComputeShader:
     def _get_bindings_from_resources(self, entry: int = 0):
         bindings = []
         for index, (resource, _, kind) in self._resources.items():
-            # Get wgpu.GPUBuffer or wgpu.GPUTexture
+            # Get wgpu.GPUBuffer or wgpu.GPUTexture; buffer `entry` of a resource with one buffer per dispatch
             wgpu_object = self._get_native_resource(resource)
+            if isinstance(wgpu_object, tuple):
+                wgpu_object = wgpu_object[entry if len(wgpu_object) > 1 else 0]
             if kind == "uniform":
                 # row `entry` of a uniform with a row per dispatch, otherwise its only row
                 n_rows, stride, row_size = self._uniform_rows[index]
@@ -318,12 +336,19 @@ class ComputeShader:
                 },
             )
 
-        # Get the bind group objects, one per row of the uniforms that have a row per dispatch
+        # Get the bind group objects, one per row of the uniforms that have a row per dispatch and per buffer of the
+        # resources that have a buffer per dispatch
         if self._bind_groups is None:
             n_entries = {n_rows for n_rows, _, _ in self._uniform_rows.values() if n_rows > 1}
+            n_entries |= {
+                len(resource)
+                for resource, _, _ in self._resources.values()
+                if isinstance(resource, tuple) and len(resource) > 1
+            }
             if len(n_entries) > 1:
                 raise ValueError(
-                    "uniforms with a row per dispatch must have the same number of rows"
+                    "uniforms with a row per dispatch and resources with a buffer per dispatch must have the same "
+                    "number of rows and buffers"
                 )
             bind_group_layout = self._pipeline.get_bind_group_layout(0)
             self._bind_groups = [
@@ -347,7 +372,8 @@ class ComputeShader:
     ):
         """
         Record the dispatch into a command encoder as one compute pass, so that several dispatches can be
-        submitted together. ``uniform_entry`` is the row of the uniforms that have a row per dispatch.
+        submitted together. ``uniform_entry`` is the row of the uniforms that have a row per dispatch, and the buffer
+        of the resources that have a buffer per dispatch.
         """
         nx, ny, nz = int(nx), int(ny), int(nz)
 

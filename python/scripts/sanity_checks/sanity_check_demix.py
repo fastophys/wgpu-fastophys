@@ -701,7 +701,8 @@ if masknmf_device == "cuda":
 compression = load_compression(dmr_path)
 gpu_compression = CompressionBuffers(dmr_path)
 a, c, _ = make_signals(compression, gpu_compression)
-demixer = Demixer(gpu_compression, compression, frame_batch_size)
+# the local correlation image of all frames at once, as masknmf's
+demixer = Demixer(gpu_compression, compression, frame_batch_size, window_frames=gpu_compression.n_frames)
 signals = SignalBuffers(gpu_compression, a, c, np.zeros(n_pixels, dtype=np.float32), frame_batch_size=frame_batch_size)
 times = []
 start = time.perf_counter()

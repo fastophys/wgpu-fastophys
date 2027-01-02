@@ -80,6 +80,11 @@ export class StepCard {
         return this._form.values;
     }
 
+    /** the values of the form as the user set them, for the stored values: a locked field gives the user's value */
+    get userValues() {
+        return this._form.userValues;
+    }
+
     /** whether the values have no error */
     get valid() {
         return this._form.valid;
@@ -139,6 +144,15 @@ export class StepCard {
     setDisabled(disabled) {
         this._form.setDisabled(disabled);
         this._resetButton.disabled = disabled;
+    }
+
+    /**
+     * locks the field of key at value, its control disabled with note below it, or with value undefined unlocks it
+     * (Form.setLock), then the checks of the step again
+     */
+    setLock(key, value, note = "") {
+        this._form.setLock(key, value, note);
+        this.refreshChecks();
     }
 
     /** a message below the form, in red for an error; an empty text hides it */

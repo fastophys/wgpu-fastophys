@@ -1161,32 +1161,59 @@ export class HALS {
     spatialUpdate(encoder = null) {
         const device = getDevice();
         const commandEncoder = encoder ?? device.createCommandEncoder();
+        this.encodeSpatialSums(commandEncoder);
+        this.encodeSpatialUpdate(commandEncoder);
+        if (encoder === null) {
+            device.queue.submit([commandEncoder.finish()]);
+        }
+    }
+
+    /**
+     * The sums over the frames of spatialUpdate into spatialSums: cSum, cSq and the gram of the overlapping signals
+     * (temporal_gram.wgsl), then diff (spatial_hals_diff.wgsl), divided by diffDivisor [n_signals] if given, by cSq
+     * otherwise
+     */
+    encodeSpatialSums(encoder, diffDivisor = null) {
         const nSignals = this._signals.nSignals;
 
-        this._temporalGram.encode(commandEncoder, ...dispatchGrid(nSignals));
+        this._temporalGram.encode(encoder, ...dispatchGrid(nSignals));
 
         if (this._signals.ringRankPadded > 0) {
-            this._ringCGemm.encode(commandEncoder);
+            this._ringCGemm.encode(encoder);
         }
 
         const nItems = this._diffStructures.items.length / 12;
         if (nItems > 0) {
-            this._spatialHalsDiff.encode(commandEncoder, ...dispatchGrid(nItems));
+            setConstantsAndResources(this._spatialHalsDiff, {}, { 7: diffDivisor ?? this._temp.cSq });
+            this._spatialHalsDiff.encode(encoder, ...dispatchGrid(nItems));
         }
+    }
 
+    /** the update of the values of a of spatialUpdate from the sums in spatialSums */
+    encodeSpatialUpdate(encoder) {
         if (this._nSpatialItems > 0) {
-            this._spatialHalsUDiff.encode(commandEncoder, ...dispatchGrid(this._nSpatialItems));
+            this._spatialHalsUDiff.encode(encoder, ...dispatchGrid(this._nSpatialItems));
         }
         for (let group = 0; group < this._spatialGroups.length / 2; group++) {
             const count = this._spatialGroups[2 * group + 1];
             if (count > 0) {
-                this._spatialHals.encode(commandEncoder, ...dispatchGrid(count), 1, group);
+                this._spatialHals.encode(encoder, ...dispatchGrid(count), 1, group);
             }
         }
+    }
 
-        if (encoder === null) {
-            device.queue.submit([commandEncoder.finish()]);
-        }
+    /**
+     * the buffers of the sums of encodeSpatialSums: cSum, cSq [n_signals], gram [n_neighbors] and diff
+     * [n_pair_values]
+     */
+    get spatialSums() {
+        const { cSum, cSq, gram, diff } = this._temp;
+        return { cSum, cSq, gram, diff };
+    }
+
+    /** the buffer of c q1^T [n_signals, ring_rank_padded] of encodeSpatialSums when the signals have a ring term */
+    get ringC() {
+        return this._temp.ringC;
     }
 
     /** masknmf temporal_update_hals, updates c. Recorded into encoder if given, otherwise submitted. */

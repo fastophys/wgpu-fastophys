@@ -30,6 +30,29 @@ export function getColumnBlocks({ rows, cols }, rank, [height, width]) {
     return rects;
 }
 
+/** callback(cell) for each cell that the block of column c touches, its block in rects (getColumnBlocks) */
+function forEachColumnCell(rects, c, nCellsX, callback) {
+    const [y, x, yEnd, xEnd] = rects.subarray(4 * c, 4 * c + 4);
+    for (let cellY = Math.floor(y / CELL_SIZE); cellY <= Math.floor((yEnd - 1) / CELL_SIZE); cellY++) {
+        for (let cellX = Math.floor(x / CELL_SIZE); cellX <= Math.floor((xEnd - 1) / CELL_SIZE); cellX++) {
+            callback(cellY * nCellsX + cellX);
+        }
+    }
+}
+
+/**
+ * the number of columns of U of each cell [n_cells], those whose block touches it, the block of each column in rects
+ * (getColumnBlocks), the cells of computeCellTiles
+ */
+export function getCellColumnCounts(rects, rank, [height, width]) {
+    const nCellsX = Math.ceil(width / CELL_SIZE);
+    const counts = new Uint32Array(Math.ceil(height / CELL_SIZE) * nCellsX);
+    for (let c = 0; c < rank; c++) {
+        forEachColumnCell(rects, c, nCellsX, (cell) => counts[cell]++);
+    }
+    return counts;
+}
+
 /**
  * Sparse matrices with the entries of U [n_pixels, rank] (coalesced COO, pixels row-major, see Compressor.compress) as
  * one dense tile per cell, for each array of valueArrays the values of the entries (U and its local projector). The
@@ -51,23 +74,12 @@ export function computeCellTiles({ rows, cols }, valueArrays, rank, [height, wid
     const nCellPixels = CELL_SIZE ** 2;
 
     // the columns of each cell, those whose block touches it, in order
-    const counts = new Uint32Array(nCells);
-    const forEachCell = (c, callback) => {
-        const [y, x, yEnd, xEnd] = rects.subarray(4 * c, 4 * c + 4);
-        for (let cellY = Math.floor(y / CELL_SIZE); cellY <= Math.floor((yEnd - 1) / CELL_SIZE); cellY++) {
-            for (let cellX = Math.floor(x / CELL_SIZE); cellX <= Math.floor((xEnd - 1) / CELL_SIZE); cellX++) {
-                callback(cellY * nCellsX + cellX);
-            }
-        }
-    };
-    for (let c = 0; c < rank; c++) {
-        forEachCell(c, (cell) => counts[cell]++);
-    }
+    const counts = getCellColumnCounts(rects, rank, [height, width]);
     const cellColPtr = getPointers(counts);
     const cellCols = new Uint32Array(cellColPtr[nCells]);
     const next = cellColPtr.slice(0, -1);
     for (let c = 0; c < rank; c++) {
-        forEachCell(c, (cell) => {
+        forEachColumnCell(rects, c, nCellsX, (cell) => {
             cellCols[next[cell]++] = c;
         });
     }
@@ -155,7 +167,7 @@ export function createTemporalBuffer(v, rank, nFrames) {
  * python/w_fastophys/compress/_buffers.py
  */
 export class CompressionBuffers {
-    /** compression: the result of Compressor.compress */
+    /** compression: the result of Compressor.compress, or with v null for U alone (temporalCompressed null) */
     constructor(compression) {
         const [nFrames, height, width] = compression.shape;
         // (height, width) of the field of view
@@ -222,9 +234,10 @@ export class CompressionBuffers {
             tiles: createBuffer(tiles[1]),
         };
 
-        // time padded to a multiple of 4 so rows of V can be read with vec4 loads
+        // time padded to a multiple of 4 so rows of V can be read with vec4 loads; no V for an out-of-core compression
         this.nFramesPadded = roundUp(nFrames, 4);
-        this.temporalCompressed = createTemporalBuffer(compression.v, this.rank, nFrames);
+        this.temporalCompressed =
+            compression.v === null ? null : createTemporalBuffer(compression.v, this.rank, nFrames);
         this.meanImage = createBuffer(compression.meanImage);
         this.noiseVarianceImage = createBuffer(compression.noiseStdImage);
     }
@@ -242,11 +255,15 @@ export class CompressionBuffers {
     /**
      * the compression with U, its local projector and their structures of this one, the temporal buffer
      * temporalCompressed [rank, n_frames_padded] and the images meanImage and noiseImage [height * width], as the
-     * filters of a compression make them (filters.js)
+     * filters of a compression make them (filters.js), of nFrames frames if given, else of the frames of this one
      */
-    withTemporal(temporalCompressed, meanImage, noiseImage) {
+    withTemporal(temporalCompressed, meanImage, noiseImage, nFrames = null) {
         const compression = Object.assign(Object.create(CompressionBuffers.prototype), this);
         compression.temporalCompressed = temporalCompressed;
+        if (nFrames !== null) {
+            compression.nFrames = nFrames;
+            compression.nFramesPadded = roundUp(nFrames, 4);
+        }
         compression.meanImage = createBuffer(meanImage);
         compression.noiseVarianceImage = createBuffer(noiseImage);
         return compression;

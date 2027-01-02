@@ -42,6 +42,23 @@ const MAX_LIMIT = 4096;
 const isPiecewise = (values) => values.kind === "piecewise rigid";
 const hasFinalPass = (values) => values.finalMadCorrelationThreshold !== null;
 
+/**
+ * the switch of the out-of-core version of a step, the first row of its card: off, the step runs out of core when it
+ * does not fit in the GPU memory; on, always (isOutOfCore in main.js)
+ */
+const outOfCoreField = (id, help) => ({
+    key: "outOfCore",
+    label: "out-of-core",
+    type: "toggle",
+    defaultValue: false,
+    id,
+    help,
+});
+// the help text of the switch of the steps that read V of the compression in chunks of frames from a file
+const READS_V_HELP =
+    "Reads V in chunks of frames from a file. Runs this way automatically when the demixing doesn't fit in GPU " +
+    "memory; turn it on to always use it.";
+
 // the fields of masknmf's NMFConfig, of the cards of the demixing passes
 const NMF_FIELDS = [
     {
@@ -285,6 +302,11 @@ export const STEP_FIELDS = {
         },
     ],
     compression: [
+        outOfCoreField(
+            "out-of-core",
+            "Compresses the movie in chunks of frames and saves V to a file. Movies too large for the GPU memory use " +
+                "it automatically; turn it on to always use it."
+        ),
         {
             key: "frameRate",
             label: "frame rate",
@@ -345,8 +367,27 @@ export const STEP_FIELDS = {
             advanced: true,
             help: "masknmf compute_normalizer: divide each pixel by its noise standard deviation",
         },
+        {
+            key: "streamingChunkFrames",
+            label: "streaming chunk frames",
+            type: "integer",
+            defaultValue: 1000,
+            min: 16,
+            optional: "streaming chunk frames",
+            advanced: true,
+            when: (values) => values.outOfCore === true,
+            id: "streaming-chunk-frames",
+            help:
+                "the frames of the movie and of V that the GPU holds at once in the out-of-core compression. Off: as " +
+                "many as fit in the free GPU memory",
+        },
     ],
     filters: [
+        outOfCoreField(
+            "filters-out-of-core",
+            "Filters V in chunks of frames from a file. Runs this way automatically when the filters don't fit in " +
+                "GPU memory; turn it on to always use it."
+        ),
         {
             key: "rank",
             label: "global signal rank",
@@ -384,6 +425,10 @@ export const STEP_FIELDS = {
         },
     ],
     initialization: [
+        outOfCoreField(
+            "initialization-out-of-core",
+            `${READS_V_HELP} The demixing step after it uses the same demixer, so it also runs out of core.`
+        ),
         {
             key: "madCorrelationThreshold",
             label: "mad correlation threshold",
@@ -437,8 +482,22 @@ export const STEP_FIELDS = {
             advanced: true,
             help: "masknmf patch_size: the rows and columns of the patches of the selection of pure superpixels",
         },
+        {
+            key: "windowFrames",
+            label: "correlation window frames",
+            type: "integer",
+            defaultValue: 10000,
+            min: 100,
+            optional: "correlation window frames",
+            advanced: true,
+            id: "correlation-window-frames",
+            help:
+                "the frames of each window of the local correlation image, which overlap by half. Off: windows of " +
+                "10,000 frames for a movie of more than 20,000 frames, else all frames",
+        },
     ],
     filteredDemixing: [
+        outOfCoreField("filtered-demixing-out-of-core", READS_V_HELP),
         {
             key: "passes",
             label: "passes",
@@ -453,6 +512,7 @@ export const STEP_FIELDS = {
         ...NMF_FIELDS,
     ],
     demixing: [
+        outOfCoreField("demixing-out-of-core", READS_V_HELP),
         ...NMF_FIELDS,
         {
             key: "finalMadCorrelationThreshold",
@@ -551,7 +611,12 @@ export const PIPELINES = {
     twoPhoton: {
         title: "two-photon",
         steps: ["motionCorrection", "compression", "initialization", "demixing", "deconvolution"],
-        defaults: { motionCorrection: { referenceHighpassSigma: null }, deconvolution: { decayTime: null } },
+        defaults: {
+            motionCorrection: { referenceHighpassSigma: null },
+            compression: { streamingChunkFrames: null },
+            initialization: { windowFrames: null },
+            deconvolution: { decayTime: null },
+        },
     },
     onePhoton: {
         title: "one-photon",
@@ -573,7 +638,13 @@ export const PIPELINES = {
                 maxRigidShifts: [30, 30],
                 maxDeviationRigid: [3, 3],
             },
-            initialization: { madCorrelationThreshold: 0.8, minPeakDistance: 10, patchSize: [50, 50] },
+            compression: { streamingChunkFrames: null },
+            initialization: {
+                madCorrelationThreshold: 0.8,
+                minPeakDistance: 10,
+                patchSize: [50, 50],
+                windowFrames: null,
+            },
             filteredDemixing: { supportThreshold: [0.95, 0.7], ringModelStartPt: null },
             demixing: { supportThreshold: [0.95, 0.7], ringRadius: 50, backgroundDownsamplingFactor: 50 },
             deconvolution: { decayTime: null },
@@ -647,7 +718,14 @@ export function checkStep(step, values, movie) {
             errors.blockSizes = `at most ${MAX_BLOCK_WIDTH} columns`;
         } else if (rows * columns > QR_MAX_ROWS) {
             errors.blockSizes = `at most ${QR_MAX_ROWS} pixels, for example 32 x 32`;
+        } else if (values.outOfCore && columns % 4 !== 0) {
+            // block_gram.wgsl of the out-of-core compression reads 4 pixels of a row at once
+            errors.blockSizes = "a multiple of 4 columns out of core";
         }
+    }
+    // the out-of-core compression always divides each pixel by its noise std
+    if (step === "compression" && values.outOfCore && values.computeNormalizer === false) {
+        errors.outOfCore = "needs compute normalizer";
     }
     if (step === "filters") {
         // the radius of the Gaussian, see filterSpatialHighpass of filters.js

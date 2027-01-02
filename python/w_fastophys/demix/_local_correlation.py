@@ -49,6 +49,13 @@ class LocalCorrelationImage(GPUComputation):
         the frames of the correlations are split into this many groups, summed by separate workgroups
     """
 
+    # the kernel of the residual traces of a band, a file of kernels/ without its extension
+    _residual_traces_kernel = "residual_traces"
+    # the kernel of the statistics of the traces on devices with subgroups of at least 32 invocations
+    _trace_statistics_kernel = "trace_statistics"
+    # the kernel of the correlations of adjacent pixels
+    _neighbor_correlations_kernel = "neighbor_correlations"
+
     def __init__(self, compression: CompressionBuffers, n_frame_groups: int = 8):
         super().__init__()
         device = pygfx.renderers.wgpu.get_shared().device
@@ -125,7 +132,7 @@ class LocalCorrelationImage(GPUComputation):
         bands = np.zeros((n_cells_y, 4), dtype=np.uint32)
         bands[:, 0] = np.arange(n_cells_y)
         bands[1:, 1] = 1
-        traces = self._shader("residual_traces")
+        traces = self._shader(self._residual_traces_kernel)
         set_constants_and_resources(
             traces,
             {"cell_size": cell_size, "n_cells_x": n_cells_x, "max_cell_cols": comp.max_cell_cols, "n4": n4},
@@ -144,7 +151,7 @@ class LocalCorrelationImage(GPUComputation):
         )
         traces.set_uniform(10, bands)
         if self._subgroups:
-            statistics = self._shader("trace_statistics")
+            statistics = self._shader(self._trace_statistics_kernel)
         else:
             statistics = self._shader("trace_statistics_workgroup", reductions=True)
         # invocations per trace, the smallest power of two of at least 64 with at most 8 vec4s of frames each
@@ -163,7 +170,7 @@ class LocalCorrelationImage(GPUComputation):
         )
         noise_term = np.array([np.float32(comp.n_frames) * np.float32(noise) ** 2], dtype=np.float32)
         statistics.set_uniform(2, np.array([n_band_pixels, noise_term.view(np.uint32)[0], 0, 0], dtype=np.uint32))
-        correlations = self._shader("neighbor_correlations")
+        correlations = self._shader(self._neighbor_correlations_kernel)
         constants = {
             "cell_size": cell_size,
             "n_cells_x": n_cells_x,
@@ -174,7 +181,9 @@ class LocalCorrelationImage(GPUComputation):
             "sign": sign_index,
         }
         # the vec4s of frames staged at once, as many as the workgroup memory of the device holds
-        constants["chunk4"] = get_fitting_constant("neighbor_correlations.wgsl", constants, "chunk4", range(8, 0, -1))
+        constants["chunk4"] = get_fitting_constant(
+            f"{self._neighbor_correlations_kernel}.wgsl", constants, "chunk4", range(8, 0, -1)
+        )
         set_constants_and_resources(
             correlations,
             constants,

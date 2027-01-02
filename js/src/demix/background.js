@@ -375,23 +375,16 @@ export class FluctuatingBaseline extends GPUComputation {
             indptr.push(indices.length);
         }
 
-        // the downsampled movie of U V, [n_bins4, n_frames_padded]
+        // the downsampled movie of U V, [n_bins4, n_frames_padded], U downsampled as rows_combination.wgsl reads it
         this._movieDs = createEmptyBuffer(16 * this._nBins4 * this._n4);
-        const shader = this._shader("rows_combination", "movie_ds");
-        setConstantsAndResources(
-            shader,
-            { n4: this._n4 },
-            {
-                0: createBuffer(Uint32Array.from(indptr)),
-                1: createBuffer(Uint32Array.from(indices)),
-                2: createBuffer(Float32Array.from(data)),
-                3: compression.temporalCompressed,
-                4: createEmptyBuffer(16 * this._nBins4 * this._n4),
-                5: this._movieDs,
-            }
-        );
+        this._uDs = {
+            0: createBuffer(Uint32Array.from(indptr)),
+            1: createBuffer(Uint32Array.from(indices)),
+            2: createBuffer(Float32Array.from(data)),
+        };
+        this._zerosDs = createEmptyBuffer(16 * this._nBins4 * this._n4);
         const encoder = this._newEncoder();
-        shader.encode(encoder, Math.ceil(this._n4 / 256), this._nBins4);
+        this._encodeDownsampledMovie(encoder);
         this._submit(encoder);
 
         // the tile columns of each column of U, for col_reduce
@@ -411,6 +404,17 @@ export class FluctuatingBaseline extends GPUComputation {
         this._ringRankPadded = null;
         this._ringTerm = null;
         this._signals = null;
+    }
+
+    /** the downsampled movie of U V into _movieDs, U downsampled times V (rows_combination.wgsl) */
+    _encodeDownsampledMovie(encoder) {
+        const shader = this._shader("rows_combination", "movie_ds");
+        setConstantsAndResources(
+            shader,
+            { n4: this._n4 },
+            { ...this._uDs, 3: this._compression.temporalCompressed, 4: this._zerosDs, 5: this._movieDs }
+        );
+        shader.encode(encoder, Math.ceil(this._n4 / 256), this._nBins4);
     }
 
     /** the (bin, signal) pairs of the downsampled footprints, recomputed when the support of a changes */
@@ -502,6 +506,11 @@ export class FluctuatingBaseline extends GPUComputation {
      * of x [nRows, nCols], on the GPU: returns their buffers, [nRows] and [nRows, nRows]
      */
     _encodeGramEig(encoder, name, x, nRows, nCols, k) {
+        return this._encodeEig(encoder, name, this._encodeGram(encoder, name, x, nRows, nCols), nRows, k);
+    }
+
+    /** the Gram matrix [nRows, nRows] of x [nRows, nCols] into the buffer that it returns */
+    _encodeGram(encoder, name, x, nRows, nCols) {
         const gram = this._buffer(`${name}_gram`, 4 * nRows * nRows);
         let g;
         if (Gram.supports(nRows)) {
@@ -512,6 +521,14 @@ export class FluctuatingBaseline extends GPUComputation {
             g.setArguments(x, x, gram, nRows, nRows, nCols);
         }
         g.encode(encoder);
+        return gram;
+    }
+
+    /**
+     * the eigenvalues, descending, and the eigenvectors as rows, zero beyond k, of the first k rows and columns of the
+     * symmetric matrix gram [nRows, nRows] on the GPU: returns their buffers, [nRows] and [nRows, nRows]
+     */
+    _encodeEig(encoder, name, gram, nRows, k) {
         const values = this._buffer(`${name}_values`, 4 * nRows);
         const vectors = this._buffer(`${name}_vectors`, 4 * nRows * nRows);
         encoder.clearBuffer(vectors);
@@ -692,16 +709,28 @@ export class FluctuatingBaseline extends GPUComputation {
      * are drawn on the GPU from seed. Returns the background rank.
      */
     async update(backgroundRank, seed = 0) {
+        let encoder = this._newEncoder();
+        this._encodeMovie(encoder);
+        this._submit(encoder);
+        const r = await this._updateRingLeft(backgroundRank, seed);
+        encoder = this._newEncoder();
+        this._encodeRingRight(encoder);
+        this._submit(encoder);
+        this._signals.setRingTermBuffers(...this._ringTerm, r);
+        return r;
+    }
+
+    /**
+     * masknmf's lowrank_background_svd and its ring model up to q0 for update: the background rank, estimated first if
+     * null, q0 in the buffers of the ring term, which are reallocated when the padded rank changes, and B^T G'
+     * [ring_rank_padded, n_bins4] in the buffer "bg", for q1 = (B^T G') M. Returns the background rank.
+     */
+    async _updateRingLeft(backgroundRank, seed) {
         const comp = this._compression;
         const [height, width] = comp.fovShape;
         // the length of the rows of pixels, 0 past the pixels
         const nPixels = comp.nPixelsPadded;
         const nfp = comp.nFramesPadded;
-
-        let encoder = this._newEncoder();
-        this._encodeMovie(encoder);
-        this._submit(encoder);
-
         if (backgroundRank === null) {
             // np.argmax(np.cumsum(s2) / np.sum(s2) >= 0.99) + 1
             const eigenvalues = await this._svd(this._backgroundSketch + 5, seed);
@@ -725,10 +754,9 @@ export class FluctuatingBaseline extends GPUComputation {
         const k8 = roundUp(r + 5, 8);
         const rrp = roundUp(r, 4);
         const r8 = roundUp(r, 8);
-        const movieT = this._buffers.get("movie_t");
 
         // B = W[:, :r]: u_bkgd s_bkgd = L B and q1 = B^T v_bkgd = (B^T G') M, B^T the first r eigenvectors of L^T L
-        encoder = this._newEncoder();
+        const encoder = this._newEncoder();
         const bT = this._buffer("b_t", 4 * r8 * k8);
         encoder.clearBuffer(bT);
         encoder.copyBufferToBuffer(this._buffers.get("left_vectors"), 0, bT, 0, 4 * r * k8);
@@ -747,7 +775,7 @@ export class FluctuatingBaseline extends GPUComputation {
             ];
             this._ringRankPadded = rrp;
         }
-        const [q0, q1, q1T] = this._ringTerm;
+        const q0 = this._ringTerm[0];
 
         // Z = U_proj^T L B, masknmf's projection of u_bkgd * s_bkgd onto the spatial basis
         const p1 = this._buffer("p1", 4 * comp.rank * k8);
@@ -769,16 +797,26 @@ export class FluctuatingBaseline extends GPUComputation {
         setConstantsAndResources(shader, { n_pixels: nPixels, n_j: r8 }, { 0: xT, 1: wxT, 2: weights });
         shader.encode(encoder, ...dispatchGrid(Math.ceil(nPixels / 256)));
         this._encodeProjection(encoder, projector, wxT, weights, r8, r, rrp, q0, "q0");
-        g = this._gemm("q1");
+        this._submit(encoder);
+        return r;
+    }
+
+    /**
+     * q1 = (B^T G') M and its transpose into the buffers of the ring term, B^T G' in the buffer "bg" of
+     * _updateRingLeft
+     */
+    _encodeRingRight(encoder) {
+        const nfp = this._compression.nFramesPadded;
+        const [, q1, q1T] = this._ringTerm;
+        const rrp = this._ringRankPadded;
+        const bg = this._buffers.get("bg");
+        const movieT = this._buffers.get("movie_t");
+        let g = this._gemm("q1");
         g.setArguments(bg, movieT, q1, rrp, nfp, this._nBins4);
         g.encode(encoder);
         g = this._gemm("q1_t");
         g.setArguments(movieT, bg, q1T, nfp, rrp, this._nBins4);
         g.encode(encoder);
-        this._submit(encoder);
-
-        this._signals.setRingTermBuffers(q0, q1, q1T, r);
-        return r;
     }
 
     /**
@@ -791,6 +829,32 @@ export class FluctuatingBaseline extends GPUComputation {
      */
     async reassignBackgroundToSignal(laplacianOffset, cNonneg = true) {
         const comp = this._compression;
+        const b = this._signals.buffers;
+        const n = this._signals.nSignals;
+        const rrp = this._signals.ringRankPadded;
+        const nfp = comp.nFramesPadded;
+        const x = await this.getReassignment(laplacianOffset);
+        const xBuffer = this._buffer("reassign_x", x.byteLength);
+        getDevice().queue.writeBuffer(xBuffer, 0, x);
+        const encoder = this._newEncoder();
+        const xQ1 = this._buffer("reassign_x_q1", 4 * n * nfp);
+        const g = this._gemm("reassign_x_q1");
+        g.setArguments(xBuffer, b.ringRightT, xQ1, n, nfp, rrp);
+        g.encode(encoder);
+        const shader = this._shader("x_add_y", cNonneg);
+        setConstantsAndResources(shader, { nonneg: cNonneg }, { 0: b.temporalDemixed, 1: xQ1 });
+        shader.setUniform(2, new Uint32Array([n * nfp, 0, 0, 0]));
+        shader.encode(encoder, ...dispatchGrid(Math.ceil((n * nfp) / 256)));
+        this._submit(encoder);
+        return xQ1;
+    }
+
+    /**
+     * X = (a^T L a)^-1 a^T L U q0 of reassignBackgroundToSignal [n_signals, ring_rank_padded], float32, 0 beyond the
+     * ring rank
+     */
+    async getReassignment(laplacianOffset) {
+        const comp = this._compression;
         const signals = this._signals;
         const s = signals.structures;
         const b = signals.buffers;
@@ -798,7 +862,6 @@ export class FluctuatingBaseline extends GPUComputation {
         const r = signals.ringRank;
         const rrp = signals.ringRankPadded;
         const r8 = roundUp(r, 8);
-        const nfp = comp.nFramesPadded;
         // the length of the rows of pixels
         const nPixels = comp.nPixelsPadded;
 
@@ -817,7 +880,7 @@ export class FluctuatingBaseline extends GPUComputation {
         }
 
         // a^T L U q0: q0 in r8 columns for cell_spmm, (U q0)^T [r8, n_pixels] in the buffer of X^T of update
-        let encoder = this._newEncoder();
+        const encoder = this._newEncoder();
         const q0Padded = this._buffer("reassign_q0", 4 * comp.rank * r8);
         let shader = this._shader("gather_columns", "reassign_q0");
         setConstantsAndResources(
@@ -845,7 +908,7 @@ export class FluctuatingBaseline extends GPUComputation {
         shader.encode(encoder, Math.ceil(r8 / 256), n);
         this._submit(encoder);
 
-        // X, in the columns of q0, and c += (X q1)^T
+        // X, in the columns of q0
         const atlUQ0Values = await readBuffer(atlUQ0, Float32Array, n * r8);
         const rhs = new Float64Array(n * r);
         for (let i = 0; i < n; i++) {
@@ -860,19 +923,7 @@ export class FluctuatingBaseline extends GPUComputation {
                 x[i * rrp + j] = solution[i * r + j];
             }
         }
-        const xBuffer = this._buffer("reassign_x", x.byteLength);
-        getDevice().queue.writeBuffer(xBuffer, 0, x);
-        encoder = this._newEncoder();
-        const xQ1 = this._buffer("reassign_x_q1", 4 * n * nfp);
-        const g = this._gemm("reassign_x_q1");
-        g.setArguments(xBuffer, b.ringRightT, xQ1, n, nfp, rrp);
-        g.encode(encoder);
-        shader = this._shader("x_add_y", cNonneg);
-        setConstantsAndResources(shader, { nonneg: cNonneg }, { 0: b.temporalDemixed, 1: xQ1 });
-        shader.setUniform(2, new Uint32Array([n * nfp, 0, 0, 0]));
-        shader.encode(encoder, ...dispatchGrid(Math.ceil((n * nfp) / 256)));
-        this._submit(encoder);
-        return xQ1;
+        return x;
     }
 
     /**
@@ -882,6 +933,20 @@ export class FluctuatingBaseline extends GPUComputation {
      * computes (P^T a) C.
      */
     applyReassignmentBackgroundTerm(xQ1) {
+        const signals = this._signals;
+        const n = signals.nSignals;
+        const rrp = signals.ringRankPadded;
+        const encoder = this._newEncoder();
+        const c = this._buffer("reassign_c", 4 * n * rrp);
+        const g = this._gemm("reassign_c");
+        g.setArguments(xQ1, signals.buffers.ringRight, c, n, rrp, this._compression.nFramesPadded);
+        g.encode(encoder);
+        this._encodeReassignedQ0(encoder, c);
+        this._submit(encoder);
+    }
+
+    /** q0 -= P^T (a C) of applyReassignmentBackgroundTerm, C [n_signals, ring_rank_padded] in c */
+    _encodeReassignedQ0(encoder, c) {
         const comp = this._compression;
         const signals = this._signals;
         const b = signals.buffers;
@@ -892,12 +957,7 @@ export class FluctuatingBaseline extends GPUComputation {
         // the length of the rows of pixels
         const nPixels = comp.nPixelsPadded;
 
-        // C [n_signals, rrp], then in r8 columns for cell_spmm
-        const encoder = this._newEncoder();
-        const c = this._buffer("reassign_c", 4 * n * rrp);
-        const g = this._gemm("reassign_c");
-        g.setArguments(xQ1, b.ringRight, c, n, rrp, comp.nFramesPadded);
-        g.encode(encoder);
+        // C in r8 columns for cell_spmm
         const cPadded = this._buffer("reassign_c_padded", 4 * n * r8);
         let shader = this._shader("gather_columns", "reassign_c");
         setConstantsAndResources(
@@ -918,6 +978,5 @@ export class FluctuatingBaseline extends GPUComputation {
         setConstantsAndResources(shader, { nonneg: false }, { 0: b.ringLeft, 1: q0Change });
         shader.setUniform(2, new Uint32Array([comp.rank * rrp, 0, 0, 0]));
         shader.encode(encoder, ...dispatchGrid(Math.ceil((comp.rank * rrp) / 256)));
-        this._submit(encoder);
     }
 }
