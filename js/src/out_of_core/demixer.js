@@ -28,7 +28,7 @@ import { HALS, SignalBuffers } from "../demix/hals.js";
 import { SignalMerger } from "../demix/merge.js";
 import { getDemixingResults } from "../demix/results.js";
 import { getPatchPairs, getPatches, selectPureSuperpixels } from "../demix/superpixels.js";
-import { WINDOWS_SHADERS, WINDOW_FRAMES, WindowedCorrelationImage, getWindowReport } from "../demix/windows.js";
+import { WINDOWS_SHADERS, WindowedCorrelationImage, getWindowFrames, getWindowReport } from "../demix/windows.js";
 import { OutOfCoreFluctuatingBaseline, RING_CHUNK_VALUES } from "./background.js";
 import { OUT_OF_CORE_DETRENDER_SHADERS } from "./detrender.js";
 import { destroySpatialBuffers, getSpatialBuffers } from "./filters.js";
@@ -283,14 +283,15 @@ export class OutOfCoreMerger extends SignalMerger {
 export class OutOfCoreDemixer extends GPUComputation {
     /**
      * compression: OutOfCoreCompression. windowFrames: the frames of the windows of the local correlation image, at
-     * most the frames of the compression. chunkFrames: the frames of V read at once. frameBatchSize: masknmf's
-     * frame_batch_size (SignalDemixer's default), the max number of signals of a group
+     * most the frames of the compression; null: those of getWindowFrames, as the Demixer. chunkFrames: the frames of V
+     * read at once. frameBatchSize: masknmf's frame_batch_size (SignalDemixer's default), the max number of signals of
+     * a group
      */
-    constructor(compression, { windowFrames = WINDOW_FRAMES, chunkFrames = null, frameBatchSize = 5000 } = {}) {
+    constructor(compression, { windowFrames = null, chunkFrames = null, frameBatchSize = 5000 } = {}) {
         super();
         const nFrames = compression.shape[0];
         this._compression = compression;
-        this.windowFrames = Math.min(windowFrames, nFrames);
+        this.windowFrames = getWindowFrames(nFrames, windowFrames);
         chunkFrames ??= Math.max(64, Math.floor(CHUNK_BYTES / (4 * compression.rank) / 4) * 4);
         this._chunkFrames = Math.min(chunkFrames, nFrames);
         this._frameBatchSize = frameBatchSize;

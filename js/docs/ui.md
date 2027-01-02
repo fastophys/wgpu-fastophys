@@ -105,7 +105,9 @@ text shows over the label. `form.js` makes a control for each type of value:
 | `choice` | A segmented control, one button for each choice | None |
 
 An optional value has a switch before its control. Off, its value is `null`: the ring model and despeckle of the
-demixing are optional. The frame rate has no default: its empty input shows "required". `checkStep` checks the limits
+demixing are optional, and so are the streaming chunk frames of the compression and the correlation window frames of
+the initialization, whose defaults come from the GPU memory and from the frames of the movie. The frame rate has no
+default: its empty input shows "required". `checkStep` checks the limits
 across the values of a step and against the movie, for example shifts of less than half the frame, patches of more
 than twice the overlaps, blocks of at most 64 columns and 1,024 pixels, and a support threshold that does not grow. A
 value with an error shows the error under it, and the run button of its card stays disabled. A locked field
@@ -679,7 +681,7 @@ With V in its file, a step after the compression runs out of core, with the same
 | Step | Computation |
 |---|---|
 | Filters | `OutOfCoreFilters` in place of `CompressionFilters` (`filterCompression`): the global signal filter subtracts the global signal where the highpass reads V, and the spatial highpass writes its V into the file `v_highpassed.bin` of the folder of the page. The click of the run asks for persistent storage, as that of the compression with its switch on. `showFilters` shows both from their files (`OutOfCoreFrames`). |
-| Initialization, demixing | An `OutOfCoreDemixer` in place of the `Demixer` (`createDemixer`). Its local correlation images come from windows of 10,000 frames that overlap by half, so the demixing detrender is that of a window (`getDemixingDetrender`). Its signals hold their traces in the memory of the page: `OutOfCoreSignalBuffers` gives them to the frames, the contours and the plots (`getInitializedSignals`, `getDemixerSignals`). |
+| Initialization, demixing | An `OutOfCoreDemixer` in place of the `Demixer` (`createDemixer`). Its local correlation images come from the windows of the `Demixer` (`getWindowFrames`), so the demixing detrender is that of a window (`getDemixingDetrender`). Its signals hold their traces in the memory of the page: `OutOfCoreSignalBuffers` gives them to the frames, the contours and the plots (`getInitializedSignals`, `getDemixerSignals`). |
 | Deconvolution | As after `compress`: the traces of the signals of the last pass in one storage buffer (`OutOfCoreSignalBuffers.getTracesBuffer`). |
 | Export | `OutOfCoreDemixer.getResults` with the demixing detrender, then the HDF5 file as after `compress`, with V from its file. |
 
@@ -688,15 +690,19 @@ With V in its file, a step after the compression runs out of core, with the same
 `computeInitialization(values, card)` does these steps:
 
 1. The progress bar of the card moves without a value.
-2. At the first initialization, `Demixer.create(compressionBuffers, compression, { frameBatchSize: 300 })` prepares
-   the demixing.
+2. At the first initialization, `Demixer.create(compressionBuffers, compression, { frameBatchSize: 300, windowFrames
+   })` prepares the demixing (`createDemixer`), with `windowFrames` the optional value "correlation window frames" of
+   the card, `null` when its switch is off. An initialization with other windows than those of the demixer frees the
+   GPU memory first and makes a new demixer (`hasInitializationWindows` in `prepareRun`). The demixer of the demixing
+   of the one-photon pipeline gets the value of the last run of the initialization (`getStepWindowFrames`).
 3. `getDemixingDetrender()` makes the demixing detrender, `getSplineDetrender(windowFrames, frameRate, 20, 20, 0.3)`
    at the frame rate of the last run of the compression, for the frames of a window of the local correlation images
-   (`demixer.windowFrames`): all frames of a movie of at most 10,000 frames, else 10,000.
+   (`demixer.windowFrames`, `getWindowFrames`): without a value in the card, all frames of a movie of at most 20,000
+   frames, else 10,000.
 4. `demixer.initializeSignals({ ...values, detrender, onProgress })` gives the first signals, with
    `madCorrelationThreshold`, `sign`, `madThreshold`, `minPeakDistance`, `residualThreshold` and `patchSize` of the
-   card. For a movie of more than 10,000 frames, the local correlation image is the largest value of each pixel over
-   the images of windows of 10,000 frames that overlap by half, as in the Python version. `onProgress` writes the
+   card. For a movie of more frames than a window, the local correlation image is the largest value of each pixel over
+   the images of the windows, which overlap by half, as in the Python version. `onProgress` writes the
    progress into the card (`showStepProgress`). During the local correlation image, the message is "initializing: local
    correlation image, window i of n...", and the progress bar shows the windows done, with the bands of the current
    window that the GPU has run. After the peaks, the message is "initializing: pure superpixels...". Out of core, the

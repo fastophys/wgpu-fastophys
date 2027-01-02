@@ -144,16 +144,22 @@ class CalciumPipeline(ABC):
     frame_batch_size: int
         masknmf's frame_batch_size of the pipeline, the frames of a batch of the motion correction and the max number
         of signals of a group
+
+    window_frames: int or None
+        the frames of the windows of the local correlation images of the demixers, which overlap by half; a movie of
+        at most these frames has the image of all its frames. None: windows of WINDOW_FRAMES frames for a movie of
+        more than WINDOW_THRESHOLD_FRAMES frames, else all frames (get_window_frames)
     """
 
     # the arguments of get_spline_parameters after the frames and the frame rate, of the compression and the demixing
     compression_detrender: dict
     demixing_detrender: dict
 
-    def __init__(self, movie, frame_rate: float, frame_batch_size: int = 300):
+    def __init__(self, movie, frame_rate: float, frame_batch_size: int = 300, window_frames: int | None = None):
         self._movie = movie
         self._frame_rate = frame_rate
         self._frame_batch_size = frame_batch_size
+        self._window_frames = window_frames
         self._configs = self._get_configs()
         # the detrender of the current demixing (_run_passes)
         self._demixing_detrender = None
@@ -314,7 +320,7 @@ class CalciumPipeline(ABC):
         self._release_demixer()
         if not out_of_core:
             self._check_gpu_compression(self.filtered_compression)
-            self.demixer = Demixer(*self.filtered_compression, self._frame_batch_size)
+            self.demixer = Demixer(*self.filtered_compression, self._frame_batch_size, self._window_frames)
         else:
             self.demixer = self._create_out_of_core_demixer(self.out_of_core_filtered_compression)
         yield from self._run_passes(self._configs["filtered_demixing_config"].DemixingConfigs)
@@ -335,7 +341,7 @@ class CalciumPipeline(ABC):
             c = signals.get_c()
             self._check_gpu_compression(self.compression)
             self._release_demixer()
-            self.demixer = Demixer(*self.compression, self._frame_batch_size)
+            self.demixer = Demixer(*self.compression, self._frame_batch_size, self._window_frames)
             initial = self.demixer.initialize_signals_custom(a, c, c_nonneg=True)
         else:
             if not isinstance(self.demixer, OutOfCoreDemixer):
@@ -369,7 +375,9 @@ class CalciumPipeline(ABC):
         """the OutOfCoreDemixer of compression, the compression of an out-of-core compress"""
         if compression is None:
             raise ValueError("the out-of-core demixing needs the compression of an out-of-core compress (v_folder)")
-        return OutOfCoreDemixer(compression, frame_batch_size=self._frame_batch_size)
+        return OutOfCoreDemixer(
+            compression, window_frames=self._window_frames, frame_batch_size=self._frame_batch_size
+        )
 
     def export(self, path: str | Path):
         """masknmf's DemixingResults of demix_unfiltered to the hdf5 file path"""

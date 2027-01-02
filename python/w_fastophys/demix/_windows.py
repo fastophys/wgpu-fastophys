@@ -17,8 +17,19 @@ from ..core._gpu import create_empty_buffer, round_up, set_constants_and_resourc
 from ._buffers import SignalBuffers
 from ._correlation import CorrelationImages
 
-# the frames of the windows of the local correlation images of the demixers, which overlap by half
+# the frames of the windows of the local correlation images of the demixers, which overlap by half, and without a given
+# window the most frames of a movie whose image is that of all its frames: windows cost 1.5 to 2 times that image, and
+# help only for neurons that are active in a small part of a long movie
 WINDOW_FRAMES = 10_000
+WINDOW_THRESHOLD_FRAMES = 20_000
+
+
+def get_window_frames(n_frames: int, window_frames: int | None = None) -> int:
+    """the frames of the windows of the local correlation images of a movie of n_frames frames: window_frames if given,
+    else WINDOW_FRAMES for a movie of more than WINDOW_THRESHOLD_FRAMES frames, else all frames; at most n_frames"""
+    if window_frames is None:
+        window_frames = WINDOW_FRAMES if n_frames > WINDOW_THRESHOLD_FRAMES else n_frames
+    return min(window_frames, n_frames)
 
 
 def get_window_starts(n_frames: int, window_frames: int) -> list[int]:

@@ -694,7 +694,7 @@ page does not wait for the readback. The other reads, less frequent, still add t
 
 | Member | Role |
 |---|---|
-| `initializeSignals(options)` | masknmf's superpixel initialization, as `Demixer.initializeSignals`: before the first pass from the largest value of each pixel over the local correlation images of windows of `windowFrames` frames (10,000 by default) that overlap by half (`getCorrelationImage`), after a pass from those of the residual. Returns the signals `{ aPixels, aSignals, aValues, nSignals, c }`, c the trace of each signal, a `Float32Array` of `nFrames` values. |
+| `initializeSignals(options)` | masknmf's superpixel initialization, as `Demixer.initializeSignals`: before the first pass from the largest value of each pixel over the local correlation images of windows of `windowFrames` frames (`getWindowFrames`: by default 10,000 for a movie of more than 20,000 frames, else all frames) that overlap by half (`getCorrelationImage`), after a pass from those of the residual. Returns the signals `{ aPixels, aSignals, aValues, nSignals, c }`, c the trace of each signal, a `Float32Array` of `nFrames` values. |
 | `initializeSignalsCustom(signals, { cNonneg })` | masknmf's custom initialization of such signals, as `Demixer.initializeSignalsCustom`. |
 | `async *demix(signals, options)` | A pass, as `Demixer.demix`, without a ring term at its start: one read of V and c per iteration, the ring model in two reads per SVD. |
 | `signals`, `getSignalBuffers()`, `getSignals()` | The `SignalBuffers` of the current iteration on the movie of a chunk, its `OutOfCoreSignalBuffers` for the page, and the signals with their traces for a custom initialization. |
@@ -892,11 +892,15 @@ same rows.
 
 ## `Demixer`: `demixer.js`
 
-`await Demixer.create(compressionBuffers, compression, { frameBatchSize = 5000, windowFrames = 10000 })` creates the
+`await Demixer.create(compressionBuffers, compression, { frameBatchSize = 5000, windowFrames = null })` creates the
 demixer. It computes the parts of the correlation images that depend on the compression only, with one readback.
 `frameBatchSize` is masknmf's `frame_batch_size`: the largest number of signals in a group of the HALS updates.
-`main.js` uses 300. `windowFrames` (`WINDOW_FRAMES` of `demix/windows.js`) are the frames of a window of the local
-correlation images, at most the frames of the movie (`windowFrames` of the demixer). A movie with more frames gets the
+`main.js` uses 300. `windowFrames` are the frames of a window of the local correlation images, at most the frames of
+the movie (`windowFrames` of the demixer, `getWindowFrames` of `demix/windows.js`). With `null`, a movie of more than
+20,000 frames (`WINDOW_THRESHOLD_FRAMES`) gets windows of 10,000 frames (`WINDOW_FRAMES`), and a shorter movie the
+image of all its frames: windows cost 1.5 to 2 times that image, and help only for neurons that are active in a small
+part of a long movie. `main.js` gives the value "correlation window frames" of the card of the initialization, `null`
+with its switch off. The Python version has the same rule (`get_window_frames`). A movie with more frames gets the
 local correlation image of windows that overlap by half, the last one at the end of the movie, as the Python version:
 the largest value of each pixel over the images of the windows (`WindowedCorrelationImage`), each window with its V
 gathered from V of the movie (`gather_columns.wgsl`) and its own robust noise. So the frames of a window must fit in a
@@ -972,7 +976,7 @@ correlation image. The generator then ends without a value.
 | `getSuperpixels()` | `[image, peaks, purePeaks]` of the last `initializeSignals`: the local correlation image `[height * width]`, and the pixels of the superpixels and of the pure superpixels, row-major. `null` before the first initialization. |
 | `async getResults()` | masknmf's `DemixingResults` of the last pass of `demix`, read back from the GPU: `getDemixingResults` of `results.js`. An error before the end of a pass. |
 | `Demixer.getMemoryBytes(compression, downsamplingFactor, { windowFrames, nDemixings })` | An estimate of the GPU memory of `nDemixings` demixings of a compression in the GPU memory, from its shape, rank and U on the CPU: V and U and its local projector in tiles once, and for each demixing the buffers of the local correlation image of a window, the three buffers of the Gram matrices of the cells of `CorrelationImages`, the work buffers of the ring model for its largest rank, and the buffers of the signals for a signal per 200 pixels, at least 1,000, as the estimate of `OutOfCoreDemixer`. |
-| `await Demixer.fitsGpuMemory(compression, bytes)` | Whether the steps after the compression run in the GPU memory with an estimate of `bytes`: V `[rank, nFrames]` in one storage binding, a window of the local correlation images within `LocalCorrelationImage.getMaxFrames`, and `bytes` within 80% of the GPU memory that the device can allocate less 512 MiB (`measureDeviceMemory`). `main.js` runs these steps out of core when it gives `false`. The Python version has no such check. |
+| `await Demixer.fitsGpuMemory(compression, bytes, windowFrames)` | Whether the steps after the compression run in the GPU memory with an estimate of `bytes`: V `[rank, nFrames]` in one storage binding, a window of the local correlation images (`getWindowFrames` with `windowFrames`, `null` by default) within `LocalCorrelationImage.getMaxFrames`, and `bytes` within 80% of the GPU memory that the device can allocate less 512 MiB (`measureDeviceMemory`). `main.js` runs these steps out of core when it gives `false`. The Python version has no such check. |
 
 `CompressionFilters.getMemoryBytes(compression)` estimates the GPU memory of the filters of a compression in the GPU
 memory besides it, `{ during, after }`: during the filters, V of each filtered compression, and V and the new V of the

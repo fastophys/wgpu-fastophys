@@ -482,6 +482,19 @@ export const STEP_FIELDS = {
             advanced: true,
             help: "masknmf patch_size: the rows and columns of the patches of the selection of pure superpixels",
         },
+        {
+            key: "windowFrames",
+            label: "correlation window frames",
+            type: "integer",
+            defaultValue: 10000,
+            min: 100,
+            optional: "correlation window frames",
+            advanced: true,
+            id: "correlation-window-frames",
+            help:
+                "the frames of each window of the local correlation image, which overlap by half. Off: windows of " +
+                "10,000 frames for a movie of more than 20,000 frames, else all frames",
+        },
     ],
     filteredDemixing: [
         outOfCoreField("filtered-demixing-out-of-core", READS_V_HELP),
@@ -601,6 +614,7 @@ export const PIPELINES = {
         defaults: {
             motionCorrection: { referenceHighpassSigma: null },
             compression: { streamingChunkFrames: null },
+            initialization: { windowFrames: null },
             deconvolution: { decayTime: null },
         },
     },
@@ -625,7 +639,12 @@ export const PIPELINES = {
                 maxDeviationRigid: [3, 3],
             },
             compression: { streamingChunkFrames: null },
-            initialization: { madCorrelationThreshold: 0.8, minPeakDistance: 10, patchSize: [50, 50] },
+            initialization: {
+                madCorrelationThreshold: 0.8,
+                minPeakDistance: 10,
+                patchSize: [50, 50],
+                windowFrames: null,
+            },
             filteredDemixing: { supportThreshold: [0.95, 0.7], ringModelStartPt: null },
             demixing: { supportThreshold: [0.95, 0.7], ringRadius: 50, backgroundDownsamplingFactor: 50 },
             deconvolution: { decayTime: null },

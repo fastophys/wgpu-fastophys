@@ -32,7 +32,7 @@ from ._correlation import CorrelationImages
 from ._merge import SignalMerger
 from ._local_correlation import LocalCorrelationImage
 from ._results import get_demixing_results
-from ._windows import WINDOW_FRAMES, WindowedCorrelationImage
+from ._windows import WindowedCorrelationImage, get_window_frames
 from ._superpixels import get_patches, get_patch_pairs, select_pure_superpixels
 
 
@@ -152,8 +152,8 @@ class Demixer(GPUComputation):
     signals in the residual of the signals by superpixels, ``initialize_signals_custom`` fits given footprints and
     traces, ``demix`` runs a pass from initial signals one iteration at a time, the signals of the current iteration in
     ``signals``, and computes masknmf's outputs at the end of the pass, which ``get_results`` exports. The local
-    correlation images of a movie of more than window_frames frames are the largest value of each pixel over windows of
-    window_frames frames that overlap by half, as those of OutOfCoreDemixer.
+    correlation images of a movie of more frames than a window (get_window_frames) are the largest value of each pixel
+    over windows that overlap by half, as those of OutOfCoreDemixer.
 
     Parameters
     ----------
@@ -165,9 +165,10 @@ class Demixer(GPUComputation):
     frame_batch_size: int
         masknmf's frame_batch_size (SignalDemixer's default), the max number of signals of a group
 
-    window_frames: int
+    window_frames: int or None
         the frames of the windows of the local correlation images; a movie of at most these frames has the image of
-        all its frames, as masknmf
+        all its frames, as masknmf. None: those of get_window_frames, windows of WINDOW_FRAMES frames for a movie of
+        more than WINDOW_THRESHOLD_FRAMES frames, else all frames
     """
 
     def __init__(
@@ -175,7 +176,7 @@ class Demixer(GPUComputation):
         compression: CompressionBuffers,
         compression_results: dict,
         frame_batch_size: int = 5000,
-        window_frames: int = WINDOW_FRAMES,
+        window_frames: int | None = None,
     ):
         super().__init__()
         device = pygfx.renderers.wgpu.get_shared().device
@@ -185,14 +186,13 @@ class Demixer(GPUComputation):
         self._frame_batch_size = frame_batch_size
         self._correlation = CorrelationImages(compression)
         self._merger = SignalMerger(compression, frame_batch_size)
-        # the frames of the windows of the local correlation images: a movie of at most window_frames frames has the
-        # image of all its frames, a movie of more frames the largest value of each pixel over windows of
-        # window_frames frames that overlap by half, as OutOfCoreDemixer, and the image of the last windows and its
-        # buffer
-        self.window_frames = min(window_frames, compression.n_frames)
+        # the frames of the windows of the local correlation images: a movie of at most these frames has the image of
+        # all its frames, a movie of more frames the largest value of each pixel over windows of these frames that
+        # overlap by half, as OutOfCoreDemixer, and the image of the last windows and its buffer
+        self.window_frames = get_window_frames(compression.n_frames, window_frames)
         self._local_correlation = None
         self._windows = None
-        if compression.n_frames <= window_frames:
+        if compression.n_frames <= self.window_frames:
             self._local_correlation = LocalCorrelationImage(compression)
         else:
             self._windows = WindowedCorrelationImage(
@@ -200,7 +200,7 @@ class Demixer(GPUComputation):
                 compression_results["mean_img"].numpy(),
                 compression_results["var_img"].numpy(),
                 compression.n_frames,
-                window_frames,
+                self.window_frames,
                 LocalCorrelationImage,
                 frame_batch_size,
             )

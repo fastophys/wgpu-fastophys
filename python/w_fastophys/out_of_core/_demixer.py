@@ -36,7 +36,7 @@ from ..demix._hals import HALS
 from ..demix._merge import SignalMerger
 from ..demix._results import get_demixing_results
 from ..demix._superpixels import get_patch_pairs, get_patches, select_pure_superpixels
-from ..demix._windows import WINDOW_FRAMES, WindowedCorrelationImage
+from ..demix._windows import WindowedCorrelationImage, get_window_frames
 from ._background import OutOfCoreFluctuatingBaseline
 from ._compressor import OutOfCoreCompression, get_sparse_tensor
 from ._local_correlation import OutOfCoreLocalCorrelationImage
@@ -235,8 +235,9 @@ class OutOfCoreDemixer(GPUComputation):
     ----------
     compression: OutOfCoreCompression
 
-    window_frames: int
-        the frames of the windows of the local correlation image, at most the frames of the compression
+    window_frames: int or None
+        the frames of the windows of the local correlation image, at most the frames of the compression. None: those of
+        get_window_frames, as the Demixer
 
     chunk_frames: int, optional
         the frames of V read at once
@@ -248,7 +249,7 @@ class OutOfCoreDemixer(GPUComputation):
     def __init__(
         self,
         compression: OutOfCoreCompression,
-        window_frames: int = WINDOW_FRAMES,
+        window_frames: int | None = None,
         chunk_frames: int | None = None,
         frame_batch_size: int = 5000,
     ):
@@ -256,7 +257,7 @@ class OutOfCoreDemixer(GPUComputation):
         device = pygfx.renderers.wgpu.get_shared().device
         n_frames, height, width = compression.shape
         self._compression = compression
-        self.window_frames = min(window_frames, n_frames)
+        self.window_frames = get_window_frames(n_frames, window_frames)
         if chunk_frames is None:
             chunk_frames = max(64, CHUNK_BYTES // (4 * compression.rank) // 4 * 4)
         self._chunk_frames = min(chunk_frames, n_frames)

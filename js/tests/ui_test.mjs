@@ -6,7 +6,8 @@
 // out-of-core compression of a movie that the GPU memory does not hold, without the switch,
 // with its file of V in the browser storage, the
 // compression and its steps, the region of the compression with its traces, an initialization without signals, the
-// initialization and the pass with their progress bars, the switch of the max projection of the residual, the export
+// initialization and the pass with their progress bars, the correlation window frames of the initialization, the
+// switch of the max projection of the residual, the export
 // of the HDF5 file of the results of the pass, a new initialization, the movie options and the crosshair of
 // the demixing, the colorbars, the choice of signals and their plots, pan and zoom, a new run of the pass, the
 // deconvolution with the fit and the spikes of a chosen signal, the export of its results, a new run of it with a given
@@ -1268,6 +1269,52 @@ check(
 check(
     "the initialization shows its tab, with the local correlation image",
     (await isSelected("initialization")) && (await getColorbars()).length === 1
+);
+// the correlation window frames of the card: off, windows of 10,000 frames only for a movie of more than 20,000
+// frames; on with half the frames, windows that overlap by half, with a new demixer; off again, the signals of the
+// first initialization. The number of windows of getWindowStarts, and the n of "window i of n" of the last window
+const countWindows = (n, window) => {
+    if (n <= window) {
+        return 1;
+    }
+    const step = Math.floor(window / 2);
+    const count = Math.floor((n - window) / step) + 1;
+    return (count - 1) * step + window === n ? count : count + 1;
+};
+const getWindowCount = (log) => {
+    const statuses = log.map(({ status }) => /window \d+ of (\d+)\.\.\.$/.exec(status)).filter((match) => match);
+    return statuses.length > 0 ? Number(statuses.at(-1)[1]) : 0;
+};
+const windowField = getField("initialization", "windowFrames");
+// the initialization with the value of the field, null with its switch off: its status and its number of windows
+const initializeWithWindow = async (frames) => {
+    await page.evaluate(() => {
+        document.querySelector('.step[data-step="initialization"] details.advanced').open = true;
+    });
+    if (frames === null) {
+        await page.uncheck(`${windowField} input.switch`);
+    } else {
+        await page.check(`${windowField} input.switch`);
+        await page.fill(`${windowField} input[type="number"]`, String(frames));
+    }
+    const start = (await getLog()).length;
+    await page.click("#initialize");
+    await waitForLog("^initialized|no signals|error", start, DEMIXING_TIMEOUT);
+    return [await getStatus(page), getWindowCount((await getLog()).slice(start))];
+};
+const halfWindow = Math.max(100, Math.floor(nFrames / 2));
+const [windowedStatus, windowedCount] = await initializeWithWindow(halfWindow);
+const [unwindowedStatus, unwindowedCount] = await initializeWithWindow(null);
+const defaultCount = nFrames > 20000 ? countWindows(nFrames, 10000) : 1;
+check(
+    "the correlation window frames give the windows of the local correlation image, and off its default windows",
+    getWindowCount(initializationLog) === defaultCount &&
+        /^initialized, \d+ signals$/.test(windowedStatus) &&
+        windowedCount === countWindows(nFrames, halfWindow) &&
+        unwindowedStatus === initialized &&
+        unwindowedCount === defaultCount,
+    `${getWindowCount(initializationLog)} windows by default; ${windowedCount} of ${halfWindow} frames, ` +
+        `${windowedStatus}; ${unwindowedCount} off again, ${unwindowedStatus}`
 );
 // the initialization after the error freed the GPU memory and showed the compression again, with the region
 await page.click("#tab-compression");

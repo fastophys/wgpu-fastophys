@@ -100,6 +100,7 @@ import { OutOfCoreFrames, OutOfCoreSignalBuffers } from "./out_of_core/frames.js
 import { OutOfCoreDetrender } from "./out_of_core/trend.js";
 import { checkVFolder, removeStaleFolders, removeVFiles, requestPersistentStorage } from "./out_of_core/v_file.js";
 import { DEMIXER_SHADERS, Demixer, NoSignalsDetectedError } from "./demix/demixer.js";
+import { getWindowFrames } from "./demix/windows.js";
 import { DECONVOLUTION_SHADERS, Deconvolver } from "./demix/deconvolution.js";
 import { SignalBuffers } from "./demix/hals.js";
 import { pairwiseSum, quantile } from "./core/arrays.js";
@@ -1908,7 +1909,7 @@ async function prepareRun(step, card) {
     }
     if (step === "deconvolution") {
         removeDeconvolution();
-    } else if (step === "initialization" && gpuStep === index && !moved) {
+    } else if (step === "initialization" && gpuStep === index && !moved && hasInitializationWindows()) {
         removeInitialization();
     } else if (gpuStep >= index || moved) {
         await clearImages();
@@ -1935,6 +1936,15 @@ async function prepareRun(step, card) {
         await showFrame(t);
     }
     gpuStep = index;
+}
+
+/**
+ * whether the demixer has the windows of the local correlation images that the card of the initialization gives, or
+ * there is no demixer: else a new initialization frees the GPU memory first, and makes a new demixer (createDemixer)
+ */
+function hasInitializationWindows() {
+    const windowFrames = getWindowFrames(compression.shape[0], cards.initialization.values.windowFrames);
+    return demixer === null || demixer.windowFrames === windowFrames;
 }
 
 /**
@@ -3289,15 +3299,16 @@ async function isOutOfCore(step) {
         outOfCore ||= getReadCompression(step) instanceof OutOfCoreCompression;
     } else if (!outOfCore) {
         const factor = cards[step === "demixing" ? "demixing" : pass].values.backgroundDownsamplingFactor;
+        const windowFrames = getStepWindowFrames(step);
         const filters = CompressionFilters.getMemoryBytes(compression);
-        let bytes = Demixer.getMemoryBytes(compression, factor);
+        let bytes = Demixer.getMemoryBytes(compression, factor, { windowFrames });
         if (step === "filters") {
-            bytes = Demixer.getMemoryBytes(compression, factor, { nDemixings: 0 }) + filters.during;
+            bytes = Demixer.getMemoryBytes(compression, factor, { windowFrames, nDemixings: 0 }) + filters.during;
         } else if (pipeline === "onePhoton") {
             const nDemixings = step === "demixing" && demixer instanceof Demixer ? 2 : 1;
-            bytes = Demixer.getMemoryBytes(compression, factor, { nDemixings }) + filters.after;
+            bytes = Demixer.getMemoryBytes(compression, factor, { windowFrames, nDemixings }) + filters.after;
         }
-        outOfCore = !(await Demixer.fitsGpuMemory(compression, bytes));
+        outOfCore = !(await Demixer.fitsGpuMemory(compression, bytes, windowFrames));
     }
     console.log(`${step}: ${outOfCore ? "out of core" : "in the GPU memory"}`);
     return outOfCore;
@@ -4161,7 +4172,7 @@ async function computeInitialization(values, card) {
     showStepProgress(card, "initializing...");
     const start = performance.now();
     signalTab = INITIALIZED_TAB[pipeline];
-    demixer ??= await createDemixer(signalTab);
+    demixer ??= await createDemixer(signalTab, values.windowFrames);
     const detrender = getDemixingDetrender();
     let initialSignals;
     try {
@@ -4185,14 +4196,26 @@ async function computeInitialization(values, card) {
 
 /**
  * the demixer of the compression of the demixing tab step: a Demixer of the compression in the GPU memory, or an
- * OutOfCoreDemixer of an out-of-core compression whose V stays in its file
+ * OutOfCoreDemixer of an out-of-core compression whose V stays in its file, with windows of windowFrames frames for its
+ * local correlation images, null for those of getWindowFrames
  */
-async function createDemixer(step) {
+async function createDemixer(step, windowFrames) {
     const { buffers, result } = demixingTabs[step];
     if (result instanceof OutOfCoreCompression) {
-        return new OutOfCoreDemixer(result, { frameBatchSize: FRAME_BATCH_SIZE });
+        return new OutOfCoreDemixer(result, { frameBatchSize: FRAME_BATCH_SIZE, windowFrames });
     }
-    return Demixer.create(buffers, result, { frameBatchSize: FRAME_BATCH_SIZE });
+    return Demixer.create(buffers, result, { frameBatchSize: FRAME_BATCH_SIZE, windowFrames });
+}
+
+/**
+ * the frames of the windows of the local correlation images of the demixer of step, as the card of the initialization
+ * gives them, null for those of getWindowFrames: the values of the last run of the initialization for a step after it,
+ * which uses the demixer of that run or its windows
+ */
+function getStepWindowFrames(step) {
+    const afterInitialization = stepOrder.indexOf(step) > stepOrder.indexOf("initialization");
+    const values = afterInitialization && runs.initialization !== null ? runs.initialization.values : null;
+    return (values ?? cards.initialization.values).windowFrames;
 }
 
 /**
@@ -4428,7 +4451,7 @@ async function demixUnfiltered(values, card) {
     if (demixer instanceof OutOfCoreDemixer) {
         demixer.destroy();
     }
-    demixer = await createDemixer("demixing");
+    demixer = await createDemixer("demixing", getStepWindowFrames("demixing"));
     const customSignals = getCustomSignals(filteredSignals, compression.shape[0]);
     const initialized = await demixer.initializeSignalsCustom(...customSignals, { cNonneg: true });
     // an error of the contours does not stop the step after them

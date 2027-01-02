@@ -31,7 +31,7 @@ import { LOCAL_CORRELATION_SHADERS, LocalCorrelationImage } from "./local_correl
 import { MERGE_SHADERS, SignalMerger } from "./merge.js";
 import { getDemixingResults } from "./results.js";
 import { getPatchPairs, getPatches, selectPureSuperpixels } from "./superpixels.js";
-import { WINDOWS_SHADERS, WINDOW_FRAMES, WindowedCorrelationImage, getWindowReport } from "./windows.js";
+import { WINDOWS_SHADERS, WindowedCorrelationImage, getWindowFrames, getWindowReport } from "./windows.js";
 
 // the WGSL files of Demixer, for preloadShaders
 export const DEMIXER_SHADERS = [
@@ -379,30 +379,30 @@ export function fitAffineScales(
  * the residual of the signals by superpixels, initializeSignalsCustom takes given footprints and traces, demix runs a
  * pass from initial signals one iteration at a time, the signals of the current iteration in signals, and computes
  * masknmf's outputs at the end of the pass, which getResults reads back as masknmf's DemixingResults. The local
- * correlation images of a movie of more than windowFrames frames are the largest value of each pixel over windows of
- * windowFrames frames that overlap by half, as those of OutOfCoreDemixer. Created by create.
+ * correlation images of a movie of more frames than a window (getWindowFrames) are the largest value of each pixel over
+ * windows that overlap by half, as those of OutOfCoreDemixer. Created by create.
  */
 export class Demixer extends GPUComputation {
     /**
      * compression: CompressionBuffers. compressionResults: the result of Compressor.compress, U for the ring model.
      * frameBatchSize: masknmf's frame_batch_size (SignalDemixer's default), the max number of signals of a group.
      * windowFrames: the frames of the windows of the local correlation images; a movie of at most these frames has the
-     * image of all its frames, as masknmf. Without the correlation images, see create.
+     * image of all its frames, as masknmf; null: those of getWindowFrames. Without the correlation images, see create.
      */
-    constructor(compression, compressionResults, { frameBatchSize = 5000, windowFrames = WINDOW_FRAMES } = {}) {
+    constructor(compression, compressionResults, { frameBatchSize = 5000, windowFrames = null } = {}) {
         super();
         this._compression = compression;
         this._compressionResults = compressionResults;
         this._frameBatchSize = frameBatchSize;
         this._correlation = null;
         this._merger = new SignalMerger(compression, frameBatchSize);
-        // the frames of the windows of the local correlation images: a movie of at most windowFrames frames has the
-        // image of all its frames, a movie of more frames the largest value of each pixel over windows of windowFrames
-        // frames that overlap by half, as OutOfCoreDemixer, and the image of the last windows and its buffer
-        this.windowFrames = Math.min(windowFrames, compression.nFrames);
+        // the frames of the windows of the local correlation images: a movie of at most these frames has the image of
+        // all its frames, a movie of more frames the largest value of each pixel over windows of these frames that
+        // overlap by half, as OutOfCoreDemixer, and the image of the last windows and its buffer
+        this.windowFrames = getWindowFrames(compression.nFrames, windowFrames);
         this._localCorrelation = null;
         this._windows = null;
-        if (compression.nFrames <= windowFrames) {
+        if (compression.nFrames <= this.windowFrames) {
             this._localCorrelation = new LocalCorrelationImage(compression);
         } else {
             this._windows = new WindowedCorrelationImage(
@@ -410,7 +410,7 @@ export class Demixer extends GPUComputation {
                 compressionResults.meanImage,
                 compressionResults.noiseStdImage,
                 compression.nFrames,
-                windowFrames,
+                this.windowFrames,
                 LocalCorrelationImage,
                 frameBatchSize
             );
@@ -445,20 +445,17 @@ export class Demixer extends GPUComputation {
      * An estimate of the GPU memory of nDemixings demixings of a compression in the GPU memory, as the one-photon
      * pipeline holds two, from its shape, rank and U on the CPU (the result of Compressor.compress, or an
      * OutOfCoreCompression), with the ring model of downsamplingFactor: V and U and its local projector in tiles
-     * (CompressionBuffers), and for each demixing the local correlation image of a window of windowFrames frames, the
-     * three buffers of the Gram matrices of the cells of CorrelationImages, the work buffers of the ring model for its
-     * largest rank (backgroundSketch + 5 columns of FluctuatingBaseline) as they grow, and the buffers of the signals
-     * for a signal per 200 pixels, at least 1000, as the estimate of OutOfCoreDemixer (_getReservedBytes)
+     * (CompressionBuffers), and for each demixing the local correlation image of a window of the frames of
+     * getWindowFrames with windowFrames, the three buffers of the Gram matrices of the cells of CorrelationImages, the
+     * work buffers of the ring model for its largest rank (backgroundSketch + 5 columns of FluctuatingBaseline) as they
+     * grow, and the buffers of the signals for a signal per 200 pixels, at least 1000, as the estimate of
+     * OutOfCoreDemixer (_getReservedBytes)
      */
-    static getMemoryBytes(
-        { shape, rank, u },
-        downsamplingFactor,
-        { windowFrames = WINDOW_FRAMES, nDemixings = 1 } = {}
-    ) {
+    static getMemoryBytes({ shape, rank, u }, downsamplingFactor, { windowFrames = null, nDemixings = 1 } = {}) {
         const [nFrames, height, width] = shape;
         const nPixels = height * width;
         const frames4 = roundUp(nFrames, 4);
-        const window4 = roundUp(Math.min(windowFrames, nFrames), 4);
+        const window4 = roundUp(getWindowFrames(nFrames, windowFrames), 4);
         const counts = getCellColumnCounts(getColumnBlocks(u, rank, [height, width]), rank, [height, width]);
         const nTileCols = counts.reduce((total, n) => total + n, 0);
         const gramSize = counts.reduce((total, n) => total + roundUp(n, 4) ** 2, 0);
@@ -489,19 +486,19 @@ export class Demixer extends GPUComputation {
     /**
      * Whether the demixing of compression runs in the GPU memory with an estimate of bytes of GPU memory for the steps
      * after the compression (getMemoryBytes): V [rank, nFrames] in one storage binding, as CompressionBuffers holds
-     * it, the windows of the local correlation images within the frames of LocalCorrelationImage (getMaxFrames), and
-     * bytes within MEMORY_PART of the GPU memory that the device can allocate less MEMORY_MARGIN_BYTES
-     * (measureDeviceMemory). Else the page runs these steps out of core (OutOfCoreDemixer). The Python version has no
-     * such check.
+     * it, the windows of the local correlation images (getWindowFrames with windowFrames) within the frames of
+     * LocalCorrelationImage (getMaxFrames), and bytes within MEMORY_PART of the GPU memory that the device can allocate
+     * less MEMORY_MARGIN_BYTES (measureDeviceMemory). Else the page runs these steps out of core (OutOfCoreDemixer).
+     * The Python version has no such check.
      */
-    static async fitsGpuMemory(compression, bytes) {
+    static async fitsGpuMemory(compression, bytes, windowFrames = null) {
         const device = getDevice();
         const nFrames = compression.shape[0];
         const bindingBytes = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize);
         if (4 * compression.rank * roundUp(nFrames, 4) > bindingBytes) {
             return false;
         }
-        if (roundUp(Math.min(WINDOW_FRAMES, nFrames), 4) > LocalCorrelationImage.getMaxFrames()) {
+        if (roundUp(getWindowFrames(nFrames, windowFrames), 4) > LocalCorrelationImage.getMaxFrames()) {
             return false;
         }
         const free = await measureDeviceMemory(device, 2 ** 28, MEMORY_MARGIN_BYTES + Math.ceil(bytes / MEMORY_PART));

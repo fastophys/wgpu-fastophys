@@ -9,8 +9,21 @@ import { SignalBuffers } from "./hals.js";
 
 export const WINDOWS_SHADERS = ["out_of_core/subtract_ring.wgsl"];
 
-// the frames of the windows of the local correlation images of the demixers, which overlap by half
+// the frames of the windows of the local correlation images of the demixers, which overlap by half, and without a given
+// window the most frames of a movie whose image is that of all its frames: windows cost 1.5 to 2 times that image, and
+// help only for neurons that are active in a small part of a long movie
 export const WINDOW_FRAMES = 10000;
+export const WINDOW_THRESHOLD_FRAMES = 20000;
+
+/**
+ * the frames of the windows of the local correlation images of a movie of nFrames frames: windowFrames if given, else
+ * WINDOW_FRAMES for a movie of more than WINDOW_THRESHOLD_FRAMES frames, else all frames; at most nFrames. As
+ * get_window_frames of the Python version.
+ */
+export function getWindowFrames(nFrames, windowFrames = null) {
+    windowFrames ??= nFrames > WINDOW_THRESHOLD_FRAMES ? WINDOW_FRAMES : nFrames;
+    return Math.min(windowFrames, nFrames);
+}
 
 /**
  * the first frames of the windows of windowFrames frames every windowFrames / 2 frames, the last one ending at the last
